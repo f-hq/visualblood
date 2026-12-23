@@ -24,6 +24,7 @@ Leave an unchecked row open when only part of its evidence exists. No date or co
 | [ ] P02 | P01 | Module parser and diagnostics reject malformed programs without execution |
 | [ ] P03 | P02 | Bound and verified bytecode runs hello through the CLI |
 | [ ] P04 | P03 | Procedures and branches run recursive Fibonacci and catch invalid calls |
+| [ ] R02 | P04 and a matched Windows environment | [Speed comparison](PERFORMANCE.md) records paired Office VBA and Visual Blood timings for verified input |
 | [ ] P05 | P04 | Typed arithmetic and conversions pass the specified edge cases |
 | [ ] P06 | P05 | References, error handlers and arrays run the full probe module |
 | [ ] P07 | P06 and R01 | Replayed Microsoft results match for the named profile, with a reproducible report |
@@ -119,6 +120,13 @@ Run [Fibonacci](../tests/examples/fibonacci.bas) for inputs 0, 1, 2 and 10. Expe
 Test an unknown name under `Option Explicit`, missing arguments, duplicate parameters, nested returns and a recursion limit.
 Next add `Exit Function`, `Exit Sub`, single-line conditionals, loops and `Select Case`.
 Test negative steps, zero iterations, nested exits and a zero-step loop that must exhaust its budget.
+
+### R02. Runtime speed
+
+Start the [speed suite](PERFORMANCE.md) with two optimized Visual Blood builds on Linux. Verify the checksum and preserve raw samples.
+For the VBA comparison, run the same reviewed batch in desktop Excel and the Windows build of Visual Blood in one Windows guest or installation.
+Keep the stage open if the Windows build or Office session is unavailable. Continue P05 independently.
+Add the later workloads as their language features become available. Report VB6 native and P-code results separately.
 
 ### P05. Values and conversions
 

@@ -51,6 +51,12 @@ The run command must write exactly `Hello, Visual Blood` and one newline to stdo
 An unknown procedure and a malformed string must each fail with a distinct source location and no program output.
 Do not start a JIT, COM server, GUI or document importer in this assignment.
 
+## Speed comparison after P04
+
+Keep compilation and invocation separate in P03 so a benchmark can reuse a verified program.
+After P04 run the [speed suite](PERFORMANCE.md) on Linux. Use a matched Windows environment for the comparison with desktop Excel VBA.
+Record any missing Windows build or Office access explicitly. No speed measurement has been made yet.
+
 ## Handoff record for the next change
 
 Replace the starting state after each milestone. Include the last completed plan item, paths to its tests, the Blood release and build target, the commands actually run and their outcomes.
