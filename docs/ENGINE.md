@@ -1,0 +1,193 @@
+# Compiler and interpreter design
+
+## TL;DR
+
+Compile each project into an immutable in-memory program. Each run owns its mutable state.
+Give the VM an explicit stack of procedure frames and record the source statement for every instruction.
+This lets a caller resume after a VBA error and lets the host stop a runaway macro.
+
+## Public surface
+
+The signatures below describe behavior in pseudocode. Choose Blood types that compile with the pinned release.
+Keep the compiler callable without opening a file or starting an application.
+
+```text
+compile(project, profile, references, limits) -> Program | Diagnostics
+verify(program) -> VerifiedProgram | InvalidProgram
+start(verifiedProgram, host, limits) -> Session
+invoke(session, qualifiedEntry, arguments) -> Completed | VbaError | Stopped
+close(session) -> CleanupReport
+```
+
+A project carries stable module IDs, names, kinds, source buffers, encoding and source maps.
+A reference lists the public signatures and constants a host offers. Give the compiled program a fingerprint of the profile and signatures.
+Reject an incompatible host before the first call. Keep implementation objects and document data out of the fingerprint.
+Build the program once and run it in two sessions to verify that globals and object state stay separate.
+A second invocation in the same live session can see module variables. Closing a session invalidates its handles.
+
+Use distinct outcomes for invalid source, a missing feature, a VBA runtime error, a policy stop and a compiler or verifier defect.
+A VBA handler must never intercept a policy stop or an internal defect.
+An internal error ends the session. Return the best available source location and a stable diagnostic code.
+
+### Proposed CLI
+
+| Invocation | Behavior |
+|---|---|
+| `vb check file.bas` | Decode, parse, bind and verify without invoking procedures |
+| `vb run file.bas` | Run one public parameterless Main in a fresh standalone session |
+| `vb run file.bas --entry Module1.ProbeReport` | Invoke an explicit public procedure and expose its typed return through the engine API |
+| `vb run file.bas --dialect vba71 --target win64 --locale en-US` | Select target rules independently of the process that runs the CLI |
+| `vb inspect document.docm` | List modules and extraction diagnostics without starting the VM |
+
+Keep stdout for program output. The CLI can offer a separate structured report with an explicit destination.
+In the CLI, use exit 0 for success, 2 for invalid arguments, 3 for input or compile failures, 4 for unhandled VBA errors, 5 for a policy stop, 6 for a missing feature and 70 for an internal defect.
+Test the exit status, stdout and stderr independently. A diagnostic includes module, original line and column, stage, stable code and a short message.
+Choose a stable order for diagnostics across modules. Limit the length of quoted source and redact private input in shared logs.
+
+## Target profile
+
+The profile describes the program being interpreted. Keep it separate from the platform that runs Blood.
+
+| Field | Owner | Example |
+|---|---|---|
+| Dialect and version | Grammar and semantic rules | VBA 7.1 |
+| Target OS and width | Conditional symbols and type aliases | Windows, 64 bits |
+| Locale and comparison mode | Conversion and collation services | en-US, binary by default |
+| Project references | Binder | Approved host library names and signatures in priority order |
+| Module options | Per-module binder state | Explicit, Base, Compare and Private Module |
+| Clock, zone and random state | Session services | Fixed instant and seed for a repeatable test |
+| Allowed operations | Embedding application | Debug output to memory only |
+
+Resolve version and target once. Build a typed rule table. Keep per-module options out of global state.
+Use [Microsoft's conditional compilation rules](https://learn.microsoft.com/en-us/office/client-developer/shared/compatibility-between-the-32-bit-and-64-bit-versions-of-office) for the selected environment.
+VBA7 and Win64 answer different questions. Test 32-bit VBA7 explicitly. Long is 32 bits even when LongPtr resolves to 64 bits.
+Never derive target arithmetic from the native pointer width. Use synthetic pointer-sized numbers in portable tests. Never expose host addresses.
+
+## From input to bound procedures
+
+### Physical and logical lines
+
+Follow the [MS-VBAL lexical rules](https://learn.microsoft.com/en-us/openspecs/microsoft_general_purpose_programming_languages/ms-vbal/71e79228-eb45-4f81-8c0d-a224b72a0e47).
+Decode with a known encoding and keep a mapping back to the original bytes. A span contains a module ID and two byte offsets.
+Report line and column as one-based positions. Document whether a display column counts UTF-16 code units or Unicode scalars and test non-ASCII lines.
+
+Join continued statements only in valid positions. A logical line can map to multiple physical segments.
+Handle conditional compilation with its own symbol environment. Preserve spans for inactive branches, but exclude their ordinary declarations from binding.
+Reject unmatched directives and bound the nesting depth. Test an inactive branch containing a declaration that is illegal on the selected target.
+
+Tokenize names with their source spelling. Use a separate case-insensitive lookup key and retain type suffixes.
+Start with a documented ASCII subset and diagnose unsupported identifiers until the target's locale rules have tests.
+Distinguish date delimiters from numeric suffixes. Test escaped quotes, bracketed names, hex and octal literals, comments, labels and named arguments.
+
+### Parser and binder
+
+Create a compact syntax arena indexed by node ID. Keep spans on expressions and statements.
+The parser must preserve ambiguous forms until names are known.
+For example, `a(i)` could select an array element, call a function or invoke an object's default property.
+A parenthesized expression can force a temporary even if its child is a variable.
+Keep omitted arguments in their original positions and distinguish `:=` from a statement separator.
+
+| Pass | Output | Required failure case |
+|---|---|---|
+| Headers | Modules, options, conditional symbols and references | Duplicate module name |
+| Declarations | Scope tables and procedure signatures | Conflicting declarations differing only by case |
+| Name lookup | Resolved IDs or an explicit late-bound access | Undeclared use with Option Explicit |
+| Type analysis | Result types, coercions and writable locations | Wrong type for a direct ByRef argument |
+| Flow analysis | Labels and valid statement successors in each procedure | A jump to a label in another procedure |
+| Lowering | Constants, procedure bodies and source maps | A supported expression with an unsupported operation |
+
+Implement implicit declarations only when the selected rules allow them. Check `Dim x, y As Long` by looking at each declarator.
+Test module shadowing and references with the same member name. Bind a function's result slot separately from its procedure ID.
+Reject duplicate or ambiguous entry points before creating a session. Defer late-bound member lookup to runtime.
+
+## Bytecode and execution
+
+Start with a typed instruction enum. Leave encoding and serialization out of the initial implementation.
+Use a stack machine so a test can verify each operation's input and output types without register allocation.
+Represent addresses as checked indices into VM-owned tables. Keep program counters local to a procedure.
+
+| Instruction family | Effect and validation |
+|---|---|
+| Constant, Load, Store | Read one constant or slot, apply the target slot's conversion on store, check every index |
+| Address, ReadRef, WriteRef | Create or use a managed location with a checked lifetime |
+| Convert, Unary, Binary | Consume operands in source order and return a tagged result or raise a VBA error |
+| Branch, BranchIfFalse | Jump to a verified instruction boundary with a consistent stack shape |
+| Call, Return | Check arity, reference modes and result type against the bound signature |
+| GetMember, PutMember, Invoke | Pass an object handle and ordered arguments through the host or class interface |
+| SetHandler, Resume, Raise | Use procedure-local error state and source statement metadata |
+| Print, Halt | Send a bounded output event or finish the top-level invocation |
+
+A proposed lowering of `Debug.Print "Hello, Visual Blood"` is below.
+
+```text
+procedure Main, locals 0, maxStack 1
+  statement 0, source line 4, normal successor 2
+  0  Constant 0       []       -> [String]
+  1  PrintLine        [String] -> []
+  2  ReturnVoid       []       -> caller
+constant 0 = "Hello, Visual Blood"
+```
+
+The verifier walks reachable basic blocks, propagates stack shapes and rejects conflicting joins.
+Check out-of-range operands even in unreachable instructions. Reject fall-through past the last instruction, oversized stack claims, illegal handler entries and invalid call targets.
+Keep a test for each rejection. The public API accepts only verified code. Build and verify again if a later optimization changes instructions.
+
+A frame holds its procedure ID, instruction pointer, base operand depth, slot range, result slot, error state and call-site statement.
+Each dispatch decrements an instruction budget. Charge native or host operations separately for work that a single instruction can start.
+Grow frames explicitly. Invalid operand types in verified code indicate an engine defect unless a dynamic operand legitimately requires runtime conversion.
+
+## Values and operations
+
+Use [MS-VBAL value types](https://learn.microsoft.com/en-us/openspecs/microsoft_general_purpose_programming_languages/ms-vbal/c86480b2-aef2-4488-b177-f55e13cc51f2) and [Microsoft's conversion reference](https://learn.microsoft.com/en-us/office/vba/language/concepts/getting-started/type-conversion-functions).
+Record the declared slot type and the current runtime subtype separately. A Variant can change its contained subtype over time.
+
+| Representation | Required behavior | Minimum boundary tests |
+|---|---|---|
+| Empty, Null, Error | Separate tagged values with context-dependent coercion | Empty in arithmetic and text, Null comparison, CVErr as data |
+| Missing | Preserve omission for an eligible optional argument | Omitted, explicitly Empty and supplied values |
+| Boolean | Numeric True converts to −1 and False to 0 | Bitwise operations and mixed Boolean comparisons |
+| Byte, Integer, Long, LongLong | Unsigned 8 and signed 16, 32 or 64 bits as allowed | Both ends, overflow, minimum negation and target restrictions |
+| Single and Double | Round at the required precision | Narrowing, exponent literals, division and negative zero |
+| Currency | Signed 64-bit value scaled by 10,000, with checked intermediates | Rounding ties and limits at four fractional digits |
+| Decimal | Variant subtype with explicit sign, coefficient and scale | Negative values, preserved scale and overflow |
+| Date | OLE date representation plus conversion functions | Epoch, fractional days, pre-epoch dates and invalid input |
+| String | Length-delimited UTF-16 code units | Embedded NUL, surrogate pair, split pair, empty and fixed length |
+| Object | Null reference for Nothing or a typed handle | Identity versus value, missing object and default member |
+| Array | Per-dimension bounds, element type and allocation state | Negative lower bound, erased array and out-of-range index |
+
+Define one operator table indexed by operator, operand types and dialect rules. Record result type, widening, Null handling and failure kind.
+Distinguish declared arithmetic from Variant promotion. Apply assignment conversion after expression evaluation.
+In [Microsoft's overflow example](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/overflow-error-6), two Integer operands can overflow before assignment to a Long.
+Check multiplication with one explicit Long to demonstrate the difference. Do not let the Blood compiler fold untyped host constants on VBA's behalf.
+
+Add tests for real division, integer division, Mod with negative operands, exponent precedence, bitwise logic, eager operand evaluation and `+` versus `&`.
+Keep language comparisons independent of identifier lookup. Record locale, calendar and comparison mode for text and date cases.
+Implement `Len`, `Left$`, `Mid$` and `Right$` against VBA string units. Keep any byte-oriented forms behind separate tests.
+
+## Aliasing and error handling
+
+A location identifies a living slot or array element by owner ID, generation and index. Never keep a borrowed Blood pointer across a reallocating operation.
+Use [ByRef rules](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/byref-argument-type-mismatch) to decide whether the caller's location is eligible.
+Pass a separate slot for `ByVal`. A copied object reference still designates the same object.
+For a forced expression, create a temporary and discard it on return. Test two arguments that alias one variable and nested calls through the same reference.
+Track active array references while resizing and compare the result with Office. Invalidate stale handles before reuse.
+
+For errors, store the enabled handler mode and the active handler flag separately in each frame.
+Keep the runtime's visible `Err` data distinct from that frame state. Record the failing statement and its legal resume targets before transferring control.
+
+1. Restore the operand stack to the statement boundary. Release temporary values exactly once. Preserve visible side effects that already occurred.
+2. Dispatch to the current frame's enabled and inactive handler. For inline resume, continue at the correct statement successor.
+3. If the frame cannot handle the error, unwind to the caller and consider its call statement. Do not re-enter an already active handler.
+4. Implement retry, next and labeled resume using statement metadata. Test a same-line colon, a loop header and an error inside a called procedure.
+5. Compare `Err.Clear`, `On Error GoTo 0`, normal procedure exit and a fresh error with [Microsoft's On Error](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/on-error-statement) and [Resume](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/resume-statement) behavior.
+
+## Library and lifetime
+
+Keep each intrinsic's signature next to its tests. Bind required and optional arguments before invoking its implementation.
+Start with pure numeric and string functions. Inject clock and random sources for deterministic tests.
+Keep IO-dependent functions behind host permissions. An unavailable intrinsic should give a precise diagnostic before execution where possible.
+
+Track references held by locals, fields, arrays, temporary values and external handles. Use stable IDs with generations.
+Measure the order of initialization and termination in a real class test before promising event order.
+Release host resources on explicit session close even when object graphs contain cycles.
+Never let cleanup run unbounded user code after a policy stop. Report outstanding references in debug tests.

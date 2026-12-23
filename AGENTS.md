@@ -1,0 +1,17 @@
+# Visual Blood contributor guide
+
+Start with [the handoff](docs/HANDOFF.md) and the first unfinished item in [the implementation plan](docs/PLAN.md).
+The handoff records the last verified result. Examples in the plan describe future behavior.
+
+- Write all compiler and interpreter code in Blood. Keep one source of truth for each language rule. Add a package when the first caller needs it.
+- Keep compiler and runtime behavior independent of the file system, the clock and Office. Pass external services through narrow interfaces.
+- Use typed records for internal engine state. Validate external data at entry. Keep native calls in platform or binding code.
+- Include a failing test for each fix and tests for new behavior. Keep changes small enough to review. Check for duplicate logic before adding helpers.
+- Keep the original test input and the failing observation when results differ. A prediction or alternative engine cannot certify Microsoft compatibility.
+- Never run submitted macros in Office. Use only reviewed test source in isolated reference sessions. Never put private documents, credentials or machine details in commits.
+- Run `make check` and `git diff --check` before handoff. After adding the Blood workspace, include the focused Blood commands specified in the plan. Do not report unrun tests as passing.
+- Update the handoff with commands, results, limitations and the next task. Link the code and test for each completed plan item. Keep proposed behavior separate from shipped behavior.
+- Write each commit message in Conventional Commits form. Append `[skip ci]` to documentation-only commits. Do not add agent attribution.
+
+The [Slophammer guidelines](https://github.com/osolmaz/slophammer/blob/main/docs/AGENT_ENTRYPOINT.md) apply.
+Blood has no matching checker yet. Keep local and CI checks identical. When a supported language gains production code, add its matching pinned checker and configuration with the first package.
