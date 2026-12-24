@@ -57,18 +57,18 @@ Results so far, from two sessions on one Windows laptop. [PERFORMANCE.md](PERFOR
 
 | Workload | Excel VBA 7.1 | `vb.exe`, start and compile included | Excel / `vb.exe` |
 |---|---:|---:|---:|
-| `fib_recursive`, 300 rounds | 255 and 256 ms | 211 and 209 ms | 1.20 and 1.22 |
-| `long_loop_sum`, 4 batches | 631 and 627 ms | 449 and 452 ms | 1.41 and 1.39 |
-| `class_collection`, 200,000 objects | 1,914 and 1,664 ms | 975 and 986 ms | 1.98 and 1.70 |
-| `vbgrep`, 100 searches of a 50 MB log | 3,112 and 3,118 ms | 247 and 245 ms | 12.62 and 12.73 |
-| `source_search`, 60 searches for `pub fn` in 48 MB | 2,055 and 2,045 ms | 271 and 269 ms | 7.61 and 7.59 |
-| `text_transforms`, 100 rounds | 328 and 329 ms | 1,098 and 1,122 ms | **0.30 and 0.29, Excel is faster** |
-| `array_byref`, 4,000 rounds | 298 and 301 ms | 1,865 and 1,851 ms | **0.16 and 0.16, Excel is faster** |
-| Cold start of `hello.bas` | 602 and 599 ms | 20.0 and 20.5 ms | 30.1 and 29.8 |
-| Peak memory of that start | 179 MiB | 5.2 MiB | |
-| Program file | 82,608,880 bytes, `EXCEL.EXE` alone | 1,587,712 bytes | |
+| `fib_recursive`, 300 rounds | 255 and 253 ms | 205 and 207 ms | 1.24 and 1.23 |
+| `long_loop_sum`, 4 batches | 638 and 636 ms | 512 and 511 ms | 1.26 and 1.25 |
+| `class_collection`, 200,000 objects | 1,700 and 1,729 ms | 1,080 and 1,088 ms | 1.58 and 1.59 |
+| `vbgrep`, 100 searches of a 50 MB log | 3,182 and 3,182 ms | 258 and 256 ms | 12.36 and 12.46 |
+| `source_search`, 60 searches for `pub fn` in 48 MB | 2,083 and 2,086 ms | 282 and 280 ms | 7.42 and 7.48 |
+| `text_transforms`, 100 rounds | 326 and 333 ms | 311 and 314 ms | 1.05 and 1.07, no verdict: too close to a tie |
+| `array_byref`, 4,000 rounds | 304 and 303 ms | 394 and 397 ms | **0.77 and 0.76, Excel is faster** |
+| Cold start of `hello.bas` | 616 and 621 ms | 19.9 and 20.2 ms | 31.1 and 31.1 |
+| Peak memory of that start | 179 and 180 MiB | 5.2 MiB | |
+| Program file | 82,608,880 bytes, `EXCEL.EXE` alone | 1,740,288 bytes | |
 
-`text_transforms` stands for `string_utf16_churn`, and `array_byref` for `array_byref_error_loop`. `variant_coercion_mix` and `word_range_edits` have not been timed on Windows. A video that shows the wins has to show the two losses too.
+`text_transforms` stands for `string_utf16_churn`, and `array_byref` for `array_byref_error_loop`. `variant_coercion_mix` and `word_range_edits` have not been timed on Windows. A video that shows the wins has to show the loss too, and must not call the text functions a win.
 
 ### Track 2: Cross-engine & cross-language comparisons (clearly labeled)
 

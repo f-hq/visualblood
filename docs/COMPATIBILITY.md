@@ -2,11 +2,11 @@
 
 ## TL;DR
 
-Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 134 test cases and 12 probes it gives the same results as Microsoft Excel, on 24 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
+Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 138 test cases and 12 probes it gives the same results as Microsoft Excel, on 24 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
 Those results cover 64-bit VBA 7.1 and VBScript only. For 32-bit VBA, VBA 6 and VB6 no Microsoft product was at hand, so their rules follow the documentation.
 A real macro often uses something that is missing. It then stops before it runs, with exit code 6 and the name of the feature. The engine knows [every name of the VBA library](#names-of-the-library), also those that it cannot run.
 
-This page describes the first release candidate, with the engine of revision `3674b37`. `make check-rc1` checks it, and runs the [commands](#commands) in a fresh clone.
+This page describes the first release candidate, with the engine of revision `e7896ba`. `make check-rc1` checks it, and runs the [commands](#commands) in a fresh clone.
 
 ## Labels
 
@@ -21,7 +21,7 @@ A measured feature matches in the cases that were tried. Other uses of it can st
 
 | Reference | Version | Recorded results |
 |---|---|---|
-| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [134 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 probes](../tests/probes/observations/vba71-win64-excel-en-SG.json), [letters](../tests/fixtures/letters/pairs.json) |
+| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [138 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 probes](../tests/probes/observations/vba71-win64-excel-en-SG.json), [letters](../tests/fixtures/letters/pairs.json) |
 | Windows Script Host, 64 bits | VBScript 10.0.26100.8457 | [24 scripts](../tests/conformance/observations/vbscript-win64-en-SG.json) |
 | Microsoft Word, 64 bits | 16.0.20729.20116 | [35 scenarios](../tests/host/observations/word-win64-en-SG.json) |
 
@@ -33,13 +33,13 @@ One engine runs all dialects. `--dialect` and `--target` select the profile. The
 
 | Feature | `vba71` win64 | `vba71` win32 | `vba6` | `vb6` | `vbscript` |
 |---|---|---|---|---|---|
-| Numbers: arithmetic, overflow, rounding, `Mod`, `\`, `^`, `Sin`, `Log`, `Rnd` | Measured, 20 cases | Prediction only | Prediction only | Prediction only | Measured |
+| Numbers: arithmetic, overflow, rounding, `Mod`, `\`, `^`, `Sin`, `Log`, `Rnd` | Measured, 21 cases | Prediction only | Prediction only | Prediction only | Measured |
 | Variant values, `Empty`, `Null`, comparison, `Single` | Measured, 13 | Prediction only | Prediction only | Prediction only | Measured |
 | `Not`, `And`, `Or`, `Xor` | Measured, 7 | Prediction only | Prediction only | Prediction only | Measured |
 | Strings: `&`, `+`, `Mid`, `Trim`, `InStr`, `UCase`, `Split`, `Join`, `Chr`, `Like` | Measured, 17 | Prediction only | Prediction only | Prediction only | Measured |
-| `ByRef`, `ByVal`, arguments in extra parentheses | Measured, 4 | Prediction only | Prediction only | Prediction only | Measured |
+| `ByRef`, `ByVal`, arguments in extra parentheses, order of the calls in an expression | Measured, 6 | Prediction only | Prediction only | Prediction only | Measured |
 | `Optional`, `IsMissing`, named arguments | Measured, 2 | Prediction only | Prediction only | Prediction only | Not in the language |
-| Arrays with up to 60 dimensions, in a Variant and as a parameter, `Array`, `ReDim Preserve`, `Erase` | Measured, 10 | Prediction only | Prediction only | Prediction only | Measured |
+| Arrays with up to 60 dimensions, in a Variant and as a parameter, `As New`, `Array`, `ReDim Preserve`, `Erase` | Measured, 11 | Prediction only | Prediction only | Prediction only | Measured |
 | `If`, `IIf`, `For`, `Do`, `Select Case`, `Exit` | Measured, 9 | Prediction only | Prediction only | Prediction only | Measured |
 | `On Error`, `Err` | Measured, 12 | Prediction only | Prediction only | Prediction only | Measured |
 | `Const`, and the constants of the library | Measured, 5 | Prediction only | Prediction only | Prediction only | Measured |
@@ -62,7 +62,6 @@ For `vba71` win32, `vba6` and `vb6`, ten [fixtures](../tests/fixtures/profiles/e
 
 - Types `Currency`, `Date`, `Byte` and `Decimal`, date literals, `Enum`, `Type` and fixed-length strings.
 - `ParamArray` parameters.
-- The elements of an array declared `As New`: they stay `Nothing`, and using one raises Error 91.
 - `Implements`, and classes with a default instance.
 - `Option Compare`, `GoSub`, `LSet`, `Mid` as a statement, `DefInt`, and type characters after a name, as in `a%`.
 - `AddressOf`, and forms and controls of any kind.
@@ -96,6 +95,8 @@ Each of these was found with Excel or `cscript.exe`, but no test case covers it 
 - If a Variant holds an object whose default member runs code, Excel computes `v + 1` and `"z" & v` wrongly. Visual Blood gives the right result.
 - A `NewEnum` that returns `Object` raises Error 13 in Excel. Visual Blood accepts it.
 - When `Class_Initialize` fails under `On Error Resume Next`, VBScript still assigns the object. Visual Blood leaves the variable as it was.
+- **Last digits of a Double.** 64-bit Excel computes a whole expression in registers of 80 bits and rounds it once. Visual Blood rounds after each operator, as VBScript does. So `0.1 * 3 - 0.3` is `2.77555756156289E-17` in Excel and `5.55111512312578E-17` here.
+- **Order of calls.** 64-bit Excel runs the calls in the right operand of a floating-point operator first, so in `Rnd() - Rnd()` the right one gets the first number. Visual Blood does the same, with [two exceptions](HANDOFF.md#known-limitations). For 32-bit VBA nobody has measured it, and there the calls run from left to right.
 
 These are limits of Visual Blood itself:
 
@@ -333,7 +334,7 @@ The other builds and checks:
 | WebAssembly module, interface 5 | Yes | Yes | Yes | No | 64-bit VBA 7.1 |
 | Desktop, `vb98.wasm` or [a native program](#the-desktop-without-a-browser) | Yes | No | For its games | No | 64-bit VBA 7.1 |
 
-The first four ran the same 141 programs: the 134 Excel cases, the probes and 6 programs that must fail. Exit code, output and error text were the same bytes in all of them.
+The first four ran the same 145 programs: the 138 Excel cases, the probes and 6 programs that must fail. Exit code, output and error text were the same bytes in all of them.
 A session keeps module-level variables from call to call. Its arguments go in as text, and a parameter must be `ByVal`.
 The limits have the same defaults everywhere. JavaScript can change the instruction limit only, `vb` that one and the memory, and C and Rust all five.
 
