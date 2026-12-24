@@ -23,6 +23,8 @@ pub struct Native {
     pub busy: bool,
     /// Address of the last instruction that failed.
     failed_at: u32,
+    /// Whether the current procedure has just caught an error.
+    has_caught: bool,
 }
 
 /// Who gets the value of a procedure that was found at run time.
@@ -81,13 +83,14 @@ pub fn lines_of(count: u64, runs: [u32]) -> Vec<u32> {
 
 /// Opens a native program at its entry. `program` has no code. `drops` tells where its
 /// statements release their temporaries. Without an entry it starts at `Sub Main`.
+/// The error is what `finish` gives for a program that does not even start.
 pub fn Native.start(
     move program: Program,
     move drops: Vec<DropSite>,
     entry: Option<str>,
     texts: [[u8]],
     limits: Limits,
-) -> Result<Native, RunOutcome> {
+) -> Result<Native, Result<RunOutcome, u64>> {
     let linked = link_tables(program, move drops)
     let vp = VerifiedProgram { program: move program, linked: move linked }
     let lent: Vec<LentText> = []
@@ -98,16 +101,16 @@ pub fn Native.start(
     let found = if is_main { vp.main_arguments() } else { vp.lent_arguments(entry ?? "Main", lent.view_of()) }
     let (id, values) = match move found {
         .Ok(pair) => move pair,
-        .Err(message) => return .Err(entry_failure(vp, message)),
+        .Err(message) => return .Err(outcome_of(lent, entry_failure(vp, message))),
     }
     let vm = match open_vm(vp, limits) {
         .Ok(opened) => move opened,
-        .Err(diag) => return .Err(.Failed { diagnostics: [move diag] }),
+        .Err(diag) => return .Err(outcome_of(lent, .Failed { diagnostics: [move diag] })),
     }
     if vm.start_lent(vp, id, move values, lent.view_of()) is .Err(diag) {
-        return .Err(.Failed { diagnostics: [diag.clone()] })
+        return .Err(outcome_of(lent, .Failed { diagnostics: [diag.clone()] }))
     }
-    .Ok(Native { vm: move vm, vp: move vp, lent: move lent, ended: .None, busy: false, failed_at: 0u32 })
+    .Ok(Native { vm: move vm, vp: move vp, lent: move lent, ended: .None, busy: false, failed_at: 0u32, has_caught: false })
 }
 
 priv fn VerifiedProgram.main_arguments(vp: VerifiedProgram) -> Result<(u32, Vec<VbaValue>), str> {
@@ -120,14 +123,16 @@ priv fn VerifiedProgram.main_arguments(vp: VerifiedProgram) -> Result<(u32, Vec<
 /// What the program did, once `next_frame(0)` gives nothing more. The error is the index of
 /// the first text that is not UTF-8.
 pub fn Native.finish(move rt: Native) -> Result<RunOutcome, u64> {
-    if first_malformed(rt.lent) is .Some(index) {
-        return .Err(index)
-    }
-    let Native { vm, ended, .. } = move rt
-    .Ok(match move ended {
+    let Native { vm, ended, lent, .. } = move rt
+    outcome_of(lent, match move ended {
         .Some(diag) => .Failed { diagnostics: [move diag] },
         .None => .Completed { output: std.mem.take(mut vm.output), value: std.mem.take(mut vm.result) },
     })
+}
+
+/// An outcome counts only when all texts are UTF-8.
+priv fn outcome_of(lent: Vec<LentText>, move outcome: RunOutcome) -> Result<RunOutcome, u64> {
+    if first_malformed(lent) is .Some(index) { .Err(index) } else { .Ok(move outcome) }
 }
 
 // ---- Between two instructions -------------------------------------------
@@ -136,6 +141,7 @@ pub fn Native.finish(move rt: Native) -> Result<RunOutcome, u64> {
 /// an error moves to its handler. Gives a procedure that has to run first. When it gives
 /// none, `busy` tells whether the frame has ended.
 pub fn Native.next_frame(mut rt: Native, me: u64) -> Option<u32> {
+    rt.has_caught = false
     loop {
         if rt.ended.is_some() || rt.vm.top < me {
             rt.busy = true
@@ -145,7 +151,7 @@ pub fn Native.next_frame(mut rt: Native, me: u64) -> Option<u32> {
         let ip = rt.vm.frames[rt.vm.top].ip
         if rt.vm.host_request is .Some(request) {
             let message = "no host offers '${request_name(request)}'"
-            rt.stop(id, rt.vm.line_of(rt.vp.program, rt.vp.linked, ip - 1u32), .PolicyStop, "VB4001", message)
+            rt.stop(id, rt.line_in(id, ip - 1u32), .PolicyStop, "VB4001", message)
             return .None
         }
         let is_settling = rt.vm.resume_waiting()
@@ -162,7 +168,7 @@ pub fn Native.next_frame(mut rt: Native, me: u64) -> Option<u32> {
             return .None
         }
         if rt.vm.steps >= rt.vm.limits.max_instructions {
-            rt.stop_at_limit(id, rt.vm.line_of(rt.vp.program, rt.vp.linked, ip))
+            rt.stop_at_limit(id, rt.line_in(id, ip))
             return .None
         }
         rt.vm.steps = rt.vm.steps + 1
@@ -172,10 +178,12 @@ pub fn Native.next_frame(mut rt: Native, me: u64) -> Option<u32> {
             let last = rt.vm.pending.len() - 1
             let p = rt.vm.pending[last].clone()
             rt.vm.pending.truncate(last)
-            rt.vm.pass_error(rt.vp.program, rt.vp.linked, move p)
+            let passed = rt.vm.pass_error(rt.vp.program, rt.vp.linked, move p)
+            rt.has_caught = rt.vm.top == me && rt.vm.pending.len() == last
+            move passed
         }
         if done is .Err(fault) {
-            rt.raise_in(id, rt.vm.line_of(rt.vp.program, rt.vp.linked, ip), fault)
+            rt.raise_in(id, rt.line_in(id, ip), fault)
         }
     }
 }
@@ -186,14 +194,16 @@ pub fn Native.miss_procedure(mut rt: Native, id: u32) {
     rt.stop(id, 1u32, .InternalDefect, "VB5906", message)
 }
 
-/// Whether instruction `at` of the current frame has to run once more.
-pub fn Native.is_again(rt: Native, at: u32) -> bool {
-    !rt.busy && rt.vm.frames[rt.vm.top].ip == at
+/// Whether instruction `at` of the current frame has to run once more, which counts as
+/// another instruction.
+pub fn Native.repeats(mut rt: Native, at: u32) -> bool {
+    !rt.busy && rt.vm.frames[rt.vm.top].ip == at && !rt.spend(at, 1)
 }
 
-/// Whether the current procedure goes on anywhere else than at `next`.
+/// Whether the current procedure goes on anywhere else than at `next`, or goes on there
+/// because it caught an error. The instruction then has no result.
 pub fn Native.has_moved(rt: Native, next: u32) -> bool {
-    rt.busy || rt.vm.frames[rt.vm.top].ip != next
+    rt.busy || rt.has_caught || rt.vm.frames[rt.vm.top].ip != next
 }
 
 /// Address where the current procedure goes on, or `ENDED`.
@@ -260,9 +270,16 @@ priv fn Native.proc_at(rt: Native, at: u32) -> u32 {
 }
 
 priv fn Native.line_at(rt: Native, at: u32) -> u32 {
-    let id = rt.proc_at(at).to_u64()
-    let lines = rt.vp.program.procs[id].stmt_lines.view_of()
-    lines[std.num.min((at - rt.vp.linked.shapes[id].entry).to_u64(), lines.len - 1)]
+    rt.line_in(rt.proc_at(at), at)
+}
+
+/// Line of the instruction at `at` in procedure `id`, or of its last one behind the end.
+priv fn Native.line_in(rt: Native, id: u32, at: u32) -> u32 {
+    if id.to_u64() >= rt.vp.program.procs.len() {
+        return 1u32
+    }
+    let lines = rt.vp.program.procs[id.to_u64()].stmt_lines.view_of()
+    lines[std.num.min((at - rt.vp.linked.shapes[id.to_u64()].entry).to_u64(), lines.len - 1)]
 }
 
 /// Sends an error to its handler, or ends the program.
@@ -419,18 +436,12 @@ priv fn Native.leave_failed(mut rt: Native, at: u32) {
         return
     }
     if rt.vm.steps >= rt.vm.limits.max_instructions {
-        rt.stop_at_limit(rt.proc_at(rt.failed_at), rt.line_after(rt.failed_at))
+        let id = rt.proc_at(rt.failed_at)
+        rt.stop_at_limit(id, rt.line_in(id, rt.failed_at + 1u32))
         return
     }
     rt.vm.steps = rt.vm.steps + 1
     rt.note_place(at)
-}
-
-/// Line of the instruction behind `at` in the same procedure.
-priv fn Native.line_after(rt: Native, at: u32) -> u32 {
-    let id = rt.proc_at(at).to_u64()
-    let lines = rt.vp.program.procs[id].stmt_lines.view_of()
-    lines[std.num.min((at + 1u32 - rt.vp.linked.shapes[id].entry).to_u64(), lines.len - 1)]
 }
 
 /// Opens the frame of a procedure and copies the arguments that are no numbers. A text or
@@ -600,6 +611,7 @@ pub fn Native.set_global_double(mut rt: Native, slot: u64, x: f64) {
 /// Tells the frame which instruction runs.
 priv fn Native.begin(mut rt: Native, at: u32) {
     rt.vm.frames[rt.vm.top].ip = at + 1u32
+    rt.has_caught = false
 }
 
 /// Ends an instruction that may fail or let objects end.
