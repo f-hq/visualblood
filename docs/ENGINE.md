@@ -37,6 +37,8 @@ An internal error ends the session. Return the best available source location an
 | `vb run file.bas` | Run one public parameterless Main in a fresh standalone session |
 | `vb run --max-instructions N file.bas` | Replace the default budget of 1,000,000 instructions (implemented) |
 | `vb run file.bas --entry Module1.ProbeReport` | Run one public parameterless procedure, with or without the module name (implemented). See the output rule below |
+| `vb run file.bas --entry Find --arg-file log.txt --arg TEXT` | Pass texts, in this order, to the `ByVal` String or Variant parameters of the entry (implemented). Without `--entry` the entry is `Main` |
+| `vb run --max-storage-bytes N file.bas` | Replace the default of 32 MiB for variables, which also bounds each `--arg-file` (implemented) |
 | `vb run file.bas --dialect vba71 --target win64 --locale en-US` | Select target rules independently of the process that runs the CLI |
 | `vb inspect document.docm` | List modules and extraction diagnostics without starting the VM |
 

@@ -2,7 +2,7 @@
 
 ## TL;DR
 
-`vb` runs the full probe module and matches Microsoft Excel VBA 7.1 on all 12 probe rows and all 60 conformance cases.
+`vb` runs the full probe module and matches Microsoft Excel VBA 7.1 on all 12 probe rows and all 73 conformance cases, with no known difference.
 Continue with modules and classes (P08).
 Keep Microsoft Office measurements separate from predictions.
 
@@ -10,16 +10,18 @@ Keep Microsoft Office measurements separate from predictions.
 
 - **Completed milestones on `main`:**
   - **P00**: Pinned Blood `0.0.21` workspace (`apps/cli`, `pkg/engine`, `pkg/host` with `caps: []`), integrated into `Makefile` and `.github/workflows/check.yml`.
-  - **R01 + 60-case Excel corpus**: Pure-stdlib MS-OVBA `.xlsm` packer ([pack_xlsm.py](../tools/reference/pack_xlsm.py)) verified in two independent 64-bit Excel `16.0.20729.20116` (`VBE7.DLL 7.01.1164`, `en-SG`) runs via a single scoped Trusted Location (global Trust Center & Word untouched). Both composite 12-probe ([vba71-win64-excel-en-SG.json](../tests/probes/observations/vba71-win64-excel-en-SG.json)) and 60 standalone conformance cases ([tests/conformance/observations/vba71-win64-excel-en-SG.json](../tests/conformance/observations/vba71-win64-excel-en-SG.json)) verified byte-for-byte.
+  - **R01 + 73-case Excel corpus**: Pure-stdlib MS-OVBA `.xlsm` packer ([pack_xlsm.py](../tools/reference/pack_xlsm.py)) verified in two independent 64-bit Excel `16.0.20729.20116` (`VBE7.DLL 7.01.1164`, `en-SG`) runs via a single scoped Trusted Location (global Trust Center & Word untouched). Both composite 12-probe ([vba71-win64-excel-en-SG.json](../tests/probes/observations/vba71-win64-excel-en-SG.json)) and 73 standalone conformance cases ([tests/conformance/observations/vba71-win64-excel-en-SG.json](../tests/conformance/observations/vba71-win64-excel-en-SG.json)) verified byte-for-byte.
   - **P01**: Source buffer, BOM, LF/CRLF/CR line index, explicit continuations, and VBA tokenizer ([source.blood](../pkg/engine/source.blood), [lexer.blood](../pkg/engine/lexer.blood)).
   - **P02, P03, P04**: Module parser ([parser.blood](../pkg/engine/parser.blood)), two-pass binder and typed register bytecode compiler ([compiler.blood](../pkg/engine/compiler.blood)), independent static verifier ([verifier.blood](../pkg/engine/verifier.blood)), and typed register VM ([vm.blood](../pkg/engine/vm.blood)) wired to `vb check` and `vb run`. `compile_buffer` and `run_main` are cleanly separated so benchmarks reuse verified programs.
   - **P05**: Integer, Long, Double, String, Boolean and Variant values with declared and Variant arithmetic, conversions and library functions ([value.blood](../pkg/engine/value.blood), [ops.blood](../pkg/engine/ops.blood), [builtins.blood](../pkg/engine/builtins.blood), [stdlib.blood](../pkg/engine/stdlib.blood)).
   - **P06**: `ByRef` and parenthesized temporaries, one-dimensional arrays with `ReDim`, `On Error`, `Resume` and `Err`, labels, `Do` and `While` loops ([compiler.blood](../pkg/engine/compiler.blood), [vm.blood](../pkg/engine/vm.blood), [array.blood](../pkg/engine/array.blood), [err_obj.blood](../pkg/engine/err_obj.blood)).
-  - **P07**: `make check` replays both Excel captures without Office. [compare.py](../tools/diff/compare.py) reports 12/12 probe rows and [run_conformance.py](../tools/diff/run_conformance.py) reports 60/60 cases. Both refuse a source that differs from the captured one.
+  - **P07**: `make check` replays both Excel captures without Office. [compare.py](../tools/diff/compare.py) reports 12/12 probe rows and [run_conformance.py](../tools/diff/run_conformance.py) reports 73/73 cases with 0 known differences. Both refuse a source that differs from the captured one.
   - **P09 foundations**: Host dispatch and mock Word document ([mock_word.blood](../pkg/host/mock_word.blood)).
 - **Toolchain & host verified:** `blood 0.0.21 (#584b0f4c, store vintage #84dcf744)` on `aarch64-unknown-linux-gnu` with Clang `23.1.8` / LLD `23.1.8`.
 - **CLI verified:** `vb check tests/examples/hello.bas` exits `0` with no output; `vb run tests/examples/hello.bas` prints `Hello, Visual Blood`; `vb run tests/examples/fibonacci.bas` prints `55`; `vb run --max-instructions 50000000 bench/cases/fib_recursive/fib_batch.bas` prints `676500` (default budget halts with exit `5`, `VB5002`).
-- **Tests:** 156 Blood tests pass with 0 lint findings, the new language behavior in [language_tests.blood](../pkg/engine/language_tests.blood). A run of 102,400 random and mutated programs through the release `vb` gave no crash and no internal defect.
+- **Tests:** 218 Blood tests pass with 0 lint findings, the new language behavior in [language_tests.blood](../pkg/engine/language_tests.blood). A run of 102,400 random and mutated programs through the release `vb` gave no crash and no internal defect.
+- **Entry arguments:** `vb run --arg TEXT` and `--arg-file FILE` pass texts, in order, to the `ByVal` String or Variant parameters of the entry. The CLI reads the file, so the engine still has no IO. `--max-storage-bytes N` raises the 32 MiB default.
+- **vbgrep:** [vbgrep.bas](../bench/cases/vbgrep/vbgrep.bas) counts the lines of a 50 MB log that hold a fixed text. [run_vbgrep_bench.py](../tools/bench/run_vbgrep_bench.py) compares it with Python, GNU grep and ripgrep. See the numbers below.
 - **WebAssembly:** a one-off `wasm32-unknown-unknown` build of the engine compiled and ran a small VBA function in Node with no imports and the right result. No wasm check runs in `make check` yet.
 - **Next milestones:** **P08** (several modules, module-level variables, classes), **R02** benchmarks, and **P11** (`formats/ovba`).
 
@@ -36,7 +38,9 @@ Keep Microsoft Office measurements separate from predictions.
 
 ### Known limitations
 
-- These parts of VBA have tests but no Office observation yet: the result of `VarType(VarType(x))`, text for Doubles outside the plain range, `0 / 0`, the statement that follows a failed `If`, `For` or `Case` under `On Error Resume Next`, and Null in `Or`, `Eqv` and `Imp` with numbers.
+- The corpus covers one case of each edge. The neighbors of the last 7 fixes, such as `Null Imp 5` or a `For` loop with a failed `Step`, were read from one extra Excel capture that is not in the corpus. [language_tests.blood](../pkg/engine/language_tests.blood) holds its values.
+- Two results of that capture are not reproduced. With a Double counter, `For i = 1 To 1 / zero` under `On Error Resume Next` keeps running in Excel from 1 without a limit, while the engine uses the limit it had. `InStr` with a fourth argument is not supported.
+- `InStr` on a Variant copies its text on every call. Only declared Strings are searched in place.
 - `Debug.Print` writes a number without the surrounding spaces that Office shows.
 - A runtime error that no handler catches discards output that the program printed before it.
 - Runtime diagnostics carry a line but always report column 1.
@@ -57,6 +61,7 @@ target/vb run tests/examples/fibonacci.bas
 target/vb run --max-instructions 50000000 bench/cases/fib_recursive/fib_batch.bas
 target/vb run tests/probes/VbaProbes.bas --entry VbaProbes.ProbeReport
 python3 tools/diff/run_conformance.py
+python3 tools/bench/test_vbgrep_bench.py
 ```
 
 The check command exits 0 and prints nothing. Program output goes to stdout and diagnostics go to stderr.
@@ -65,7 +70,24 @@ The check command exits 0 and prints nothing. Program output goes to stdout and 
 
 Keep compilation and invocation separate in P03 so a benchmark can reuse a verified program.
 After P04 run the [speed suite](PERFORMANCE.md) on Linux. Use a matched Windows environment for the comparison with desktop Excel VBA.
-Record any missing Windows build or Office access explicitly. No speed measurement has been made yet.
+Record any missing Windows build or Office access explicitly. No comparison with Office has been made yet.
+
+### vbgrep on Linux
+
+Measured at revision `8006f20` with 10 ABBA pairs on one arm64 machine. Times are medians of whole processes, startup included, with the log in the page cache.
+All four programs count 502 matching lines in 50,347,177 bytes. A ratio above 1 favors `vbgrep.bas`.
+
+| Rival | vbgrep.bas | Rival time | Ratio (95% interval) |
+|---|---:|---:|---:|
+| `vbgrep.py`, CPython 3.12.3 | 21.2 ms | 60.7 ms | 2.86 (2.77 to 3.14) |
+| GNU grep 3.11 `-F -c` | 20.5 ms | 6.3 ms | 0.31 (0.29 to 0.34) |
+| ripgrep 14.1.0 `-F -c` | 20.9 ms | 4.2 ms | 0.20 (0.17 to 0.22) |
+
+The machine was busy, with a load of 38 on 20 CPUs. Repeat the run on a quiet machine before you publish a number:
+
+```sh
+python3 tools/bench/run_vbgrep_bench.py --pairs 20
+```
 
 ## Handoff record for the next change
 
