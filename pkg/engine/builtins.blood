@@ -177,54 +177,58 @@ priv fn round_whole(v: VbaValue, toward_zero: bool) -> Result<VbaValue, VbaRunti
     }
 }
 
-/// Upper bound of the text a call builds, so the caller can refuse it first.
-pub fn builtin_text_bound(id: Builtin, args: [VbaValue]) -> u64 {
-    if id == .Space {
-        return match vba_clng(args[0]) {
-            .Ok(n) => std.num.max(n, 0i32).to_u64(),
-            .Err(_) => 0,
-        }
-    }
-    let total: u64 = 0
-    for a in args {
-        if a is .Str(s) {
-            total = total + s.len()
-        }
-    }
-    if (id == .UCase || id == .LCase) && args[0] is .Str(s) {
-        // A letter of two bytes can have a partner of three.
-        return if is_ascii_text(s) { total } else { total + total / 2 }
-    }
-    if id == .Replace {
-        if args[0] is .Str(s) && args[1] is .Str(find) && args[2] is .Str(repl) {
-            if find.len() > 0 && repl.len() > find.len() {
-                let hits: u64 = 0
-                let from: u64 = 0
-                while from < s.len() {
-                    from = try {
-                        std.text.find_from(s, find, from)? + find.len()
-                    } catch {
-                        std.NotFound { .. } => break,
-                    }
-                    hits = hits + 1
-                }
-                return total + hits * (repl.len() - find.len())
-            }
-        }
-    }
-    total
+/// Why a library function gave no value.
+enum BuiltinStop {
+    Raised { err: VbaRuntimeErr },
+    /// The result needs more storage than there is.
+    TooLong,
+}
+
+/// Raised where the text of a result would pass the storage that is left.
+@derive(Copy)
+struct TextTooLong {}
+
+/// Whether a function reads only the part of its text that it needs.
+fn reads_part(id: Builtin) -> bool {
+    id == .Len || id == .Left || id == .Right || id == .Mid || id == .InStr
+}
+
+/// Whether the first argument of a function, or the searched one of `InStr`, is a text
+/// that the function only reads.
+fn reads_text(id: Builtin) -> bool {
+    reads_part(id) || id == .Trim || id == .LTrim || id == .RTrim || id == .UCase || id == .LCase || id == .Replace
 }
 
 /// Runs a library function. The argument count is already checked.
 pub fn call_builtin(id: Builtin, args: [VbaValue]) -> Result<VbaValue, VbaRuntimeErr> {
-    try {
-        .Ok(eval_builtin(id, args)?)
-    } catch {
-        VbaRuntimeErr { number, message } => .Err(VbaRuntimeErr { number, message }),
+    let mark = TextMark.start()
+    match run_builtin(id, args, std.u64.MAX, mut mark) {
+        .Ok(v) => .Ok(move v),
+        .Err(.Raised { err }) => .Err(err.clone()),
+        .Err(.TooLong) => .Err(VbaRuntimeErr.numbered(14i32)),
     }
 }
 
-priv fn eval_builtin(id: Builtin, args: [VbaValue]) -> VbaValue fails { VbaRuntimeErr } {
+/// `call_builtin` whose result may take `room` bytes of text. `mark` belongs to the text
+/// that `Len`, `Left`, `Right`, `Mid` or `InStr` reads.
+fn run_builtin(id: Builtin, args: [VbaValue], room: u64, mut mark: TextMark) -> Result<VbaValue, BuiltinStop> {
+    try {
+        .Ok(eval_builtin(id, args, room, mut mark)?)
+    } catch {
+        VbaRuntimeErr { number, message } => .Err(.Raised { err: VbaRuntimeErr { number, message } }),
+        TextTooLong { .. } => .Err(.TooLong),
+    }
+}
+
+/// A part of a text as a value of its own.
+priv fn part_of(s: str, cut: Cut, room: u64) -> VbaValue fails { TextTooLong } {
+    if cut.size() > room {
+        fail TextTooLong {}
+    }
+    .Str(cut.of(s))
+}
+
+priv fn eval_builtin(id: Builtin, args: [VbaValue], room: u64, mut mark: TextMark) -> VbaValue fails { VbaRuntimeErr, TextTooLong } {
     let first = args[0]
     match id {
         .VarType => return .Long(vba_var_type(first)),
@@ -239,39 +243,74 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue]) -> VbaValue fails { VbaRunti
         .Sgn => return .Integer(vba_sgn(vba_cdbl(first)?)),
         .Str => return vba_str(first)?,
         .Sqr => return .Double(vba_sqr(vba_cdbl(first)?)?),
-        .Space => return .Str(vba_space(vba_clng(first)?)?),
-        .Replace => return .Str(vba_replace(vba_cstr(first)?, vba_cstr(args[1])?, vba_cstr(args[2])?)),
+        .Space => {
+            let count = vba_clng(first)?
+            if count > 0i32 && count.to_u64() > room {
+                fail TextTooLong {}
+            }
+            return .Str(vba_space(count)?)
+        },
         _ => {},
     }
     if id == .InStr && args.len == 3 && first is .Null {
         fail VbaRuntimeErr.invalid_use_of_null()
     }
-    // The remaining functions pass Null through.
-    for a in args {
-        if a is .Null {
-            return .Null
+    // The remaining functions pass Null through, and `Replace` refuses it.
+    if id != .Replace {
+        for a in args {
+            if a is .Null {
+                return .Null
+            }
         }
     }
     if id == .InStr {
-        if args.len == 2 {
-            return .Long(vba_instr(1i32, vba_cstr(first)?, vba_cstr(args[1])?)?)
-        }
-        return .Long(vba_instr(vba_clng(first)?, vba_cstr(args[1])?, vba_cstr(args[2])?)?)
+        let start = if args.len == 3 { vba_clng(first)? } else { 1i32 }
+        let made = made_text(args[args.len - 2])?
+        let wanted = made_text(args[args.len - 1])?
+        return .Long(vba_instr_from(start, text_of(args[args.len - 2], made), text_of(args[args.len - 1], wanted), mut mark)?)
     }
-    let text = vba_cstr(first)?
+    if id == .UCase || id == .LCase || id == .Replace {
+        return build_text(id, args, room)?
+    }
+    let made = made_text(first)?
+    let text: view str = text_of(first, made)
     match id {
-        .Len => .Long(vba_len(text)),
-        .Left => .Str(vba_left(text, vba_clng(args[1])?)?),
-        .Right => .Str(vba_right(text, vba_clng(args[1])?)?),
+        .Len => .Long(mark.count(text).to_i32()),
+        .Left => part_of(text, cut_text(.Left, text, vba_clng(args[1])?, .None, mut mark)?, room)?,
+        .Right => part_of(text, cut_text(.Right, text, vba_clng(args[1])?, .None, mut mark)?, room)?,
         .Mid => {
             let start = vba_clng(args[1])?
             let length: Option<i32> = if args.len > 2 { .Some(vba_clng(args[2])?) } else { .None }
-            .Str(vba_mid(text, start, length)?)
+            part_of(text, cut_text(.Mid, text, start, length, mut mark)?, room)?
         },
-        .Trim => .Str(vba_trim(text)),
-        .LTrim => .Str(vba_ltrim(text)),
-        .RTrim => .Str(vba_rtrim(text)),
-        .UCase => .Str(vba_ucase(text)),
-        _ => .Str(vba_lcase(text)),
+        .Trim => part_of(text, trim_range(text, .Both), room)?,
+        .LTrim => part_of(text, trim_range(text, .Start), room)?,
+        _ => part_of(text, trim_range(text, .End), room)?,
     }
+}
+
+/// `UCase`, `LCase` and `Replace`, which build a new text.
+priv fn build_text(id: Builtin, args: [VbaValue], room: u64) -> VbaValue fails { VbaRuntimeErr, TextTooLong } {
+    if !(args[0] is .Str(_)) {
+        let all = args.to_vec()
+        all[0] = .Str(vba_cstr(args[0])?)
+        return build_text(id, all.view_of(), room)?
+    }
+    let .Str(text) = args[0] else { return .Empty }
+    if id != .Replace {
+        return .Str(change_case(text, id == .UCase, room)?)
+    }
+    let find = made_text(args[1])?
+    let repl = made_text(args[2])?
+    .Str(replace_within(text, text_of(args[1], find), text_of(args[2], repl), room)?)
+}
+
+/// The text of a value that is none, which has to be made. For a String it is "".
+priv fn made_text(v: VbaValue) -> str fails { VbaRuntimeErr } {
+    if v is .Str(_) { "" } else { vba_cstr(v)? }
+}
+
+/// The text of a value: its own, or the one that `made_text` made.
+priv fn text_of(v: VbaValue, made: str) -> view str {
+    if v is .Str(s) { s } else { made }
 }

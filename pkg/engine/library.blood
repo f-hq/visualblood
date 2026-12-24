@@ -141,83 +141,168 @@ priv const CASE_RUNS: [u32; 536] = [
     0xA723u32, 0xA72Fu32, 2u32, 0xA722u32, 0xA733u32, 0xA76Fu32, 2u32, 0xA732u32, 0xA77Au32, 0xA77Cu32, 2u32, 0xA779u32, 0xA77Fu32, 0xA787u32, 2u32, 0xA77Eu32,
     0xA78Cu32, 0xA78Cu32, 1u32, 0xA78Bu32, 0xFF41u32, 0xFF5Au32, 1u32, 0xFF21u32,
 ]
-/// Index of a run in `CASE_RUNS` that holds `c`. A text mostly stays in one alphabet, so
-/// the search starts at `hint`, the run of the letter before.
-priv fn find_case_run(c: u32, to_upper: bool, hint: u64) -> Option<u64> {
-    // Nothing between these limits has a partner, which spares long texts the search.
-    if (c > 0x586u32 && c < 0x10A0u32) || (c > 0x2D25u32 && c < 0xA640u32) || (c > 0xA78Cu32 && c < 0xFF21u32) {
-        return .None
-    }
-    let count = CASE_RUNS.len / 4
-    for k in 0..count {
-        let run = (hint + k) % count
-        let at = run * 4
-        let span = CASE_RUNS[at + 1] - CASE_RUNS[at]
-        let first = if to_upper { CASE_RUNS[at] } else { CASE_RUNS[at + 3] }
-        if c >= first && c - first <= span && (c - first) % CASE_RUNS[at + 2] == 0u32 {
-            return .Some(run)
-        }
-    }
-    .None
+/// The runs in the order of their capitals.
+priv const BY_CAPITAL: [u8; 134] = [
+    0u8, 1u8, 2u8, 4u8, 5u8, 6u8, 7u8, 3u8, 8u8, 41u8, 10u8, 42u8, 11u8, 43u8, 12u8, 30u8, 44u8, 45u8, 13u8, 46u8,
+    47u8, 49u8, 48u8, 15u8, 51u8, 53u8, 54u8, 18u8, 56u8, 19u8, 57u8, 20u8, 58u8, 21u8, 60u8, 22u8, 62u8, 23u8, 24u8, 26u8,
+    27u8, 28u8, 29u8, 31u8, 32u8, 33u8, 14u8, 25u8, 34u8, 17u8, 35u8, 118u8, 36u8, 16u8, 119u8, 37u8, 9u8, 59u8, 61u8, 38u8,
+    63u8, 64u8, 66u8, 67u8, 70u8, 71u8, 68u8, 69u8, 72u8, 73u8, 75u8, 74u8, 76u8, 65u8, 78u8, 77u8, 79u8, 80u8, 82u8, 81u8,
+    83u8, 84u8, 124u8, 87u8, 88u8, 89u8, 90u8, 91u8, 92u8, 93u8, 94u8, 95u8, 102u8, 103u8, 104u8, 105u8, 96u8, 106u8, 97u8, 107u8,
+    108u8, 98u8, 109u8, 100u8, 110u8, 99u8, 101u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 50u8, 86u8, 55u8, 120u8, 40u8, 52u8,
+    39u8, 121u8, 122u8, 123u8, 125u8, 126u8, 127u8, 128u8, 129u8, 130u8, 85u8, 131u8, 132u8, 133u8,
+]
+
+/// First small letter of run `run`, or its first capital.
+priv fn run_start(run: u64, to_upper: bool) -> u32 {
+    CASE_RUNS[run * 4 + (if to_upper { 0 } else { 3 })]
 }
 
-/// Changes the letters of a text with other characters than ASCII ones.
-priv fn map_letters(s: str, to_upper: bool) -> str {
-    let n = s.len()
-    let out: Vec<u8> = Vec.with_capacity(n)
-    let hint: u64 = 0
-    let i: u64 = 0
-    while i < n {
-        let first = s.byte(i)
-        if first < 0x80u8 {
-            out.push(if to_upper { ascii_upper_byte(first) } else { ascii_lower_byte(first) })
-            i = i + 1
-            continue
-        }
-        let size = utf8_scalar_bytes(s, i, n)
-        let c = first.to_u32()
-        if size == 2 {
-            c = ((c & 0x1Fu32) << 6) | (s.byte(i + 1) & 0x3Fu8).to_u32()
-        } else if size == 3 {
-            c = ((c & 0xFu32) << 12) | ((s.byte(i + 1) & 0x3Fu8).to_u32() << 6) | (s.byte(i + 2) & 0x3Fu8).to_u32()
-        }
-        let run: Option<u64> = if size == 4 { .None } else { find_case_run(c, to_upper, hint) }
-        if run is .Some(found) {
-            hint = found
-            let at = found * 4
-            push_letter(mut out, if to_upper { c - CASE_RUNS[at] + CASE_RUNS[at + 3] } else { c - CASE_RUNS[at + 3] + CASE_RUNS[at] })
+/// Partner of `c` in run `run`, or `c` when it is not in it.
+priv fn partner_in(run: u64, c: u32, to_upper: bool) -> u32 {
+    let first = run_start(run, to_upper)
+    let at = run * 4
+    if c >= first && c - first <= CASE_RUNS[at + 1] - CASE_RUNS[at] && (c - first) % CASE_RUNS[at + 2] == 0u32 {
+        return c - first + run_start(run, !to_upper)
+    }
+    c
+}
+
+/// The run that can hold `c`: the last one that starts at or before it.
+priv fn find_run(c: u32, to_upper: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = BY_CAPITAL.len
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        let run = if to_upper { mid } else { BY_CAPITAL[mid].to_u64() }
+        if run_start(run, to_upper) <= c {
+            lo = mid
         } else {
-            for k in 0..size {
-                out.push(s.byte(i + k))
-            }
+            hi = mid
         }
-        i = i + size
     }
-    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => s.clone() }
-}
-
-/// Appends a character from U+0080 to U+FFFF in UTF-8.
-priv fn push_letter(mut out: Vec<u8>, c: u32) {
-    if c < 0x800u32 {
-        out.push((0xC0u32 | (c >> 6)).to_u8())
-    } else {
-        out.push((0xE0u32 | (c >> 12)).to_u8())
-        out.push((0x80u32 | ((c >> 6) & 0x3Fu32)).to_u8())
-    }
-    out.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    if to_upper { lo } else { BY_CAPITAL[lo].to_u64() }
 }
 
 /// `UCase`. Every letter becomes one letter, so the length stays the same.
 pub fn vba_ucase(s: str) -> str {
-    if is_ascii_text(s) { ascii_upper(s) } else { map_letters(s, true) }
+    change_case(s, true, std.u64.MAX) catch { TextTooLong { .. } => s.clone() }
 }
 
 /// `LCase`, the reverse of `UCase`.
 pub fn vba_lcase(s: str) -> str {
-    if is_ascii_text(s) { ascii_lower(s) } else { map_letters(s, false) }
+    change_case(s, false, std.u64.MAX) catch { TextTooLong { .. } => s.clone() }
 }
 
-fn is_ascii_text(s: str) -> bool {
+/// `UCase` or `LCase`, and fails as soon as the result is longer than `room` bytes.
+fn change_case(s: str, to_upper: bool, room: u64) -> str fails { TextTooLong } {
+    if s.len() > room {
+        fail TextTooLong {}
+    }
+    let folded = if to_upper { std.text.ascii_upper_str(s) } else { std.text.ascii_lower_str(s) }
+    let at = std.bytes.find_non_ascii(folded, 0, folded.len())
+    if at == folded.len() {
+        return move folded
+    }
+    let out = std.bytes.Bytes.with_capacity(folded.len())
+    out.push_str(folded)
+    // The other letters change in place, as most have a partner of the same size.
+    if !change_letters(mut out.slice_mut(0, out.len()), at, to_upper) {
+        return grow_letters(folded, to_upper, room)?
+    }
+    out.into_str() catch { std.Malformed { .. } => move folded }
+}
+
+/// Character of two or three bytes at `at`.
+priv fn letter_at(bytes: [u8], at: u64, size: u64) -> u32 {
+    let first = bytes[at].to_u32()
+    let second = (bytes[at + 1] & 0x3Fu8).to_u32()
+    if size == 2 {
+        return ((first & 0x1Fu32) << 6) | second
+    }
+    ((first & 0xFu32) << 12) | (second << 6) | (bytes[at + 2] & 0x3Fu8).to_u32()
+}
+
+/// Characters from U+0080 on that a long text looks up in a table: Latin, Greek, Cyrillic,
+/// Armenian and Hebrew.
+priv const NEAR_LETTERS: u32 = 0x580u32
+
+/// Shortest text that makes the table worth its price.
+priv const MIN_TABLE_BYTES: u64 = 65536
+
+/// Partners of the first `NEAR_LETTERS` characters from U+0080 on, or nothing for a short
+/// text.
+priv fn near_partners(size: u64, to_upper: bool) -> Vec<u32> {
+    let near: Vec<u32> = []
+    if size >= MIN_TABLE_BYTES {
+        for c in 0x80u32..0x80u32 + NEAR_LETTERS {
+            near.push(partner_in(find_run(c, to_upper), c, to_upper))
+        }
+    }
+    near
+}
+
+/// Partner of a letter, or the letter itself.
+priv fn partner_of(c: u32, to_upper: bool, near: [u32]) -> u32 {
+    let at = c.to_u64() - 0x80
+    if at < near.len { near[at] } else { partner_in(find_run(c, to_upper), c, to_upper) }
+}
+
+/// Changes the letters from `from` on that are not ASCII. Gives false when a partner has
+/// another size.
+priv fn change_letters(mut bytes: [u8], from: u64, to_upper: bool) -> bool {
+    let n = bytes.len
+    let near = near_partners(n, to_upper)
+    let at = from
+    while at < n {
+        if bytes[at] < 0x80u8 {
+            at = std.bytes.find_non_ascii(bytes, at, n)
+            continue
+        }
+        let size = utf8_scalar_bytes(bytes, at, n)
+        if size == 2 || size == 3 {
+            let c = letter_at(bytes, at, size)
+            let other = partner_of(c, to_upper, near)
+            if other != c {
+                if (other >= 0x800u32) != (size == 3) {
+                    return false
+                }
+                if size == 2 {
+                    bytes[at] = (0xC0u32 | (other >> 6)).to_u8()
+                } else {
+                    bytes[at] = (0xE0u32 | (other >> 12)).to_u8()
+                    bytes[at + 1] = (0x80u32 | ((other >> 6) & 0x3Fu32)).to_u8()
+                }
+                bytes[at + size - 1] = (0x80u32 | (other & 0x3Fu32)).to_u8()
+            }
+        }
+        at = at + size
+    }
+    true
+}
+
+/// `change_letters` into a new text, for partners of another size.
+priv fn grow_letters(s: str, to_upper: bool, room: u64) -> str fails { TextTooLong } {
     let bytes: [u8] = s
-    std.bytes.is_ascii(bytes)
+    let n = bytes.len
+    let out = std.text.Builder.with_capacity(n)
+    let near = near_partners(n, to_upper)
+    let at: u64 = 0
+    while at < n {
+        let to = std.bytes.find_non_ascii(bytes, at, n)
+        out.push_str(s[at..to])
+        at = to
+        if at < n {
+            let size = utf8_scalar_bytes(bytes, at, n)
+            if size == 2 || size == 3 {
+                let _ = out.push_scalar(partner_of(letter_at(bytes, at, size), to_upper, near))
+            } else {
+                out.push_str(s[at..at + size])
+            }
+            at = at + size
+        }
+        if out.len() > room {
+            fail TextTooLong {}
+        }
+    }
+    std.text.Builder.finish(move out)
 }

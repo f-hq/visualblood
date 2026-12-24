@@ -30,265 +30,58 @@ fn utf8_scalar_bytes(s: [u8], pos: u64, n: u64) -> u64 {
 
 /// Counts UTF-16 code units in the byte range `[from, to)`, which starts and ends
 /// on scalar boundaries.
-priv fn utf16_units(s: [u8], from: u64, to: u64) -> u64 {
+fn utf16_units(s: [u8], from: u64, to: u64) -> u64 {
     if std.bytes.is_ascii(s[from..to]) { to - from } else { count_units(s[from..to]) }
-}
-
-priv fn utf16_len(s: str) -> u64 {
-    utf16_units(s, 0, s.len())
-}
-
-/// Extracts the UTF-16 code-unit range `[unit_start, unit_end)` as a valid UTF-8 string.
-/// Fast-paths contiguous scalar slices without allocating an intermediate buffer.
-priv fn slice_utf16_range(s: str, unit_start: u64, unit_end: u64) -> str {
-    if unit_start >= unit_end {
-        return ""
-    }
-    let n = s.len()
-    let pos: u64 = 0
-    let cur_u: u64 = 0
-    let lead_split = false
-    let tail_split = false
-    let full_start: u64 = n
-    let full_end: u64 = 0
-    let has_full = false
-
-    while pos < n && cur_u < unit_end {
-        let step = utf8_scalar_bytes(s, pos, n)
-        let u_step: u64 = if step == 4 { 2 } else { 1 }
-        let u_next = cur_u + u_step
-        if u_next > unit_start {
-            if cur_u >= unit_start && u_next <= unit_end {
-                if !has_full {
-                    full_start = pos
-                    has_full = true
-                }
-                full_end = pos + step
-            } else if cur_u < unit_start {
-                lead_split = true
-            } else {
-                tail_split = true
-            }
-        }
-        pos = pos + step
-        cur_u = u_next
-    }
-
-    if !lead_split && !tail_split {
-        if !has_full {
-            return ""
-        }
-        return s[full_start..full_end].clone()
-    }
-    let out = ""
-    if lead_split {
-        out.push("\u{FFFD}")
-    }
-    if has_full {
-        out.push(s[full_start..full_end])
-    }
-    if tail_split {
-        out.push("\u{FFFD}")
-    }
-    out
-}
-
-fn ascii_upper_byte(b: u8) -> u8 {
-    if b >= 0x61u8 && b <= 0x7Au8 {
-        b - 32u8
-    } else {
-        b
-    }
-}
-
-/// Returns a copy of `s` with ASCII lowercase letters (`a`-`z`) uppercased.
-/// Non-ASCII UTF-8 bytes are preserved verbatim.
-fn ascii_upper(s: str) -> str {
-    let n = s.len()
-    let has_lower = false
-    let scan: u64 = 0
-    while scan < n {
-        let b = s.byte(scan)
-        if b >= 0x61u8 && b <= 0x7Au8 {
-            has_lower = true
-            break
-        }
-        scan = scan + 1
-    }
-    if !has_lower {
-        return s.clone()
-    }
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
-    while i < n {
-        out.push_byte(ascii_upper_byte(s.byte(i)))
-        i = i + 1
-    }
-    try {
-        out.to_str()?
-    } catch {
-        std.Malformed { .. } => s.clone(),
-    }
 }
 
 /// Returns the number of UTF-16 code units in `s` (`Len`).
 pub fn vba_len(s: str) -> i32 {
-    utf16_len(s).to_i32()
+    let mark = TextMark.start()
+    mark.count(s).to_i32()
 }
 
 /// Returns the leftmost `count` UTF-16 code units of `s` (`Left`).
 /// Negative `count` raises Error 5 (Invalid procedure call or argument).
 pub fn vba_left(s: str, count: i32) -> Result<str, VbaRuntimeErr> {
-    if count < 0i32 {
-        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    let mark = TextMark.start()
+    match cut_text(.Left, s, count, .None, mut mark) {
+        .Ok(cut) => .Ok(cut.of(s)),
+        .Err(e) => .Err(e),
     }
-    if count == 0i32 {
-        return .Ok("")
-    }
-    .Ok(slice_utf16_range(s, 0, count.to_u64()))
 }
 
 /// Returns the rightmost `count` UTF-16 code units of `s` (`Right`).
 /// Negative `count` raises Error 5 (Invalid procedure call or argument).
 pub fn vba_right(s: str, count: i32) -> Result<str, VbaRuntimeErr> {
-    if count < 0i32 {
-        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    let mark = TextMark.start()
+    match cut_text(.Right, s, count, .None, mut mark) {
+        .Ok(cut) => .Ok(cut.of(s)),
+        .Err(e) => .Err(e),
     }
-    if count == 0i32 {
-        return .Ok("")
-    }
-    let total = utf16_len(s)
-    let c = count.to_u64()
-    let start = if c >= total { 0 } else { total - c }
-    .Ok(slice_utf16_range(s, start, total))
 }
 
 /// Extracts a substring using a 1-based UTF-16 `start` offset and optional `length` (`Mid`).
 /// `start < 1` or negative `length` raises Error 5; `start > Len(s)` returns `""`.
 pub fn vba_mid(s: str, start: i32, length: Option<i32>) -> Result<str, VbaRuntimeErr> {
-    if start < 1i32 {
+    let mark = TextMark.start()
+    match cut_text(.Mid, s, start, length, mut mark) {
+        .Ok(cut) => .Ok(cut.of(s)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// The part of a text that `Left`, `Right` or `Mid` gives. `first` is the count, or the
+/// start for `Mid`, and `count` the length for `Mid`.
+fn cut_text(op: CutOp, s: [u8], first: i32, count: Option<i32>, mut mark: TextMark) -> Result<Cut, VbaRuntimeErr> {
+    let least = if op == .Mid { 1i32 } else { 0i32 }
+    if first < least || (count ?? 0i32) < 0i32 {
         return .Err(VbaRuntimeErr.invalid_procedure_call())
     }
-    let opt_len: Option<u64> = match length {
-        .Some(len) => {
-            if len < 0i32 {
-                return .Err(VbaRuntimeErr.invalid_procedure_call())
-            }
-            .Some(len.to_u64())
-        },
-        .None => .None,
-    }
-    let total = utf16_len(s)
-    let u0 = (start - 1i32).to_u64()
-    if u0 >= total {
-        return .Ok("")
-    }
-    let u1 = match opt_len {
-        .Some(len) => {
-            if len == 0 {
-                return .Ok("")
-            }
-            let rem = total - u0
-            if len < rem { u0 + len } else { total }
-        },
-        .None => total,
-    }
-    .Ok(slice_utf16_range(s, u0, u1))
-}
-
-/// A scalar boundary in a text, in both UTF-16 units and bytes. A search that
-/// starts at or after it need not count from the beginning, so a loop that searches
-/// forward through a text reads each byte a fixed number of times.
-@derive(Copy, Eq, Show)
-pub struct TextMark {
-    units: u64,
-    bytes: u64,
-    /// The text up to this offset is known to be ASCII, where units and bytes are the same.
-    ascii_to: u64,
-    /// Whether a search met other characters.
-    is_wide: bool,
-    /// Bytes read by the last search, for the instruction budget.
-    pub scanned: u64,
-}
-
-pub fn TextMark.start() -> TextMark {
-    TextMark { units: 0, bytes: 0, ascii_to: 0, is_wide: false, scanned: 0 }
-}
-
-/// Moves to the first scalar boundary at or after `target` units, or to the end.
-priv fn TextMark.advance(mut mark: TextMark, s: [u8], target: u64) {
-    let known = std.num.min(target, mark.ascii_to)
-    if known > mark.bytes {
-        mark.units = known
-        mark.bytes = known
-    }
-    let n = s.len
-    let ahead = std.num.min(target - mark.units, n - mark.bytes)
-    if std.bytes.is_ascii(s[mark.bytes..mark.bytes + ahead]) {
-        mark.move_to(mark.bytes + ahead, ahead)
-    }
-    while mark.bytes < n && mark.units < target {
-        let step = utf8_scalar_bytes(s, mark.bytes, n)
-        mark.units = mark.units + (if step == 4 { 2 } else { 1 })
-        mark.bytes = mark.bytes + step
-        mark.is_wide = true
-    }
-}
-
-/// Moves over `units` ASCII characters.
-priv fn TextMark.move_to(mut mark: TextMark, bytes: u64, units: u64) {
-    if mark.bytes <= mark.ascii_to {
-        mark.ascii_to = std.num.max(mark.ascii_to, bytes)
-    }
-    mark.units = mark.units + units
-    mark.bytes = bytes
-}
-
-/// `InStr` that starts from `mark`, a position in the same `haystack`, and leaves it
-/// where the search ended.
-pub fn vba_instr_from(start: i32, haystack: [u8], needle: [u8], mut mark: TextMark) -> Result<i32, VbaRuntimeErr> {
-    mark.scanned = 0
-    if start < 1i32 {
-        return .Err(VbaRuntimeErr.invalid_procedure_call())
-    }
-    let n = haystack.len
-    if n == 0 {
-        return .Ok(0i32)
-    }
-    if needle.len == 0 {
-        // Excel returns the start even when it lies past the end of the text.
-        return .Ok(start)
-    }
-    let target = (start - 1i32).to_u64()
-    if target < mark.units {
-        mark.units = 0
-        mark.bytes = 0
-    }
-    let from = mark.bytes
-    mark.advance(haystack, target)
-    let is_known = mark.is_wide || mark.ascii_to == n
-    let found = if is_known {
-        Scan { at: std.bytes.find(haystack, mark.bytes, n, needle), is_ascii: !mark.is_wide }
-    } else {
-        scan_text(haystack, mark.bytes, needle)
-    }
-    if found.at == n {
-        mark.scanned = n - from
-        if found.is_ascii && mark.bytes <= mark.ascii_to {
-            mark.ascii_to = n
-        }
-        mark.is_wide = mark.is_wide || !found.is_ascii
-        return .Ok(0i32)
-    }
-    if found.is_ascii {
-        mark.move_to(found.at, found.at - mark.bytes)
-    } else {
-        mark.is_wide = true
-        mark.units = mark.units + utf16_units(haystack, mark.bytes, found.at)
-        mark.bytes = found.at
-    }
-    mark.scanned = found.at + needle.len - from
-    .Ok(mark.units.to_i32() + 1i32)
+    .Ok(match op {
+        .Left => mark.cut_left(s, first.to_u64()),
+        .Right => mark.cut_right(s, first.to_u64()),
+        .Mid => mark.cut_mid(s, first, count),
+    })
 }
 
 /// Binary substring search returning a 1-based UTF-16 offset (`InStr`).
@@ -299,37 +92,38 @@ pub fn vba_instr(start: i32, haystack: str, needle: str) -> Result<i32, VbaRunti
     vba_instr_from(start, haystack, needle, mut mark)
 }
 
+@derive(Copy, Eq)
+enum TrimSide {
+    Start,
+    End,
+    Both,
+}
+
 /// Trims leading ASCII space (`0x20`) characters only (`LTrim`).
 pub fn vba_ltrim(s: str) -> str {
-    let n = s.len()
-    let start: u64 = 0
-    while start < n && s.byte(start) == 0x20u8 {
-        start = start + 1
-    }
-    s[start..n].clone()
+    trim_range(s, .Start).of(s)
 }
 
 /// Trims trailing ASCII space (`0x20`) characters only (`RTrim`).
 pub fn vba_rtrim(s: str) -> str {
-    let end = s.len()
-    while end > 0 && s.byte(end - 1) == 0x20u8 {
-        end = end - 1
-    }
-    s[0..end].clone()
+    trim_range(s, .End).of(s)
 }
 
 /// Trims leading and trailing ASCII space (`0x20`) characters only (`Trim`).
 pub fn vba_trim(s: str) -> str {
-    let n = s.len()
-    let start: u64 = 0
-    while start < n && s.byte(start) == 0x20u8 {
-        start = start + 1
+    trim_range(s, .Both).of(s)
+}
+
+fn trim_range(s: [u8], side: TrimSide) -> Cut {
+    let from: u64 = 0
+    let to = s.len
+    while side != .End && from < to && s[from] == 0x20u8 {
+        from = from + 1
     }
-    let end = n
-    while end > start && s.byte(end - 1) == 0x20u8 {
-        end = end - 1
+    while side != .Start && to > from && s[to - 1] == 0x20u8 {
+        to = to - 1
     }
-    s[start..end].clone()
+    Cut { from, to }
 }
 
 /// Returns a string consisting of `count` ASCII space characters (`Space`).
@@ -347,10 +141,42 @@ pub fn vba_space(count: i32) -> Result<str, VbaRuntimeErr> {
 /// Replaces all non-overlapping occurrences of `find` with `repl` (`Replace`).
 /// An empty `find` string returns `s` unchanged.
 pub fn vba_replace(s: str, find: str, repl: str) -> str {
-    if find.len() == 0 {
+    replace_within(s, find, repl, std.u64.MAX) catch { TextTooLong { .. } => s.clone() }
+}
+
+/// `vba_replace` in one pass, and fails as soon as the result is longer than `room` bytes.
+fn replace_within(s: str, find: str, repl: str, room: u64) -> str fails { TextTooLong } {
+    let n = s.len()
+    if find.len() == 0 || repl.len() <= find.len() {
+        // The result cannot be longer than the text, but it can be as long.
+        if n > room {
+            fail TextTooLong {}
+        }
+        return if find.len() == 0 { s.clone() } else { std.text.replace(s, find, repl) }
+    }
+    let at = std.bytes.find(s, 0, n, find)
+    if at == n {
+        if n > room {
+            fail TextTooLong {}
+        }
         return s.clone()
     }
-    std.text.replace(s, find, repl)
+    let out = std.text.Builder.with_capacity(std.num.min(n + n / 8 + repl.len(), room))
+    let done: u64 = 0
+    while at < n {
+        if out.len() + (at - done) + repl.len() > room {
+            fail TextTooLong {}
+        }
+        out.push_str(s[done..at])
+        out.push_str(repl)
+        done = at + find.len()
+        at = std.bytes.find(s, done, n, find)
+    }
+    if out.len() + (n - done) > room {
+        fail TextTooLong {}
+    }
+    out.push_str(s[done..n])
+    std.text.Builder.finish(move out)
 }
 
 /// Computes the absolute value of a VBA Variant (`Abs`).
@@ -425,26 +251,29 @@ pub fn vba_sqr(x: f64) -> Result<f64, VbaRuntimeErr> {
 /// `CStr` it writes no zero before the decimal point. Null gives Null, and a Boolean
 /// gives its name.
 pub fn vba_str(v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
-    let number: VbaValue = match v {
+    let text = match v {
         .Null => return .Ok(.Null),
         .Str(s) => match parse_vba_number_str(s) {
-            .Ok(x) => .Double(x),
+            .Ok(x) => format_vba_f64(x),
             .Err(e) => return .Err(e),
         },
-        .Empty => .Integer(0i16),
-        _ => v.clone(),
+        .Empty => "0",
+        .Integer(_) | .Long(_) | .LongLong(_) | .Double(_) => match vba_cstr(v) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        },
+        _ => return match vba_cstr(v) {
+            .Ok(t) => .Ok(.Str(t)),
+            .Err(e) => .Err(e),
+        },
     }
-    let text = match vba_cstr(number) {
-        .Ok(t) => t,
-        .Err(e) => return .Err(e),
-    }
-    if number is .Bool(_) || number is .ErrVal(_) {
+    let sign: u64 = if text.starts_with("-") { 1 } else { 0 }
+    let zero: u64 = if text.len() > sign + 1 && text.byte(sign) == 0x30u8 && text.byte(sign + 1) == 0x2Eu8 { 1 } else { 0 }
+    if sign == 1 && zero == 0 {
         return .Ok(.Str(text))
     }
-    let negative = text.starts_with("-")
-    let digits = if negative { text[1..text.len()].clone() } else { text }
-    if digits.starts_with("0.") {
-        digits = digits[1..digits.len()].clone()
-    }
-    .Ok(.Str("${if negative { "-" } else { " " }}$digits"))
+    let out = std.text.with_capacity(text.len() + 1)
+    out.push(if sign == 1 { "-" } else { " " })
+    out.push(text[sign + zero..text.len()])
+    .Ok(.Str(out))
 }

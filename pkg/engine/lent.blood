@@ -89,7 +89,7 @@ priv fn run_lent(
 
 /// A copy of lent bytes. What is not UTF-8 becomes U+FFFD, and the outcome of such a run
 /// is thrown away later.
-priv fn owned_text(bytes: [u8]) -> str {
+fn owned_text(bytes: [u8]) -> str {
     // The check comes after the copy, so it holds even when another program changes a
     // mapped file at the same time.
     let copy = std.bytes.Bytes.with_capacity(bytes.len)
@@ -109,7 +109,7 @@ fn Vm.lend(mut vm: Vm, slot: u64, text: u64, size: u64) -> Result<(), Fault> {
     .Ok(())
 }
 
-priv fn Vm.loan_at(vm: Vm, slot: u64) -> Option<Loan> {
+fn Vm.loan_at(vm: Vm, slot: u64) -> Option<Loan> {
     for loan in vm.loans {
         if loan.slot == slot {
             return .Some(loan)
@@ -144,7 +144,7 @@ priv fn Vm.own_text(mut vm: Vm, slot: u64, lent: [LentText]) {
 }
 
 /// Bytes of the text in a slot, wherever it is.
-priv fn Vm.text_bytes(vm: Vm, slot: u64, lent: [LentText]) -> [u8] {
+fn Vm.text_bytes(vm: Vm, slot: u64, lent: [LentText]) -> [u8] {
     if vm.loan_at(slot) is .Some(loan) {
         return lent[loan.text].bytes
     }
@@ -171,7 +171,6 @@ priv fn text_reads(instr: Instr) -> TextReads {
     match instr {
         .MoveStr { src, .. } | .PrintStr { src } | .ReturnStr { src } => .Registers { first: src, second: src },
         .ConcatStr { lhs, rhs, .. } => .Registers { first: lhs, second: rhs },
-        .FindText { text, needle, .. } => .Registers { first: text, second: needle },
         .ErrRaise { source, description, .. } => .Registers { first: source, second: description },
         .ToVar { src, ty, .. } => reads_if_text(ty, src),
         .StoreRef { src, ty, .. } => reads_if_text(ty, src),
@@ -181,7 +180,7 @@ priv fn text_reads(instr: Instr) -> TextReads {
         .LoadGlobal { .. } | .LoadElem { .. } | .ConstStr { .. } | .LongToStr { .. } | .BoolToStr { .. } | .FromVar { .. }
         | .TypeNameOf { .. } | .ErrText { .. } | .PrintLong { .. } | .PrintVar { .. } | .ReturnVoid | .ReturnLong { .. }
         | .ReturnBool { .. } | .ReturnDouble { .. } | .ReturnVar { .. } | .ConstEmpty { .. } | .ConstNull { .. }
-        | .MoveVar { .. } | .BinaryVar { .. } | .CompareVar { .. } | .NotVar { .. } | .TruthVar { .. } | .CallBuiltin { .. }
+        | .MoveVar { .. } | .BinaryVar { .. } | .CompareVar { .. } | .NotVar { .. } | .TruthVar { .. }
         | .RefLocal { .. } | .RefElem { .. } | .RefGlobal { .. } | .ArrayBound { .. } | .RedimArray { .. } | .ErrNumber { .. }
         | .ErrClear | .SetHandler { .. } | .EndHandler | .ResumeRetry | .ResumeNext | .ResumeLabel { .. } | .AddLong { .. }
         | .SubLong { .. } | .MulLong { .. } | .NegLong { .. } | .AddLongImm { .. } | .MulLongImm { .. } | .NextLong { .. }
@@ -195,15 +194,20 @@ priv fn text_reads(instr: Instr) -> TextReads {
 fn Vm.step_lent(mut vm: Vm, prog: Program, linked: Linked, instr: Instr, mut lent: Vec<LentText>) -> Step {
     let b = vm.frames[vm.top].bases
     match instr {
-        .FindText { dst, start, text, needle } => {
-            if vm.loan_at(b.strs + text.to_u64()) is .Some(loan) {
-                let from = vm.longs[b.longs + start.to_u64()]
-                let mark = lent[loan.text].mark
-                let wanted = vm.text_bytes(b.strs + needle.to_u64(), lent)
-                let result = vba_instr_from(from, lent[loan.text].bytes, wanted, mut mark)
-                lent[loan.text].mark = mark
-                return stepped(vm.finish_find(b.longs + dst.to_u64(), result, mark.scanned))
+        .FindText { dst, start, text, needle } => return stepped(vm.find_text(dst, start, text, needle, mut lent)),
+        .CountText { .. } | .CutText { .. } => return stepped(vm.read_text(instr, mut lent)),
+        .CallBuiltin { call } => {
+            // The other library functions read all of their text, so they get a copy.
+            let start = call.arg_start.to_u64()
+            for i in 0..call.arg_count.to_u64() {
+                let reg = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs[start + i]
+                match vm.place_of(TextSource { bank: call.banks[i], reg }) {
+                    .Ok(.Some(.Text { slot })) => vm.own_text(slot, lent),
+                    .Ok(_) => {},
+                    .Err(fault) => return .Failed { fault: fault.clone() },
+                }
             }
+            return vm.step(prog, linked, instr)
         },
         .CmpStr { op, dst, lhs, rhs } => {
             let x = vm.text_bytes(b.strs + lhs.to_u64(), lent)

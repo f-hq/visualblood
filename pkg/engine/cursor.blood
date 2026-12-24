@@ -1,0 +1,248 @@
+/// Positions in a text. VBA counts UTF-16 units, and the engine stores UTF-8.
+///
+/// A `TextMark` remembers what earlier calls learned about one text: how far it is ASCII,
+/// where units and bytes are the same, and the place of the last call. A loop that walks
+/// through a text with `Mid` or `InStr`, forward or backward, then reads every byte a fixed
+/// number of times and does not start over at each step.
+namespace engine
+
+/// A scalar boundary in a text, in both UTF-16 units and bytes.
+@derive(Copy, Eq, Show)
+pub struct TextMark {
+    units: u64,
+    bytes: u64,
+    /// The text up to this offset is known to be ASCII.
+    ascii_to: u64,
+    /// Whether the text is known to hold other characters.
+    is_wide: bool,
+    /// Units of a wide text, or 0 when nobody has counted them.
+    total: u64,
+    /// Bytes that the last call read, for the instruction budget. The caller sets it to 0
+    /// before the next one.
+    pub scanned: u64,
+}
+
+pub fn TextMark.start() -> TextMark {
+    TextMark { units: 0, bytes: 0, ascii_to: 0, is_wide: false, total: 0, scanned: 0 }
+}
+
+/// Units that one step of a long walk counts at once.
+priv const LEAP: u64 = 128
+
+priv fn is_continuation(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+/// Moves to the first scalar boundary at or after `target` units, or to the end.
+priv fn TextMark.seek(mut mark: TextMark, s: [u8], target: u64) {
+    if target <= mark.ascii_to {
+        mark.units = target
+        mark.bytes = target
+        return
+    }
+    if target == mark.units + 1 && mark.bytes < s.len && s[mark.bytes] < 0x80u8 {
+        // Most loops go on right behind the last place.
+        mark.skip_ascii(1)
+        return
+    }
+    if target < mark.units && mark.units - target > target - mark.ascii_to {
+        // The start, or the end of the ASCII part, is nearer than the last place.
+        mark.units = mark.ascii_to
+        mark.bytes = mark.ascii_to
+    }
+    let from = mark.bytes
+    while target < mark.units && mark.bytes > 0 {
+        mark.bytes = mark.bytes - 1
+        while mark.bytes > 0 && is_continuation(s[mark.bytes]) {
+            mark.bytes = mark.bytes - 1
+        }
+        let width: u64 = if s[mark.bytes] >= 0xF0u8 { 2 } else { 1 }
+        mark.units = if mark.units > width { mark.units - width } else { 0 }
+    }
+    if mark.units < mark.ascii_to {
+        mark.units = mark.ascii_to
+        mark.bytes = mark.ascii_to
+    }
+    mark.walk(s, target)
+    mark.scanned = mark.scanned + (if mark.bytes > from { mark.bytes - from } else { from - mark.bytes })
+}
+
+/// `seek` to a target that is not behind the mark.
+priv fn TextMark.walk(mut mark: TextMark, s: [u8], target: u64) {
+    let n = s.len
+    let ahead = std.num.min(target - mark.units, n - mark.bytes)
+    if std.bytes.is_ascii(s[mark.bytes..mark.bytes + ahead]) {
+        mark.skip_ascii(ahead)
+        return
+    }
+    mark.is_wide = true
+    while target > mark.units + LEAP && n - mark.bytes > LEAP {
+        let to = mark.bytes + LEAP
+        mark.units = mark.units + count_units(s[mark.bytes..to])
+        while to < n && is_continuation(s[to]) {
+            to = to + 1
+        }
+        mark.bytes = to
+    }
+    while mark.bytes < n && mark.units < target {
+        let step = utf8_scalar_bytes(s, mark.bytes, n)
+        mark.units = mark.units + (if step == 4 { 2 } else { 1 })
+        mark.bytes = mark.bytes + step
+    }
+}
+
+/// Moves over `count` ASCII characters.
+priv fn TextMark.skip_ascii(mut mark: TextMark, count: u64) {
+    if mark.bytes <= mark.ascii_to {
+        mark.ascii_to = std.num.max(mark.ascii_to, mark.bytes + count)
+    }
+    mark.units = mark.units + count
+    mark.bytes = mark.bytes + count
+}
+
+/// UTF-16 units of the whole text. Only the first call reads it.
+fn TextMark.count(mut mark: TextMark, s: [u8]) -> u64 {
+    if mark.ascii_to == s.len {
+        return s.len
+    }
+    if mark.total == 0 {
+        let rest = s[mark.ascii_to..s.len]
+        mark.scanned = mark.scanned + rest.len
+        if std.bytes.is_ascii(rest) {
+            mark.ascii_to = s.len
+            return s.len
+        }
+        mark.is_wide = true
+        mark.total = mark.ascii_to + count_units(rest)
+    }
+    mark.total
+}
+
+// ---- Parts of a text ----------------------------------------------------
+
+/// A range of UTF-16 units as bytes. Where the range splits a surrogate pair, U+FFFD
+/// stands for the half of it, because UTF-8 cannot hold one.
+@derive(Copy, Eq, Show)
+struct Cut {
+    from: u64,
+    to: u64,
+    splits_first: bool = false,
+    splits_last: bool = false,
+}
+
+fn Cut.size(cut: Cut) -> u64 {
+    cut.to - cut.from + (if cut.splits_first { 3 } else { 0 }) + (if cut.splits_last { 3 } else { 0 })
+}
+
+fn Cut.of(cut: Cut, s: str) -> str {
+    let part = s[cut.from..cut.to].clone()
+    if cut.splits_first || cut.splits_last { cut.with_halves(part) } else { part }
+}
+
+/// Puts the replacement characters around the part between them.
+fn Cut.with_halves(cut: Cut, part: str) -> str {
+    let half = "\u{FFFD}"
+    "${if cut.splits_first { half } else { "" }}$part${if cut.splits_last { half } else { "" }}"
+}
+
+/// The units in `[from, to)`. The mark stays at the start of the part, which is where the
+/// next step of a loop mostly goes on.
+fn TextMark.cut(mut mark: TextMark, s: [u8], from: u64, to: u64) -> Cut {
+    if from >= to {
+        return Cut { from: 0, to: 0 }
+    }
+    mark.seek(s, from)
+    let start = mark.bytes
+    let splits_first = mark.units > from
+    if mark.units >= to {
+        return Cut { from: start, to: start, splits_first }
+    }
+    let end = mark
+    end.seek(s, to)
+    mark.ascii_to = end.ascii_to
+    mark.is_wide = end.is_wide
+    mark.scanned = end.scanned
+    let splits_last = end.units > to
+    Cut { from: start, to: if splits_last { end.bytes - 4 } else { end.bytes }, splits_first, splits_last }
+}
+
+/// The first `count` units. The mark keeps its place.
+fn TextMark.cut_left(mut mark: TextMark, s: [u8], count: u64) -> Cut {
+    let first = TextMark { units: 0, bytes: 0, ..mark }
+    let cut = first.cut(s, 0, count)
+    mark.ascii_to = first.ascii_to
+    mark.is_wide = first.is_wide
+    mark.scanned = first.scanned
+    cut
+}
+
+/// The last `count` units, read from the end.
+fn TextMark.cut_right(mut mark: TextMark, s: [u8], count: u64) -> Cut {
+    let n = s.len
+    let wanted = std.num.min(count, n)
+    if mark.ascii_to == n || std.bytes.is_ascii(s[n - wanted..n]) {
+        mark.scanned = mark.scanned + wanted
+        return Cut { from: n - wanted, to: n }
+    }
+    let at = n
+    let units: u64 = 0
+    while units < count && at > 0 {
+        at = at - 1
+        while at > 0 && is_continuation(s[at]) {
+            at = at - 1
+        }
+        units = units + (if s[at] >= 0xF0u8 { 2 } else { 1 })
+    }
+    mark.scanned = mark.scanned + (n - at)
+    let splits_first = units > count
+    Cut { from: if splits_first { std.num.min(at + 4, n) } else { at }, to: n, splits_first }
+}
+
+/// `Mid` for a start that is at least 1. Without `count` it goes to the end.
+fn TextMark.cut_mid(mut mark: TextMark, s: [u8], start: i32, count: Option<i32>) -> Cut {
+    let from = (start - 1i32).to_u64()
+    // No text has more units than bytes.
+    let to = if count is .Some(n) { from + n.to_u64() } else { std.num.max(from, s.len) }
+    mark.cut(s, from, std.num.min(to, std.num.max(from, s.len)))
+}
+
+// ---- Search -------------------------------------------------------------
+
+/// `InStr` that starts from `mark`, a position in the same `haystack`, and leaves it
+/// where the search ended.
+pub fn vba_instr_from(start: i32, haystack: [u8], needle: [u8], mut mark: TextMark) -> Result<i32, VbaRuntimeErr> {
+    if start < 1i32 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let n = haystack.len
+    if n == 0 {
+        return .Ok(0i32)
+    }
+    if needle.len == 0 {
+        // Excel returns the start even when it lies past the end of the text.
+        return .Ok(start)
+    }
+    mark.seek(haystack, (start - 1i32).to_u64())
+    let from = mark.bytes
+    let found = if mark.is_wide || mark.ascii_to == n {
+        Scan { at: std.bytes.find(haystack, from, n, needle), is_ascii: !mark.is_wide }
+    } else {
+        scan_text(haystack, from, needle)
+    }
+    mark.is_wide = mark.is_wide || !found.is_ascii
+    if found.at == n {
+        mark.scanned = mark.scanned + (n - from)
+        if found.is_ascii && from <= mark.ascii_to {
+            mark.ascii_to = n
+        }
+        return .Ok(0i32)
+    }
+    mark.scanned = mark.scanned + (found.at + needle.len - from)
+    if found.is_ascii {
+        mark.skip_ascii(found.at - from)
+    } else {
+        mark.units = mark.units + utf16_units(haystack, from, found.at)
+        mark.bytes = found.at
+    }
+    .Ok(mark.units.to_i32() + 1i32)
+}

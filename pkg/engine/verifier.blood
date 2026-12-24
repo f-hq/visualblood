@@ -550,15 +550,27 @@ priv fn check_instr(
             check_in_bank(mod_name, proc, line, .Bool, dst, mut diags)
             check_in_bank(mod_name, proc, line, .Var, src, mut diags)
         },
-        .CallBuiltin { id, dst, arg_start, arg_count } => {
-            check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
-            check_builtin_args(mod_name, proc, line, id, arg_start.to_u64(), arg_count.to_u64(), mut diags)
+        .CallBuiltin { call } => {
+            check_in_bank(mod_name, proc, line, if call.is_text { .Str } else { .Var }, call.dst, mut diags)
+            check_builtin_args(prog, proc, line, call, mut diags)
         },
         .FindText { dst, start, text, needle } => {
             check_in_bank(mod_name, proc, line, .Long, dst, mut diags)
             check_in_bank(mod_name, proc, line, .Long, start, mut diags)
-            check_in_bank(mod_name, proc, line, .Str, text, mut diags)
+            check_text_source(prog, proc, line, text, mut diags)
             check_in_bank(mod_name, proc, line, .Str, needle, mut diags)
+        },
+        .CountText { dst, text } => {
+            check_in_bank(mod_name, proc, line, .Long, dst, mut diags)
+            check_text_source(prog, proc, line, text, mut diags)
+        },
+        .CutText { dst, text, first, count, has_count, .. } => {
+            check_in_bank(mod_name, proc, line, .Str, dst, mut diags)
+            check_text_source(prog, proc, line, text, mut diags)
+            check_in_bank(mod_name, proc, line, .Long, first, mut diags)
+            if has_count {
+                check_in_bank(mod_name, proc, line, .Long, count, mut diags)
+            }
         },
         .RefLocal { dst, src, ty, .. } => {
             check_in_bank(mod_name, proc, line, .Ref, dst, mut diags)
@@ -900,15 +912,23 @@ priv fn check_classes(prog: Program, mut diags: Vec<Diagnostic>) {
     }
 }
 
-priv fn check_builtin_args(
-    module_name: str,
-    proc: ProcCode,
-    line: u32,
-    id: Builtin,
-    start: u64,
-    count: u64,
-    mut diags: Vec<Diagnostic>,
-) {
+/// Checks an operand of a text function. The type of a field is that of its declaration.
+priv fn check_text_source(prog: Program, proc: ProcCode, line: u32, source: TextSource, mut diags: Vec<Diagnostic>) {
+    match source.bank {
+        .Text => check_in_bank(prog.module_name, proc, line, .Str, source.reg, mut diags),
+        .Variant => check_in_bank(prog.module_name, proc, line, .Var, source.reg, mut diags),
+        .Reference => check_in_bank(prog.module_name, proc, line, .Ref, source.reg, mut diags),
+        .GlobalText => check_global(prog, proc, line, source.reg, .Str, mut diags),
+        .GlobalVariant => check_global(prog, proc, line, source.reg, .Variant, mut diags),
+        .Field => check_field(prog, proc, line, proc.class, source.reg, .Str, mut diags),
+    }
+}
+
+priv fn check_builtin_args(prog: Program, proc: ProcCode, line: u32, call: BuiltinCall, mut diags: Vec<Diagnostic>) {
+    let module_name = prog.module_name
+    let id = call.id
+    let start = call.arg_start.to_u64()
+    let count = call.arg_count.to_u64()
     if start + count > proc.call_arg_regs.len() {
         diags.push(verify_diag(
             module_name,
@@ -927,8 +947,8 @@ priv fn check_builtin_args(
             "procedure '${proc.name}': $id got $count arguments, expected ${bounds.0} to ${bounds.1}",
         ))
     }
-    for i in 0..count {
-        check_in_bank(module_name, proc, line, .Var, proc.call_arg_regs[start + i], mut diags)
+    for i in 0..std.num.min(count, call.banks.len) {
+        check_text_source(prog, proc, line, TextSource { bank: call.banks[i], reg: proc.call_arg_regs[start + i] }, mut diags)
     }
 }
 

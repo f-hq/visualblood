@@ -1,0 +1,173 @@
+/// Tests for text functions that read a text in place and remember positions in it.
+namespace engine
+
+/// UTF-16 units of a text, one by one.
+priv fn units_of(s: str) -> Vec<u32> {
+    let units: Vec<u32> = []
+    for c in s.chars() {
+        let code: u32 = c
+        if code >= 0x10000u32 {
+            units.push(0xD800u32 + ((code - 0x10000u32) >> 10))
+            units.push(0xDC00u32 + ((code - 0x10000u32) & 0x3FFu32))
+        } else {
+            units.push(code)
+        }
+    }
+    units
+}
+
+/// Text of the units in `[from, to)`, with U+FFFD for half a pair.
+priv fn plain_cut(units: [u32], from: u64, to: u64) -> str {
+    let out = ""
+    let end = std.num.min(to, units.len)
+    let i = from
+    while i < end {
+        let is_pair = units[i] >= 0xD800u32 && units[i] < 0xDC00u32 && i + 1 < end
+        if is_pair {
+            let _ = out.push_scalar(0x10000u32 + ((units[i] - 0xD800u32) << 10) + (units[i + 1] - 0xDC00u32))
+            i = i + 2
+        } else {
+            let is_half = units[i] >= 0xD800u32 && units[i] < 0xE000u32
+            let _ = out.push_scalar(if is_half { 0xFFFDu32 } else { units[i] })
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// Pseudo-random number below `limit`.
+priv fn next_below(mut state: u64, limit: u64) -> u64 {
+    state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+    (state / 65_536) % limit
+}
+
+test "parts of a text agree with a plain list of units, in any order of calls" {
+    let state: u64 = 7
+    for text in ["", "plain text without any other letters, long enough for a mark of its own", "aé€😀b", "😀😀😀", "${std.text.repeat("abcdefgh", 40)}é😀 end", std.text.repeat("ж😀a日", 90)] {
+        let units = units_of(text)
+        let n = units.len()
+        let mark = TextMark.start()
+        for _ in 0..400 {
+            let from = next_below(mut state, n + 3)
+            let count = if next_below(mut state, 2) == 0 { next_below(mut state, 4) } else { next_below(mut state, n + 3) }
+            let k = count.to_i32()
+            let .Ok(middle) = cut_text(.Mid, text, from.to_i32() + 1i32, .Some(k), mut mark) else { return assert false }
+            assert middle.of(text) == plain_cut(units, from, from + count)
+            assert middle.size() == middle.of(text).len()
+            let .Ok(left) = cut_text(.Left, text, k, .None, mut mark) else { return assert false }
+            assert left.of(text) == plain_cut(units, 0, count)
+            let .Ok(right) = cut_text(.Right, text, k, .None, mut mark) else { return assert false }
+            assert right.of(text) == plain_cut(units, n - std.num.min(n, count), n)
+            assert mark.count(text) == n
+            let start = from.to_i32() + 1i32
+            assert vba_instr_from(start, text, "b", mut mark) == vba_instr(start, text, "b")
+        }
+    }
+}
+
+/// Program output on success, or the code of its first diagnostic.
+priv fn printed(source: str, limits: Limits) -> str {
+    match run_buffer("t.bas", std.bytes.of_str(source).view_of(), .None, Profile.default(), limits) {
+        .Completed { output, .. } => move output,
+        .Failed { diagnostics } => diagnostics[0].code.clone(),
+    }
+}
+
+/// Walks through 100,000 characters under the default limit of a million instructions.
+/// One copy of the text at each step would need 40 million.
+test "a loop with Mid, Len and InStr reads a text in place" {
+    let make = "s = \"abcdefghij\"\nDo While Len(s) < 100000\ns = s & s\nLoop\ns = Left(s, 100000)\n"
+    let walk = "For i = 1 To Len(s) Step 1\nIf Mid$(s, i, 1) = \"a\" Then n = n + 1\nNext\n"
+    let back = "For i = Len(s) To 1 Step -1\nIf Mid$(s, i, 1) = \"a\" Then n = n + 1\nNext\n"
+    let find = "i = InStr(s, \"j\")\nDo While i > 0\nn = n + 1\ni = InStr(i + 1, s, \"j\")\nLoop\n"
+    let dims = "Dim s As String, i As Long, n As Long\n"
+    for body in [walk, back, find] {
+        assert printed("Sub Main()\n$dims$make${body}Debug.Print n\nEnd Sub", Limits.default()) == "10000\n"
+        // The same through a ByRef parameter, a module-level variable and a Variant.
+        assert printed("Sub Count(s As String)\nDim i As Long, n As Long\n${body}Debug.Print n\nEnd Sub\nSub Main()\n$dims${make}Count s\nEnd Sub", Limits.default()) == "10000\n"
+        assert printed("Private s As String\nSub Main()\nDim i As Long, n As Long\n$make${body}Debug.Print n\nEnd Sub", Limits.default()) == "10000\n"
+    }
+    let short = "For i = 1 To 50000 Step 5\nIf Mid(v, i, 1) = \"a\" Then n = n + Len(v) \\ 100000\nNext\n"
+    assert printed("Sub Main()\nDim v\n$dims${make}v = s\n${short}Debug.Print n\nEnd Sub", Limits.default()) == "5000\n"
+}
+
+test "a changed text is read anew, wherever it is kept" {
+    // Every line changes a long text and reads it at the same place.
+    let long = "s = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1\"\n"
+    let show = "Debug.Print Mid(x, 80, 2) & Len(x) & InStr(70, x, \"1\")\n"
+    let steps = "x = s\n${show}x = \"é\" & s\n${show}x = x & \"1\"\n${show}x = Mid(x, 3)\n${show}x = \"\"\n${show}x = s & s\n$show"
+    let wanted = "a18181\naa8282\naa8382\n118180\n00\na116281\n"
+    let main = "Dim s As String\n$long$steps"
+    assert printed("Sub Main()\nDim x As String\n${main}End Sub", Limits.default()) == wanted
+    assert printed("Sub Main()\nDim x\n${main}End Sub", Limits.default()) == wanted
+    assert printed("Private x As String\nSub Main()\n${main}End Sub", Limits.default()) == wanted
+    assert printed("Private x\nSub Main()\n${main}End Sub", Limits.default()) == wanted
+    assert printed("Sub Run(x As String)\n${main}End Sub\nSub Main()\nDim y As String\nRun y\nEnd Sub", Limits.default()) == wanted
+    assert printed("Sub Run(x)\n${main}End Sub\nSub Main()\nDim y\nRun y\nEnd Sub", Limits.default()) == wanted
+    assert printed("Sub Run(x As String)\n${main}End Sub\nSub Main()\nDim y(1 To 2) As String\nRun y(2)\nEnd Sub", Limits.default()) == wanted
+}
+
+test "a new frame and a new object do not see the marks of old ones" {
+    let part = std.text.repeat("abcdefgh", 10)
+    let calls = "Function Look(ByVal t As String) As String\nLook = Mid(t, 9, 1) & Len(t) & InStr(9, t, \"h\")\nEnd Function\nSub Main()\nDebug.Print Look(\"$part\") & Look(\"é$part\") & Look(\"$part$part\")\nEnd Sub"
+    assert printed(calls, Limits.default()) == "a8016h819a16016\n"
+}
+
+test "an argument may be the same variable twice" {
+    assert printed("Sub Main()\nDim v, s As String\nv = \"abcab\"\ns = v\nDebug.Print InStr(v, v) & InStr(2, v, v) & Replace(v, v, v) & Replace(s, s, s & s) & InStr(s, s)\nDebug.Print v & s\nEnd Sub", Limits.default()) == "10abcababcababcab1\nabcababcab\n"
+}
+
+test "an error leaves the arguments where they were" {
+    let body = "On Error Resume Next\nv = \"text\"\ns = \"more\"\nn = InStr(0, v, \"t\")\nDebug.Print Err.Number & v\nw = Mid(v, 0)\nDebug.Print Err.Number & v\nw = Left$(s, -1)\nDebug.Print Err.Number & s\nw = Replace(s, Null, \"a\")\nDebug.Print Err.Number & s\nw = UCase$(z)\nDebug.Print Err.Number & VarType(z)\n"
+    assert printed("Sub Main()\nDim v, w, z, s As String, n As Long\nz = Null\n${body}End Sub", Limits.default()) == "5text\n5text\n5more\n94more\n941\n"
+}
+
+priv fn replaced(s: str, find: str, repl: str, room: u64) -> str {
+    replace_within(s, find, repl, room) catch { TextTooLong { .. } => "too long" }
+}
+
+test "Replace stops at the storage limit and not before" {
+    let cases: [(str, str, str)] = [
+        (std.text.repeat("ab", 500), "a", "xyz"),
+        (std.text.repeat("ab", 500), "b", "é€"),
+        ("aaaa", "aa", "bbb"),
+        ("no match here", "zz", "longer than it"),
+        ("shorter", "ort", "x"),
+        ("é😀é", "é", "😀!"),
+    ]
+    for case in cases {
+        let whole = std.text.replace(case.0, case.1, case.2)
+        assert vba_replace(case.0, case.1, case.2) == whole
+        assert replaced(case.0, case.1, case.2, std.num.max(whole.len(), case.0.len())) == whole
+        assert replaced(case.0, case.1, case.2, whole.len() - 1) == "too long"
+    }
+    let source = "Sub Main()\nDim s As String\ns = Space(1000)\ns = Replace(s, \" \", \"0123456789\")\nDebug.Print Len(s)\nEnd Sub"
+    assert printed(source, Limits { max_storage_bytes: 12_500, ..Limits.default() }) == "10000\n"
+    assert printed(source, Limits { max_storage_bytes: 10_500, ..Limits.default() }) == "VB5004"
+}
+
+test "long and short texts change case alike" {
+    let letters = "aZéÉßÿŸжЖαΩıİµ€日😀ⴀႠɐⱯａＡ"
+    let long = std.text.repeat("$letters plain ", 2000)
+    assert vba_ucase(long) == std.text.repeat(vba_ucase("$letters plain "), 2000)
+    assert vba_lcase(long) == std.text.repeat(vba_lcase("$letters plain "), 2000)
+    assert vba_ucase(vba_lcase(letters)) == vba_ucase(letters)
+}
+
+test "Str writes a sign or a space and no zero before the point" {
+    let cases: [(VbaValue, str)] = [
+        (.Double(0.5), " .5"),
+        (.Double(-0.5), "-.5"),
+        (.Double(-0.0), " 0"),
+        (.Double(10.25), " 10.25"),
+        (.Integer(-7i16), "-7"),
+        (.Long(0i32), " 0"),
+        (.Str("-0.125"), "-.125"),
+        (.Empty, " 0"),
+        (.Bool(true), "True"),
+    ]
+    for case in cases {
+        assert vba_str(case.0) == .Ok(.Str(case.1.clone()))
+    }
+    assert vba_str(.Null) == .Ok(.Null)
+}

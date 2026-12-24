@@ -132,10 +132,11 @@ struct Vm {
     doubles: Vec<f64>,
     /// These end where the current window ends.
     strs: Vec<str>,
-    /// Where the last `FindText` ended, and the slot of its text. Any change of that
-    /// slot forgets it.
-    found_in: Option<u64>,
-    found_at: TextMark,
+    /// What text functions learned about some long texts. Any change of such a text
+    /// forgets its mark.
+    marks: Vec<KnownText>,
+    /// The mark to give up next.
+    next_mark: u64,
     /// The slots that stand for a text of the caller, see `lent.blood`.
     loans: Vec<Loan>,
     vars: Vec<VbaValue>,
@@ -170,7 +171,7 @@ struct Vm {
 
 // ---- Faults and storage accounting --------------------------------------
 
-priv fn vba_fault(e: VbaRuntimeErr) -> Fault {
+fn vba_fault(e: VbaRuntimeErr) -> Fault {
     .Vba { err: e.clone() }
 }
 
@@ -201,7 +202,7 @@ priv fn uncaught_diag(module_name: str, line: u32, err: VbaRuntimeErr) -> Diagno
     run_diag(module_name, line, .VbaError, code, "${err.message} (Error $n)")
 }
 
-priv fn value_text_bytes(v: VbaValue) -> u64 {
+fn value_text_bytes(v: VbaValue) -> u64 {
     if v is .Str(s) { s.len() } else { 0 }
 }
 
@@ -209,13 +210,17 @@ priv fn value_text_bytes(v: VbaValue) -> u64 {
 fn Vm.reserve(vm: Vm, added: u64) -> Result<(), Fault> {
     let max = vm.limits.max_storage_bytes
     if added > max || vm.live_bytes > max - added {
-        return .Err(.Stop {
-            kind: .PolicyStop,
-            code: "VB5004",
-            message: "variable storage exceeds limit of $max bytes",
-        })
+        return .Err(vm.storage_stop())
     }
     .Ok(())
+}
+
+fn Vm.storage_stop(vm: Vm) -> Fault {
+    .Stop {
+        kind: .PolicyStop,
+        code: "VB5004",
+        message: "variable storage exceeds limit of ${vm.limits.max_storage_bytes} bytes",
+    }
 }
 
 fn Vm.charge_bytes(mut vm: Vm, bytes: u64) {
@@ -231,10 +236,23 @@ fn Vm.store_str(mut vm: Vm, at: u64, move text: str) -> Result<(), Fault> {
     if !vm.loans.is_empty() {
         vm.end_loans(at, at + 1)
     }
-    if vm.found_in == .Some(at) {
-        vm.found_in = .None
+    if !vm.marks.is_empty() {
+        vm.forget(.Text { slot: at })
     }
     vm.strs[at] = move text
+    .Ok(())
+}
+
+/// `s = s & x` without a copy of `s`. The limits hold as if there were one.
+priv fn Vm.append_str(mut vm: Vm, at: u64, from: u64) -> Result<(), Fault> {
+    let added = vm.strs[from].len()
+    vm.reserve(vm.strs[at].len() + added)?
+    vm.charge_bytes(added)
+    vm.forget(.Text { slot: at })
+    let text = std.mem.take(mut vm.strs[at])
+    text.push(vm.strs[from])
+    vm.strs[at] = move text
+    vm.live_bytes = vm.live_bytes + added
     .Ok(())
 }
 
@@ -245,6 +263,9 @@ fn Vm.store_var(mut vm: Vm, at: u64, move v: VbaValue) -> Result<(), Fault> {
         vm.charge_bytes(size)
     }
     vm.retain(v)
+    if !vm.marks.is_empty() {
+        vm.forget(.Variant { slot: at })
+    }
     let old = swap_value(mut vm.vars, at, move v)
     vm.live_bytes = vm.live_bytes + size - value_text_bytes(old)
     vm.release(old)
@@ -619,8 +640,8 @@ fn Vm.close_frame(mut vm: Vm, proc: ProcCode) {
         vm.end_loans(b.strs, vm.strs.len())
     }
     vm.strs.truncate(b.strs)
-    if vm.found_in is .Some(slot) && slot >= b.strs {
-        vm.found_in = .None
+    if !vm.marks.is_empty() {
+        vm.forget_frame(b)
     }
     vm.vars.truncate(b.vars)
     vm.refs.truncate(b.refs)
@@ -644,6 +665,9 @@ fn Vm.release_window(mut vm: Vm, proc: ProcCode, b: Bases) {
 }
 
 fn Vm.release_slot(mut vm: Vm, at: u64) {
+    if !vm.marks.is_empty() {
+        vm.forget(.Variant { slot: at })
+    }
     let old = swap_value(mut vm.vars, at, .Empty)
     vm.release(old)
 }
@@ -838,41 +862,11 @@ fn Vm.resume_at(mut vm: Vm, move target: Result<u32, VbaRuntimeErr>) -> Result<(
 
 // ---- Instructions outside the hot loop ----------------------------------
 
-fn Vm.builtin(mut vm: Vm, prog: Program, id: Builtin, dst: u16, arg_start: u64, arg_count: u64) -> Result<(), Fault> {
-    let base = vm.frames[vm.top].bases.vars
-    let regs = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs.view_of()
-    let args: Vec<VbaValue> = Vec.with_capacity(arg_count)
-    let read: u64 = 0
-    for i in 0..arg_count {
-        let v = vm.vars[base + regs[arg_start + i].to_u64()]
-        read = read + value_text_bytes(v)
-        args.push(v.clone())
-    }
-    vm.charge_bytes(read)
-    vm.reserve(builtin_text_bound(id, args.view_of()))?
-    match call_builtin(id, args.view_of()) {
-        .Ok(v) => vm.store_var(base + dst.to_u64(), v.clone()),
-        .Err(e) => .Err(vba_fault(e)),
-    }
-}
-
 /// Stores the result of a comparison in an absolute Boolean slot and charges for it.
 fn Vm.finish_compare(mut vm: Vm, op: BinaryOp, at: u64, order: i32, read: u64) -> Result<(), Fault> {
     vm.charge_bytes(read)
     vm.bools[at] = order_satisfies(op, order)
     .Ok(())
-}
-
-/// Stores the result of `InStr` in an absolute Long slot and charges for the search.
-fn Vm.finish_find(mut vm: Vm, at: u64, result: Result<i32, VbaRuntimeErr>, scanned: u64) -> Result<(), Fault> {
-    vm.charge_bytes(scanned)
-    match result {
-        .Ok(n) => {
-            vm.longs[at] = n
-            .Ok(())
-        },
-        .Err(e) => .Err(vba_fault(e)),
-    }
 }
 
 /// Executes any instruction that the main loop does not handle itself.
@@ -890,10 +884,16 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
         .ConcatStr { dst, lhs, rhs } => {
             let l = b.strs + lhs.to_u64()
             let r = b.strs + rhs.to_u64()
-            vm.reserve(vm.strs[l].len() + vm.strs[r].len())?
-            let joined = vm.strs[l].clone()
+            let to = b.strs + dst.to_u64()
+            if to == l && l != r {
+                return vm.append_str(l, r)
+            }
+            let size = vm.strs[l].len() + vm.strs[r].len()
+            vm.reserve(size)?
+            let joined = std.text.with_capacity(size)
+            joined.push(vm.strs[l])
             joined.push(vm.strs[r])
-            return vm.store_str(b.strs + dst.to_u64(), move joined)
+            return vm.store_str(to, move joined)
         },
         .CmpStr { op, dst, lhs, rhs } => {
             let l = b.strs + lhs.to_u64()
@@ -934,6 +934,9 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             return vm.store_var(b.vars + dst.to_u64(), move v)
         },
         .FromVar { dst, src, ty } => {
+            if ty == .Str && vm.vars[b.vars + src.to_u64()] is .Str(text) {
+                return vm.store_str(b.strs + dst.to_u64(), text.clone())
+            }
             let v = vm.vars[b.vars + src.to_u64()].clone()
             return vm.write_slot(ty, b.slot(ty, dst), v)
         },
@@ -975,17 +978,10 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             }
             vm.bools[b.bools + dst.to_u64()] = truth
         },
-        .CallBuiltin { id, dst, arg_start, arg_count } => {
-            return vm.builtin(prog, id, dst, arg_start.to_u64(), arg_count.to_u64())
-        },
-        .FindText { dst, start, text, needle } => {
-            let slot = b.strs + text.to_u64()
-            let mark = if vm.found_in == .Some(slot) { vm.found_at } else { TextMark.start() }
-            let from = vm.longs[b.longs + start.to_u64()]
-            let result = vba_instr_from(from, vm.strs[slot], vm.strs[b.strs + needle.to_u64()], mut mark)
-            vm.found_in = .Some(slot)
-            vm.found_at = mark
-            return vm.finish_find(b.longs + dst.to_u64(), result, mark.scanned)
+        .CallBuiltin { call } => return vm.builtin(prog, call),
+        .FindText { .. } | .CountText { .. } | .CutText { .. } => {
+            let none: Vec<LentText> = []
+            return vm.read_text(instr, mut none)
         },
         .RefLocal { dst, src, ty, is_temp } => {
             let loc = RefLocation.local(vm.top.to_u32(), vm.frames[vm.top].generation, src)
@@ -1731,8 +1727,8 @@ priv fn new_vm(limits: Limits) -> Vm {
         bools: [],
         doubles: [],
         strs: [],
-        found_in: .None,
-        found_at: TextMark.start(),
+        marks: [],
+        next_mark: 0,
         loans: [],
         vars: [],
         refs: [],

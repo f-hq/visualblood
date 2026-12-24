@@ -1,0 +1,365 @@
+/// Text functions of the VM. They read a text where it is, in a register, behind a ByRef
+/// parameter, in a module-level variable or in a field, and copy only what they return.
+namespace engine
+
+/// Where a text is kept while no instruction changes it.
+@derive(Copy, Eq)
+enum TextPlace {
+    /// Absolute slot of the String bank.
+    Text { slot: u64 },
+    /// Absolute slot of the Var bank.
+    Variant { slot: u64 },
+    Field { object: u64, field: u64 },
+}
+
+/// What earlier calls learned about the text in one place.
+struct KnownText {
+    place: TextPlace,
+    mark: TextMark,
+}
+
+/// Marks that the VM keeps, for loops that read several texts by turns.
+priv const MAX_MARKS: u64 = 4
+
+/// A shorter text is read again faster than its mark is found.
+priv const MIN_MARKED_BYTES: u64 = 64
+
+fn Vm.mark_of(vm: Vm, place: TextPlace) -> TextMark {
+    for known in vm.marks {
+        if known.place == place {
+            return TextMark { scanned: 0, ..known.mark }
+        }
+    }
+    TextMark.start()
+}
+
+fn Vm.keep_mark(mut vm: Vm, place: TextPlace, mark: TextMark, size: u64) {
+    if size < MIN_MARKED_BYTES {
+        return
+    }
+    for i in 0..vm.marks.len() {
+        if vm.marks[i].place == place {
+            vm.marks[i].mark = mark
+            return
+        }
+    }
+    if vm.marks.len() < MAX_MARKS {
+        vm.marks.push(KnownText { place, mark })
+    } else {
+        vm.marks[vm.next_mark] = KnownText { place, mark }
+        vm.next_mark = (vm.next_mark + 1) % MAX_MARKS
+    }
+}
+
+/// Must run before the text in `place` changes.
+fn Vm.forget(mut vm: Vm, place: TextPlace) {
+    let i = vm.marks.len()
+    while i > 0 {
+        i = i - 1
+        if vm.marks[i].place == place {
+            vm.drop_mark(i)
+        }
+    }
+}
+
+priv fn Vm.drop_mark(mut vm: Vm, i: u64) {
+    let last = vm.marks.len() - 1
+    if i < last {
+        vm.marks[i] = KnownText { place: vm.marks[last].place, mark: vm.marks[last].mark }
+    }
+    vm.marks.truncate(last)
+    vm.next_mark = 0
+}
+
+/// Forgets what a frame with these windows holds, and all above it.
+fn Vm.forget_frame(mut vm: Vm, b: Bases) {
+    let i = vm.marks.len()
+    while i > 0 {
+        i = i - 1
+        let ends = match vm.marks[i].place {
+            .Text { slot } => slot >= b.strs,
+            .Variant { slot } => slot >= b.vars,
+            .Field { .. } => false,
+        }
+        if ends {
+            vm.drop_mark(i)
+        }
+    }
+}
+
+fn Vm.forget_object(mut vm: Vm, index: u64) {
+    let i = vm.marks.len()
+    while i > 0 {
+        i = i - 1
+        if vm.marks[i].place is .Field { object, .. } && object == index {
+            vm.drop_mark(i)
+        }
+    }
+}
+
+// ---- Places -------------------------------------------------------------
+
+/// Place that an operand names, or `.None` when its value must be loaded first: an array
+/// element, or a number behind a reference.
+fn Vm.place_of(vm: Vm, source: TextSource) -> Result<Option<TextPlace>, Fault> {
+    let b = vm.frames[vm.top].bases
+    let at = source.reg.to_u64()
+    match source.bank {
+        .Text => .Ok(.Some(.Text { slot: b.strs + at })),
+        .Variant => .Ok(.Some(.Variant { slot: b.vars + at })),
+        .GlobalText => .Ok(.Some(.Text { slot: at })),
+        .GlobalVariant => .Ok(.Some(.Variant { slot: at })),
+        .Field => .Ok(.Some(.Field { object: vm.object_in(b.vars)?, field: at })),
+        .Reference => {
+            let r = vm.refs[b.refs + at]
+            if r.loc.is_array_elem || (r.ty != .Str && r.ty != .Variant) {
+                return .Ok(.None)
+            }
+            if !r.object.is_nothing() {
+                return .Ok(.Some(.Field { object: r.object.index.to_u64(), field: r.loc.slot.to_u64() }))
+            }
+            let slot = vm.owner_bases(r)?.slot(r.ty, r.loc.slot)
+            .Ok(.Some(if r.ty == .Str { .Text { slot } } else { .Variant { slot } }))
+        },
+    }
+}
+
+/// Index of the lent text that a place stands for.
+priv fn Vm.lent_in(vm: Vm, place: TextPlace) -> Option<u64> {
+    if vm.loans.is_empty() {
+        return .None
+    }
+    let .Text { slot } = place else { return .None }
+    if vm.loan_at(slot) is .Some(loan) { .Some(loan.text) } else { .None }
+}
+
+/// Text of a place that holds one.
+priv fn Vm.bytes_in(vm: Vm, place: TextPlace) -> [u8] {
+    match place {
+        .Text { slot } => return vm.strs[slot],
+        .Variant { slot } => if vm.vars[slot] is .Str(s) {
+            return s
+        },
+        .Field { object, field } => if vm.objects[object].fields[field] is .Str(s) {
+            return s
+        },
+    }
+    ""
+}
+
+/// Keeps the mark, which a lent text has itself, and charges for what the call read.
+priv fn Vm.finish_read(mut vm: Vm, place: TextPlace, text: Option<u64>, mark: TextMark, size: u64, mut lent: Vec<LentText>) {
+    vm.charge_bytes(mark.scanned)
+    if text is .Some(i) {
+        lent[i].mark = mark
+    } else {
+        vm.keep_mark(place, mark, size)
+    }
+}
+
+/// A copy of a declared String that no slot holds.
+priv fn Vm.loaded_text(vm: Vm, source: TextSource) -> Result<str, Fault> {
+    let v = vm.load_ref(vm.refs[vm.frames[vm.top].bases.refs + source.reg.to_u64()])?
+    match vba_cstr(v) {
+        .Ok(text) => .Ok(text),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+// ---- Instructions on declared Strings -----------------------------------
+
+/// `InStr` on declared Strings.
+fn Vm.find_text(mut vm: Vm, dst: u16, start: u16, text: TextSource, needle: u16, mut lent: Vec<LentText>) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let from = vm.longs[b.longs + start.to_u64()]
+    let wanted = b.strs + needle.to_u64()
+    if text.bank == .Text && !vm.loans.is_empty() {
+        // The usual case for a long text that the caller lends.
+        if vm.loan_at(b.strs + text.reg.to_u64()) is .Some(loan) {
+            let mark = lent[loan.text].mark
+            mark.scanned = 0
+            let at = vba_instr_from(from, lent[loan.text].bytes, vm.text_bytes(wanted, lent), mut mark)
+            lent[loan.text].mark = mark
+            vm.charge_bytes(mark.scanned)
+            return vm.finish_find(b.longs + dst.to_u64(), at)
+        }
+    }
+    let found: Result<i32, VbaRuntimeErr> = match vm.place_of(text)? {
+        .Some(place) => {
+            let shared = vm.lent_in(place)
+            let mark = if shared is .Some(i) { TextMark { scanned: 0, ..lent[i].mark } } else { vm.mark_of(place) }
+            let bytes = if shared is .Some(i) { lent[i].bytes } else { vm.bytes_in(place) }
+            let size = bytes.len
+            let at = vba_instr_from(from, bytes, vm.text_bytes(wanted, lent), mut mark)
+            vm.finish_read(place, shared, mark, size, mut lent)
+            at
+        },
+        .None => {
+            let loaded = vm.loaded_text(text)?
+            vm.charge_bytes(loaded.len())
+            let mark = TextMark.start()
+            vba_instr_from(from, loaded, vm.text_bytes(wanted, lent), mut mark)
+        },
+    }
+    vm.finish_find(b.longs + dst.to_u64(), found)
+}
+
+/// Stores the result of `InStr` in an absolute Long slot.
+priv fn Vm.finish_find(mut vm: Vm, at: u64, found: Result<i32, VbaRuntimeErr>) -> Result<(), Fault> {
+    match found {
+        .Ok(n) => {
+            vm.longs[at] = n
+            .Ok(())
+        },
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+/// `Len` of a declared String.
+fn Vm.count_text(mut vm: Vm, dst: u16, text: TextSource, mut lent: Vec<LentText>) -> Result<(), Fault> {
+    let at = vm.frames[vm.top].bases.longs + dst.to_u64()
+    if vm.place_of(text)? is .Some(place) {
+        let shared = vm.lent_in(place)
+        let mark = if shared is .Some(i) { TextMark { scanned: 0, ..lent[i].mark } } else { vm.mark_of(place) }
+        let bytes = if shared is .Some(i) { lent[i].bytes } else { vm.bytes_in(place) }
+        let size = bytes.len
+        vm.longs[at] = mark.count(bytes).to_i32()
+        vm.finish_read(place, shared, mark, size, mut lent)
+    } else {
+        vm.longs[at] = vba_len(vm.loaded_text(text)?)
+    }
+    .Ok(())
+}
+
+/// `Left`, `Right` or `Mid` of a declared String. `count` is a register for `Mid` with a
+/// length.
+fn Vm.cut_text(
+    mut vm: Vm,
+    op: CutOp,
+    dst: u16,
+    text: TextSource,
+    first: u16,
+    count: Option<u16>,
+    mut lent: Vec<LentText>,
+) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let from = vm.longs[b.longs + first.to_u64()]
+    let length: Option<i32> = if count is .Some(reg) { .Some(vm.longs[b.longs + reg.to_u64()]) } else { .None }
+    if vm.place_of(text)? is .Some(place) {
+        let shared = vm.lent_in(place)
+        let mark = if shared is .Some(i) { TextMark { scanned: 0, ..lent[i].mark } } else { vm.mark_of(place) }
+        let bytes = if shared is .Some(i) { lent[i].bytes } else { vm.bytes_in(place) }
+        let size = bytes.len
+        let cut = match cut_text(op, bytes, from, length, mut mark) {
+            .Ok(found) => found,
+            .Err(e) => return .Err(vba_fault(e)),
+        }
+        vm.reserve(cut.size())?
+        let part = owned_text(bytes[cut.from..cut.to])
+        vm.finish_read(place, shared, mark, size, mut lent)
+        return vm.store_str(b.strs + dst.to_u64(), if cut.splits_first || cut.splits_last { cut.with_halves(part) } else { move part })
+    }
+    let loaded = vm.loaded_text(text)?
+    let mark = TextMark.start()
+    match cut_text(op, loaded, from, length, mut mark) {
+        .Ok(cut) => vm.store_str(b.strs + dst.to_u64(), cut.of(loaded)),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+// ---- Library functions --------------------------------------------------
+
+/// Takes the value out of a place, for as long as a library function uses it.
+priv fn Vm.take_value(mut vm: Vm, place: TextPlace) -> VbaValue {
+    match place {
+        .Text { slot } => .Str(std.mem.take(mut vm.strs[slot])),
+        .Variant { slot } => std.mem.replace(mut vm.vars[slot], .Empty),
+        .Field { object, field } => std.mem.replace(mut vm.objects[object].fields[field], .Empty),
+    }
+}
+
+priv fn Vm.put_value(mut vm: Vm, place: TextPlace, move v: VbaValue) {
+    match place {
+        .Text { slot } => if move v is .Str(text) {
+            vm.strs[slot] = move text
+        },
+        .Variant { slot } => vm.vars[slot] = move v,
+        .Field { object, field } => vm.objects[object].fields[field] = move v,
+    }
+}
+
+/// Runs a library function. Its arguments move out of their places and back, so that none
+/// is copied.
+fn Vm.builtin(mut vm: Vm, prog: Program, call: BuiltinCall) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let regs = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs.view_of()
+    let count = call.arg_count.to_u64()
+    let places: Vec<Option<TextPlace>> = Vec.with_capacity(count)
+    for i in 0..count {
+        places.push(vm.place_of(TextSource { bank: call.banks[i], reg: regs[call.arg_start.to_u64() + i] })?)
+    }
+    let args: Vec<VbaValue> = Vec.with_capacity(count)
+    let text_at = if call.id == .InStr { count - 2 } else { 0 }
+    let mark = if places[text_at] is .Some(place) { vm.mark_of(place) } else { TextMark.start() }
+    let read: u64 = 0
+    for i in 0..count {
+        let v: VbaValue = if places[i] is .Some(place) {
+            let twin = first_twin(places.view_of(), i)
+            if twin < i { args[twin].clone() } else { vm.take_value(place) }
+        } else {
+            vm.load_ref(vm.refs[b.refs + regs[call.arg_start.to_u64() + i].to_u64()])?
+        }
+        read = read + value_text_bytes(v)
+        args.push(move v)
+    }
+    let size = value_text_bytes(args[text_at])
+    let result = run_builtin(call.id, args.view_of(), vm.limits.max_storage_bytes - vm.live_bytes, mut mark)
+    for i in 0..count {
+        if places[i] is .Some(place) && first_twin(places.view_of(), i) == i {
+            vm.put_value(place, std.mem.replace(mut args[i], .Empty))
+        }
+    }
+    vm.charge_bytes(if reads_part(call.id) { mark.scanned } else { read })
+    if reads_part(call.id) && size > 0 {
+        if places[text_at] is .Some(place) {
+            vm.keep_mark(place, mark, size)
+        }
+    }
+    match move result {
+        .Ok(v) => if call.is_text {
+            let at = b.strs + call.dst.to_u64()
+            if move v is .Str(text) {
+                return vm.store_str(at, move text)
+            }
+            // A Variant argument can be Null, which no String holds.
+            .Err(vba_fault(VbaRuntimeErr.invalid_use_of_null()))
+        } else {
+            vm.store_var(b.vars + call.dst.to_u64(), move v)
+        },
+        .Err(.Raised { err }) => .Err(vba_fault(err)),
+        .Err(.TooLong) => .Err(vm.storage_stop()),
+    }
+}
+
+/// Index of the first argument with the same place as argument `i`.
+priv fn first_twin(places: [Option<TextPlace>], i: u64) -> u64 {
+    for k in 0..i {
+        if places[k] == places[i] {
+            return k
+        }
+    }
+    i
+}
+
+/// Runs an instruction that reads declared Strings in place. `lent` has the texts that
+/// slots may stand for.
+fn Vm.read_text(mut vm: Vm, instr: Instr, mut lent: Vec<LentText>) -> Result<(), Fault> {
+    match instr {
+        .FindText { dst, start, text, needle } => vm.find_text(dst, start, text, needle, mut lent),
+        .CountText { dst, text } => vm.count_text(dst, text, mut lent),
+        .CutText { op, dst, text, first, count, has_count } => {
+            vm.cut_text(op, dst, text, first, if has_count { .Some(count) } else { .None }, mut lent)
+        },
+        _ => .Ok(()),
+    }
+}

@@ -1028,8 +1028,15 @@ fn Compiler.bind_library_call(
                 return .None
             }
             let values: Vec<Value> = []
+            let banks: [TextBank; 3] = [.Variant, .Variant, .Variant]
             let any_variant = false
             for i in 0..args.len {
+                if c.text_place(m, id, args, i) is .Some(place) {
+                    banks[i] = place.source.bank
+                    any_variant = any_variant || place.ty == .Variant
+                    values.push(Value { ty: place.ty, reg: place.source.reg })
+                    continue
+                }
                 let .Some(bound) = c.bind_expr(m, args[i], .None) else { return .None }
                 let v = if id == .IsObject {
                     bound
@@ -1041,10 +1048,17 @@ fn Compiler.bind_library_call(
                     let _ = c.convert(v, .Long, .None)
                     return .None
                 }
+                if v.ty == .Str {
+                    banks[i] = .Text
+                }
                 values.push(c.hold(v, m, args[i + 1..args.len]))
             }
             if c.is_script {
                 for i in 0..args.len {
+                    if banks[i] != .Variant && banks[i] != .Text {
+                        // Nothing after it can change it.
+                        continue
+                    }
                     let late = c.read_late(m, args[i], values[i], args[i + 1..args.len])
                     if late.reg != values[i].reg {
                         values[i] = c.plain(m, args[i], late, if asks_type(id) { .Probe } else { .Operand })
@@ -1058,24 +1072,35 @@ fn Compiler.bind_library_call(
             }
             if !any_variant {
                 if id == .InStr {
-                    return .Some(c.emit_find(values.view_of(), want))
+                    return .Some(c.emit_find(values.view_of(), banks, want))
+                }
+                if values[0].ty == .Str && reads_part(id) {
+                    return .Some(c.emit_text_read(id, values.view_of(), banks[0], result, want))
                 }
                 let first = values[0]
                 if (id == .Int || id == .Fix) && (is_whole(first.ty) || first.ty == .Bool) {
                     return .Some(if first.ty == .Bool { c.convert(first, .Integer, want) } else { first })
                 }
             }
+            let regs: Vec<u16> = []
+            for i in 0..args.len {
+                // The other values go through a Variant.
+                regs.push(if banks[i] == .Variant { c.convert(values[i], .Variant, .None).reg } else { values[i].reg })
+            }
             let start = c.call_arg_regs.len().to_u32()
-            for v in values {
-                let boxed = c.convert(v, .Variant, .None)
-                c.call_arg_regs.push(boxed.reg)
+            for reg in regs {
+                c.call_arg_regs.push(reg)
             }
             let ty = if any_variant { result } else { builtin_result_type(id, values[0].ty, result) }
             if c.is_script && id == .VarType {
                 ty = .Integer
             }
-            let raw = c.dest(.Var, if ty == .Variant { want } else { .None })
-            c.emit(.CallBuiltin { id, dst: raw, arg_start: start, arg_count: args.len.to_u16() })
+            let is_text = ty == .Str
+            let raw = c.dest(if is_text { .Str } else { .Var }, if is_text || ty == .Variant { want } else { .None })
+            c.emit(.CallBuiltin { call: BuiltinCall { id, is_text, dst: raw, arg_start: start, arg_count: args.len.to_u8(), banks } })
+            if is_text {
+                return .Some(Value { ty: .Str, reg: raw })
+            }
             .Some(c.convert(Value { ty: .Variant, reg: raw }, ty, want))
         },
     }
@@ -1113,14 +1138,89 @@ priv fn Compiler.bind_array_question(mut c: Compiler, target: LibraryName, ty: V
 
 /// `InStr` without a Variant argument works on the registers themselves, so a search
 /// in a long text does not copy it.
-fn Compiler.emit_find(mut c: Compiler, args: [Value], want: Option<Value>) -> Value {
+fn Compiler.emit_find(mut c: Compiler, args: [Value], banks: [TextBank; 3], want: Option<Value>) -> Value {
     let has_start = args.len == 3
     let start = if has_start { c.convert(args[0], .Long, .None) } else { c.emit_whole(1i32, false, .None) }
-    let text = c.convert(args[args.len - 2], .Str, .None)
+    let at = args.len - 2
+    // A number becomes a text in a register.
+    let bank: TextBank = if args[at].ty == .Str { banks[at] } else { .Text }
+    let text = TextSource { bank, reg: c.convert(args[at], .Str, .None).reg }
     let needle = c.convert(args[args.len - 1], .Str, .None)
     let dst = c.dest(.Long, want)
-    c.emit(.FindText { dst, start: start.reg, text: text.reg, needle: needle.reg })
+    c.emit(.FindText { dst, start: start.reg, text, needle: needle.reg })
     Value { ty: .Long, reg: dst }
+}
+
+/// `Len`, `Left`, `Right` or `Mid` of a declared String without a Variant argument.
+/// `result` is the type that the library declares.
+fn Compiler.emit_text_read(
+    mut c: Compiler,
+    id: Builtin,
+    args: [Value],
+    bank: TextBank,
+    result: VbaArrayElemKind,
+    want: Option<Value>,
+) -> Value {
+    let text = TextSource { bank, reg: args[0].reg }
+    if id == .Len {
+        let dst = c.dest(.Long, want)
+        c.emit(.CountText { dst, text })
+        return Value { ty: .Long, reg: dst }
+    }
+    let first = c.convert(args[1], .Long, .None)
+    let has_count = args.len > 2
+    let count = if has_count { c.convert(args[2], .Long, .None).reg } else { 0u16 }
+    let dst = c.dest(.Str, if result == .Str { want } else { .None })
+    let op: CutOp = if id == .Left {
+        .Left
+    } else if id == .Right {
+        .Right
+    } else {
+        .Mid
+    }
+    c.emit(.CutText { op, dst, text, first: first.reg, count, has_count })
+    c.convert(Value { ty: .Str, reg: dst }, result, want)
+}
+
+/// A variable that a text function reads where it is.
+@derive(Copy)
+struct PlaceOfText {
+    source: TextSource,
+    ty: VbaArrayElemKind,
+}
+
+/// Place of argument `i` when it is a ByRef parameter, a module-level variable or a field
+/// that holds a text. Loading those would copy it. A local variable has a register anyway.
+fn Compiler.text_place(mut c: Compiler, m: Module, id: Builtin, args: [u32], i: u64) -> Option<PlaceOfText> {
+    let text_at = if id == .InStr { args.len - 2 } else { 0 }
+    if i != text_at || !reads_text(id) || c.any_may_call(m, args[i + 1..args.len]) {
+        return .None
+    }
+    let expr = m.exprs[args[i].to_u64()]
+    let .Name { name } = expr.kind else { return .None }
+    let .Some(v) = c.find_variable(name) else { return .None }
+    let is_text = v.ty == .Str
+    if !is_text && (v.ty != .Variant || c.has_objects) {
+        return .None
+    }
+    let source = match v.place {
+        .Ref { reg } => TextSource { bank: .Reference, reg },
+        .Global { slot } => {
+            if v.flag != NO_FLAG {
+                return .None
+            }
+            TextSource { bank: if is_text { .GlobalText } else { .GlobalVariant }, reg: slot }
+        },
+        .Field { field } => {
+            if !is_text {
+                return .None
+            }
+            TextSource { bank: .Field, reg: field }
+        },
+        _ => return .None,
+    }
+    c.check_ambiguous(name, expr.span)
+    .Some(PlaceOfText { source, ty: v.ty })
 }
 
 fn Compiler.bind_unary(mut c: Compiler, m: Module, op: UnaryOp, operand: u32, want: Option<Value>) -> Option<Value> {
