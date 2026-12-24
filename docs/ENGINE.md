@@ -59,6 +59,25 @@ Choose a stable order for diagnostics across modules. Limit the length of quoted
 Each call gets the full instruction, output and depth limits. The storage limit covers everything that the session keeps.
 After a VBA error that nothing handled, the session goes on with the state that the error left. A policy stop or a defect ends it. `Session.close` runs no user code and reports the objects that were still alive.
 
+### A session with a host
+
+An application implements the trait `HostBridge` ([host.blood](../pkg/engine/host.blood)): the global names it offers, a member call, and the release of a handle.
+`compile_project_for_host` takes those names, so that `ActiveDocument` compiles under `Option Explicit`. `Session.open_with_host` checks the names and returns a `HostSession`, whose `call_entry` and `close` work like those of `Session`. `close` also gives the host back.
+
+The VM never calls the host. It stops with a typed request, the `HostSession` asks the bridge, and the VM goes on with the reply. The VM is the same with and without a host, and a host cannot enter a session that runs.
+
+| Host answer | Effect | Code | Visible to `On Error` |
+|---|---|---|---|
+| Value or object | The instruction completes. One handle has one object, so `Is` compares host objects | | |
+| `VbaError` | A VBA error with the number of the application, such as 4608 | `VB4` and three digits, else `VB4999` | Yes |
+| `Denied`, `UnknownRoot`, `UnknownMember` | Policy stop | `VB4001` | No |
+| `StaleHandle`, or a handle of another session | Policy stop | `VB4002` | No |
+| `InvalidArgs`, or an argument that cannot cross | Missing feature | `VB4003` | No |
+| More requests than `Limits.max_host_requests` | Policy stop before the host is asked | `VB5006` | No |
+
+Names that reach the system, such as `Shell`, `CreateObject` or `Kill`, compile in a program for a host and go to it as global names. The host denies them when they run.
+A handle goes back to the host when the last variable lets go of it. An uncaught error, a stop and `close` give back all that are left. The codes below `VB4005` are only used here: an uncaught VBA error with a number from 1 to 4 gets `VB4999`.
+
 ## Target profile
 
 The profile describes the program being interpreted. Keep it separate from the platform that runs Blood.
@@ -211,6 +230,28 @@ These rules come from Excel. The cases in `tests/conformance/classes` check most
 - A late-bound call passes a variable to a `ByRef` parameter only when the types are equal. Other variables raise Error 13, and other expressions pass a converted copy.
 
 If the declared type of an object is a class, its members are bound at compile time. Otherwise `CallMember` looks the name up at run time.
+
+### Static variables, default members and Collection
+
+A `Static` variable is a module-level variable that only its procedure can name. In a class module it is a hidden field, so each object has its own.
+
+`VB_UserMemId = 0` marks the default member. The compiler puts `PlainValue` where an object is used as a value, and the instruction reads that member. A member that runs VBA code opens a frame, and the instruction runs again when it returns. So nothing recurses, and a default member that names itself ends at the instruction limit.
+Arguments behind a member without parameters go to the default member of its result, as in `shelf.Books(1)`.
+
+`Collection` is a class of the engine ([collection.blood](../pkg/engine/collection.blood)). These rules come from Excel, and the cases in `collection`, `foreach` and `defaults` check them.
+
+- Keys do not depend on case, and `ß` equals `ss`. A number that is no whole number rounds before it selects an item.
+- `For Each` knows the next item, not the current one. An item that joins behind the last one is not visited, and removing the next item moves on to the one behind it.
+- The loop does not keep the collection of a variable alive. It ends when the variable lets go of it.
+- An array is locked while a loop runs over it, and `ReDim` raises Error 10. `Exit For` unlocks it. `GoTo` out of the loop does not, until the procedure ends.
+- Behind the last item the loop variable is Empty or Nothing.
+- `v = object` stores the default value, and keeps an object if that value is one. `object = v` calls Property Let, which gets an object as it is when its parameter is a Variant.
+
+### Events
+
+A source keeps its listeners in the order in which their `WithEvents` variables were set ([events.blood](../pkg/engine/events.blood)). `RaiseEvent` evaluates its arguments once, even without listeners, and then runs one handler after the other. A `ByRef` change reaches the next handler and the source.
+The list may change while an event runs. A listener that leaves is not called any more. One that joins, or is set again, has its turn at the end. A listener whose `Class_Terminate` runs gets no events.
+An error cannot leave a handler, as with `Class_Terminate`. Handlers run in ordinary frames, so events that raise events end at the limit on call depth.
 
 ## Library and lifetime
 

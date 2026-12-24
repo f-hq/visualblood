@@ -25,6 +25,8 @@ The following messages describe the boundary. Give each one its own typed reques
 | Debug output | Bounded string segments and line markers to an output stream | Cancellation during output |
 | Close | Session to cleanup report | Exception during host cleanup |
 
+The engine implements Resolve root, Invoke, Release and Close as [described there](ENGINE.md). Members go to the host by name, so Describe, Resolve member and Enumerate are still open.
+
 A call kind distinguishes method, property get, property let and property set. Preserve source argument order and names until resolution.
 Represent an omitted argument explicitly. Keep caller locations inside the VM. For a reference update, expose an opaque borrow valid for that call only.
 Validate a returned write against the declared type. Test repeated aliases and writes that occur before an error.
@@ -63,6 +65,7 @@ End Sub
 
 Resolve ActiveDocument, then invoke Range with positional start and end arguments.
 Implement Range.Text assignment, Range.Font lookup and Font.Bold assignment. Test this path first against a mock call log.
+[word_macro_tests.blood](../pkg/host/word_macro_tests.blood) runs this macro through the engine on `MockWordHost`, with the edge and failure cases of the list below. The runs in Word itself are open.
 Use [Word's Range model](https://learn.microsoft.com/en-us/office/vba/api/word.range), [Document.Range](https://learn.microsoft.com/en-us/office/vba/api/word.document.range) and [Font](https://learn.microsoft.com/en-us/office/vba/api/word.font) to define the supported members.
 
 1. Run the same reviewed source in Word and capture the main story text as UTF-16, the range boundaries, per-character bold state and final selection.
@@ -141,7 +144,7 @@ Start with conservative, configurable test limits. These are proposed values to 
 | Instructions | 1,000,000 per invocation | On dispatch, including backward branches |
 | VM-managed allocations | 32 MiB per session | Before growth, including transient copies. Registers, text and arrays of all live frames count |
 | Debug output | 64 KiB per invocation | Before buffering |
-| Host requests | 1,000 per invocation | Before dispatch, including nested callbacks |
+| Host requests | 1,000 per invocation | Before dispatch (implemented) |
 | Wall time | 5 seconds in the isolated test worker | Independent supervisor deadline |
 
 Test each limit independently using a small configurable value. Include a loop under `On Error Resume Next` and a host call that never returns.
