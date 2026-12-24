@@ -21,6 +21,8 @@ cp target/vb98-host/*.js "$SITE/blood/"
 cp demo/web/BLOOD-LICENSE.txt "$SITE/blood/LICENSE.txt"
 
 # Generate Cloudflare Pages / Netlify headers alongside the static bundle.
+# no-transform keeps Cloudflare from adding its analytics script to the page, which the page's
+# Content Security Policy blocks with a console error.
 cat > "$SITE/_headers" <<'HEADERS'
 /*
   Cross-Origin-Opener-Policy: same-origin
@@ -32,8 +34,11 @@ cat > "$SITE/_headers" <<'HEADERS'
   Content-Type: application/wasm
   Cache-Control: public, max-age=3600
 
+/
+  Cache-Control: public, max-age=300, no-transform
+
 /index.html
-  Cache-Control: public, max-age=300
+  Cache-Control: public, max-age=300, no-transform
 HEADERS
 
 # Generate a 1200x630 Open Graph preview card in target/web/og-image.png (never tracked in Git).
