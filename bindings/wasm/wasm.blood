@@ -1,10 +1,214 @@
-/// Minimal `@export` WebAssembly entrypoints exercising the pure Blood `engine` package.
+/// `@export` WebAssembly entry points of the pure Blood `engine` package.
+///
+/// Memory protocol, for one instance on one thread:
+/// 1. `vb_alloc(len)` gives a buffer in linear memory. The host writes UTF-8 source there.
+/// 2. `vb_wasm_check` or `vb_wasm_run` reads the buffer and returns a status.
+/// 3. The `vb_wasm_out_*` and `vb_wasm_diag_*` functions locate the text of that last call. It
+///    stays valid until the next check or run.
+/// 4. `vb_free` gives the buffer back.
+///
+/// Any call may grow memory, so the host takes a new view of `memory.buffer` after each one.
+/// A trap leaves the instance unusable. `visualblood.mjs` follows these rules.
+///
+/// A pointer that may be 0 is an `Option`, because Blood traps on 0 for a plain `Ptr`.
 namespace vb_wasm
 
-/// Returns the Visual Blood WASM probe ABI version (1).
+/// The interface version: 2 added source execution to the version 1 probe.
 @export("vb_wasm_version")
 pub fn vb_wasm_version() -> u32 {
-    1u32
+    2u32
+}
+
+/// The process exit codes of `vb`. A failed program reports the engine's own code.
+priv const STATUS_OK: u32 = 0u32
+priv const STATUS_INVALID: u32 = 3u32
+priv const STATUS_POLICY: u32 = 5u32
+
+priv const MODULE_NAME: str = "Module1.bas"
+
+priv extern service CMemory {
+    fn alloc(size: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "malloc"
+    fn release(block: std.ffi.MutPtr<u8>) = "free"
+    fn copy_in(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, len: std.ffi.CSize) = "memcpy"
+    fn copy_out(to: std.ffi.MutPtr<u8>, @ptr from: [u8], len: std.ffi.CSize) = "memcpy"
+    fn last_result() -> std.ffi.MutPtr<LastResult> = "vb_wasm_last_result"
+    fn memory_end() -> u64 = "vb_wasm_memory_end"
+}
+
+/// `struct vb_wasm_last` in `state.c`.
+@repr(C)
+@derive(Copy)
+priv struct LastResult {
+    text: std.ffi.MutPtr<u8>,
+    out_len: u32,
+    diag_len: u32,
+}
+
+/// What a check or run found, before it is copied into linear memory.
+@derive(Eq, Show)
+struct Report {
+    status: u32,
+    output: str = "",
+    diagnostics: str = "",
+}
+
+fn refuse(status: u32, message: str) -> Report {
+    Report { status, diagnostics: "$message\n" }
+}
+
+/// Copies the source out of the host buffer after it checks the whole range.
+priv fn read_source(data: Option<std.ffi.Ptr<u8>>, len: u32, limit: u64) -> Result<Vec<u8>, Report> needs { CMemory } {
+    let .Some(start) = data else {
+        return .Err(refuse(STATUS_INVALID, "source pointer is 0"))
+    }
+    let size = len.to_u64()
+    let end = CMemory.memory_end()
+    if start.raw() > end || size > end - start.raw() {
+        return .Err(refuse(STATUS_INVALID, "source range is outside linear memory"))
+    }
+    if size > limit {
+        return .Err(refuse(STATUS_POLICY, "source length $size exceeds the limit of $limit bytes"))
+    }
+    let bytes = Vec.zeroed_u8(size)
+    if size > 0 {
+        CMemory.copy_in(mut bytes, start, std.ffi.CSize.from_u64(size))
+    }
+    .Ok(move bytes)
+}
+
+priv fn failed(diagnostics: [engine.Diagnostic]) -> Report {
+    let lines = ""
+    for d in diagnostics {
+        lines.push(d.format())
+        lines.push("\n")
+    }
+    Report { status: engine.exit_code_for_diagnostics(diagnostics).to_u32(), diagnostics: move lines }
+}
+
+fn check_source(source: [u8], limits: engine.Limits) -> Report {
+    match engine.check_buffer(MODULE_NAME, source, engine.Profile.default(), limits) {
+        .Ok => Report { status: STATUS_OK },
+        .Failed { diagnostics } => failed(diagnostics),
+    }
+}
+
+fn run_source(source: [u8], limits: engine.Limits) -> Report {
+    match engine.run_buffer(MODULE_NAME, source, engine.Profile.default(), limits) {
+        .Completed { output } => Report { status: STATUS_OK, output: move output },
+        .Failed { diagnostics } => failed(diagnostics),
+    }
+}
+
+/// Engine limits with the caller's instruction budget. 0 selects the engine default.
+fn limits_for(max_instr: u64) -> engine.Limits {
+    let d = engine.Limits.default()
+    engine.Limits { max_instructions: if max_instr == 0 { d.max_instructions } else { max_instr }, ..d }
+}
+
+/// Releases the last result. This runs before each call, so a trap cannot leave old text behind.
+priv fn clear_last() needs { CMemory, std.Unsafe } {
+    let last = CMemory.last_result()
+    let old = last.read()
+    last.write(LastResult { text: std.ffi.MutPtr.null(), out_len: 0, diag_len: 0 })
+    if !old.text.is_null() {
+        CMemory.release(old.text)
+    }
+}
+
+/// Stores the text of a report and returns its status.
+priv fn publish(r: Report) -> u32 needs { CMemory, std.Unsafe } {
+    let out_len = r.output.len()
+    let text = r.output.clone()
+    text.push(r.diagnostics)
+    if text.len() > 0 {
+        let size = std.ffi.CSize.from_u64(text.len())
+        // Blood itself traps when memory runs out, so a missing block does the same.
+        let block = CMemory.alloc(size) ?? std.ffi.MutPtr.null()
+        assert !block.is_null()
+        CMemory.copy_out(block, std.bytes.of_str(text), size)
+        CMemory.last_result().write(LastResult {
+            text: block,
+            out_len: out_len.to_u32(),
+            diag_len: r.diagnostics.len().to_u32(),
+        })
+    }
+    r.status
+}
+
+/// Returns a buffer of `len` bytes in linear memory, or 0 when there is no room.
+@export("vb_alloc")
+pub fn vb_alloc(len: u32) -> Option<std.ffi.MutPtr<u8>> {
+    provide { CMemory } { CMemory.alloc(std.ffi.CSize.from_u64(std.num.max(len, 1u32).to_u64())) }
+}
+
+/// Releases a buffer from `vb_alloc`. 0 does nothing. The allocator knows each length itself, so
+/// `len` only keeps the call symmetric.
+@export("vb_free")
+pub fn vb_free(block: Option<std.ffi.MutPtr<u8>>, len: u32) {
+    let _ = len
+    provide { CMemory } {
+        if block is .Some(b) {
+            CMemory.release(b)
+        }
+    }
+}
+
+/// Checks UTF-8 source without running it and returns a status.
+@export("vb_wasm_check")
+pub fn vb_wasm_check(source: Option<std.ffi.Ptr<u8>>, len: u32, max_instr: u64) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let limits = limits_for(max_instr)
+        publish(match read_source(source, len, limits.max_source_bytes) {
+            .Ok(bytes) => check_source(bytes, limits),
+            .Err(r) => move r,
+        })
+    }
+}
+
+/// Checks UTF-8 source, runs its public `Sub Main`, and returns a status.
+@export("vb_wasm_run")
+pub fn vb_wasm_run(source: Option<std.ffi.Ptr<u8>>, len: u32, max_instr: u64) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let limits = limits_for(max_instr)
+        publish(match read_source(source, len, limits.max_source_bytes) {
+            .Ok(bytes) => run_source(bytes, limits),
+            .Err(r) => move r,
+        })
+    }
+}
+
+priv fn last_result() -> LastResult needs { CMemory, std.Unsafe } {
+    CMemory.last_result().read()
+}
+
+/// The output of the last call. The pointer is 0 when that call produced no text at all.
+@export("vb_wasm_out_ptr")
+pub fn vb_wasm_out_ptr() -> Option<std.ffi.MutPtr<u8>> {
+    provide { CMemory, std.Unsafe } {
+        let text = last_result().text
+        if text.is_null() { .None } else { .Some(text) }
+    }
+}
+
+@export("vb_wasm_out_len")
+pub fn vb_wasm_out_len() -> u32 {
+    provide { CMemory, std.Unsafe } { last_result().out_len }
+}
+
+/// The diagnostics of the last call, one per line. The pointer is 0 as for the output.
+@export("vb_wasm_diag_ptr")
+pub fn vb_wasm_diag_ptr() -> Option<std.ffi.MutPtr<u8>> {
+    provide { CMemory, std.Unsafe } {
+        let last = last_result()
+        if last.text.is_null() { .None } else { .Some(last.text.add(last.out_len.to_u64())) }
+    }
+}
+
+@export("vb_wasm_diag_len")
+pub fn vb_wasm_diag_len() -> u32 {
+    provide { CMemory, std.Unsafe } { last_result().diag_len }
 }
 
 /// Converts an IEEE 754 Double to VBA Integer using Banker's rounding (`engine.vba_cint`).
