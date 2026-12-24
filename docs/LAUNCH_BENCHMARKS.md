@@ -57,14 +57,18 @@ Results so far, from two sessions on one Windows laptop. [PERFORMANCE.md](PERFOR
 
 | Workload | Excel VBA 7.1 | `vb.exe`, start and compile included | Excel / `vb.exe` |
 |---|---:|---:|---:|
-| `fib_recursive`, 300 rounds | 260 and 262 ms | 220 and 219 ms | 1.17 and 1.19 |
-| `long_loop_sum`, 4 batches | 645 and 648 ms | 480 and 463 ms | 1.32 and 1.40 |
-| `vbgrep`, 20 searches of 50 MB | 647 and 726 ms | 247 and 255 ms | 2.61 and 2.79 |
-| Cold start of `hello.bas` | 624 and 620 ms | 19.7 and 19.7 ms | 31.7 and 31.3 |
-| Peak memory of that start | 179 MiB | 5.1 MiB | |
-| Program file | 82,608,880 bytes, `EXCEL.EXE` alone | 1,359,360 bytes | |
+| `fib_recursive`, 300 rounds | 255 and 256 ms | 211 and 209 ms | 1.20 and 1.22 |
+| `long_loop_sum`, 4 batches | 631 and 627 ms | 449 and 452 ms | 1.41 and 1.39 |
+| `class_collection`, 200,000 objects | 1,914 and 1,664 ms | 975 and 986 ms | 1.98 and 1.70 |
+| `vbgrep`, 100 searches of a 50 MB log | 3,112 and 3,118 ms | 247 and 245 ms | 12.62 and 12.73 |
+| `source_search`, 60 searches for `pub fn` in 48 MB | 2,055 and 2,045 ms | 271 and 269 ms | 7.61 and 7.59 |
+| `text_transforms`, 100 rounds | 328 and 329 ms | 1,098 and 1,122 ms | **0.30 and 0.29, Excel is faster** |
+| `array_byref`, 4,000 rounds | 298 and 301 ms | 1,865 and 1,851 ms | **0.16 and 0.16, Excel is faster** |
+| Cold start of `hello.bas` | 602 and 599 ms | 20.0 and 20.5 ms | 30.1 and 29.8 |
+| Peak memory of that start | 179 MiB | 5.2 MiB | |
+| Program file | 82,608,880 bytes, `EXCEL.EXE` alone | 1,587,712 bytes | |
 
-The other rows of the table above have not been timed on Windows.
+`text_transforms` stands for `string_utf16_churn`, and `array_byref` for `array_byref_error_loop`. `variant_coercion_mix` and `word_range_edits` have not been timed on Windows. A video that shows the wins has to show the two losses too.
 
 ### Track 2: Cross-engine & cross-language comparisons (clearly labeled)
 

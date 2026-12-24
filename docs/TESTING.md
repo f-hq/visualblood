@@ -178,6 +178,21 @@ List both values and the first differing index when a result differs. Preserve l
 - Replay identical source twice in one process, then in separate processes. Compare native and browser results with the same emulated profile.
 - Test the comparator itself by changing one type tag, row order, result, profile or digest. Reject duplicate and truncated records. Prove that a stale capture cannot turn a failure into a pass.
 
+## Whole tasks
+
+The folder `tests/tasks` holds 14 small jobs that `vb` does from outside, as a user would start it. `make check-tasks` runs them. Each has a [manifest](../tests/tasks/log-pipeline/manifest.toml), its programs and the exact output and exit code.
+
+| Kind | Tasks |
+|---|---|
+| Work | A log report from three modules, a Visual Basic 6 ledger, a workbook, a Word document and a script |
+| Limits | An endless loop and a memory bomb that ignore all errors, and a function that calls itself without end |
+| Bad input | A broken and a truncated workbook, a project that points outside of its folder, an argument file that is not UTF-8 or too large, and a workbook that starts a program |
+
+[check_tasks.py](../tools/check_tasks.py) makes the Office files from the modules, because Git holds no built files. A watchdog outside of `vb` kills a task after 2 seconds or at 128 MiB, so a hang fails the check and does not stop it. Every task runs twice.
+The expected output was read line by line, and the numbers of the log report and the invoice were also computed in Python. No Microsoft product ran these tasks.
+
+`VB_REF_HOST=<ssh alias> tools/check_tasks.py --windows` runs the same tasks with `vb.exe` of the last commit on a Windows machine.
+
 ## Reference hierarchy
 
 Use [MS-VBAL](https://learn.microsoft.com/en-us/openspecs/microsoft_general_purpose_programming_languages/ms-vbal) for portable language behavior.

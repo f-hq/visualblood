@@ -87,6 +87,7 @@ folder="$(wslpath -u "$base")"'
         > target/vb98-windows.txt 2>&1 || status=$?
     tr -d '\r' < target/vb98-windows.txt | sed 's/[A-Z]:\\[^ ]*\\visualblood-ref\\[^ ]*\\/.../g'
     [ "$status" -eq 0 ] || { echo "The Windows build failed" >&2; exit 1; }
+    echo "Folder: src/vb98-$id"
     ssh -n -o BatchMode=yes "$HOST" "set -- $id; $remote; cat \"\$folder/vb98.png\"" > target/vb98-windows.png
     echo "Picture: target/vb98-windows.png, $(wc -c < target/vb98-windows.png | tr -d ' ') bytes"
 }

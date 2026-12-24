@@ -80,6 +80,7 @@ class SummaryTests(unittest.TestCase):
             lambda c: c["workloads"]["fib_recursive"]["pairs"][1].update(first="excel"),
             lambda c: c["launches"][3]["excel"].update(output=""),
             lambda c: c["launches"].pop(),
+            lambda c: [pair.update(vb=vb(150, "502")) for pair in c["workloads"]["vbgrep"]["pairs"]],
         ):
             broken = capture(400, 200)
             change(broken)
@@ -103,10 +104,10 @@ class StageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
             config = r02.stage(work)
-            self.assertEqual(config["log_bytes"], 50_347_177)
+            self.assertEqual(config["text_bytes"], 50_347_177 + 48_482_820)
             for workload in config["workloads"]:
-                for name in workload["arguments"].split()[1:3]:
-                    self.assertTrue((work / name).read_bytes().startswith(b"Attribute VB_Name"), name)
+                for name in workload["arguments"].split(" --entry ")[0].split()[1:]:
+                    self.assertTrue(b"Attribute VB_Name" in (work / name).read_bytes(), name)
             self.assertTrue((work / "r02.xlsm").is_file() and (work / "hello.xlsm").is_file())
 
 

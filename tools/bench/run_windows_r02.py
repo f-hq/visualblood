@@ -30,25 +30,38 @@ from typing import Any
 
 BENCH_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BENCH_DIR.parents[1]
-for folder in (BENCH_DIR, REPO_ROOT / "tools" / "reference", REPO_ROOT / "bench" / "cases" / "vbgrep"):
+CASES = REPO_ROOT / "bench" / "cases"
+for folder in (BENCH_DIR, REPO_ROOT / "tools" / "reference", CASES / "vbgrep", CASES / "source_search"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
 import bench_runner  # noqa: E402
 import gen_log  # noqa: E402
+import gen_source  # noqa: E402
 from pack_xlsm import pack_xlsm  # noqa: E402
 
 POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 WARMUPS = 5
 PAIRS = 20
 LAUNCHES = 10
+# A shorter batch says more about the noise of the machine than about the program.
+SHORTEST_BATCH_MS = 200
 SESSION_TIMEOUT_SECONDS = 580
 # What vb.exe is built from. The folder on the host is named after it.
 BUILD_INPUTS = ("apps/cli", "formats", "pkg", "package.lock", "workspace.blood")
-FAMILIAR = {"fib_recursive": "Fibonacci(20), 300 times", "long_loop_sum": "Loop of 40.4 million steps", "vbgrep": "20 searches of a 50 MB log"}
+FAMILIAR = {
+    "fib_recursive": "Fibonacci(20), 300 times",
+    "long_loop_sum": "Loop of 40.4 million steps",
+    "text_transforms": "Text functions, 100 rounds",
+    "array_byref": "Arrays and `ByRef`, 4,000 rounds",
+    "class_collection": "200,000 objects in Collections",
+    "vbgrep": "100 searches of a 50 MB log",
+    "source_search": "60 searches for `pub fn` in 48 MB of source",
+}
 
 BUDGET = ["--max-instructions", "100000000000", "--max-storage-bytes", "1000000000"]
 GREP_ARGS = [*BUDGET, "--arg-file", "log.txt", "--arg", "NEEDLE_A"]
+SOURCE_ARGS = [*BUDGET, "--arg-file", "source.txt", "--arg", '"pub fn"']
 WORKLOADS: tuple[dict[str, Any], ...] = (
     {
         "id": "fib_recursive",
@@ -74,15 +87,51 @@ WORKLOADS: tuple[dict[str, Any], ...] = (
         "options": GREP_ARGS,
         "expected": "502",
     },
+    {
+        "id": "source_search",
+        "files": ["vbgrep.bas", "WindowsSource.bas"],
+        "entry": "WindowsSource.SourceBatch",
+        "nothing": "WindowsSource.SourceNothing",
+        "options": SOURCE_ARGS,
+        "expected": "10224",
+    },
+    {
+        "id": "text_transforms",
+        "files": ["TextTransforms.bas", "WindowsText.bas"],
+        "entry": "WindowsText.TextBatch",
+        "nothing": "WindowsText.TextNothing",
+        "options": BUDGET,
+        "expected": "924276",
+    },
+    {
+        "id": "array_byref",
+        "files": ["ArrayWork.bas", "WindowsArrays.bas"],
+        "entry": "WindowsArrays.ArrayBatch",
+        "nothing": "WindowsArrays.ArrayNothing",
+        "options": BUDGET,
+        "expected": "77220",
+    },
+    {
+        "id": "class_collection",
+        "files": ["AccountWork.bas", "Account.cls", "WindowsClasses.bas"],
+        "entry": "WindowsClasses.ClassBatch",
+        "nothing": "WindowsClasses.ClassNothing",
+        "options": BUDGET,
+        "expected": "435887",
+    },
 )
 SOURCES = {
     "fib_batch.bas": "bench/cases/fib_recursive/fib_batch.bas",
     "loop_sum.bas": "bench/cases/long_loop_sum/loop_sum.bas",
     "vbgrep.bas": "bench/cases/vbgrep/vbgrep.bas",
+    "TextTransforms.bas": "bench/cases/text_transforms/TextTransforms.bas",
+    "ArrayWork.bas": "bench/cases/array_byref/ArrayWork.bas",
+    "AccountWork.bas": "bench/cases/class_collection/AccountWork.bas",
+    "Account.cls": "bench/cases/class_collection/Account.cls",
     "hello.bas": "tests/examples/hello.bas",
     **{
         f"{name}.bas": f"bench/windows/{name}.bas"
-        for name in ("WindowsFib", "WindowsLoop", "WindowsGrep", "ExcelTimer", "ExcelHello")
+        for name in ("WindowsFib", "WindowsLoop", "WindowsGrep", "WindowsSource", "WindowsText", "WindowsArrays", "WindowsClasses", "ExcelTimer", "ExcelHello")
     },
 }
 
@@ -98,7 +147,8 @@ class Host:
         self.windows_base += "\\visualblood-ref"
         self.base = self.run(f"wslpath -u {shlex.quote(self.windows_base)}").strip()
 
-    def run(self, command: str, data: bytes | None = None, timeout: float = 60, check: bool = True) -> str:
+    def fetch(self, command: str, data: bytes | None = None, timeout: float = 60, check: bool = True) -> bytes:
+        """The output of a command as it is."""
         done = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", self.alias, command],
             input=data if data is not None else b"",
@@ -106,10 +156,13 @@ class Host:
             timeout=timeout,
             check=False,
         )
-        text = done.stdout.decode("utf-8", "replace").replace("\r", "")
         if check and done.returncode != 0:
-            raise RuntimeError(f"the reference host failed ({done.returncode}): {text}{done.stderr.decode('utf-8', 'replace')}")
-        return text
+            text = (done.stdout + done.stderr).decode("utf-8", "replace")
+            raise RuntimeError(f"the reference host failed ({done.returncode}): {text}")
+        return done.stdout
+
+    def run(self, command: str, data: bytes | None = None, timeout: float = 60, check: bool = True) -> str:
+        return self.fetch(command, data, timeout, check).decode("utf-8", "replace").replace("\r", "")
 
 
 def git(*args: str) -> bytes:
@@ -149,15 +202,17 @@ def stage(work: Path) -> dict[str, Any]:
     for name, path in SOURCES.items():
         data = git("show", f"HEAD:{path}")
         digests[name] = hashlib.sha256(data).hexdigest()
-        if not data.startswith(b"Attribute VB_Name"):
+        if b"Attribute VB_Name" not in data:
             # Office stores the name of a module in its first line.
             data = f'Attribute VB_Name = "{Path(name).stem}"\n'.encode() + data
         (work / name).write_bytes(data)
-    timed = ("fib_batch.bas", "loop_sum.bas", "vbgrep.bas", "WindowsFib.bas", "WindowsLoop.bas", "WindowsGrep.bas", "ExcelTimer.bas")
+    timed = [name for name in SOURCES if name not in ("hello.bas", "ExcelHello.bas")]
     pack_xlsm([work / name for name in timed], work / "r02.xlsm")
     pack_xlsm([work / "hello.bas", work / "ExcelHello.bas"], work / "hello.xlsm")
     log = gen_log.generate()
     (work / "log.txt").write_bytes(log)
+    source = gen_source.generate()
+    (work / "source.txt").write_bytes(source)
 
     def arguments(workload: dict[str, Any], entry: str) -> str:
         return " ".join(["run", *workload["files"], "--entry", entry, *workload["options"]])
@@ -169,7 +224,7 @@ def stage(work: Path) -> dict[str, Any]:
         "source_revision": git("rev-parse", "HEAD").decode().strip(),
         "build_id": build_id(),
         "canonical_sha256": digests,
-        "log_bytes": len(log),
+        "text_bytes": len(log) + len(source),
         "hello_arguments": "run hello.bas",
         "workloads": [
             {
@@ -198,12 +253,13 @@ def run_session(alias: str) -> Path:
         host.run(f"mkdir -p {quoted}")
         try:
             host.run(f"cp {shlex.quote(f'{host.base}/{folder}/vb.exe')} {quoted}/")
-            host.run(f"gzip -d > {quoted}/log.txt", data=gzip.compress((work / 'log.txt').read_bytes(), 6), timeout=180)
+            for text in ("log.txt", "source.txt"):
+                host.run(f"gzip -d > {quoted}/{text}", data=gzip.compress((work / text).read_bytes(), 6), timeout=180)
             config["staged_sha256"] = {
                 path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(work.iterdir())
             }
             config["staged_sha256"]["vb.exe"] = host.run(f"sha256sum {quoted}/vb.exe").split()[0]
-            files = [work / file for file in config["staged_sha256"] if file not in ("log.txt", "vb.exe")]
+            files = [work / file for file in config["staged_sha256"] if file not in ("log.txt", "source.txt", "vb.exe")]
             (work / "run-config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
             files += [work / "run-config.json", BENCH_DIR / "windows_r02.ps1"]
             subprocess.run(["scp", "-q", "-o", "BatchMode=yes", *map(str, files), f"{alias}:{remote}/"], check=True, timeout=120)
@@ -282,6 +338,8 @@ def summarize(capture: dict[str, Any]) -> dict[str, Any]:
             [excel_ms(pair["excel"], expected) for pair in data["pairs"]],
             [vb_ms(pair["vb"], expected) for pair in data["pairs"]],
         )
+        if min(result["excel_ms"]["median"], result["vb_ms"]["median"]) < SHORTEST_BATCH_MS:
+            raise ValueError(f"{workload['id']}: a batch takes less than {SHORTEST_BATCH_MS} ms")
         result["vb_nothing_ms"] = spread([vb_ms(sample, "0") for sample in data["vb_nothing"]])
         result["busy_percent"] = [data["background_busy_percent_before"], data["background_busy_percent_after"]]
         workloads[workload["id"]] = result

@@ -6,7 +6,7 @@ Use Linux for daily speed checks and for controlling a Windows test machine.
 Run Visual Blood and desktop Excel in the same Windows environment for the primary VBA comparison.
 Start with recursive Fibonacci after P04. Confirm the answer before accepting any timing.
 
-On one Windows laptop, `vb.exe` is faster than Excel VBA 7.1 in the three programs tried: about 1.2 times for recursive calls, 1.3 to 1.4 times for a loop and 2.6 to 2.8 times for a text search. See [the results](#results-on-windows).
+On one Windows laptop, `vb.exe` is faster than Excel VBA 7.1 in five of seven programs: about 1.2 times for recursive calls, 1.4 times for a loop, 1.7 to 2 times for objects and 8 to 13 times for searches in long texts. Excel is 3.4 times as fast with text functions on single letters, and 6 times as fast with arrays and `ByRef`. See [the results](#results-on-windows).
 
 ## Reference environments
 
@@ -104,26 +104,37 @@ See [the launch benchmark and showcase plan](LAUNCH_BENCHMARKS.md) for the full 
 
 ## Results on Windows
 
-Measured on 24 December 2026 in two separate sessions with [run_windows_r02.py](../tools/bench/run_windows_r02.py). Each row has 20 pairs after 5 warm-ups, and the pairs alternate which program goes first. Every sample gave the right answer.
-Times are medians, with the middle half of the samples in brackets. A ratio above 1 favors `vb.exe`. A difference of less than 5% would count as a tie.
+Measured on 24 December 2026 in two separate sessions with [run_windows_r02.py](../tools/bench/run_windows_r02.py). Each row has 20 pairs after 5 warm-ups, and the pairs alternate which program goes first. Both programs gave the same answer in every sample.
+Times are medians, with the middle half of the samples in brackets. A ratio above 1 favors `vb.exe`, and a ratio below 1 favors Excel. A difference of less than 5% would count as a tie, and there was none.
 
 | Program | Session | Excel, in VBA | `vb.exe`, whole process | Of which start and compile | Excel / `vb.exe` (95% interval) |
 |---|---:|---:|---:|---:|---:|
-| Fibonacci(20), 300 times | 1 | 259.8 ms (251.9 to 262.5) | 220.3 ms (218.5 to 222.8) | 19.8 ms | 1.17 (1.14 to 1.18) |
-| | 2 | 262.0 ms (255.0 to 266.2) | 218.5 ms (216.1 to 220.6) | 19.3 ms | 1.19 (1.17 to 1.21) |
-| Loop of 40.4 million steps | 1 | 645.4 ms (629.9 to 660.7) | 480.1 ms (476.6 to 485.0) | 20.0 ms | 1.32 (1.31 to 1.39) |
-| | 2 | 647.6 ms (629.4 to 676.9) | 462.7 ms (455.4 to 466.4) | 19.6 ms | 1.40 (1.36 to 1.46) |
-| 20 searches of a 50 MB log | 1 | 646.8 ms (645.5 to 649.1) | 247.3 ms (243.8 to 249.8) | 47.8 ms | 2.61 (2.60 to 2.64) |
-| | 2 | 726.0 ms (720.6 to 730.9) | 254.6 ms (252.2 to 262.3) | 48.4 ms | 2.79 (2.75 to 2.84) |
+| Fibonacci(20), 300 times | 1 | 255.0 ms (249.7 to 257.5) | 210.6 ms (208.8 to 214.7) | 19.1 ms | 1.20 (1.19 to 1.22) |
+| | 2 | 255.7 ms (253.1 to 259.9) | 209.3 ms (208.1 to 212.8) | 18.8 ms | 1.22 (1.21 to 1.23) |
+| Loop of 40.4 million steps | 1 | 630.8 ms (617.5 to 640.4) | 448.7 ms (446.6 to 451.8) | 18.7 ms | 1.41 (1.39 to 1.43) |
+| | 2 | 626.7 ms (621.4 to 649.0) | 452.0 ms (450.2 to 453.6) | 18.9 ms | 1.39 (1.38 to 1.41) |
+| Text functions, 100 rounds | 1 | 327.9 ms (326.4 to 330.3) | 1,098.4 ms (1,087.4 to 1,133.0) | 38.7 ms | **0.30** (0.29 to 0.30) |
+| | 2 | 328.8 ms (327.0 to 331.8) | 1,122.2 ms (1,099.5 to 1,133.3) | 26.9 ms | **0.29** (0.29 to 0.30) |
+| Arrays and `ByRef`, 4,000 rounds | 1 | 297.8 ms (293.0 to 300.2) | 1,865.4 ms (1,838.0 to 1,889.1) | 19.0 ms | **0.16** (0.16 to 0.16) |
+| | 2 | 301.1 ms (298.6 to 302.5) | 1,851.0 ms (1,821.0 to 1,873.5) | 18.9 ms | **0.16** (0.16 to 0.16) |
+| 200,000 objects in Collections | 1 | 1,914.1 ms (1,908.2 to 1,918.5) | 974.8 ms (952.1 to 983.2) | 19.2 ms | 1.98 (1.94 to 2.00) |
+| | 2 | 1,663.7 ms (1,660.2 to 1,668.2) | 985.6 ms (957.9 to 999.8) | 18.9 ms | 1.70 (1.67 to 1.73) |
+| 100 searches of a 50 MB log | 1 | 3,112.1 ms (3,100.8 to 3,123.7) | 247.0 ms (244.8 to 249.4) | 41.4 ms | 12.62 (12.48 to 12.68) |
+| | 2 | 3,118.2 ms (3,109.3 to 3,124.7) | 244.7 ms (242.9 to 246.9) | 41.4 ms | 12.73 (12.64 to 12.83) |
+| 60 searches for `pub fn` in 48 MB of source | 1 | 2,054.6 ms (2,044.1 to 2,076.2) | 271.4 ms (266.2 to 274.0) | 40.5 ms | 7.61 (7.48 to 7.70) |
+| | 2 | 2,045.1 ms (2,040.7 to 2,050.5) | 269.4 ms (266.7 to 271.9) | 40.5 ms | 7.59 (7.52 to 7.63) |
 
-**The two columns do not measure the same span, and the difference counts against `vb.exe`.** Excel stays open and times one batch inside VBA, with its program already compiled. `vb.exe` is a new process for each sample: Windows starts it, and it reads the files, compiles them, runs the batch and exits. "Start and compile" is the same command with no work to do. For the search it includes reading the log.
+**Excel wins two of the seven programs.** It is 3.4 times as fast with text functions and 6 times as fast with arrays and `ByRef`.
+Runs of single statements on Linux show where the time goes. In the text program it is the work on each character: about 50 ns for a `Mid$` of one letter and 35 ns for each comparison of two short texts. In the array program it is the call: one with a `ByRef` argument takes 200 to 350 ns, and one with a `ByVal` argument about 20 ns.
+
+**The two columns do not measure the same span, and the difference counts against `vb.exe`.** Excel stays open and times one batch inside VBA, with its program already compiled. `vb.exe` is a new process for each sample: Windows starts it, and it reads the files, compiles them, runs the batch and exits. "Start and compile" is the same command with no work to do. For a search it includes opening the text, and for the text functions building a short log.
 
 A cold start runs [hello.bas](../tests/examples/hello.bas) in a new process each time, 10 times per session. For Excel it goes from creating the process to the return of the macro, with a small workbook to open. The files were in the cache of Windows for both.
 
 | Cold start | Session | Excel | `vb.exe` | Excel / `vb.exe` (95% interval) | Peak memory, Excel | Peak memory, `vb.exe` |
 |---|---:|---:|---:|---:|---:|---:|
-| hello.bas | 1 | 623.6 ms (620.6 to 624.5) | 19.7 ms (19.5 to 20.1) | 31.7 (31.0 to 31.8) | 179.0 MiB | 5.1 MiB |
-| | 2 | 620.4 ms (619.6 to 623.2) | 19.7 ms (19.6 to 20.6) | 31.3 (30.1 to 31.7) | 178.8 MiB | 5.1 MiB |
+| hello.bas | 1 | 602.0 ms (597.8 to 603.9) | 20.0 ms (19.2 to 20.8) | 30.1 (28.4 to 31.6) | 179.1 MiB | 5.2 MiB |
+| | 2 | 598.9 ms (596.3 to 608.3) | 20.5 ms (18.9 to 20.7) | 29.8 (28.7 to 31.7) | 179.3 MiB | 5.2 MiB |
 
 Excel starts a whole spreadsheet program, and `vb.exe` only a language. This compares what it takes to run a macro, and says nothing about the quality of either program.
 
@@ -134,17 +145,25 @@ Excel starts a whole spreadsheet program, and `vb.exe` only a language. This com
 | Processor and memory | AMD Ryzen 9 5900HX, 16 logical processors, 32 GB, on mains power |
 | System | Windows 11 Pro 10.0.26200, balanced power mode, locale en-SG |
 | Excel | 16.0.20729.20116, 64 bits, VBA 7.01.1164 |
-| `vb.exe` | Blood 0.0.21 for Windows, `--opt 3 --lto thin`, clang 23.1.7. 1,359,360 bytes, SHA-256 `2328a855…6c091e` |
-| Other load | Other programs used 6% to 11% of the processors |
+| `vb.exe` | Engine of revision `433d1e3`. Blood 0.0.21 for Windows, `--opt 3 --lto thin`, clang 23.1.7. 1,587,712 bytes, SHA-256 `3254c9b7…804606` |
+| Other load | Other programs used 1% to 7% of the processors |
 
-The programs are [fib_batch.bas](../bench/cases/fib_recursive/fib_batch.bas), [loop_sum.bas](../bench/cases/long_loop_sum/loop_sum.bas) and [vbgrep.bas](../bench/cases/vbgrep/vbgrep.bas), called by the same small [wrappers](../bench/windows/WindowsFib.bas) in both programs. The log is the 50,347,177 bytes of [gen_log.py](../bench/cases/vbgrep/gen_log.py).
+Both programs run the same files, called by the same small [wrappers](../bench/windows/WindowsFib.bas):
+
+- [fib_batch.bas](../bench/cases/fib_recursive/fib_batch.bas) and [loop_sum.bas](../bench/cases/long_loop_sum/loop_sum.bas)
+- [TextTransforms.bas](../bench/cases/text_transforms/TextTransforms.bas): `Mid$` on each letter, `CLng`, `Replace`, `UCase$`, `InStr` and `Left$`
+- [ArrayWork.bas](../bench/cases/array_byref/ArrayWork.bas): an array from -500 to 500, `ByRef` updates, `ReDim Preserve`, and an index out of range that `On Error Resume Next` steps over
+- [AccountWork.bas](../bench/cases/class_collection/AccountWork.bas) with [Account.cls](../bench/cases/class_collection/Account.cls): `New`, properties, `Collection` by key and by number, `For Each` and `Class_Terminate`
+- [vbgrep.bas](../bench/cases/vbgrep/vbgrep.bas), 19 lines, for both searches. The log is the 50,347,177 bytes of [gen_log.py](../bench/cases/vbgrep/gen_log.py) with 502 matching lines. The source file is 48,482,820 bytes from [gen_source.py](../bench/cases/source_search/gen_source.py): the Blood files of one commit of this repository, 36 times, with 10,224 matching lines
 
 ### What these numbers do not show
 
 - They come from one laptop, one Excel build and one afternoon. The laptop was in normal use.
-- Three programs are not a macro workload. Work with cells, documents, Variants, arrays and objects was not timed.
+- Seven small programs are not a macro workload. Work with cells, documents and Variants was not timed.
+- The array program keeps its array in the module, and the text program has no `Asc`, because the engine had neither array parameters nor `Asc` when it was timed.
 - `CountMatches` takes the text `ByVal`, so each call may copy it. Excel holds it as 100 MB of UTF-16 and Visual Blood as 50 MB of UTF-8. A part of the difference can come from that.
-- The search in Excel took 12% longer in the second session. The cause is unknown.
+- The objects took 15% longer in Excel in the first session. The cause is unknown.
+- An earlier version of `vb.exe` was 2.6 to 2.8 times as fast as Excel in the search of the log. It copied the log, and this one reads it where it is.
 - `vb.exe` is started by a .NET program, and Windows Defender was on.
 
 To repeat it, set the alias of a Windows machine with Excel, Blood 0.0.21, LLVM and the Visual Studio Build Tools, and run two sessions:

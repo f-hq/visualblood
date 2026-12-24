@@ -74,11 +74,47 @@ priv fn set_art(mut window: ui.Window, zoom: f32, is_first: bool) -> bool needs 
     fits
 }
 
+/// What is on the desk at the start. `tools/check-vb98-windows.sh` asks for the others with `--scene`.
+@derive(Copy, Eq)
+priv enum Scene { Welcome, Menu, Everything }
+
+/// The scene that the arguments name, or none if there is no such scene.
+priv fn scene_of(args: [str]) -> Option<Scene> {
+    for i in 0..args.len {
+        if args[i] == "--scene" {
+            if i + 1 == args.len {
+                return .None
+            }
+            return match args[i + 1] {
+                "welcome" => .Some(.Welcome),
+                "menu" => .Some(.Menu),
+                "everything" => .Some(.Everything),
+                _ => .None,
+            }
+        }
+    }
+    .Some(.Welcome)
+}
+
+/// Opens the windows of a scene, one message after the other.
+priv fn set_scene(scene: Scene, mut sh: ui.app.Shell<ui.app.Main, vb98.Msg>) {
+    sh.at("welcome", 0, .Open(.Welcome))
+    if scene == .Everything {
+        for i in 0..vb98.APPS.len {
+            sh.at("open$i", 1 + i, .Open(vb98.APPS[i]))
+        }
+    }
+    if scene != .Welcome {
+        sh.at("dungeon", 20, .Open(.Dungeon))
+        sh.at("start", 21, .ToggleStart)
+    }
+}
+
 /// A turn that takes longer than this is a stall that a visitor can see.
 priv const STALL_MS: u64 = 100
 
 /// Runs until the window closes. Returns 2 if this machine cannot open one.
-priv fn run() -> u8 needs { ui.WindowHost, User32, std.sys.Clock, std.sys.Stdio } {
+priv fn run(scene: Scene) -> u8 needs { ui.WindowHost, User32, std.sys.Clock, std.sys.Stdio } {
     ask_for_fine_timers()
     let runner = ui.app.Runner.open<ui.app.Main, vb98.Msg>()
     defer runner.close()
@@ -94,7 +130,7 @@ priv fn run() -> u8 needs { ui.WindowHost, User32, std.sys.Clock, std.sys.Stdio 
             mut desktop,
             |_s, mut sh| {
                 sh.window(ui.app.MAIN, "Visual Blood 98", 1280.0, 800.0)
-                sh.at("welcome", 0, .Open(.Welcome))
+                set_scene(scene, mut sh)
                 sh.every("clock", std.time.millis(5000), .LookAtClock)
             },
             |_w, s, mut v| vb98.draw(s, mut v),
@@ -165,8 +201,16 @@ priv fn run() -> u8 needs { ui.WindowHost, User32, std.sys.Clock, std.sys.Stdio 
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
-    let code = provide { ui.WindowHost, User32 } { run() }
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let scene = match scene_of(args.view_of()) {
+        .Some(found) => found,
+        .None => {
+            std.sys.Stdio.eprintln("vb98: --scene takes welcome, menu or everything")
+            return 2u8
+        },
+    }
+    let code = provide { ui.WindowHost, User32 } { run(scene) }
     if code != 0u8 {
         std.sys.Stdio.eprintln("vb98: this machine cannot open a window. docs/COMPATIBILITY.md names what it needs.")
     }

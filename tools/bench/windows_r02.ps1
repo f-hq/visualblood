@@ -193,8 +193,8 @@ try {
   $book = $xl.Workbooks.Open((Join-Path $RunDir 'r02.xlsm'), 0, $true)
   $frequency = [long]$xl.Run('ExcelTimer.Frequency')
   if ($frequency -ne [Diagnostics.Stopwatch]::Frequency) { throw 'The two timers have different frequencies.' }
-  $length = $xl.Run('ExcelTimer.LoadLog', (Join-Path $RunDir 'log.txt'))
-  if ($length -ne $config.log_bytes) { throw "Excel read $length characters of the log." }
+  $length = $xl.Run('ExcelTimer.LoadTexts', (Join-Path $RunDir 'log.txt'), (Join-Path $RunDir 'source.txt'))
+  if ($length -ne $config.text_bytes) { throw "Excel read $length characters of the two texts." }
 
   $workloads = [ordered]@{}
   foreach ($w in $config.workloads) {

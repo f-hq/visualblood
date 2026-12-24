@@ -308,6 +308,8 @@ The other builds and checks:
 | Command | What it does |
 |---|---|
 | `make check` | Blood tests, Excel cases, VBScript cases, probes |
+| `make check-tasks` | [Whole jobs from outside](TESTING.md#whole-tasks), each with a watchdog for time and memory |
+| `tools/check-vb98-windows.sh` | Builds `vb98.exe` on a Windows machine that `VB_REF_HOST` names, and looks at its pictures and its window |
 | `make check-c-abi` | Builds the C library, and tests it from C and Rust with memory and leak checks |
 | `tools/check-c-abi-windows.sh` | Builds `visualblood.dll` on a Windows machine that `VB_REF_HOST` names, and tests it there from C and Rust |
 | `make check-wasm` | Builds `visualblood.wasm`, tests it in Node and plays the games |
@@ -345,16 +347,17 @@ target/vb98-native
 
 | System | State |
 |---|---|
-| Windows 11 x86-64 | `vb98.exe` builds: one file of 3,158,528 bytes. Its Direct3D 12 code drew the desktop on an NVIDIA graphics card, without a window and with exit code 0. An earlier build ran in a real window. This one has not yet, because the SSH session of the test machine has no screen |
+| Windows 11 x86-64 | `vb98.exe` builds: one file of 3,158,528 bytes. Its Direct3D 12 code drew the desktop on an NVIDIA graphics card, without a window and with exit code 0. The real window opens in about 0.3 s, and it answered every message within 80 ms while its buttons were pressed |
 | Linux arm64 | Builds. Without the window libraries it says so and ends with exit code 2, which is all that was tried here |
 | macOS | Untested |
 
 - **Windows** needs nothing but its own files and `VCRUNTIME140.dll`, which Microsoft's Visual C++ runtime installs. [The script](../tools/build-vb98-native.sh) builds on a Windows machine over SSH: `VB_REF_HOST=<ssh alias> tools/build-vb98-native.sh --windows`.
 - **Linux** needs `wgpu_native`, FreeType, HarfBuzz, Fontconfig, xkbcommon, and Wayland or XCB, with their headers when it is built.
-- **Mouse and keys on Windows.** Blood 0.0.21 does not report the right mouse button and the release of a key there. [keyboard.blood](../apps/vb98-native/keyboard.blood) asks Windows for both, and only while the desktop has the focus. This part is untested with a real mouse and keyboard. Ctrl and a click, or Shift and F10, also open the menus of a right click. On Linux a held key walks on with each repeat of the keyboard.
-- **Direct3D takes 4,096 strokes for a frame** and drops the rest, which are the topmost ones. Icons, the logo and the name on the Start menu are therefore pictures in a native window. The logo, the dungeon and the open Start menu together need at most 2,243 strokes in a test that walks through the dungeon.
+- **Mouse and keys on Windows.** Blood 0.0.21 does not report the right mouse button and the release of a key there. [keyboard.blood](../apps/vb98-native/keyboard.blood) asks Windows for both, and only while the desktop has the focus. In a test that held a key for 1.5 s, the dungeon showed 44 pictures and never stood still for more than 60 ms. Without this part it showed 7 and stopped. Ctrl and a click, or Shift and F10, also open the menus of a right click. On Linux a held key walks on with each repeat of the keyboard.
+- **Direct3D takes 4,096 strokes for a frame** and drops the rest, which are the topmost ones. Icons, the logo and the name on the Start menu are therefore pictures in a native window. The logo, the dungeon and the open Start menu together need about 2,250 strokes, and all windows at once about 3,300.
 - **Stalls.** The program writes a line to the error output for each message that takes 100 ms or more: `vb98.exe 2> log.txt`.
-- **Access.** The program may read the clock and write to the terminal. The package `vb98` in it still has no capability.
+- **The check.** `VB_REF_HOST=<ssh alias> tools/check-vb98-windows.sh` draws three scenes on the graphics card, counts the strokes and looks for the logo, the name on the Start menu and its icons in the pictures. With `--interactive` it opens the window on the desktop of that machine, reads and presses its buttons through UI Automation, and fails when the window does not answer for 500 ms.
+- **Access.** The program may read the clock and its arguments, and write to the terminal. The package `vb98` in it still has no capability.
 
 ## Reproducible builds
 
