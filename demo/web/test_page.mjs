@@ -1,16 +1,18 @@
-// Plays the desktop in headless Chrome, with real pointer and key events:
-//   node demo/web/test_page.mjs [folder for screenshots]
-// The assembled site must be in target/web. CHROME names another browser.
+// Plays the desktop in headless Chrome and Firefox, with real pointer, touch and key events:
+//   node demo/web/test_page.mjs [--chrome | --firefox] [folder for screenshots]
+// The assembled site must be in target/web. CHROME and FIREFOX name other programs. Without an option
+// both browsers play, and Firefox is left out if this machine has none.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
+import { openChrome, openFirefox } from "./browsers.mjs";
 
 const site = fileURLToPath(new URL("../../target/web/", import.meta.url));
-const shots = process.argv[2];
+const options = process.argv.slice(2).filter((a) => a.startsWith("--"));
+const shots = process.argv.slice(2).find((a) => !a.startsWith("--"));
 if (shots) mkdirSync(shots, { recursive: true });
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -27,45 +29,8 @@ const server = createServer((request, response) => {
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
 const base = `http://127.0.0.1:${server.address().port}`;
 
-// ---- Chrome ----
-
-const profile = mkdtempSync(join(tmpdir(), "vb98-chrome-"));
-const chrome = spawn(process.env.CHROME ?? "google-chrome", [
-  "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--disable-extensions", "about:blank",
-], { stdio: ["ignore", "ignore", "pipe"] });
-const endpoint = await new Promise((done, failed) => {
-  let text = "";
-  chrome.on("error", failed);
-  chrome.on("exit", () => failed(Error(`Chrome did not start.\n${text}`)));
-  chrome.stderr.on("data", (part) => {
-    text += part;
-    const found = text.match(/listening on (ws:\S+)/);
-    if (found) done(found[1]);
-  });
-});
-const socket = new WebSocket(endpoint);
-await new Promise((done) => socket.addEventListener("open", done));
-
-let serial = 0;
-const waiting = new Map();
-const problems = [];
-socket.addEventListener("message", ({ data }) => {
-  const m = JSON.parse(data);
-  if (m.id) {
-    const { done, failed } = waiting.get(m.id);
-    waiting.delete(m.id);
-    return m.error ? failed(Error(m.error.message)) : done(m.result);
-  }
-  if (m.method === "Runtime.exceptionThrown") problems.push(m.params.exceptionDetails.exception?.description ?? m.params.exceptionDetails.text);
-  if (m.method === "Runtime.consoleAPICalled" && ["error", "warning"].includes(m.params.type)) problems.push(m.params.args.map((a) => a.value ?? a.description).join(" "));
-  if (m.method === "Log.entryAdded" && ["error", "warning"].includes(m.params.entry.level)) problems.push(`${m.params.entry.text} ${m.params.entry.url ?? ""}`);
-});
-
-function call(method, params = {}, sessionId = undefined) {
-  const id = ++serial;
-  socket.send(JSON.stringify({ id, method, params, sessionId }));
-  return new Promise((done, failed) => waiting.set(id, { done, failed }));
-}
+/** The browser that plays now. */
+let browser;
 
 // Everything that the page writes ends up here, so the test reads what a visitor reads. Each frame
 // starts with the wallpaper, which is as large as the canvas.
@@ -78,7 +43,8 @@ const RECORDER = `{
     return drawImage.apply(this, all);
   };
   CanvasRenderingContext2D.prototype.fillText = () => console.error("a smooth text on the page");
-  import("/font.mjs").then(({ Pen }) => {
+  // The empty page before the first one has no files.
+  if (location.protocol === "http:") import("/font.mjs").then(({ Pen }) => {
     const { write } = Pen.prototype;
     Pen.prototype.write = function (ctx, text, ...rest) {
       window.painted.push(text);
@@ -88,27 +54,18 @@ const RECORDER = `{
 }`;
 
 class Page {
-  static async open(path, width, height, phone, features = []) {
+  static async open(path, width, height, isPhone, isStill = false) {
     const page = new Page();
-    const { targetId } = await call("Target.createTarget", { url: "about:blank", newWindow: true });
-    page.session = (await call("Target.attachToTarget", { targetId, flatten: true })).sessionId;
-    page.phone = phone;
-    for (const domain of ["Page", "Runtime", "Log"]) await page.call(`${domain}.enable`);
-    await page.call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: phone ? 3 : 1, mobile: phone });
-    // Without this, only one of the pages would get animation frames and keyboard focus.
-    await page.call("Emulation.setFocusEmulationEnabled", { enabled: true });
-    if (phone) await page.call("Emulation.setTouchEmulationEnabled", { enabled: true });
-    await page.call("Emulation.setEmulatedMedia", { features });
-    await page.call("Page.addScriptToEvaluateOnNewDocument", { source: RECORDER });
-    await page.call("Page.navigate", { url: base + path });
+    page.phone = isPhone;
+    page.tab = await browser.page({ width, height, isPhone, isStill, before: RECORDER });
+    await page.tab.goto(base + path);
     return page;
   }
-  call(method, params) { return call(method, params, this.session); }
-  async eval(expression) {
-    const { result, exceptionDetails } = await this.call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
-    if (exceptionDetails) throw Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-    return result.value;
-  }
+  eval(expression) { return this.tab.eval(expression); }
+  resize(width, height, sharpness) { return this.tab.resize(width, height, sharpness); }
+  type(text) { return this.tab.type(text); }
+  touch(at) { return this.tab.touch(at); }
+  move(at) { return this.tab.move(at); }
   async until(expression, what = expression) {
     for (let i = 0; i < 200; i++) {
       if (await this.eval(expression)) return;
@@ -141,53 +98,55 @@ class Page {
     await this.until(`!!document.querySelector('#access-overlay [aria-label="Shut Down..."]')`, "the Start menu opens");
     await this.click(name);
   }
-  async mouse(type, at, button, clickCount) {
-    const buttons = type === "mousePressed" ? (button === "right" ? 2 : 1) : 0;
-    await this.call("Input.dispatchMouseEvent", { type, ...at, button, buttons, clickCount });
-  }
   /** Presses and releases a mouse button at a point, `times` in a row. */
   async press(at, button = "left", times = 1) {
-    await this.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...at });
+    await this.move(at);
     for (let i = 1; i <= times; i++) {
-      await this.mouse("mousePressed", at, button, i);
-      await this.mouse("mouseReleased", at, button, i);
+      await this.tab.down(at, button, i);
+      await this.tab.up(at, button, i);
     }
   }
   async drag(from, dx, dy) {
-    await this.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...from });
-    await this.mouse("mousePressed", from, "left", 1);
-    for (const part of [0.3, 0.7, 1]) {
-      await this.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: from.x + dx * part, y: from.y + dy * part, button: "left", buttons: 1 });
-    }
-    await this.mouse("mouseReleased", { x: from.x + dx, y: from.y + dy }, "left", 1);
+    await this.move(from);
+    await this.tab.down(from, "left", 1);
+    for (const part of [0.3, 0.7, 1]) await this.move({ x: from.x + dx * part, y: from.y + dy * part });
+    await this.tab.up({ x: from.x + dx, y: from.y + dy }, "left", 1);
   }
   async click(name, button = "left") {
     const at = await this.place(name);
     assert(at, `no control "${name}"`);
     if (this.phone) {
-      await this.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [at] });
-      await this.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await this.touch(at);
+      await this.touch(null);
       return;
     }
     await this.press(at, button);
   }
-  key(type, key, code, text) {
-    const windowsVirtualKeyCode = { Enter: 13, Escape: 27, End: 35, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, ArrowLeft: 37, Backspace: 8 }[key];
-    return this.call("Input.dispatchKeyEvent", { type, key, code, text, windowsVirtualKeyCode });
-  }
-  async tap(key, code = key, text = undefined) {
-    await this.key("keyDown", key, code, text);
+  key(type, key, code) { return this.tab.key(type, key, code); }
+  async tap(key, code = key) {
+    await this.key("keyDown", key, code);
     await this.key("keyUp", key, code);
   }
-  picture() { return this.eval(`document.getElementById("picture").toDataURL()`); }
+  /** A short number for all that is above the taskbar, whose clock goes on by itself. */
+  picture() {
+    return this.eval(`(() => {
+      const c = document.getElementById("picture");
+      const height = Math.round(c.height * 0.95);
+      const copy = new OffscreenCanvas(c.width, height).getContext("2d", { willReadFrequently: true });
+      copy.drawImage(c, 0, 0);
+      const { data } = copy.getImageData(0, 0, c.width, height);
+      const words = new Uint32Array(data.buffer);
+      let sum = 7;
+      for (let i = 0; i < words.length; i++) sum = (Math.imul(sum, 31) + words[i]) | 0;
+      return sum;
+    })()`);
+  }
   async shot(name) {
     if (!shots) return;
-    const { data } = await this.call("Page.captureScreenshot", { format: "png" });
-    writeFileSync(join(shots, `${name}.png`), Buffer.from(data, "base64"));
+    writeFileSync(join(shots, `${browser.name.toLowerCase()}-${name}.png`), Buffer.from(await this.tab.shot(), "base64"));
   }
 }
 
-const still = [{ name: "prefers-reduced-motion", value: "reduce" }];
 
 async function ready(page) {
   await page.until(`document.documentElement?.dataset.ready === "yes"`, "the page starts");
@@ -195,7 +154,7 @@ async function ready(page) {
 }
 
 async function desktop() {
-  const page = await Page.open("/", 1280, 800, false, still);
+  const page = await Page.open("/", 1280, 800, false, true);
   await ready(page);
   // The canvas is the whole window: no part of the page is HTML that a visitor sees.
   assert.deepEqual(await page.eval(`(() => {
@@ -262,15 +221,15 @@ async function desktop() {
 }
 
 async function programs() {
-  const page = await Page.open("/", 1280, 800, false, still);
+  const page = await Page.open("/", 1280, 800, false, true);
   await ready(page);
   await page.click("Close");
   await page.open("12 Cursed Probes");
   await page.reads("12/12 MATCH");
   await page.shot("probes");
   // The table has its own colours and nothing between them, so no letter on it is smooth.
-  await page.call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
-  await page.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 700, y: 40 });
+  await page.resize(1280, 800, 2);
+  await page.move({ x: 700, y: 40 });
   await page.until(`document.getElementById("picture").width === 2560`, "a screen with small pixels");
   const colours = await page.eval(`(() => {
     const cells = document.getElementById("picture").getContext("2d").getImageData(${2 * 390}, ${2 * 250}, 700, 400).data;
@@ -280,7 +239,7 @@ async function programs() {
   })()`);
   assert.deepEqual(colours, ["0,0,0", "11,107,39", "216,208,209", "255,255,255"], "only black, green, the lines and white");
   await page.shot("probes-sharp");
-  await page.call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await page.resize(1280, 800, 1);
 
   await page.open("vbgrep 98");
   await page.reads(`2,118 of 41,600 lines contain "ERROR"`);
@@ -290,8 +249,8 @@ async function programs() {
   await page.eval(`document.querySelector("#access input").focus()`);
   await sleep(50);
   await page.eval(`document.querySelector("#access input").select()`);
-  await page.call("Input.insertText", { text: "svc-17" });
-  await page.tap("Enter", "Enter", "\r");
+  await page.type("svc-17");
+  await page.tap("Enter");
   await page.reads(`1,318 of 41,600 lines contain "svc-17"`);
   await page.shot("vbgrep");
   console.log(`vbgrep 98: ${await page.eval(`painted[painted.indexOf("MiB/s") - 1]`)} MiB/s`);
@@ -309,9 +268,9 @@ async function programs() {
   await page.click(`Debug.Print "Hello, Visual Blood"`);
   await page.until(`document.activeElement.tagName === "INPUT" && document.activeElement.value.includes("Debug.Print")`, "a line becomes a text field");
   await page.tap("End");
-  await page.tap("Enter", "Enter", "\r");
+  await page.tap("Enter");
   await page.until(`document.activeElement.tagName === "INPUT" && document.activeElement.value === ""`, "Enter makes a new line");
-  await page.call("Input.insertText", { text: "Debug.Print 6 * 7" });
+  await page.type("Debug.Print 6 * 7");
   await page.click("Run");
   await page.until(`painted.includes("42")`, "the typed line runs");
   await page.shot("scratchpad");
@@ -319,7 +278,7 @@ async function programs() {
   const long = `' ${"0123456789 ".repeat(20)}`;
   await page.eval(`document.querySelector("#access input").focus()`);
   await sleep(50);
-  await page.call("Input.insertText", { text: long });
+  await page.type(long);
   const field = (what) => page.eval(`document.querySelector("#access input").${what}`);
   await page.until(`document.querySelector("#access input").scrollLeft > 100`, "the end of a long line can be seen");
   assert.equal(await field(`scrollWidth > 7 * ${long.length}`), true, "a letter is 7 points wide");
@@ -341,7 +300,7 @@ async function programs() {
 
 /** What a visitor of 1998 did with the mouse on a desktop. */
 async function mouse() {
-  const page = await Page.open("/", 1280, 800, false, []);
+  const page = await Page.open("/", 1280, 800, false);
   await ready(page);
   await page.click("Close");
   const home = await page.icon("vbgrep 98");
@@ -398,7 +357,7 @@ async function mouse() {
   await page.shot("about");
 
   // The desktop follows the size of the browser window.
-  await page.call("Emulation.setDeviceMetricsOverride", { width: 1000, height: 640, deviceScaleFactor: 1.5, mobile: false });
+  await page.resize(1000, 640, 1.5);
   await page.until(`document.getElementById("picture").width === 1500`, "the canvas has the new size");
   await page.reads("Packed with gzip");
   const edge = await page.place("Close");
@@ -417,7 +376,7 @@ async function mouse() {
 }
 
 async function phone() {
-  const page = await Page.open("/", 390, 844, true, still);
+  const page = await Page.open("/", 390, 844, true, true);
   await ready(page);
   assert.equal(await page.eval("document.documentElement.scrollWidth"), 390);
   await page.reads("VBA frame ");
@@ -427,12 +386,12 @@ async function phone() {
   assert.notEqual(await page.picture(), start, "a tap on Up walks");
   // A finger that stays on Up walks on and is no right click.
   const up = await page.place("Up");
-  await page.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [up] });
+  await page.touch(up);
   await sleep(700);
   const early = await page.picture();
   await sleep(300);
   assert.notEqual(await page.picture(), early, "a held button walks on");
-  await page.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await page.touch(null);
   await page.shot("phone-dungeon");
   await page.click("Close");
   await page.shot("phone-desk");
@@ -452,9 +411,9 @@ async function phone() {
   await page.click("Flags");
   // A long touch is the right button.
   const cell = await page.place("Row 9, column 1: covered");
-  await page.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [cell] });
+  await page.touch(cell);
   await page.until(`!!document.querySelector('[aria-label="Row 9, column 1: flag"]')`, "a long touch sets a flag");
-  await page.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await page.touch(null);
   await page.click("Row 8, column 8: covered");
   await page.until(`!!document.querySelector('[aria-label^="Row 8, column 8: open"]')`, "a cell opens");
   await page.shot("phone-mines");
@@ -476,21 +435,33 @@ async function phone() {
   await page.shot("phone-scratchpad");
 }
 
-let bell;
-const late = new Promise((_, failed) => { bell = setTimeout(() => failed(Error("the check took more than 60 seconds")), 60_000); });
-try {
-  await Promise.race([late, Promise.all([desktop(), programs(), mouse(), phone()])]);
-  assert.deepEqual(problems, [], "the console stays empty");
-  console.log("Browser check: PASS (games, programs, mouse and phone, no console errors)");
-} catch (error) {
-  console.error(error, problems);
-  process.exitCode = 1;
-} finally {
-  clearTimeout(bell);
-  chrome.removeAllListeners("exit");
-  await call("Browser.close").catch(() => {});
-  if (chrome.exitCode === null) await new Promise((done) => chrome.once("exit", done));
-  socket.close();
-  server.close();
-  rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+/** Plays everything in one browser. Returns whether it went well. */
+async function play(open, inTurns) {
+  let bell;
+  try {
+    browser = await open();
+    const late = new Promise((_, failed) => { bell = setTimeout(() => failed(Error("the check took more than 90 seconds")), 90_000); });
+    const parts = [desktop, programs, mouse, phone];
+    // Only the page in front gets frames and keys in Firefox.
+    const all = inTurns ? (async () => { for (const part of parts) await part(); })() : Promise.all(parts.map((part) => part()));
+    await Promise.race([late, all]);
+    assert.deepEqual(browser.problems, [], "the console stays empty");
+    console.log(`Browser check in ${browser.version}: PASS (games, programs, mouse and phone, no console errors)`);
+    return true;
+  } catch (error) {
+    console.error(error, browser?.problems ?? []);
+    return false;
+  } finally {
+    clearTimeout(bell);
+    await browser?.close();
+    browser = undefined;
+  }
 }
+
+const hasFirefox = spawnSync(process.env.FIREFOX ?? "firefox", ["--version"]).status === 0;
+let isGood = true;
+if (!options.includes("--firefox")) isGood = await play(openChrome, false);
+if (options.includes("--firefox") || (!options.includes("--chrome") && hasFirefox)) isGood = (await play(openFirefox, true)) && isGood;
+else if (!hasFirefox) console.log("Browser check in Firefox: left out, because this machine has none");
+server.close();
+if (!isGood) process.exitCode = 1;

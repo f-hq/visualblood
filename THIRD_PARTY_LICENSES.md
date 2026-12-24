@@ -20,7 +20,7 @@ This comes from the symbols of files built from revision `23e6e67` with `--symbo
 | Dragonbox, number formatting in Blood's `std/text` | Apache-2.0 WITH LLVM-exception, Copyright 2020-2025 Junekey Jeon | Yes | Yes | Yes | Yes |
 | Unicode character data in Blood's `std/unicode` | Unicode License V3, Copyright © 1991-2026 Unicode, Inc. | Yes | Yes | Yes, see below | Yes |
 
-The Rust crate `visualblood` contains its own source and `libvisualblood.a`, so it has the parts of `libvisualblood`. A program that uses it also contains the Rust standard library, under MIT or Apache-2.0.
+The Rust crate `visualblood` contains its own source and `libvisualblood.a`, or on Windows needs `visualblood.dll`, so it has the parts of `libvisualblood`. A program that uses it also contains the Rust standard library, under MIT or Apache-2.0.
 
 Notes:
 

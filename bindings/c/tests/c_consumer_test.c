@@ -5,11 +5,11 @@
  */
 #include "visualblood.h"
 
-#include <pthread.h>
+#include "portable.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #ifdef __SANITIZE_ADDRESS__
 #define HAS_ASAN 1
@@ -210,7 +210,7 @@ static void test_office(buffer xlsm, buffer bin) {
 /* Runs on a 1 MiB stack, the least that the header asks for. */
 static void *worker(void *arg) {
     buffer *fib = arg;
-    long bad = 0;
+    intptr_t bad = 0;
     for (int i = 0; i < 50; i++) {
         vb_result *r = vb_run_utf8(NULL, 0, fib->data, fib->len, NULL);
         bad += !output_is(r, "55\n");
@@ -529,20 +529,12 @@ static void test_bad_projects(void) {
 
 /* ---- Memory and threads ---- */
 
-/* Bytes on the heap where a sanitizer counts them, else the resident memory. */
+/* Bytes on the heap where a sanitizer counts them, else the memory of the process. */
 static size_t memory_in_use(void) {
 #ifdef HAS_ASAN
     return __sanitizer_get_current_allocated_bytes();
 #else
-    unsigned long total = 0, resident = 0;
-    FILE *f = fopen("/proc/self/statm", "r");
-    if (f == NULL || fscanf(f, "%lu %lu", &total, &resident) != 2) {
-        resident = 0;
-    }
-    if (f != NULL) {
-        fclose(f);
-    }
-    return (size_t)resident * (size_t)sysconf(_SC_PAGESIZE);
+    return process_memory();
 #endif
 }
 

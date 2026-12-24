@@ -1,5 +1,5 @@
 #!/bin/sh
-# Check, test and build Visual Blood 98, then play it in Chrome.
+# Check, test and build Visual Blood 98, then play it in Chrome, and in Firefox if there is one.
 #
 # Usage: tools/check-blood-ui.sh [folder for screenshots]
 set -eu
@@ -36,6 +36,7 @@ echo "Raw bytes:       $(wc -c < "$OUT_WASM" | tr -d ' ')"
 echo "gzip -9 bytes:   $(gzip -9 -n -c "$OUT_WASM" | wc -c | tr -d ' ')"
 
 node --check demo/web/shell.js
+node --check demo/web/browsers.mjs
 node --test demo/web/test_font.mjs
 node demo/web/test_page.mjs ${SHOTS:+"$SHOTS"}
 echo "Blood UI check: PASS"

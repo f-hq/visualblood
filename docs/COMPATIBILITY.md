@@ -157,10 +157,10 @@ A memory limit covers the data of the program and not the whole process. A run o
 |---|---|
 | Linux arm64 (Ubuntu 24.04) | Everything on this page |
 | Linux x86-64 (Ubuntu 26.04, GitHub) | `make check`, the Python tests, C and Rust, and WebAssembly at revision `28ace7b`. The later checks are untested there |
-| Windows 11 x86-64 | `vb.exe` at revision `6213509`: 107 of 107 Excel cases of that time, the 12 probes and the [speed comparison](PERFORMANCE.md#results-on-windows). C, Rust and the tests themselves are untested |
+| Windows 11 x86-64 | `vb.exe` at revision `6213509`: 107 of 107 Excel cases of that time, the 12 probes and the [speed comparison](PERFORMANCE.md#results-on-windows). `visualblood.dll`: the same 6,889 checks from C as on Linux, and all 22 tests of the Rust crate, with the engine of revision `29ea9b4`. The tests of the engine itself have not run there |
 | macOS, 32-bit systems, other Linux systems | Untested |
 | Windows 11 x86-64, native desktop | See [the desktop without a browser](#the-desktop-without-a-browser) |
-| Browsers | Google Chrome 159 on Linux, at a desktop and a phone size. Firefox and Safari are untested |
+| Browsers | Google Chrome 159 and Firefox 162 on Linux, at a desktop and a phone size. Both play the same steps: the games, the programs, typing, moving icons and windows, and the menus. Safari is untested |
 
 Blood builds for processors of about the last ten years: Intel Haswell or AMD Zen and newer, or AWS Graviton2 and Raspberry Pi 5 and newer. `BLOOD_CPU=generic` is for older ones and is untested here.
 
@@ -172,7 +172,7 @@ Blood builds for processors of about the last ten years: Intel Haswell or AMD Ze
 | Rust | 1.99 here. The crate asks for 1.85 or newer | The Rust crate |
 | Node.js | 26 here, 24 on GitHub | WebAssembly tests. The browser test needs 22 or newer |
 | Ruby | 3.2 | `make public-check` |
-| Google Chrome | 159 | `make check-blood-ui` |
+| Google Chrome, and Firefox if there is one | 159, and 162 | `make check-blood-ui` |
 | Visual Studio Build Tools | 17.14 with the Windows SDK | Building on Windows |
 
 ## Commands
@@ -309,10 +309,11 @@ The other builds and checks:
 |---|---|
 | `make check` | Blood tests, Excel cases, VBScript cases, probes |
 | `make check-c-abi` | Builds the C library, and tests it from C and Rust with memory and leak checks |
+| `tools/check-c-abi-windows.sh` | Builds `visualblood.dll` on a Windows machine that `VB_REF_HOST` names, and tests it there from C and Rust |
 | `make check-wasm` | Builds `visualblood.wasm`, tests it in Node and plays the games |
 | `make check-parity` | The same programs in all four builds |
 | `make check-word` | The Word scenarios |
-| `make check-blood-ui` | Builds `vb98.wasm`, tests the desktop, and uses it in Chrome |
+| `make check-blood-ui` | Builds `vb98.wasm`, tests the desktop, and uses it in Chrome and Firefox |
 | `make check-vb98-native` | Checks and builds the desktop as a native program |
 | `make check-reproducible` | Two builds from nothing, compared bit for bit |
 | `make check-all` | All of the above |
@@ -380,4 +381,5 @@ What a release has to carry is in [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICEN
 
 - Nothing confirms the profiles `vba71` win32, `vba6` and `vb6`.
 - Excel and Word were measured in one build and one locale.
-- The four builds have not been compared on x86-64, and the libraries have not run on Windows or macOS.
+- The four builds have not been compared on x86-64, and nothing has run on macOS.
+- For Windows there is only the DLL. Blood 0.0.21 builds no static library there, so a program in C or Rust has to bring `visualblood.dll` along.
