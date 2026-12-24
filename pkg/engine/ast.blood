@@ -27,6 +27,8 @@ pub enum BinaryOp {
     Ne,
     Gt,
     Ge,
+    /// Identity of two object references.
+    Is,
     And,
     Or,
     Xor,
@@ -51,6 +53,13 @@ pub enum ExprKind {
     BoolLit { val: bool },
     EmptyLit,
     NullLit,
+    NothingLit,
+    /// The object whose method runs.
+    Me,
+    /// The object of the innermost `With`, in front of a leading dot.
+    WithTarget,
+    New { class_name: str },
+    TypeOf { operand: u32, class_name: str },
     ErrField { field: ErrField },
     Name { name: str },
     /// Kept as a node because parentheses change argument passing.
@@ -59,6 +68,8 @@ pub enum ExprKind {
     Binary { op: BinaryOp, lhs: u32, rhs: u32 },
     /// A call or an array element. Only the binder can tell them apart.
     Call { name: str, args: Vec<u32> },
+    /// `object.name` with optional arguments. A module name can stand in for the object.
+    Member { object: u32, name: str, args: Vec<u32> },
 }
 
 @derive(Eq, Show)
@@ -77,10 +88,19 @@ pub enum DeclShape {
     FixedArray { lower: Option<u32>, upper: u32 },
 }
 
+/// A declared type. `.Object` has the name of a class, or none for `Object`.
+@derive(Eq, Show)
+pub struct TypeRef {
+    pub kind: VbaArrayElemKind,
+    pub class_name: str = "",
+    /// `As New`: the variable makes an object when it is used and holds none.
+    pub is_new: bool = false,
+}
+
 @derive(Eq, Show)
 pub struct VarDecl {
     pub name: str,
-    pub ty: VbaArrayElemKind,
+    pub ty: TypeRef,
     pub shape: DeclShape,
     pub span: Span,
 }
@@ -88,7 +108,7 @@ pub struct VarDecl {
 @derive(Eq, Show)
 pub struct ParamDecl {
     pub name: str,
-    pub ty: VbaArrayElemKind,
+    pub ty: TypeRef,
     pub by_ref: bool,
     pub span: Span,
 }
@@ -97,9 +117,18 @@ pub struct ParamDecl {
 pub struct RedimItem {
     pub name: str,
     /// Type of an `As` clause, if there is one.
-    pub ty: Option<VbaArrayElemKind>,
+    pub ty: Option<TypeRef>,
     pub lower: Option<u32>,
     pub upper: u32,
+    pub span: Span,
+}
+
+@derive(Eq, Show)
+pub struct ConstDecl {
+    pub name: str,
+    /// Type of an `As` clause. Without one the value decides.
+    pub ty: Option<VbaArrayElemKind>,
+    pub value: u32,
     pub span: Span,
 }
 
@@ -109,6 +138,7 @@ pub enum ExitTarget {
     Function,
     For,
     Do,
+    Property,
 }
 
 /// `While cond` or `Until cond` on a Do loop.
@@ -158,9 +188,15 @@ pub struct CaseArm {
 @derive(Eq, Show)
 pub enum StmtKind {
     Dim { decls: Vec<VarDecl> },
+    Const { decls: Vec<ConstDecl> },
     ReDim { preserve: bool, items: Vec<RedimItem> },
     Assign { name: str, value: u32 },
     AssignElem { name: str, index: u32, value: u32 },
+    /// Assignment to any other target: a member, or `Set` with whatever target.
+    AssignTo { target: u32, value: u32, is_set: bool },
+    /// A call statement on a member.
+    CallTo { target: u32 },
+    With { object: u32, body: Vec<u32>, end_line: u32 },
     DebugPrint { value: Option<u32> },
     If { arms: Vec<IfArm>, else_body: Vec<u32> },
     For { var_name: str, from: u32, to: u32, step: Option<u32>, body: Vec<u32>, end_line: u32 },
@@ -182,20 +218,42 @@ pub struct Stmt {
     pub span: Span,
 }
 
+@derive(Copy, Eq, Show)
+pub enum PropertyKind {
+    Get,
+    Let,
+    Set,
+}
+
 @derive(Eq, Show)
 pub struct ProcDecl {
     pub name: str,
     pub is_public: bool,
+    /// Whether it returns a value: a Function or a `Property Get`.
     pub is_function: bool,
+    pub property: Option<PropertyKind>,
     pub params: Vec<ParamDecl>,
-    /// Always present on a Function, never on a Sub.
-    pub return_type: Option<VbaArrayElemKind>,
+    /// Present when `is_function` is set.
+    pub return_type: Option<TypeRef>,
     pub body: Vec<u32>,
     /// Whether control can enter a block other than at its top, through a label,
     /// `GoTo`, `On Error` or `Resume`.
     pub has_jumps: bool,
     pub span: Span,
     pub end_span: Span,
+}
+
+/// A module-level variable. In a class module each object has its own.
+@derive(Eq, Show)
+pub struct ModuleVar {
+    pub decl: VarDecl,
+    pub is_public: bool,
+}
+
+@derive(Eq, Show)
+pub struct ModuleConst {
+    pub decl: ConstDecl,
+    pub is_public: bool,
 }
 
 @derive(Eq, Show)
@@ -205,6 +263,10 @@ pub struct Module {
     pub option_explicit: bool,
     /// Default lower array bound, 0 or 1.
     pub option_base: i32,
+    /// Whether the source mentions objects at all.
+    pub uses_objects: bool,
+    pub consts: Vec<ModuleConst>,
+    pub vars: Vec<ModuleVar>,
     pub exprs: Vec<Expr>,
     pub stmts: Vec<Stmt>,
     pub procs: Vec<ProcDecl>,

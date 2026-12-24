@@ -33,7 +33,7 @@ pub fn bank_of(ty: VbaArrayElemKind) -> RegKind {
         .Bool => .Bool,
         .Str => .Str,
         .Double => .Double,
-        .Variant => .Var,
+        .Variant | .Object => .Var,
     }
 }
 
@@ -44,8 +44,41 @@ pub fn return_kind_of(ty: VbaArrayElemKind) -> ReturnKind {
         .Bool => .Bool,
         .Str => .Str,
         .Double => .Double,
-        .Variant => .Var,
+        .Variant | .Object => .Var,
     }
+}
+
+/// Class index that stands for no class in particular.
+pub const NO_CLASS: u16 = 0xFFFFu16
+
+/// Which procedures share an array.
+@derive(Copy, Eq, Show)
+pub enum ArrayScope {
+    Local,
+    Global,
+    /// An array of the object whose method runs.
+    Field,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArrayId {
+    pub scope: ArrayScope,
+    pub index: u16,
+}
+
+pub fn ArrayId.local(index: u16) -> ArrayId {
+    ArrayId { scope: .Local, index }
+}
+
+/// What a late-bound member access does.
+@derive(Copy, Eq, Show)
+pub enum MemberMode {
+    /// Needs a value.
+    Get,
+    /// A statement, which drops the value if there is one.
+    Call,
+    Let,
+    Set,
 }
 
 /// Compact typed-register instruction.
@@ -110,17 +143,55 @@ pub enum Instr {
     FindText { dst: u16, start: u16, text: u16, needle: u16 },
 
     /// Points a Ref register at a register of declared type `ty` in this frame.
-    RefLocal { dst: u16, src: u16, ty: VbaArrayElemKind },
-    RefElem { dst: u16, array: u16, index: u16 },
+    /// `is_temp` marks the value of an expression, which a late-bound call converts to
+    /// the parameter type. A variable has to have that type already.
+    RefLocal { dst: u16, src: u16, ty: VbaArrayElemKind, is_temp: bool },
+    RefElem { dst: u16, array: ArrayId, index: u16 },
+    /// Points at a module-level variable, or at a field of the object in Var register 0.
+    RefGlobal { dst: u16, slot: u16, ty: VbaArrayElemKind },
+    RefField { dst: u16, field: u16, ty: VbaArrayElemKind },
     /// Reads or writes through a Ref register as declared type `ty`.
     LoadRef { dst: u16, src: u16, ty: VbaArrayElemKind },
     StoreRef { dst: u16, src: u16, ty: VbaArrayElemKind },
 
     /// `ty` is the element type of the array.
-    LoadElem { dst: u16, array: u16, index: u16, ty: VbaArrayElemKind },
-    StoreElem { array: u16, index: u16, src: u16, ty: VbaArrayElemKind },
-    ArrayBound { dst: u16, array: u16, is_upper: bool },
-    RedimArray { array: u16, lower: u16, upper: u16, preserve: bool },
+    LoadElem { dst: u16, array: ArrayId, index: u16, ty: VbaArrayElemKind },
+    StoreElem { array: ArrayId, index: u16, src: u16, ty: VbaArrayElemKind },
+    ArrayBound { dst: u16, array: ArrayId, is_upper: bool },
+    RedimArray { array: ArrayId, lower: u16, upper: u16, preserve: bool },
+
+    /// `slot` is a register of the module-level frame.
+    LoadGlobal { dst: u16, slot: u16, ty: VbaArrayElemKind },
+    StoreGlobal { slot: u16, src: u16, ty: VbaArrayElemKind },
+    /// Module-level variables of the object in Var register `obj`, whose static type is
+    /// `class`. Raises Error 91 for Nothing.
+    LoadField { dst: u16, obj: u16, class: u16, field: u16, ty: VbaArrayElemKind },
+    StoreField { obj: u16, class: u16, field: u16, src: u16, ty: VbaArrayElemKind },
+
+    ConstNothing { dst: u16 },
+    /// Makes an object with default fields. A class with `Class_Initialize` gets its
+    /// call from the code that follows, and `ObjectReady` after that.
+    NewObject { dst: u16, class: u16 },
+    /// Lets `Class_Terminate` run for this object from now on.
+    ObjectReady { src: u16 },
+    /// Raises Error 91 for Nothing.
+    RequireObject { src: u16 },
+    /// Raises Error 424 for a value that is no object, and Error 13 for an object of
+    /// another class. Nothing passes.
+    CheckObject { src: u16, class: u16 },
+    /// Raises the error of using an object as a plain value. Other values pass.
+    CheckValue { src: u16 },
+    IsSame { dst: u16, lhs: u16, rhs: u16 },
+    IsNothing { dst: u16, src: u16 },
+    /// `TypeOf src Is class`.
+    IsClass { dst: u16, src: u16, class: u16 },
+    TypeNameOf { dst: u16, src: u16 },
+    /// Late-bound access to member `name` of the program's member names. Arguments are
+    /// Ref registers listed in `call_arg_regs`; the last one is the new value for Let
+    /// and Set. `dst` is a Var register, used for Get.
+    CallMember { obj: u16, name: u16, mode: MemberMode, arg_count: u8, dst: u16, arg_start: u32 },
+    /// Empties Var registers, which releases the objects that they hold.
+    DropVars { first: u16, count: u16 },
 
     /// Sets the frame's error mode. Like every `On Error`, it clears `Err`.
     SetHandler { mode: ErrorHandlerMode },
@@ -216,6 +287,20 @@ pub struct ArrayDecl {
     pub upper: i32,
 }
 
+/// Declared type of a parameter.
+@derive(Copy, Eq, Show)
+pub struct ParamType {
+    pub ty: VbaArrayElemKind,
+    pub class: u16 = NO_CLASS,
+}
+
+/// Something that a procedure releases when it ends.
+@derive(Copy, Eq, Show)
+pub enum CleanupSlot {
+    Var { reg: u16 },
+    Array { index: u16 },
+}
+
 /// Compiled bytecode body for a single procedure.
 @derive(Eq, Show)
 pub struct ProcCode {
@@ -236,16 +321,73 @@ pub struct ProcCode {
     /// goes back to the start at or before it and `Resume Next` to the one after.
     pub stmt_starts: Vec<u32> = [],
     pub is_public: bool = true,
+    /// Index into `Program.modules`.
+    pub module: u32 = 0u32,
+    /// Class of a method. Its first parameter is the object, in Var register 0.
+    pub class: u16 = NO_CLASS,
+    /// Declared parameter types, or empty when every one follows from its bank.
+    pub param_types: Vec<ParamType> = [],
+    /// Var registers that start as Nothing instead of Empty.
+    pub nothing_regs: Vec<u16> = [],
+    /// Order in which variables release their objects. The rest follows.
+    pub cleanup: Vec<CleanupSlot> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum MemberTarget {
+    Field { field: u16, ty: VbaArrayElemKind, class: u16 },
+    Method { proc_id: u32 },
+    Property { get_proc: Option<u32>, let_proc: Option<u32>, set_proc: Option<u32> },
+}
+
+/// A public member of a class, for late binding.
+@derive(Copy, Eq, Show)
+pub struct ClassMember {
+    /// Index into `Program.member_names`.
+    pub name: u16,
+    pub target: MemberTarget,
+}
+
+@derive(Eq, Show)
+pub struct ClassInfo {
+    pub name: str,
+    pub fields: Vec<VbaArrayElemKind>,
+    pub arrays: Vec<ArrayDecl>,
+    pub members: Vec<ClassMember>,
+    pub initialize: Option<u32>,
+    pub terminate: Option<u32>,
+}
+
+@derive(Eq, Show)
+pub struct ModuleInfo {
+    /// Name that qualifies its procedures.
+    pub name: str,
+    /// Name for diagnostics.
+    pub label: str,
+    pub is_class: bool,
 }
 
 /// Immutable compiled program owned by the engine.
 @derive(Eq, Show)
 pub struct Program {
     pub module_name: str,
-    /// Value of `Attribute VB_Name`, or empty.
-    pub vb_name: str = "",
     pub string_consts: Vec<str>,
     pub procs: Vec<ProcCode>,
     /// Public parameterless `Sub Main`, if the module has one.
     pub entry_proc: Option<u32>,
+    pub modules: Vec<ModuleInfo> = [],
+    pub classes: Vec<ClassInfo> = [],
+    /// Lowercased names that late-bound calls use.
+    pub member_names: Vec<str> = [],
+    /// Registers and arrays of the module-level variables. It has no code to run.
+    pub globals: Option<ProcCode> = .None,
+}
+
+/// Name for a diagnostic of procedure `proc_id`.
+pub fn Program.label_of(prog: Program, proc_id: u32) -> str {
+    let id = proc_id.to_u64()
+    if id < prog.procs.len() && prog.procs[id].module.to_u64() < prog.modules.len() {
+        return prog.modules[prog.procs[id].module.to_u64()].label.clone()
+    }
+    prog.module_name.clone()
 }

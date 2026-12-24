@@ -16,10 +16,10 @@ pub fn VerifiedProgram.entry(vp: VerifiedProgram) -> Option<u32> {
     vp.program.entry_proc
 }
 
-/// Finds a procedure id by its case-insensitive name.
+/// Finds the first procedure of a standard module by its case-insensitive name.
 pub fn VerifiedProgram.find_proc(vp: VerifiedProgram, name: str) -> Option<u32> {
     for i in 0..vp.program.procs.len() {
-        if ascii_eq_ignore_case(vp.program.procs[i].name, name) {
+        if vp.program.procs[i].class == NO_CLASS && ascii_eq_ignore_case(vp.program.procs[i].name, name) {
             return .Some(i.to_u32())
         }
     }
@@ -137,26 +137,50 @@ priv fn check_in_bank(
     check_reg(module_name, proc.name, line, kind_label(kind), reg, bank_size_for(proc, kind), mut diags)
 }
 
+/// Declaration of an array that `proc` can name.
+priv fn find_array(prog: Program, proc: ProcCode, array: ArrayId) -> Option<ArrayDecl> {
+    let i = array.index.to_u64()
+    match array.scope {
+        .Local => if i < proc.arrays.len() { .Some(proc.arrays[i]) } else { .None },
+        .Global => {
+            if prog.globals is .Some(globals) {
+                if i < globals.arrays.len() {
+                    return .Some(globals.arrays[i])
+                }
+            }
+            .None
+        },
+        .Field => {
+            let class = proc.class.to_u64()
+            if class < prog.classes.len() && i < prog.classes[class].arrays.len() {
+                return .Some(prog.classes[class].arrays[i])
+            }
+            .None
+        },
+    }
+}
+
 /// Checks an array index and, when `ty` is given, that it is the element type.
 priv fn check_array(
-    module_name: str,
+    prog: Program,
     proc: ProcCode,
     line: u32,
-    array: u16,
+    array: ArrayId,
     ty: Option<VbaArrayElemKind>,
     mut diags: Vec<Diagnostic>,
 ) {
-    if array.to_u64() >= proc.arrays.len() {
+    let module_name = prog.module_name
+    let .Some(decl) = find_array(prog, proc, array) else {
         diags.push(verify_diag(
             module_name,
             line,
             "VB3013",
-            "procedure '${proc.name}': array $array out of bounds (array count ${proc.arrays.len()})",
+            "procedure '${proc.name}': $array out of bounds",
         ))
         return
     }
     if ty is .Some(wanted) {
-        if proc.arrays[array.to_u64()].ty != wanted {
+        if decl.ty != wanted {
             diags.push(verify_diag(
                 module_name,
                 line,
@@ -499,7 +523,7 @@ priv fn check_instr(
             check_in_bank(mod_name, proc, line, .Var, src, mut diags)
         },
         .BinaryVar { op, dst, lhs, rhs } => {
-            check_op(mod_name, proc, line, op, !is_comparison(op), mut diags)
+            check_op(mod_name, proc, line, op, !is_comparison(op) && op != .Is, mut diags)
             check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
             check_in_bank(mod_name, proc, line, .Var, lhs, mut diags)
             check_in_bank(mod_name, proc, line, .Var, rhs, mut diags)
@@ -524,14 +548,95 @@ priv fn check_instr(
             check_in_bank(mod_name, proc, line, .Str, text, mut diags)
             check_in_bank(mod_name, proc, line, .Str, needle, mut diags)
         },
-        .RefLocal { dst, src, ty } => {
+        .RefLocal { dst, src, ty, .. } => {
             check_in_bank(mod_name, proc, line, .Ref, dst, mut diags)
             check_in_bank(mod_name, proc, line, bank_of(ty), src, mut diags)
         },
         .RefElem { dst, array, index } => {
             check_in_bank(mod_name, proc, line, .Ref, dst, mut diags)
-            check_array(mod_name, proc, line, array, .None, mut diags)
+            check_array(prog, proc, line, array, .None, mut diags)
             check_in_bank(mod_name, proc, line, .Long, index, mut diags)
+        },
+        .RefGlobal { dst, slot, ty } => {
+            check_in_bank(mod_name, proc, line, .Ref, dst, mut diags)
+            check_global(prog, proc, line, slot, ty, mut diags)
+        },
+        .LoadGlobal { dst, slot, ty } => {
+            check_in_bank(mod_name, proc, line, bank_of(ty), dst, mut diags)
+            check_global(prog, proc, line, slot, ty, mut diags)
+        },
+        .StoreGlobal { slot, src, ty } => {
+            check_global(prog, proc, line, slot, ty, mut diags)
+            check_in_bank(mod_name, proc, line, bank_of(ty), src, mut diags)
+        },
+        .RefField { dst, field, ty } => {
+            check_in_bank(mod_name, proc, line, .Ref, dst, mut diags)
+            check_field(prog, proc, line, proc.class, field, ty, mut diags)
+        },
+        .LoadField { dst, obj, class, field, ty } => {
+            check_in_bank(mod_name, proc, line, bank_of(ty), dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, obj, mut diags)
+            check_field(prog, proc, line, class, field, ty, mut diags)
+        },
+        .StoreField { obj, class, field, src, ty } => {
+            check_in_bank(mod_name, proc, line, .Var, obj, mut diags)
+            check_field(prog, proc, line, class, field, ty, mut diags)
+            check_in_bank(mod_name, proc, line, bank_of(ty), src, mut diags)
+        },
+        .ConstNothing { dst } => check_in_bank(mod_name, proc, line, .Var, dst, mut diags),
+        .ObjectReady { src } | .RequireObject { src } | .CheckValue { src } => {
+            check_in_bank(mod_name, proc, line, .Var, src, mut diags)
+        },
+        .NewObject { dst, class } => {
+            check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
+            check_class(prog, proc, line, class, mut diags)
+        },
+        .CheckObject { src, class } => {
+            check_in_bank(mod_name, proc, line, .Var, src, mut diags)
+            if class != NO_CLASS {
+                check_class(prog, proc, line, class, mut diags)
+            }
+        },
+        .IsSame { dst, lhs, rhs } => {
+            check_in_bank(mod_name, proc, line, .Bool, dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, lhs, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, rhs, mut diags)
+        },
+        .IsNothing { dst, src } => {
+            check_in_bank(mod_name, proc, line, .Bool, dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, src, mut diags)
+        },
+        .IsClass { dst, src, class } => {
+            check_in_bank(mod_name, proc, line, .Bool, dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, src, mut diags)
+            check_class(prog, proc, line, class, mut diags)
+        },
+        .TypeNameOf { dst, src } => {
+            check_in_bank(mod_name, proc, line, .Str, dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, src, mut diags)
+        },
+        .CallMember { obj, name: member, arg_start, arg_count, dst, .. } => {
+            check_in_bank(mod_name, proc, line, .Var, obj, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
+            let start = arg_start.to_u64()
+            let end = start + arg_count.to_u64()
+            if member.to_u64() >= prog.member_names.len() || end > proc.call_arg_regs.len() {
+                diags.push(verify_diag(
+                    mod_name,
+                    line,
+                    "VB3008",
+                    "procedure '$name': member $member or argument slice $start..$end out of bounds",
+                ))
+                return
+            }
+            for i in start..end {
+                check_in_bank(mod_name, proc, line, .Ref, proc.call_arg_regs[i], mut diags)
+            }
+        },
+        .DropVars { first, count } => {
+            if first.to_u64() + count.to_u64() > proc.num_var_regs.to_u64() {
+                check_in_bank(mod_name, proc, line, .Var, proc.num_var_regs, mut diags)
+            }
         },
         .LoadRef { dst, src, ty } => {
             check_in_bank(mod_name, proc, line, bank_of(ty), dst, mut diags)
@@ -543,23 +648,23 @@ priv fn check_instr(
         },
         .LoadElem { dst, array, index, ty } => {
             check_in_bank(mod_name, proc, line, bank_of(ty), dst, mut diags)
-            check_array(mod_name, proc, line, array, .Some(ty), mut diags)
+            check_array(prog, proc, line, array, .Some(ty), mut diags)
             check_in_bank(mod_name, proc, line, .Long, index, mut diags)
         },
         .StoreElem { array, index, src, ty } => {
-            check_array(mod_name, proc, line, array, .Some(ty), mut diags)
+            check_array(prog, proc, line, array, .Some(ty), mut diags)
             check_in_bank(mod_name, proc, line, .Long, index, mut diags)
             check_in_bank(mod_name, proc, line, bank_of(ty), src, mut diags)
         },
         .ArrayBound { dst, array, .. } => {
             check_in_bank(mod_name, proc, line, .Long, dst, mut diags)
-            check_array(mod_name, proc, line, array, .None, mut diags)
+            check_array(prog, proc, line, array, .None, mut diags)
         },
         .RedimArray { array, lower, upper, .. } => {
-            check_array(mod_name, proc, line, array, .None, mut diags)
+            check_array(prog, proc, line, array, .None, mut diags)
             check_in_bank(mod_name, proc, line, .Long, lower, mut diags)
             check_in_bank(mod_name, proc, line, .Long, upper, mut diags)
-            if array.to_u64() < proc.arrays.len() && proc.arrays[array.to_u64()].is_fixed {
+            if find_array(prog, proc, array) is .Some(ArrayDecl { is_fixed: true, .. }) {
                 diags.push(verify_diag(
                     mod_name,
                     line,
@@ -583,6 +688,127 @@ priv fn check_instr(
             check_in_bank(mod_name, proc, line, .Str, description, mut diags)
         },
         .PrintVar { src } => check_in_bank(mod_name, proc, line, .Var, src, mut diags),
+    }
+}
+
+priv fn check_class(prog: Program, proc: ProcCode, line: u32, class: u16, mut diags: Vec<Diagnostic>) {
+    if class.to_u64() >= prog.classes.len() {
+        diags.push(verify_diag(
+            prog.module_name,
+            line,
+            "VB3017",
+            "procedure '${proc.name}': class $class out of bounds (class count ${prog.classes.len()})",
+        ))
+    }
+}
+
+priv fn check_field(
+    prog: Program,
+    proc: ProcCode,
+    line: u32,
+    class: u16,
+    field: u16,
+    ty: VbaArrayElemKind,
+    mut diags: Vec<Diagnostic>,
+) {
+    let c = class.to_u64()
+    let f = field.to_u64()
+    if c >= prog.classes.len() || f >= prog.classes[c].fields.len() || prog.classes[c].fields[f] != ty {
+        diags.push(verify_diag(
+            prog.module_name,
+            line,
+            "VB3018",
+            "procedure '${proc.name}': class $class has no field $field of type $ty",
+        ))
+    }
+}
+
+priv fn check_global(prog: Program, proc: ProcCode, line: u32, slot: u16, ty: VbaArrayElemKind, mut diags: Vec<Diagnostic>) {
+    let size = if prog.globals is .Some(globals) { bank_size_for(globals, bank_of(ty)) } else { 0u16 }
+    if slot >= size {
+        diags.push(verify_diag(
+            prog.module_name,
+            line,
+            "VB3019",
+            "procedure '${proc.name}': module-level slot $slot of type $ty out of bounds (bank size $size)",
+        ))
+    }
+}
+
+/// Checks the declarations that surround the code of a procedure.
+priv fn check_proc_tables(prog: Program, proc: ProcCode, mut diags: Vec<Diagnostic>) {
+    let ok = proc.param_types.is_empty() || proc.param_types.len() == proc.param_kinds.len()
+    if ok {
+        for i in 0..proc.param_types.len() {
+            let p = proc.param_types[i]
+            if proc.param_kinds[i] != .Ref && proc.param_kinds[i] != bank_of(p.ty) {
+                ok = false
+            }
+            if p.class != NO_CLASS && p.class.to_u64() >= prog.classes.len() {
+                ok = false
+            }
+        }
+    }
+    if proc.class != NO_CLASS {
+        let has_object = proc.param_types.len() > 0 && proc.param_kinds[0] == .Var
+        ok = ok && has_object && proc.class.to_u64() < prog.classes.len()
+    }
+    for reg in proc.nothing_regs {
+        ok = ok && reg < proc.num_var_regs
+    }
+    for slot in proc.cleanup {
+        ok = ok && match slot {
+            .Var { reg } => reg < proc.num_var_regs,
+            .Array { index } => index.to_u64() < proc.arrays.len(),
+        }
+    }
+    if !ok {
+        diags.push(verify_diag(prog.module_name, 1u32, "VB3020", "procedure '${proc.name}': bad parameter or cleanup table"))
+    }
+}
+
+/// Whether `proc_id` is a method of class `class` with `params` parameters, the object
+/// included. `.None` accepts any number.
+priv fn is_method(prog: Program, proc_id: u32, class: u16, params: Option<u64>) -> bool {
+    let id = proc_id.to_u64()
+    id < prog.procs.len() && prog.procs[id].class == class && prog.procs[id].param_kinds.len() == (params ?? prog.procs[id].param_kinds.len())
+}
+
+priv fn check_classes(prog: Program, mut diags: Vec<Diagnostic>) {
+    for i in 0..prog.classes.len() {
+        let class = prog.classes[i]
+        let id = i.to_u16()
+        let ok = true
+        for hook in [class.initialize, class.terminate] {
+            if hook is .Some(proc_id) {
+                ok = ok && is_method(prog, proc_id, id, .Some(1)) && prog.procs[proc_id.to_u64()].return_kind == .Void
+            }
+        }
+        for member in class.members {
+            ok = ok && member.name.to_u64() < prog.member_names.len()
+            match member.target {
+                .Field { field, ty, .. } => {
+                    ok = ok && field.to_u64() < class.fields.len() && class.fields[field.to_u64()] == ty
+                },
+                .Method { proc_id } => ok = ok && is_method(prog, proc_id, id, .None),
+                .Property { get_proc, let_proc, set_proc } => {
+                    for part in [get_proc, let_proc, set_proc] {
+                        if part is .Some(proc_id) {
+                            ok = ok && is_method(prog, proc_id, id, .None)
+                        }
+                    }
+                    for part in [let_proc, set_proc] {
+                        if part is .Some(proc_id) {
+                            ok = ok && prog.procs[proc_id.to_u64()].param_kinds.len() >= 2
+                        }
+                    }
+                },
+            }
+        }
+        if !ok {
+            diags.push(verify_diag(prog.module_name, 1u32, "VB3017", "class '${class.name}' has a bad member table"))
+        }
+        check_decls(prog.module_name, class.name, class.arrays.view_of(), mut diags)
     }
 }
 
@@ -618,14 +844,15 @@ priv fn check_builtin_args(
     }
 }
 
-priv fn check_array_decls(module_name: str, proc: ProcCode, mut diags: Vec<Diagnostic>) {
-    for decl in proc.arrays {
+/// Checks the array declarations of a procedure or a class.
+priv fn check_decls(module_name: str, owner: str, arrays: [ArrayDecl], mut diags: Vec<Diagnostic>) {
+    for decl in arrays {
         if decl.is_fixed && decl.lower > decl.upper {
             diags.push(verify_diag(
                 module_name,
                 1u32,
                 "VB3014",
-                "procedure '${proc.name}': fixed array has bounds ${decl.lower} to ${decl.upper}",
+                "'$owner': fixed array has bounds ${decl.lower} to ${decl.upper}",
             ))
         }
     }
@@ -649,6 +876,11 @@ pub fn verify_program(move prog: Program) -> Result<VerifiedProgram, Vec<Diagnos
     if prog.entry_proc is .Some(entry) {
         check_entry(prog, entry, mut diags)
     }
+    check_classes(prog, mut diags)
+    if prog.globals is .Some(globals) {
+        check_decls(prog.module_name, globals.name, globals.arrays.view_of(), mut diags)
+        check_proc_tables(prog, globals, mut diags)
+    }
     for proc in prog.procs {
         if proc.code.len() == 0 {
             diags.push(verify_diag(
@@ -668,7 +900,8 @@ pub fn verify_program(move prog: Program) -> Result<VerifiedProgram, Vec<Diagnos
             ))
         }
         check_param_banks(prog.module_name, proc, mut diags)
-        check_array_decls(prog.module_name, proc, mut diags)
+        check_decls(prog.module_name, proc.name, proc.arrays.view_of(), mut diags)
+        check_proc_tables(prog, proc, mut diags)
         check_stmt_starts(prog.module_name, proc, mut diags)
         let code_len = proc.code.len()
         for pc in 0..code_len {

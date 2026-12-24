@@ -27,13 +27,13 @@ STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/vb-conf-capture.XXXXXX")"
 trap 'rm -rf "$WORK_TMP"' EXIT
 
-# Compute a deterministic canonical SHA-256 across all conformance manifests and .bas sources.
+# Compute a deterministic canonical SHA-256 across all conformance manifests and .bas and .cls sources.
 CANONICAL_SHA256="$(python3 -c '
 import hashlib, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 h = hashlib.sha256()
 for p in sorted(root.rglob("*")):
-    if p.is_file() and p.name in ("manifest.toml",) or (p.is_file() and p.suffix.lower() == ".bas"):
+    if p.is_file() and p.name in ("manifest.toml",) or (p.is_file() and p.suffix.lower() in (".bas", ".cls")):
         rel = p.relative_to(root).as_posix()
         norm = p.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         file_sha = hashlib.sha256(norm).hexdigest()

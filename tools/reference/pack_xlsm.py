@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Minimal standalone MS-OVBA / MS-CFB v3 `.xlsm` packer (stdlib Python 3 only).
 
-Packs one or more exported VBA `.bas` procedural modules into a valid Excel
-macro-enabled workbook (`.xlsm`) containing `xl/vbaProject.bin`.
+Packs exported VBA modules, `.bas` for a standard module and `.cls` for a class
+module, into a valid Excel macro-enabled workbook (`.xlsm`) containing
+`xl/vbaProject.bin`.
 
 Sets `VBA/_VBA_PROJECT` Version to `0xFFFF` so Excel compiles the module
 sources cleanly on load without requiring precompiled p-code.
@@ -52,6 +53,7 @@ class VbaModule:
     name: str
     source_bytes: bytes
     is_document: bool = False
+    is_class: bool = False
 
 
 def _copy_token_params(offset_in_chunk: int) -> tuple[int, int, int, int]:
@@ -476,7 +478,7 @@ def _build_dir_stream(modules: list[VbaModule], project_name: str, sys_kind: int
         out.extend(_rec_bytes(0x0031, struct.pack("<I", 0)))  # MODULEOFFSET = 0 (no p-code cache)
         out.extend(_rec_bytes(0x001E, struct.pack("<I", 0)))  # MODULEHELPCONTEXT
         out.extend(_rec_bytes(0x002C, struct.pack("<H", 0xFFFF)))  # MODULECOOKIE
-        out.extend(struct.pack("<HI", 0x0022 if mod.is_document else 0x0021, 0))  # MODULETYPE
+        out.extend(struct.pack("<HI", 0x0022 if mod.is_document or mod.is_class else 0x0021, 0))  # MODULETYPE
         out.extend(struct.pack("<HI", 0x002B, 0))  # MODULETERMINATOR
 
     out.extend(struct.pack("<HI", 0x0010, 0))  # Dir Terminator
@@ -490,6 +492,8 @@ def _build_project_stream(modules: list[VbaModule], project_name: str) -> bytes:
     for mod in modules:
         if mod.is_document:
             lines.append(f"Document={mod.name}/&H00000000")
+        elif mod.is_class:
+            lines.append(f"Class={mod.name}")
         else:
             lines.append(f"Module={mod.name}")
     lines.extend(
@@ -521,6 +525,20 @@ def _build_projectwm_stream(modules: list[VbaModule]) -> bytes:
 
 def _normalize_crlf(raw: bytes) -> bytes:
     return raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n").replace(b"\n", b"\r\n")
+
+
+def _class_stream_source(raw: bytes) -> bytes:
+    """Turn an exported `.cls` file into the text that a class module stream holds.
+
+    The export starts with a `VERSION ... END` block that the stream does not have, and it
+    leaves out `VB_Base`, which names the interface that every class module gets.
+    """
+    lines = _normalize_crlf(raw).split(b"\r\n")
+    first = next((i for i, line in enumerate(lines) if line.lower().startswith(b"attribute vb_name")), None)
+    if first is None:
+        raise ValueError("A class module needs an 'Attribute VB_Name' line")
+    base = b'Attribute VB_Base = "0{FCFB3D2A-A0FA-1068-A738-08002B3371B5}"'
+    return b"\r\n".join([lines[first], base, *lines[first + 1 :]])
 
 
 def _infer_module_name(path: Path, source_bytes: bytes) -> str:
@@ -646,9 +664,9 @@ STYLES_XML = """\
 
 
 def pack_xlsm(module_paths: list[Path], output_path: Path, sys_kind: int = SYSKIND_WIN64) -> None:
-    """Pack one or more `.bas` files into a minimal `.xlsm` workbook."""
+    """Pack one or more `.bas` and `.cls` files into a minimal `.xlsm` workbook."""
     if not module_paths:
-        raise ValueError("At least one .bas module is required")
+        raise ValueError("At least one module is required")
 
     modules: list[VbaModule] = []
     seen_names: set[str] = {"thisworkbook", "sheet1"}
@@ -658,7 +676,9 @@ def pack_xlsm(module_paths: list[Path], output_path: Path, sys_kind: int = SYSKI
         if name.lower() in seen_names:
             raise ValueError(f"Duplicate or reserved module name: {name!r}")
         seen_names.add(name.lower())
-        modules.append(VbaModule(name=name, source_bytes=raw, is_document=False))
+        is_class = path.suffix.lower() == ".cls"
+        source = _class_stream_source(raw) if is_class else raw
+        modules.append(VbaModule(name=name, source_bytes=source, is_class=is_class))
 
     vba_bin = build_vba_project_bin(modules, sys_kind=sys_kind)
 
@@ -681,10 +701,10 @@ def pack_xlsm(module_paths: list[Path], output_path: Path, sys_kind: int = SYSKI
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Pack .bas VBA modules into a minimal .xlsm workbook.")
+    parser = argparse.ArgumentParser(description="Pack .bas and .cls VBA modules into a minimal .xlsm workbook.")
     parser.add_argument("-o", "--output", required=True, type=Path, help="Output .xlsm path")
     parser.add_argument("--syskind", choices=("win32", "win64"), default="win64", help="PROJECTSYSKIND value")
-    parser.add_argument("modules", nargs="+", type=Path, help="One or more .bas module files")
+    parser.add_argument("modules", nargs="+", type=Path, help="One or more .bas or .cls module files")
     args = parser.parse_args(argv)
 
     sys_kind = SYSKIND_WIN64 if args.syskind == "win64" else SYSKIND_WIN32

@@ -4,9 +4,9 @@ namespace cli
 
 pub const VERSION: str = "visualblood 0.1.0-dev"
 
-priv const USAGE: str = r#"usage: vb check [--module NAME] <file.bas|file.xlsm|file.docm>
+priv const USAGE: str = r#"usage: vb check [--module NAME] <file.bas|file.cls>... | <file.xlsm|file.docm>
        vb run [--module NAME] [--entry NAME] [--max-instructions N] [--max-storage-bytes N]
-              [--arg TEXT | --arg-file FILE]... <file.bas|file.xlsm|file.docm>
+              [--arg TEXT | --arg-file FILE]... <file.bas|file.cls>... | <file.xlsm|file.docm>
        vb inspect <file.xlsm|file.docm|vbaProject.bin>
        vb --version
        vb --help
@@ -22,7 +22,8 @@ priv enum EntryArg {
 /// File and options of one command. An option the command does not take is
 /// rejected while parsing.
 priv struct FileArgs {
-    path: str,
+    /// Source files of one project, or a single Office file.
+    paths: Vec<str>,
     module: Option<str>,
     entry: Option<str>,
     max_instructions: Option<u64>,
@@ -104,17 +105,24 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
         values.insert(arg.clone(), args[i + 1].clone())
         i = i + 2
     }
-    if paths.len() != 1 {
-        return .Err("$command requires exactly one file path")
+    if paths.is_empty() || (command == "inspect" && paths.len() != 1) {
+        return .Err("$command requires ${if command == "inspect" { "exactly one file path" } else { "a file path" }}")
+    }
+    let has_office = false
+    for path in paths {
+        has_office = has_office || is_office_file(path)
+    }
+    if has_office && paths.len() > 1 {
+        return .Err("an Office file is a project of its own and takes no other files")
     }
     let max_instructions = parse_count("--max-instructions", values.lookup("--max-instructions"), std.u64.MAX)?
     let max_storage_bytes = parse_count("--max-storage-bytes", values.lookup("--max-storage-bytes"), MAX_STORAGE_BYTES)?
     let module = values.lookup("--module")
-    if module.is_some() && !is_office_file(paths[0]) {
+    if module.is_some() && !has_office {
         return .Err("--module needs an .xlsm or .docm file")
     }
     .Ok(FileArgs {
-        path: paths[0].clone(),
+        paths: move paths,
         module: move module,
         entry: values.lookup("--entry"),
         max_instructions,
@@ -151,7 +159,7 @@ priv fn parse_args(args: [str]) -> Command {
     }
     if first == "inspect" {
         return match parse_file_args(first, rest, []) {
-            .Ok(parsed) => .Inspect { path: parsed.path.clone() },
+            .Ok(parsed) => .Inspect { path: parsed.paths[0].clone() },
             .Err(message) => .BadArgs { message: move message },
         }
     }
@@ -206,39 +214,37 @@ priv fn read_bounded(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.F
     data
 }
 
-/// Source text ready for the engine, or the exit code after an error was printed.
-priv struct Source {
-    /// Name for diagnostics.
-    label: str,
-    bytes: Vec<u8>,
-    entry: Option<str>,
-}
-
-priv fn load_source(args: FileArgs) -> Result<Source, u8> needs { std.sys.Fs, std.sys.Stdio } {
-    let is_office = is_office_file(args.path)
-    let limit = if is_office { ovba.Limits {}.max_input_bytes } else { engine.Limits.default().max_source_bytes }
-    let raw = match read_file(args.path, limit) {
-        .Ok(bytes) => move bytes,
-        .Err(code) => return .Err(code),
+/// Reads the modules of the project, or returns the exit code after an error was printed.
+priv fn load_modules(args: FileArgs) -> Result<Vec<engine.ModuleSource>, u8> needs { std.sys.Fs, std.sys.Stdio } {
+    let first = args.paths[0]
+    if is_office_file(first) {
+        let raw = match read_file(first, ovba.Limits {}.max_input_bytes) {
+            .Ok(bytes) => move bytes,
+            .Err(code) => return .Err(code),
+        }
+        let loaded = match load_project(first, raw.view_of(), args.module) {
+            .Ok(project) => move project,
+            .Err(problem) => {
+                std.sys.Stdio.eprintln("vb: $first: ${problem.message}")
+                return .Err(problem.exit_code)
+            },
+        }
+        let LoadedProject { modules, warnings } = move loaded
+        for warning in warnings {
+            std.sys.Stdio.eprintln("vb: $first: warning: $warning")
+        }
+        return .Ok(move modules)
     }
-    if !is_office {
-        return .Ok(Source { label: args.path.clone(), bytes: move raw, entry: args.entry.clone() })
+    let modules: Vec<engine.ModuleSource> = []
+    for path in args.paths {
+        let raw = match read_file(path, engine.Limits.default().max_source_bytes) {
+            .Ok(bytes) => move bytes,
+            .Err(code) => return .Err(code),
+        }
+        let kind: engine.ModuleKind = if has_extension(path, ".cls") { .Class } else { .Standard }
+        modules.push(engine.ModuleSource { label: path.clone(), kind, bytes: move raw })
     }
-    let picked = match select_module(raw.view_of(), args.module, args.entry) {
-        .Ok(picked) => move picked,
-        .Err(problem) => {
-            std.sys.Stdio.eprintln("vb: ${args.path}: ${problem.message}")
-            return .Err(problem.exit_code)
-        },
-    }
-    for warning in picked.warnings {
-        std.sys.Stdio.eprintln("vb: ${args.path}: warning: $warning")
-    }
-    .Ok(Source {
-        label: "${args.path}!${picked.name}",
-        bytes: std.bytes.of_str(picked.text),
-        entry: picked.entry.clone(),
-    })
+    .Ok(move modules)
 }
 
 priv fn read_file(path: str, limit: u64) -> Result<Vec<u8>, u8> needs { std.sys.Fs, std.sys.Stdio } {
@@ -309,20 +315,20 @@ pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         },
         .Inspect { path } => inspect_file(path),
         .Check { args: file } => {
-            let source = match load_source(file) {
+            let modules = match load_modules(file) {
                 .Ok(loaded) => move loaded,
                 .Err(code) => return code,
             }
-            match engine.check_buffer(source.label, source.bytes.view_of(), profile, engine.Limits.default()) {
-                .Ok => 0u8,
-                .Failed { diagnostics } => {
+            match engine.compile_project(modules.view_of(), profile, engine.Limits.default()) {
+                .Ok(_) => 0u8,
+                .Err(diagnostics) => {
                     print_diagnostics(diagnostics.view_of())
                     engine.exit_code_for_diagnostics(diagnostics.view_of())
                 },
             }
         },
         .Run { args: file } => {
-            let source = match load_source(file) {
+            let modules = match load_modules(file) {
                 .Ok(loaded) => move loaded,
                 .Err(code) => return code,
             }
@@ -330,7 +336,7 @@ pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             let max_instructions = file.max_instructions ?? defaults.max_instructions
             let max_storage_bytes = file.max_storage_bytes ?? defaults.max_storage_bytes
             let limits = engine.Limits { max_instructions, max_storage_bytes, ..defaults }
-            let program = match engine.compile_buffer(source.label, source.bytes.view_of(), profile, limits) {
+            let program = match engine.compile_project(modules.view_of(), profile, limits) {
                 .Ok(compiled) => move compiled,
                 .Err(diagnostics) => {
                     print_diagnostics(diagnostics.view_of())
@@ -341,10 +347,10 @@ pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 .Ok(loaded) => move loaded,
                 .Err(code) => return code,
             }
-            let outcome = if source.entry.is_none() && texts.is_empty() {
+            let outcome = if file.entry.is_none() && texts.is_empty() {
                 engine.run_main(program, limits)
             } else {
-                engine.run_entry(program, source.entry ?? "Main", move texts, limits)
+                engine.run_entry(program, file.entry ?? "Main", move texts, limits)
             }
             match outcome {
                 .Completed { output, value } => write_stdout(render_run(output, value)),

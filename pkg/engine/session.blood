@@ -1,0 +1,153 @@
+/// A running project. Module-level variables, and the objects they hold, keep their
+/// values from one call to the next.
+namespace engine
+
+pub struct Session {
+    priv program: VerifiedProgram,
+    priv vm: Vm,
+    /// Set after a policy stop or a defect, which can leave a call half done.
+    priv has_ended: bool,
+}
+
+/// What was still alive when a session closed.
+@derive(Copy, Eq, Show)
+pub struct CleanupReport {
+    pub live_objects: u64,
+}
+
+/// Starts a session with module-level variables at their defaults. The limits hold for
+/// each call, except that storage counts everything the session keeps.
+pub fn Session.open(move program: VerifiedProgram, limits: Limits) -> Result<Session, Diagnostic> {
+    match open_vm(program, limits) {
+        .Ok(vm) => .Ok(Session { program: move program, vm: move vm, has_ended: false }),
+        .Err(diag) => .Err(move diag),
+    }
+}
+
+/// Runs a public procedure of a standard module, named as `Proc` or `Module.Proc`. Each
+/// argument is converted to the type of its parameter, which must be `ByVal`.
+///
+/// After a VBA error the session goes on with the state the error left. After a policy
+/// stop or a defect every later call fails.
+pub fn Session.call_entry(mut s: Session, entry: str, move args: Vec<VbaValue>) -> RunOutcome {
+    if s.has_ended {
+        return project_failure(s.program.program, .PolicyStop, .Run, "VB5005", "the session has ended after an earlier stop")
+    }
+    let proc_id = match s.program.resolve_entry(entry) {
+        .Ok(id) => id,
+        .Err(message) => return project_failure(s.program.program, .InvalidSource, .Bind, "VB2100", message),
+    }
+    let converted = match s.program.convert_args(proc_id, move args) {
+        .Ok(values) => move values,
+        .Err(message) => return project_failure(s.program.program, .InvalidSource, .Bind, "VB2100", message),
+    }
+    match s.vm.invoke(s.program, proc_id, move converted) {
+        .Ok(result) => .Completed { output: result.output.clone(), value: result.value.clone() },
+        .Err(diag) => {
+            s.has_ended = diag.kind != .VbaError
+            .Failed { diagnostics: [move diag] }
+        },
+    }
+}
+
+/// Ends the session. No `Class_Terminate` runs, as when Excel resets a project.
+pub fn Session.close(move s: Session) -> CleanupReport {
+    let live: u64 = 0
+    for object in s.vm.objects {
+        if object.is_alive {
+            live = live + 1
+        }
+    }
+    CleanupReport { live_objects: live }
+}
+
+/// Failure that belongs to the project and not to a line.
+fn project_failure(prog: Program, kind: DiagKind, stage: Stage, code: str, message: str) -> RunOutcome {
+    let diag = Diagnostic {
+        module_name: prog.module_name.clone(),
+        stage,
+        kind,
+        code: code.clone(),
+        message: message.clone(),
+        span: Span { module_id: 0u32, start: 0, end: 0, line: 1u32, col: 1u32 },
+    }
+    .Failed { diagnostics: [move diag] }
+}
+
+/// Finds a public procedure of a standard module. The error is a message for the user.
+fn VerifiedProgram.resolve_entry(vp: VerifiedProgram, entry: str) -> Result<u32, str> {
+    let prog = vp.program
+    let parts = entry.split(".")
+    let name = parts[parts.len() - 1].clone()
+    let module: Option<u32> = .None
+    if parts.len() > 1 {
+        for i in 0..prog.modules.len() {
+            if parts.len() == 2 && !prog.modules[i].is_class && ascii_eq_ignore_case(prog.modules[i].name, parts[0]) {
+                module = .Some(i.to_u32())
+            }
+        }
+        if module.is_none() {
+            return .Err(if prog.modules.len() == 1 {
+                "entry '$entry' is not in module '${prog.modules[0].name}'"
+            } else {
+                "entry '$entry' names no standard module of the project"
+            })
+        }
+    }
+    let found: Option<u32> = .None
+    let saw_private = false
+    for i in 0..prog.procs.len() {
+        let proc = prog.procs[i]
+        let is_here = module.is_none() || module == .Some(proc.module)
+        if proc.class != NO_CLASS || !is_here || !ascii_eq_ignore_case(proc.name, name) {
+            continue
+        }
+        if !proc.is_public {
+            saw_private = true
+        } else if found.is_some() {
+            return .Err("entry '$name' is public in several modules; write the module name in front of it")
+        } else {
+            found = .Some(i.to_u32())
+        }
+    }
+    match found {
+        .Some(id) => .Ok(id),
+        .None => .Err(if saw_private { "entry '$name' is Private" } else { "module has no procedure '$name'" }),
+    }
+}
+
+/// Checks and converts the arguments of an entry. The error is a message for the user.
+fn VerifiedProgram.convert_args(vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaValue>) -> Result<Vec<VbaValue>, str> {
+    let proc = vp.program.procs[proc_id.to_u64()]
+    let wanted = proc.param_kinds.len()
+    let name = proc.name
+    if args.len() != wanted {
+        return .Err(if args.is_empty() {
+            "entry '$name' has parameters"
+        } else {
+            "entry '$name' has $wanted parameters, got ${args.len()} arguments"
+        })
+    }
+    let converted: Vec<VbaValue> = Vec.with_capacity(wanted)
+    let i: u64 = 0
+    for arg in move args {
+        if proc.param_kinds[i] == .Ref || proc.param_types[i].ty == .Object {
+            return .Err("parameter ${i + 1} of entry '$name' must be ByVal, and no object")
+        }
+        if arg is .Obj(_) {
+            return .Err("argument ${i + 1} of entry '$name' is an object, which cannot enter a session")
+        }
+        let ty = proc.param_types[i].ty
+        if ty == .Variant || (ty == .Str && arg is .Str(_)) {
+            // A long text moves in without a copy.
+            converted.push(move arg)
+        } else {
+            match convert_elem_value(ty, arg) {
+                .Ok(v) => converted.push(v.clone()),
+                .Err(e) => return .Err("argument ${i + 1} of entry '$name' does not fit its parameter: ${e.message}"),
+            }
+        }
+        i = i + 1
+    }
+    .Ok(move converted)
+}

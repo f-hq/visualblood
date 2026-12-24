@@ -45,6 +45,11 @@ pub fn VbaRuntimeErr.new(number: i32, message: str) -> VbaRuntimeErr {
     VbaRuntimeErr { number: number, message: message.clone() }
 }
 
+/// The error with VBA's own text for its number.
+pub fn VbaRuntimeErr.numbered(number: i32) -> VbaRuntimeErr {
+    VbaRuntimeErr { number, message: vba_default_error_description(number) }
+}
+
 pub fn VbaRuntimeErr.from_code(code: VbaErrCode) -> VbaRuntimeErr {
     VbaRuntimeErr {
         number: code.number(),
@@ -76,6 +81,38 @@ pub fn VbaRuntimeErr.invalid_use_of_null() -> VbaRuntimeErr {
     VbaRuntimeErr.from_code(.InvalidUseOfNull)
 }
 
+/// Reference to an object of the running session. It counts nothing by itself: the
+/// VM counts the references that its registers, fields and arrays hold.
+@derive(Copy, Eq, Show)
+pub struct ObjRef {
+    index: u32,
+    generation: u32,
+}
+
+/// The reference that names no object.
+pub const NOTHING: ObjRef = ObjRef { index: 0xFFFF_FFFFu32, generation: 0u32 }
+
+pub fn ObjRef.is_nothing(r: ObjRef) -> bool {
+    r.index == NOTHING.index
+}
+
+/// Error of using an object where a plain value is needed. Classes have no default
+/// member here, so every object gives Error 438.
+priv fn object_value_error(r: ObjRef) -> VbaRuntimeErr {
+    VbaRuntimeErr.numbered(if r.is_nothing() { 91i32 } else { 438i32 })
+}
+
+/// Error for operands that no operator accepts: error values and objects.
+priv fn operand_error(a: VbaValue, b: VbaValue) -> Option<VbaRuntimeErr> {
+    if a is .Obj(r) {
+        return .Some(object_value_error(r))
+    }
+    if b is .Obj(r) {
+        return .Some(object_value_error(r))
+    }
+    if a is .ErrVal(_) || b is .ErrVal(_) { .Some(VbaRuntimeErr.type_mismatch()) } else { .None }
+}
+
 /// Tagged runtime value for VBA Variant storage and dynamic operations.
 @derive(Eq, Show)
 pub enum VbaValue {
@@ -87,6 +124,7 @@ pub enum VbaValue {
     Str(str),
     ErrVal(i32),
     Bool(bool),
+    Obj(ObjRef),
 }
 
 /// Returns the exact MS-VBAL VarType numeric tag for a runtime value.
@@ -100,6 +138,7 @@ pub fn vba_var_type(v: VbaValue) -> i32 {
         .Str(_) => 8i32,
         .ErrVal(_) => 10i32,
         .Bool(_) => 11i32,
+        .Obj(_) => 9i32,
     }
 }
 
@@ -255,6 +294,7 @@ pub fn vba_cint(v: VbaValue) -> Result<i16, VbaRuntimeErr> {
             }
         },
         .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .Obj(r) => .Err(object_value_error(r)),
     }
 }
 
@@ -283,6 +323,7 @@ pub fn vba_clng(v: VbaValue) -> Result<i32, VbaRuntimeErr> {
             }
         },
         .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .Obj(r) => .Err(object_value_error(r)),
     }
 }
 
@@ -298,6 +339,7 @@ pub fn vba_cdbl(v: VbaValue) -> Result<f64, VbaRuntimeErr> {
         .Bool(false) => .Ok(0.0),
         .Str(s) => parse_vba_number_str(s),
         .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .Obj(r) => .Err(object_value_error(r)),
     }
 }
 
@@ -330,6 +372,7 @@ pub fn vba_cbool(v: VbaValue) -> Result<bool, VbaRuntimeErr> {
             }
         },
         .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .Obj(r) => .Err(object_value_error(r)),
     }
 }
 
@@ -451,8 +494,11 @@ priv fn format_vba_f64(x: f64) -> str {
 }
 
 /// Text of a value as `Debug.Print` and the CLI show it. Unlike `CStr`, it
-/// accepts Null.
+/// accepts Null, and an object that a procedure returns.
 pub fn vba_display(v: VbaValue) -> str {
+    if v is .Obj(r) {
+        return if r.is_nothing() { "Nothing" } else { "Object" }
+    }
     match vba_cstr(v) {
         .Ok(s) => s,
         .Err(_) => "Null",
@@ -471,5 +517,6 @@ pub fn vba_cstr(v: VbaValue) -> Result<str, VbaRuntimeErr> {
         .Bool(true) => .Ok("True"),
         .Bool(false) => .Ok("False"),
         .ErrVal(code) => .Ok("Error $code"),
+        .Obj(r) => .Err(object_value_error(r)),
     }
 }

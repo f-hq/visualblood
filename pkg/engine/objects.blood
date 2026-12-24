@@ -1,0 +1,472 @@
+/// Objects of a session: storage, reference counts and late-bound member access.
+///
+/// Every Var register, field and array element that holds an object counts as one
+/// reference. When the last one goes, the object is queued, and the main loop settles
+/// the queue before the next instruction: it runs `Class_Terminate` in a frame of its
+/// own, and then releases the fields. Nothing here recurses, so a long chain of
+/// objects is safe. Objects that only refer to each other stay until the session ends,
+/// as in VBA, and count against the storage limit.
+namespace engine
+
+/// Storage charged for one object, without its fields.
+priv const OBJECT_BYTES: u64 = 64
+
+struct Object {
+    class: u16,
+    /// Changes when the slot is reused.
+    generation: u32,
+    refs: u32,
+    is_alive: bool,
+    /// Whether `Class_Terminate` still has to run. It never does for an object whose
+    /// `Class_Initialize` failed.
+    needs_terminate: bool,
+    fields: Vec<VbaValue>,
+    arrays: Vec<VbaArray>,
+}
+
+/// Place of an array: an absolute slot of the bank, or an array field.
+@derive(Copy)
+enum ArrayAt {
+    Bank { at: u64 },
+    Field { object: u64, at: u64 },
+}
+
+/// Stores a value and returns the one that was there.
+priv fn swap_value(mut values: Vec<VbaValue>, at: u64, move v: VbaValue) -> VbaValue {
+    let old = values[at].clone()
+    values[at] = move v
+    old
+}
+
+// ---- References ---------------------------------------------------------
+
+fn Vm.retain(mut vm: Vm, v: VbaValue) {
+    if v is .Obj(r) && !r.is_nothing() {
+        let i = r.index.to_u64()
+        vm.objects[i].refs = vm.objects[i].refs + 1u32
+    }
+}
+
+fn Vm.release(mut vm: Vm, v: VbaValue) {
+    if v is .Obj(r) && !r.is_nothing() {
+        let i = r.index.to_u64()
+        vm.objects[i].refs = vm.objects[i].refs - 1u32
+        if vm.objects[i].refs == 0u32 {
+            vm.dying.push(r.index)
+        }
+    }
+}
+
+/// Index of the object that Var slot `at` holds: Error 91 for Nothing, and Error 424
+/// for any other value.
+fn Vm.object_in(vm: Vm, at: u64) -> Result<u64, Fault> {
+    if vm.vars[at] is .Obj(r) {
+        return if r.is_nothing() { .Err(vba_fault(VbaRuntimeErr.numbered(91i32))) } else { .Ok(r.index.to_u64()) }
+    }
+    .Err(vba_fault(VbaRuntimeErr.numbered(424i32)))
+}
+
+/// `object_in` for a value whose class the compiler knows.
+fn Vm.instance_in(vm: Vm, at: u64, class: u16) -> Result<u64, Fault> {
+    let object = vm.object_in(at)?
+    if vm.objects[object].class != class {
+        return .Err(.Stop { kind: .InternalDefect, code: "VB5905", message: "object has another class than its variable" })
+    }
+    .Ok(object)
+}
+
+/// Error 13 for an object that is not of the wanted class. Nothing fits every class.
+fn Vm.check_object(vm: Vm, v: VbaValue, class: u16) -> Result<(), Fault> {
+    let .Obj(r) = v else { return .Err(vba_fault(VbaRuntimeErr.numbered(424i32))) }
+    if class != NO_CLASS && !r.is_nothing() && vm.objects[r.index.to_u64()].class != class {
+        return .Err(vba_fault(VbaRuntimeErr.type_mismatch()))
+    }
+    .Ok(())
+}
+
+// ---- Lifetime -----------------------------------------------------------
+
+/// Makes an object with default fields and puts the first reference in Var slot `at`.
+fn Vm.new_object(mut vm: Vm, prog: Program, class: u16, at: u64) -> Result<(), Fault> {
+    let info = prog.classes[class.to_u64()]
+    let size = OBJECT_BYTES + info.fields.len() * VALUE_BYTES
+    vm.reserve(size)?
+    vm.charge_bytes(size)
+    vm.live_bytes = vm.live_bytes + size
+    let fields: Vec<VbaValue> = Vec.with_capacity(info.fields.len())
+    for ty in info.fields {
+        fields.push(default_elem_value(ty))
+    }
+    let arrays: Vec<VbaArray> = []
+    for decl in info.arrays {
+        arrays.push(VbaArray.new_unallocated(decl.ty))
+    }
+    let index: u64 = vm.objects.len()
+    if vm.free_objects.len() > 0 {
+        let last = vm.free_objects.len() - 1
+        index = vm.free_objects[last].to_u64()
+        vm.free_objects.truncate(last)
+        vm.objects[index].fields = move fields
+        vm.objects[index].arrays = move arrays
+    } else {
+        vm.objects.push(Object {
+            class,
+            generation: 0u32,
+            refs: 0u32,
+            is_alive: true,
+            needs_terminate: false,
+            fields: move fields,
+            arrays: move arrays,
+        })
+    }
+    vm.objects[index].class = class
+    vm.objects[index].is_alive = true
+    vm.objects[index].needs_terminate = info.initialize.is_none() && info.terminate.is_some()
+    let made: VbaValue = .Obj(ObjRef { index: index.to_u32(), generation: vm.objects[index].generation })
+    vm.store_var(at, move made)?
+    for i in 0..info.arrays.len() {
+        let decl = info.arrays[i]
+        if decl.is_fixed {
+            vm.redim(.Field { object: index, at: i }, decl.lower, decl.upper, false)?
+        }
+    }
+    .Ok(())
+}
+
+/// Handles the next queued object: starts its `Class_Terminate`, or frees it. With
+/// `run_code` unset no user code runs, which is for a session that stops on an error.
+fn Vm.settle_next(mut vm: Vm, prog: Program, linked: Linked, run_code: bool) -> Result<(), Fault> {
+    let index = vm.dying[vm.next_dying].to_u64()
+    vm.next_dying = vm.next_dying + 1
+    if vm.next_dying == vm.dying.len() {
+        vm.dying.clear()
+        vm.next_dying = 0
+    }
+    if !vm.objects[index].is_alive || vm.objects[index].refs > 0u32 {
+        return .Ok(())
+    }
+    if vm.objects[index].needs_terminate && run_code {
+        vm.objects[index].needs_terminate = false
+        let class = prog.classes[vm.objects[index].class.to_u64()]
+        if class.terminate is .Some(proc_id) {
+            // What ends inside this call comes before the rest of the queue.
+            if !vm.dying.is_empty() {
+                vm.waiting.push(WaitingObjects { top: vm.top, objects: vm.dying[vm.next_dying..vm.dying.len()].to_vec() })
+                vm.dying.clear()
+                vm.next_dying = 0
+            }
+            vm.enter(prog, linked, proc_id, false, 0u16)?
+            vm.frames[vm.top].is_terminate = true
+            let me: VbaValue = .Obj(ObjRef { index: index.to_u32(), generation: vm.objects[index].generation })
+            return vm.store_var(vm.frames[vm.top].bases.vars, move me)
+        }
+    }
+    vm.free_object(index)
+    .Ok(())
+}
+
+/// Whether an object waits to end. Once a `Class_Terminate` has returned, the rest of
+/// the queue that it interrupted goes on.
+fn Vm.resume_waiting(mut vm: Vm) -> bool {
+    if !vm.dying.is_empty() {
+        return true
+    }
+    let count = vm.waiting.len()
+    if count == 0 || vm.waiting[count - 1].top != vm.top {
+        return false
+    }
+    vm.dying = vm.waiting[count - 1].objects.clone()
+    vm.waiting.truncate(count - 1)
+    true
+}
+
+fn Vm.free_object(mut vm: Vm, index: u64) {
+    let fields = std.mem.take(mut vm.objects[index].fields)
+    let arrays = std.mem.take(mut vm.objects[index].arrays)
+    vm.objects[index].is_alive = false
+    vm.objects[index].generation = vm.objects[index].generation + 1u32
+    vm.free_objects.push(index.to_u32())
+    let freed = OBJECT_BYTES + fields.len() * VALUE_BYTES
+    for v in fields {
+        freed = freed + value_text_bytes(v)
+        vm.release(v)
+    }
+    for arr in arrays {
+        freed = freed + array_bytes(arr)
+        for v in arr.elements {
+            vm.release(v)
+        }
+    }
+    vm.live_bytes = vm.live_bytes - freed
+}
+
+/// Ends every open frame without running more code.
+fn Vm.abandon(mut vm: Vm, prog: Program, linked: Linked) {
+    vm.pending.clear()
+    while vm.top > 0 {
+        vm.unwind(prog)
+    }
+    for rest in std.mem.take(mut vm.waiting) {
+        for index in rest.objects {
+            vm.dying.push(index)
+        }
+    }
+    while !vm.dying.is_empty() {
+        let _ = vm.settle_next(prog, linked, false)
+    }
+}
+
+// ---- Fields -------------------------------------------------------------
+
+fn Vm.store_field(mut vm: Vm, object: u64, field: u64, ty: VbaArrayElemKind, v: VbaValue) -> Result<(), Fault> {
+    let converted = match convert_elem_value(ty, v) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(vba_fault(e)),
+    }
+    let size = value_text_bytes(converted)
+    if size > 0 {
+        vm.reserve(size)?
+        vm.charge_bytes(size)
+    }
+    vm.retain(converted)
+    let old = swap_value(mut vm.objects[object].fields, field, move converted)
+    vm.live_bytes = vm.live_bytes + size - value_text_bytes(old)
+    vm.release(old)
+    .Ok(())
+}
+
+// ---- Late binding -------------------------------------------------------
+
+priv fn numbered_fault(number: i32) -> Fault {
+    vba_fault(VbaRuntimeErr.numbered(number))
+}
+
+priv fn find_member(class: ClassInfo, name: u16) -> Option<MemberTarget> {
+    for member in class.members {
+        if member.name == name {
+            return .Some(member.target)
+        }
+    }
+    .None
+}
+
+/// Runs `CallMember`. The arguments are references of the current frame.
+fn Vm.call_member(
+    mut vm: Vm,
+    prog: Program,
+    linked: Linked,
+    obj: u16,
+    name: u16,
+    mode: MemberMode,
+    arg_start: u64,
+    arg_count: u64,
+    dst: u16,
+) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let object = vm.object_in(b.vars + obj.to_u64())?
+    let class = prog.classes[vm.objects[object].class.to_u64()]
+    let .Some(target) = find_member(class, name) else { return .Err(numbered_fault(438i32)) }
+    if mode == .Get {
+        vm.store_var(b.vars + dst.to_u64(), .Empty)?
+    }
+    let args = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs.view_of()
+    let proc_id = match target {
+        .Field { field, ty, class: wanted } => {
+            let is_put = mode == .Let || mode == .Set
+            if arg_count > (if is_put { 1 } else { 0 }) {
+                return .Err(numbered_fault(451i32))
+            }
+            let slot = field.to_u64()
+            if !is_put {
+                let v = vm.objects[object].fields[slot].clone()
+                return if mode == .Get { vm.store_var(b.vars + dst.to_u64(), move v) } else { .Ok(()) }
+            }
+            let v = vm.load_ref(vm.refs[b.refs + args[arg_start].to_u64()])?
+            let holds_object = ty == .Object || ty == .Variant
+            if mode == .Set {
+                if !holds_object {
+                    return .Err(numbered_fault(451i32))
+                }
+                vm.check_object(v, wanted)?
+            } else if ty == .Object {
+                // Without default members this is always an error.
+                return .Err(vba_fault(value_use_error(vm.objects[object].fields[slot]) ?? VbaRuntimeErr.numbered(438i32)))
+            } else if value_use_error(v) is .Some(e) {
+                return .Err(vba_fault(e))
+            }
+            return vm.store_field(object, slot, ty, v)
+        },
+        .Method { proc_id: id } => if mode == .Get || mode == .Call { id } else { return .Err(numbered_fault(438i32)) },
+        .Property { get_proc, let_proc, set_proc } => match mode {
+            .Get | .Call => get_proc ?? { return .Err(numbered_fault(438i32)) },
+            .Let => let_proc ?? { return .Err(numbered_fault(451i32)) },
+            .Set => set_proc ?? { return .Err(numbered_fault(451i32)) },
+        },
+    }
+
+    let callee = prog.procs[proc_id.to_u64()]
+    let wanted = callee.param_kinds.len() - 1
+    if arg_count != wanted {
+        return .Err(numbered_fault(if arg_count < wanted { 449i32 } else { 450i32 }))
+    }
+    let me = vm.vars[b.vars + obj.to_u64()].clone()
+    vm.enter(prog, linked, proc_id, mode == .Get, dst)?
+    vm.frames[vm.top].is_late = true
+    let to = vm.frames[vm.top].bases
+    vm.store_var(to.vars, move me)?
+    to.vars = to.vars + 1
+    for i in 0..arg_count {
+        let r = vm.refs[b.refs + args[arg_start + i].to_u64()]
+        let param = callee.param_types[i + 1]
+        if callee.param_kinds[i + 1] != .Ref {
+            let v = vm.load_ref(r)?
+            if param.ty == .Object {
+                vm.check_object(v, param.class)?
+            }
+            vm.write_slot(param.ty, to.slot(param.ty, 0u16), v)?
+            to = to.after_one(bank_of(param.ty))
+            continue
+        }
+        if param.ty == .Object {
+            let v = vm.load_ref(r)?
+            vm.check_object(v, param.class)?
+        } else if r.ty != param.ty && param.ty != .Variant {
+            if !r.is_temp {
+                return .Err(vba_fault(VbaRuntimeErr.type_mismatch()))
+            }
+            // The temporary is a Variant, and takes the value in the type of the parameter.
+            let raw = vm.load_ref(r)?
+            let converted = match convert_elem_value(param.ty, raw) {
+                .Ok(x) => x,
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+            vm.store_ref(r, converted)?
+        }
+        vm.refs[to.refs] = r
+        to.refs = to.refs + 1
+    }
+    .Ok(())
+}
+
+/// The same windows with the first register of one bank taken.
+fn Bases.after_one(b: Bases, kind: RegKind) -> Bases {
+    match kind {
+        .Long => Bases { longs: b.longs + 1, ..b },
+        .Bool => Bases { bools: b.bools + 1, ..b },
+        .Str => Bases { strs: b.strs + 1, ..b },
+        .Double => Bases { doubles: b.doubles + 1, ..b },
+        .Var => Bases { vars: b.vars + 1, ..b },
+        .Ref => Bases { refs: b.refs + 1, ..b },
+    }
+}
+
+/// Error of using a value as a plain one, if it is an object.
+priv fn value_use_error(v: VbaValue) -> Option<VbaRuntimeErr> {
+    if v is .Obj(r) { .Some(object_value_error(r)) } else { .None }
+}
+
+/// Name that `TypeName` gives for a value.
+fn Vm.type_name(vm: Vm, prog: Program, v: VbaValue) -> str {
+    match v {
+        .Empty => "Empty",
+        .Null => "Null",
+        .Integer(_) => "Integer",
+        .Long(_) => "Long",
+        .Double(_) => "Double",
+        .Str(_) => "String",
+        .ErrVal(_) => "Error",
+        .Bool(_) => "Boolean",
+        .Obj(r) => {
+            if r.is_nothing() {
+                return "Nothing"
+            }
+            prog.classes[vm.objects[r.index.to_u64()].class.to_u64()].name.clone()
+        },
+    }
+}
+
+/// Executes the instructions on objects and module-level state.
+fn Vm.exec_object(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    match instr {
+        .LoadGlobal { dst, slot, ty } => {
+            let v = vm.read_slot(ty, slot.to_u64())
+            return vm.write_slot(ty, b.slot(ty, dst), v)
+        },
+        .StoreGlobal { slot, src, ty } => {
+            let v = vm.read_slot(ty, b.slot(ty, src))
+            return vm.write_slot(ty, slot.to_u64(), v)
+        },
+        .RefGlobal { dst, slot, ty } => {
+            let loc = RefLocation.local(0u32, vm.frames[0].generation, slot)
+            vm.refs[b.refs + dst.to_u64()] = VarRef { loc, ty }
+        },
+        .RefField { dst, field, ty } => {
+            let _ = vm.object_in(b.vars)?
+            if vm.vars[b.vars] is .Obj(me) {
+                vm.refs[b.refs + dst.to_u64()] = VarRef { loc: RefLocation.local(0u32, 0u32, field), ty, object: me }
+            }
+        },
+        .LoadField { dst, obj, class, field, ty } => {
+            let object = vm.instance_in(b.vars + obj.to_u64(), class)?
+            let v = vm.objects[object].fields[field.to_u64()].clone()
+            return vm.write_slot(ty, b.slot(ty, dst), v)
+        },
+        .StoreField { obj, class, field, src, ty } => {
+            let object = vm.instance_in(b.vars + obj.to_u64(), class)?
+            let v = vm.read_slot(ty, b.slot(ty, src))
+            return vm.store_field(object, field.to_u64(), ty, v)
+        },
+        .ConstNothing { dst } => return vm.store_var(b.vars + dst.to_u64(), .Obj(NOTHING)),
+        .NewObject { dst, class } => return vm.new_object(prog, class, b.vars + dst.to_u64()),
+        .ObjectReady { src } => {
+            let object = vm.object_in(b.vars + src.to_u64())?
+            let class = prog.classes[vm.objects[object].class.to_u64()]
+            vm.objects[object].needs_terminate = class.terminate.is_some()
+        },
+        .RequireObject { src } => {
+            let _ = vm.object_in(b.vars + src.to_u64())?
+        },
+        .CheckObject { src, class } => return vm.check_object(vm.vars[b.vars + src.to_u64()], class),
+        .CheckValue { src } => {
+            if value_use_error(vm.vars[b.vars + src.to_u64()]) is .Some(e) {
+                return .Err(vba_fault(e))
+            }
+        },
+        .IsSame { dst, lhs, rhs } => {
+            let l = vm.vars[b.vars + lhs.to_u64()].clone()
+            let r = vm.vars[b.vars + rhs.to_u64()].clone()
+            vm.check_object(l, NO_CLASS)?
+            vm.check_object(r, NO_CLASS)?
+            vm.bools[b.bools + dst.to_u64()] = l == r
+        },
+        .IsNothing { dst, src } => {
+            vm.bools[b.bools + dst.to_u64()] = vm.vars[b.vars + src.to_u64()] == .Obj(NOTHING)
+        },
+        .IsClass { dst, src, class } => {
+            let object = vm.object_in(b.vars + src.to_u64())?
+            vm.bools[b.bools + dst.to_u64()] = vm.objects[object].class == class
+        },
+        .TypeNameOf { dst, src } => {
+            let text = vm.type_name(prog, vm.vars[b.vars + src.to_u64()])
+            return vm.store_str(b.strs + dst.to_u64(), move text)
+        },
+        .CallMember { obj, name, mode, arg_start, arg_count, dst } => {
+            return vm.call_member(prog, linked, obj, name, mode, arg_start.to_u64(), arg_count.to_u64(), dst)
+        },
+        .DropVars { first, count } => return vm.drop_vars(b.vars + first.to_u64(), count.to_u64()),
+        _ => return .Err(.Stop {
+            kind: .InternalDefect,
+            code: "VB5904",
+            message: "instruction has no implementation",
+        }),
+    }
+    .Ok(())
+}
+
+fn Vm.drop_vars(mut vm: Vm, from: u64, count: u64) -> Result<(), Fault> {
+    for i in from..from + count {
+        vm.store_var(i, .Empty)?
+    }
+    .Ok(())
+}

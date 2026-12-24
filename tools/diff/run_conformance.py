@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run every conformance case in Visual Blood and compare it with Excel.
 
-Each case runs as its own `vb run <module> --entry <entry>` process under the
+Each case runs as its own `vb run <modules> --entry <entry>` process under the
 instruction limit of its manifest. The result is compared, byte for byte, with the
 recorded observation. The corpus digest must match the one Excel was captured
 from, so an edited case cannot pass against an old observation.
@@ -43,7 +43,7 @@ def corpus_digest(corpus: Path) -> str:
     """Digest of every manifest and module, computed as `capture_conformance.sh` does."""
     digest = hashlib.sha256()
     for path in sorted(corpus.rglob("*")):
-        if path.is_file() and (path.name == "manifest.toml" or path.suffix.lower() == ".bas"):
+        if path.is_file() and (path.name == "manifest.toml" or path.suffix.lower() in (".bas", ".cls")):
             rel = path.relative_to(corpus).as_posix()
             digest.update(f"{rel}\0{compare.canonical_sha256_file(path)}\n".encode("utf-8"))
     return digest.hexdigest()
@@ -65,12 +65,10 @@ def run_case(vb: Path, case: batch_pack.CaseEntry) -> tuple[str, str]:
 
     The result is `VarType|value`, or `exit N CODE` when the run failed.
     """
-    if len(case.bas_paths) != 1:
-        return "not run", "case has several modules, which vb cannot load yet"
     command = [
         str(vb),
         "run",
-        str(case.bas_paths[0]),
+        *map(str, case.bas_paths),
         "--entry",
         f"{case.entry_module_orig}.{case.entry_func}",
         "--max-instructions",

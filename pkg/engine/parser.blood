@@ -16,10 +16,10 @@ priv const PREC_POWER: u32 = 14u32
 priv const RESERVED_WORDS: str = " addressof and any as attribute boolean byref byte byval call case const currency date debug declare dim do double each else elseif empty end endif enum eqv erase event exit false for friend function global gosub goto if imp implements in integer is let like long longlong longptr loop lset me mod new next not nothing null on open option optional or paramarray preserve print private public raiseevent redim rem resume return rset select set shared single static stop string sub then to true type typeof until variant wend while with withevents xor "
 
 /// Statement keywords that are valid VBA but not implemented.
-priv const UNSUPPORTED_STATEMENTS: str = " const declare end erase event get global gosub implements lset open print put raiseevent return rset set static stop write "
+priv const UNSUPPORTED_STATEMENTS: str = " declare end erase event get global gosub implements lset open print put raiseevent return rset static stop write "
 
 /// Built-in type names that are valid VBA but not implemented.
-priv const UNSUPPORTED_TYPES: str = " any byte currency date longlong longptr object single "
+priv const UNSUPPORTED_TYPES: str = " any byte currency date longlong longptr single "
 
 /// Module-level statements that set default types by first letter.
 priv const DEF_TYPE_WORDS: str = " defbool defbyte defcur defdate defdbl defint deflng deflnglng deflngptr defobj defsng defstr defvar "
@@ -41,6 +41,8 @@ priv enum BlockEnd {
     EndSelect,
     EndSub,
     EndFunction,
+    EndProperty,
+    EndWith,
     Else,
     ElseIf,
     Case,
@@ -67,6 +69,8 @@ priv struct Parser {
     saw_jump: bool,
     diags: Vec<Diagnostic>,
     module: Module,
+    /// A class module, which has members and an export header.
+    is_class: bool,
 }
 
 // ---- Token access -------------------------------------------------------
@@ -260,16 +264,20 @@ priv fn Parser.parse_name(mut p: Parser, what: str) -> Option<str> {
 }
 
 /// Parses an optional `As <type>`. Without one the type is Variant.
-priv fn Parser.parse_as_type(mut p: Parser) -> Option<VbaArrayElemKind> {
+priv fn Parser.parse_as_type(mut p: Parser) -> Option<TypeRef> {
     if !p.eat_word("as") {
         if p.at_stmt_end() || p.kind() == .Comma || p.kind() == .RParen {
-            return .Some(.Variant)
+            return .Some(TypeRef { kind: .Variant })
         }
         p.expected("'As'")
         return .None
     }
+    let is_new = p.eat_word("new")
     let word = p.word_lower()
     let span = p.span()
+    if is_new || word == "object" || !(word.is_empty() || word_in(RESERVED_WORDS, word)) {
+        return p.parse_class_type(is_new)
+    }
     let ty: VbaArrayElemKind = if word == "long" {
         .Long
     } else if word == "integer" {
@@ -282,10 +290,7 @@ priv fn Parser.parse_as_type(mut p: Parser) -> Option<VbaArrayElemKind> {
         .Str
     } else if word == "variant" {
         .Variant
-    } else if word == "new" {
-        p.unsupported("VB2901", "'As New' is not supported yet", span)
-        return .None
-    } else if word.is_empty() || (word_in(RESERVED_WORDS, word) && !word_in(UNSUPPORTED_TYPES, word)) {
+    } else if !word_in(UNSUPPORTED_TYPES, word) {
         p.expected("a type name")
         return .None
     } else {
@@ -298,7 +303,24 @@ priv fn Parser.parse_as_type(mut p: Parser) -> Option<VbaArrayElemKind> {
         p.unsupported("VB2901", "fixed-length strings are not supported yet", span)
         return .None
     }
-    .Some(ty)
+    .Some(TypeRef { kind: ty })
+}
+
+/// Parses the name of a class, or `Object`.
+priv fn Parser.parse_class_type(mut p: Parser, is_new: bool) -> Option<TypeRef> {
+    p.module.uses_objects = true
+    let span = p.span()
+    let .Some(class_name) = p.parse_name("a type name") else { return .None }
+    if p.kind() == .Dot {
+        p.unsupported("VB2901", "types of other libraries are not supported yet", span)
+        return .None
+    }
+    let is_generic = ascii_eq_ignore_case(class_name, "object")
+    if is_generic && is_new {
+        p.invalid("VB2001", "'New' needs the name of a class", span)
+        return .None
+    }
+    .Some(TypeRef { kind: .Object, class_name: if is_generic { "" } else { move class_name }, is_new })
 }
 
 @derive(Copy, Eq, Show)
@@ -487,7 +509,10 @@ priv fn Parser.binary_op(p: Parser) -> Option<OpInfo> {
             if word == "mod" {
                 return .Some(OpInfo { prec: 10u32, op: .Some(.Mod) })
             }
-            if word == "like" || word == "is" {
+            if word == "is" {
+                return .Some(OpInfo { prec: PREC_COMPARE, op: .Some(.Is) })
+            }
+            if word == "like" {
                 return .Some(OpInfo { prec: PREC_COMPARE, op: .None })
             }
             if word == "xor" {
@@ -596,8 +621,9 @@ priv fn Parser.parse_operand(mut p: Parser) -> Option<u32> {
             p.add_expr(.StrLit { val: move val }, start, 0u32)
         },
         .Dot => {
-            p.unsupported("VB2905", "member access is not supported yet", start)
-            .None
+            p.module.uses_objects = true
+            let .Some(target) = p.add_expr(.WithTarget, start, 0u32) else { return .None }
+            p.parse_members(target, start, false)
         },
         .TypeSuffix => {
             p.unsupported("VB2901", "date literals and file numbers are not supported yet", start)
@@ -628,7 +654,10 @@ priv fn Parser.parse_word_operand(mut p: Parser) -> Option<u32> {
     if word == "err" && p.kind_at(1) == .Dot {
         return p.parse_err_field()
     }
-    if word_in(" addressof date me new nothing string typeof ", word) {
+    if word == "nothing" || word == "me" || word == "new" || word == "typeof" {
+        return p.parse_object_operand(word)
+    }
+    if word_in(" addressof date string ", word) {
         let shown = p.toks[p.pos].lexeme.clone()
         p.unsupported("VB2906", "'$shown' in an expression is not supported yet", start)
         return .None
@@ -650,15 +679,103 @@ priv fn Parser.parse_word_operand(mut p: Parser) -> Option<u32> {
     } else {
         p.add_expr(.Name { name: move name }, start, 0u32)
     }
-    if p.kind() == .Dot || p.kind() == .TypeSuffix {
-        p.unsupported("VB2905", "member access is not supported yet", start)
+    let .Some(id) = result else { return .None }
+    p.parse_members(id, start, false)
+}
+
+/// Parses an operand that starts with `Nothing`, `Me`, `New` or `TypeOf`.
+priv fn Parser.parse_object_operand(mut p: Parser, word: str) -> Option<u32> {
+    let start = p.span()
+    p.module.uses_objects = true
+    p.advance()
+    if word == "nothing" {
+        return p.add_expr(.NothingLit, start, 0u32)
+    }
+    if word == "me" {
+        let .Some(id) = p.add_expr(.Me, start, 0u32) else { return .None }
+        return p.parse_members(id, start, false)
+    }
+    if word == "new" {
+        let .Some(ty) = p.parse_class_type(true) else { return .None }
+        let span = p.span_from(start)
+        return p.add_expr(.New { class_name: ty.class_name.clone() }, span, 0u32)
+    }
+    if !p.enter() {
         return .None
     }
-    if p.kind() == .LParen {
+    let parsed = p.parse_operand()
+    p.leave()
+    let .Some(operand) = parsed else { return .None }
+    if !p.eat_word("is") {
+        p.expected("'Is'")
+        return .None
+    }
+    let .Some(ty) = p.parse_class_type(false) else { return .None }
+    let height = p.height_of(operand)
+    let span = p.span_from(start)
+    p.add_expr(.TypeOf { operand, class_name: ty.class_name.clone() }, span, height)
+}
+
+/// Parses `.name` and `.name(args)` after an operand, as often as they follow.
+///
+/// In a statement the last parenthesis can open the first argument instead, as in
+/// `item.Add (x), y`. It belongs to the member only in front of `=` or another dot.
+priv fn Parser.parse_members(mut p: Parser, base: u32, start: Span, in_statement: bool) -> Option<u32> {
+    let object = base
+    while p.kind() == .Dot {
+        // In `.Add .Size` the second dot starts an argument.
+        if in_statement && object != base && p.toks[p.pos].has_leading_space {
+            break
+        }
+        p.module.uses_objects = true
+        if p.kind_at(1) != .Ident || is_ident_type_suffix_end(p.toks[p.index_at(1)].lexeme) {
+            p.advance()
+            p.expected("a member name")
+            return .None
+        }
+        p.advance()
+        let has_args = if in_statement {
+            match p.kind_after_index() {
+                .Some(after) => after == .Eq || after == .Dot,
+                .None => false,
+            }
+        } else {
+            p.kind_at(1) == .LParen
+        }
+        let name = p.toks[p.pos].lexeme.clone()
+        p.advance()
+        let args: Vec<u32> = []
+        if has_args {
+            p.advance()
+            if p.kind() != .RParen && !p.parse_args(mut args) {
+                return .None
+            }
+            if !p.eat(.RParen) {
+                p.expected("')'")
+                return .None
+            }
+        }
+        let height = std.num.max(p.height_of(object), p.tallest(args.view_of()))
+        let span = p.span_from(start)
+        let .Some(id) = p.add_expr(.Member { object, name: move name, args: move args }, span, height) else {
+            return .None
+        }
+        object = id
+    }
+    if p.kind() == .TypeSuffix && !p.toks[p.pos].has_leading_space {
+        let span = p.span()
+        p.unsupported("VB2905", "'!' member access is not supported yet", span)
+        return .None
+    }
+    if p.kind() == .LParen && !in_statement {
         p.unsupported("VB2903", "indexing a call result is not supported yet", start)
         return .None
     }
-    result
+    .Some(object)
+}
+
+priv fn is_ident_type_suffix_end(name: str) -> bool {
+    is_ident_type_suffix(name.byte(name.len() - 1))
 }
 
 /// Like `parse_name`, but accepts the `$` of a library function such as `Left$(`.
@@ -744,6 +861,12 @@ priv fn Parser.block_end(p: Parser) -> Option<BlockEnd> {
         }
         if p.is_word_at(1, "function") {
             return .Some(.EndFunction)
+        }
+        if p.is_word_at(1, "property") {
+            return .Some(.EndProperty)
+        }
+        if p.is_word_at(1, "with") {
+            return .Some(.EndWith)
         }
         // A bare `End` is a statement of its own.
         return if p.kind_at(1) == .Ident { .Some(.Stray) } else { .None }
@@ -871,9 +994,8 @@ priv fn Parser.parse_stmt_inner(mut p: Parser, inline: bool) -> Option<u32> {
         p.no_separator = true
         return p.parse_label_def()
     }
-    if p.kind() == .Dot {
-        p.unsupported("VB2905", "member access is not supported yet", start)
-        return .None
+    if p.kind() == .Dot || p.is_word("me") {
+        return p.parse_target_stmt()
     }
     if p.kind() == .TypeSuffix && p.at_line_start() {
         p.unsupported("VB2910", "conditional compilation is not supported yet", start)
@@ -901,11 +1023,20 @@ priv fn Parser.parse_stmt_inner(mut p: Parser, inline: bool) -> Option<u32> {
     }
     if word == "let" {
         p.advance()
+        if p.kind() == .Dot || p.is_word("me") {
+            return p.parse_target_stmt()
+        }
         if p.kind_at(1) != .Eq && p.kind_at(1) != .LParen && p.kind_at(1) != .Dot {
             p.expected("an assignment")
             return .None
         }
         return p.parse_name_stmt()
+    }
+    if word == "const" {
+        return p.parse_const_stmt()
+    }
+    if word == "set" {
+        return p.parse_set()
     }
     if word == "exit" {
         return p.parse_exit()
@@ -937,6 +1068,9 @@ priv fn Parser.parse_stmt_inner(mut p: Parser, inline: bool) -> Option<u32> {
         }
         if word == "while" {
             return p.parse_while()
+        }
+        if word == "with" {
+            return p.parse_with()
         }
         p.skip_unsupported_block()
         return .None
@@ -1091,14 +1225,14 @@ priv fn Parser.parse_redim(mut p: Parser) -> Option<u32> {
             return .None
         }
         let .Some(bounds) = p.parse_bounds() else { return .None }
-        let ty: Option<VbaArrayElemKind> = .None
+        let ty: Option<TypeRef> = .None
         if p.is_word("as") {
             ty = p.parse_as_type()
             if ty.is_none() {
                 return .None
             }
         }
-        items.push(RedimItem { name: move name, ty, lower: bounds.lower, upper: bounds.upper, span })
+        items.push(RedimItem { name: move name, ty: move ty, lower: bounds.lower, upper: bounds.upper, span })
         if !p.eat(.Comma) {
             break
         }
@@ -1150,7 +1284,7 @@ priv fn Parser.parse_while(mut p: Parser) -> Option<u32> {
     p.add_stmt(.Do { head, tail: .None, body: move body, end_line: end.line }, start)
 }
 
-/// Reports `With` or `For Each` once and skips to its end, so the
+/// Reports `For Each` once and skips to its end, so the
 /// closing keyword does not cause a second report.
 priv fn Parser.skip_unsupported_block(mut p: Parser) {
     let start = p.span()
@@ -1259,14 +1393,20 @@ priv fn Parser.parse_name_stmt(mut p: Parser) -> Option<u32> {
         if after == .Eq {
             return p.parse_elem_assign()
         }
-        if after == .Dot || after == .LParen {
-            p.unsupported("VB2905", "member access is not supported yet", start)
+        if after == .Dot {
+            return p.parse_target_stmt()
+        }
+        if after == .LParen {
+            p.unsupported("VB2903", "indexing a call result is not supported yet", start)
             return .None
         }
     }
+    if p.kind_at(1) == .Dot && !p.toks[p.index_at(1)].has_leading_space {
+        return p.parse_target_stmt()
+    }
     let .Some(name) = p.parse_name("a name") else { return .None }
-    if p.kind() == .Dot || (p.kind() == .TypeSuffix && !p.toks[p.pos].has_leading_space) {
-        p.unsupported("VB2905", "member access is not supported yet", start)
+    if p.kind() == .TypeSuffix && !p.toks[p.pos].has_leading_space {
+        p.unsupported("VB2905", "'!' member access is not supported yet", start)
         return .None
     }
     if p.eat(.Eq) {
@@ -1280,12 +1420,150 @@ priv fn Parser.parse_name_stmt(mut p: Parser) -> Option<u32> {
     p.add_stmt(.Call { name: move name, args: move args }, start)
 }
 
+/// Parses the target of an assignment or a call: a name, an element or a member.
+priv fn Parser.parse_target(mut p: Parser) -> Option<u32> {
+    let start = p.span()
+    let base: Option<u32> = if p.kind() == .Dot {
+        p.module.uses_objects = true
+        p.add_expr(.WithTarget, start, 0u32)
+    } else if p.eat_word("me") {
+        p.module.uses_objects = true
+        p.add_expr(.Me, start, 0u32)
+    } else {
+        let has_args = p.kind_after_index() is .Some(.Eq | .Dot)
+        let .Some(name) = p.parse_name("a name") else { return .None }
+        if has_args {
+            p.advance()
+            let args: Vec<u32> = []
+            if p.kind() != .RParen && !p.parse_args(mut args) {
+                return .None
+            }
+            if !p.eat(.RParen) {
+                p.expected("')'")
+                return .None
+            }
+            let height = p.tallest(args.view_of())
+            let span = p.span_from(start)
+            p.add_expr(.Call { name: move name, args: move args }, span, height)
+        } else {
+            p.add_expr(.Name { name: move name }, start, 0u32)
+        }
+    }
+    let .Some(id) = base else { return .None }
+    p.parse_members(id, start, true)
+}
+
+/// Parses `target = expr`, or a call on a member without the `Call` keyword.
+priv fn Parser.parse_target_stmt(mut p: Parser) -> Option<u32> {
+    let start = p.span()
+    let .Some(target) = p.parse_target() else { return .None }
+    if p.eat(.Eq) {
+        let .Some(value) = p.parse_expr() else { return .None }
+        return p.add_stmt(.AssignTo { target, value, is_set: false }, start)
+    }
+    if !p.at_stmt_end() && !p.is_word("else") {
+        let args: Vec<u32> = []
+        if !p.parse_args(mut args) || !p.give_args(target, move args) {
+            return .None
+        }
+    }
+    p.add_member_call(target, start)
+}
+
+/// Gives the arguments of a call statement to the member that it calls.
+priv fn Parser.give_args(mut p: Parser, target: u32, move args: Vec<u32>) -> bool {
+    let i = target.to_u64()
+    let .Member { object, name, .. } = p.module.exprs[i].kind.clone() else { return true }
+    let height = std.num.max(p.module.exprs[i].height, p.tallest(args.view_of()) + 1u32)
+    if height > p.max_depth {
+        let span = p.module.exprs[i].span
+        p.stop_too_deep(span)
+        return false
+    }
+    p.module.exprs[i].height = height
+    p.module.exprs[i].kind = .Member { object, name: move name, args: move args }
+    true
+}
+
+priv fn Parser.add_member_call(mut p: Parser, target: u32, start: Span) -> Option<u32> {
+    if p.module.exprs[target.to_u64()].kind is .Member { .. } {
+        return p.add_stmt(.CallTo { target }, start)
+    }
+    p.expected("a member name")
+    .None
+}
+
+priv fn Parser.parse_set(mut p: Parser) -> Option<u32> {
+    let start = p.span()
+    p.advance()
+    p.module.uses_objects = true
+    let .Some(target) = p.parse_target() else { return .None }
+    if !p.eat(.Eq) {
+        p.expected("'='")
+        return .None
+    }
+    let .Some(value) = p.parse_expr() else { return .None }
+    p.add_stmt(.AssignTo { target, value, is_set: true }, start)
+}
+
+priv fn Parser.parse_with(mut p: Parser) -> Option<u32> {
+    let start = p.span()
+    p.advance()
+    p.module.uses_objects = true
+    let object = p.header_expr()
+    p.finish_stmt()
+    let body = p.parse_block()
+    let end_line = p.span().line
+    if !p.close_block(.EndWith, "'With' has no 'End With'", start) {
+        return .None
+    }
+    p.add_stmt(.With { object, body: move body, end_line }, start)
+}
+
+/// Parses `name [As type] = value`, as often as commas follow.
+priv fn Parser.parse_const_list(mut p: Parser, mut decls: Vec<ConstDecl>) -> bool {
+    loop {
+        let span = p.span()
+        let .Some(name) = p.parse_name("a constant name") else { return false }
+        let ty: Option<VbaArrayElemKind> = .None
+        if p.is_word("as") {
+            let .Some(declared) = p.parse_as_type() else { return false }
+            if declared.kind == .Object {
+                p.invalid("VB2001", "a constant cannot be an object", span)
+                return false
+            }
+            if declared.kind != .Variant {
+                ty = .Some(declared.kind)
+            }
+        }
+        if !p.eat(.Eq) {
+            p.expected("'='")
+            return false
+        }
+        let .Some(value) = p.parse_expr() else { return false }
+        decls.push(ConstDecl { name: move name, ty, value, span })
+        if !p.eat(.Comma) {
+            return true
+        }
+    }
+}
+
+priv fn Parser.parse_const_stmt(mut p: Parser) -> Option<u32> {
+    let start = p.span()
+    p.advance()
+    let decls: Vec<ConstDecl> = []
+    if !p.parse_const_list(mut decls) {
+        return .None
+    }
+    p.add_stmt(.Const { decls: move decls }, start)
+}
+
 priv fn Parser.parse_call_stmt(mut p: Parser) -> Option<u32> {
     let start = p.span()
     p.advance()
-    if p.kind_at(1) == .Dot {
-        p.unsupported("VB2905", "member access is not supported yet", start)
-        return .None
+    if p.kind() == .Dot || p.is_word("me") || p.kind_at(1) == .Dot || p.kind_after_index() is .Some(.Dot) {
+        let .Some(target) = p.parse_operand() else { return .None }
+        return p.add_member_call(target, start)
     }
     let .Some(name) = p.parse_name("a procedure name") else { return .None }
     let args: Vec<u32> = []
@@ -1327,10 +1605,9 @@ priv fn Parser.parse_exit(mut p: Parser) -> Option<u32> {
     } else if p.is_word("do") {
         .Do
     } else if p.is_word("property") {
-        p.unsupported("VB2911", "this Exit statement is not supported yet", start)
-        return .None
+        .Property
     } else {
-        p.expected("'Sub', 'Function', 'For' or 'Do'")
+        p.expected("'Sub', 'Function', 'Property', 'For' or 'Do'")
         return .None
     }
     p.advance()
@@ -1441,7 +1718,7 @@ priv fn Parser.parse_for(mut p: Parser) -> Option<u32> {
 
 priv fn Parser.comparison_op(p: Parser) -> Option<BinaryOp> {
     if p.binary_op() is .Some(info) {
-        if info.prec == PREC_COMPARE {
+        if info.prec == PREC_COMPARE && info.op != .Some(.Is) {
             return info.op
         }
     }
@@ -1524,14 +1801,18 @@ priv fn Parser.parse_select(mut p: Parser) -> Option<u32> {
 /// Parses `Attribute name[.member] = literal[, literal]`. Only `VB_Name` is kept;
 /// the rest is metadata written by the VBA editor on export.
 priv fn Parser.parse_attribute(mut p: Parser) {
+    let start = p.span()
     p.advance()
     let is_vb_name = p.is_word("vb_name")
+    let is_predeclared = p.is_class && p.is_word("vb_predeclaredid")
+    let is_default_member = false
     if !p.eat(.Ident) {
         p.expected("an attribute name")
         p.skip_stmt()
         return
     }
     while p.eat(.Dot) {
+        is_default_member = p.is_word("vb_usermemid")
         if !p.eat(.Ident) {
             p.expected("an attribute name")
             p.skip_stmt()
@@ -1547,6 +1828,12 @@ priv fn Parser.parse_attribute(mut p: Parser) {
         p.expected("a quoted module name")
         p.skip_stmt()
         return
+    }
+    if is_default_member && p.kind() == .IntLit && p.toks[p.pos].lexeme == "0" {
+        p.unsupported("VB2924", "default members are not supported yet", start)
+    }
+    if is_predeclared && p.is_word("true") {
+        p.unsupported("VB2924", "classes with a default instance are not supported yet", start)
     }
     if is_vb_name {
         p.module.vb_name = decode_string_literal(p.toks[p.pos].lexeme)
@@ -1634,13 +1921,20 @@ priv fn Parser.parse_params(mut p: Parser, mut params: Vec<ParamDecl>) -> bool {
     true
 }
 
-/// Parses a Sub or Function whose modifiers are already consumed.
+/// Parses a Sub, Function or Property whose modifiers are already consumed.
 priv fn Parser.parse_proc(mut p: Parser, is_public: bool, start: Span) {
+    let is_property = p.is_word("property")
     let is_function = p.is_word("function")
     p.advance()
+    let property: Option<PropertyKind> = .None
+    if is_property {
+        property = .Some(if p.is_word("get") { .Get } else if p.is_word("let") { .Let } else { .Set })
+        is_function = p.is_word("get")
+        p.advance()
+    }
     let name = p.parse_name("a procedure name") ?? ""
     let params: Vec<ParamDecl> = []
-    let return_type: Option<VbaArrayElemKind> = .None
+    let return_type: Option<TypeRef> = .None
     if name.is_empty() || !p.parse_params(mut params) {
         p.skip_stmt()
     } else {
@@ -1651,11 +1945,14 @@ priv fn Parser.parse_proc(mut p: Parser, is_public: bool, start: Span) {
             }
         }
         p.finish_stmt()
+        if is_property && !is_function && params.is_empty() {
+            p.invalid("VB2008", "property '$name' needs a parameter for the new value", start)
+        }
     }
     let span = p.span_from(start)
 
-    let word = if is_function { "Function" } else { "Sub" }
-    let wanted: BlockEnd = if is_function { .EndFunction } else { .EndSub }
+    let word = if is_property { "Property" } else if is_function { "Function" } else { "Sub" }
+    let wanted: BlockEnd = if is_property { .EndProperty } else if is_function { .EndFunction } else { .EndSub }
     let body: Vec<u32> = []
     p.saw_jump = false
     let end_span = span
@@ -1670,7 +1967,7 @@ priv fn Parser.parse_proc(mut p: Parser, is_public: bool, start: Span) {
             p.no_separator = true
             break
         }
-        if end == .EndSub || end == .EndFunction {
+        if end == .EndSub || end == .EndFunction || end == .EndProperty {
             if end != wanted {
                 p.invalid("VB2003", "'$word $name' must end with 'End $word'", end_span)
             }
@@ -1687,6 +1984,7 @@ priv fn Parser.parse_proc(mut p: Parser, is_public: bool, start: Span) {
         name: move name,
         is_public,
         is_function,
+        property,
         params: move params,
         return_type,
         body: move body,
@@ -1739,32 +2037,100 @@ priv fn Parser.parse_module_item(mut p: Parser) {
         p.unsupported("VB2915", "'Static' is not supported yet", start)
         p.advance()
     }
-    if p.is_word("sub") || p.is_word("function") {
+    let starts_property = p.is_word("property") &&
+        (p.is_word_at(1, "get") || p.is_word_at(1, "let") || p.is_word_at(1, "set"))
+    if p.is_word("sub") || p.is_word("function") || starts_property {
         p.parse_proc(is_public, start)
         return
     }
     let word = p.word_lower()
-    if word == "property" || word == "type" || word == "enum" {
+    if word == "type" || word == "enum" {
         p.unsupported("VB2915", "'${p.toks[p.pos].lexeme}' declarations are not supported yet", start)
         p.skip_to_end_of(word)
         return
     }
-    if word_in(" const declare event withevents dim implements ", word) || first == "version" || word_in(DEF_TYPE_WORDS, word) {
+    let is_dim = word == "dim" && !has_modifier
+    let is_var = is_dim || (has_modifier && !word.is_empty() && !word_in(RESERVED_WORDS, word))
+    if word == "const" || is_var {
+        if p.module.procs.len() > 0 {
+            p.invalid("VB2006", "a module-level declaration must come before the first procedure", start)
+        }
+        if word == "const" {
+            p.advance()
+            let decls: Vec<ConstDecl> = []
+            let ok = p.parse_const_list(mut decls)
+            for decl in move decls {
+                // Without a modifier a constant is private.
+                p.module.consts.push(ModuleConst { decl: move decl, is_public: is_public && has_modifier })
+            }
+            if !ok {
+                p.skip_line()
+            }
+            return
+        }
+        if is_dim {
+            p.advance()
+        }
+        if !p.is_word("withevents") {
+            p.parse_module_vars(is_public && has_modifier)
+            return
+        }
+    }
+    if word_in(" declare event withevents dim implements ", word) || first == "version" || word_in(DEF_TYPE_WORDS, word) {
         p.unsupported("VB2915", "'${p.toks[p.pos].lexeme}' at module level is not supported yet", start)
-    } else if has_modifier && !word.is_empty() && !word_in(RESERVED_WORDS, word) {
-        p.unsupported("VB2915", "module-level variables are not supported yet", start)
     } else {
         p.expected("a declaration")
     }
     p.skip_line()
 }
 
+priv fn Parser.parse_module_vars(mut p: Parser, is_public: bool) {
+    loop {
+        let .Some(decl) = p.parse_var_decl() else {
+            p.skip_line()
+            return
+        }
+        p.module.vars.push(ModuleVar { decl: move decl, is_public })
+        if !p.eat(.Comma) {
+            return
+        }
+    }
+}
+
+/// Skips the `VERSION 1.0 CLASS ... END` block in front of an exported class.
+priv fn Parser.skip_class_header(mut p: Parser) {
+    p.skip_separators()
+    if !p.is_class || !p.is_word("version") {
+        return
+    }
+    while p.kind() != .Eof && !p.is_word("end") {
+        p.skip_line()
+        p.skip_separators()
+    }
+    p.skip_line()
+}
+
+/// Lexes and parses one standard module.
+pub fn parse_source(module_id: u32, module_name: str, text: str, limits: Limits) -> ParseOutput {
+    parse_module(module_id, module_name, text, false, limits)
+}
+
 /// Lexes and parses one module. Lexical errors are returned on their own because
 /// parsing past them would only report consequences.
-pub fn parse_source(module_id: u32, module_name: str, text: str, limits: Limits) -> ParseOutput {
+pub fn parse_module(module_id: u32, module_name: str, text: str, is_class: bool, limits: Limits) -> ParseOutput {
     let lexed = lex_source(module_id, module_name, text)
     let LexOutput { tokens, diagnostics } = move lexed
-    let module = Module { vb_name: "", option_explicit: false, option_base: 0i32, exprs: [], stmts: [], procs: [] }
+    let module = Module {
+        vb_name: "",
+        option_explicit: false,
+        option_base: 0i32,
+        uses_objects: is_class,
+        consts: [],
+        vars: [],
+        exprs: [],
+        stmts: [],
+        procs: [],
+    }
     if diagnostics.len() > 0 {
         return ParseOutput { module: move module, diagnostics: move diagnostics }
     }
@@ -1779,7 +2145,9 @@ pub fn parse_source(module_id: u32, module_name: str, text: str, limits: Limits)
         saw_jump: false,
         diags: [],
         module: move module,
+        is_class,
     }
+    p.skip_class_header()
     loop {
         p.skip_separators()
         if p.kind() == .Eof {

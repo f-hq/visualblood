@@ -159,68 +159,90 @@ priv fn decode_utf8_source(module_name: str, raw: [u8], limits: Limits) -> Resul
     }
 }
 
-/// Compiles one VBA source buffer into a verified program without running it.
-/// The result is immutable, so one compilation can serve any number of runs.
+@derive(Copy, Eq, Show)
+pub enum ModuleKind {
+    Standard,
+    Class,
+}
+
+/// Source of one module. Its name comes from `Attribute VB_Name`, else from `label`
+/// without the folder and the extension.
+pub struct ModuleSource {
+    /// Name for diagnostics, such as a file path.
+    pub label: str,
+    pub kind: ModuleKind,
+    pub bytes: Vec<u8>,
+}
+
+/// Compiles the modules of a project into a verified program without running it. The
+/// result is immutable, so one compilation can serve any number of runs.
+pub fn compile_project(modules: [ModuleSource], profile: Profile, limits: Limits) -> Result<VerifiedProgram, Vec<Diagnostic>> {
+    let labels: Vec<str> = []
+    let sources: Vec<[u8]> = []
+    let kinds: Vec<ModuleKind> = []
+    for module in modules {
+        labels.push(module.label.clone())
+        sources.push(module.bytes.view_of())
+        kinds.push(module.kind)
+    }
+    compile_sources(labels.view_of(), sources.view_of(), kinds.view_of(), profile, limits)
+}
+
+/// Compiles one standard module.
 pub fn compile_buffer(
     module_name: str,
     raw: [u8],
     profile: Profile,
     limits: Limits,
 ) -> Result<VerifiedProgram, Vec<Diagnostic>> {
-    let text = match decode_utf8_source(module_name, raw, limits) {
-        .Ok(decoded) => move decoded,
-        .Err(diag) => return .Err([move diag]),
-    }
-    let ParseOutput { module, diagnostics } = parse_source(0u32, module_name, text, limits)
-    if diagnostics.len() > 0 {
-        return .Err(move diagnostics)
-    }
-    compile_module(module_name, module, profile)
+    compile_sources([module_name.clone()], [raw], [.Standard], profile, limits)
 }
 
-/// Checks a single VBA source buffer in memory without running it.
-/// A module needs no `Main` to pass.
-pub fn check_buffer(module_name: str, raw: [u8], profile: Profile, limits: Limits) -> CheckOutcome {
-    match compile_buffer(module_name, raw, profile, limits) {
-        .Ok(_) => .Ok,
-        .Err(diagnostics) => .Failed { diagnostics: move diagnostics },
+/// The limit on source bytes holds for all modules together.
+priv fn compile_sources(
+    labels: [str],
+    sources: [[u8]],
+    kinds: [ModuleKind],
+    profile: Profile,
+    limits: Limits,
+) -> Result<VerifiedProgram, Vec<Diagnostic>> {
+    let infos: Vec<ProjectModule> = []
+    let parsed: Vec<Module> = []
+    let diags: Vec<Diagnostic> = []
+    let left = limits.max_source_bytes
+    for i in 0..labels.len {
+        let text = match decode_utf8_source(labels[i], sources[i], Limits { max_source_bytes: left, ..limits }) {
+            .Ok(decoded) => move decoded,
+            .Err(diag) => return .Err([move diag]),
+        }
+        left = left - sources[i].len
+        let is_class = kinds[i] == .Class
+        let ParseOutput { module, diagnostics } = parse_module(i.to_u32(), labels[i], text, is_class, limits)
+        for d in move diagnostics {
+            diags.push(move d)
+        }
+        let name = if module.vb_name.is_empty() { base_name(labels[i]) } else { module.vb_name.clone() }
+        infos.push(ProjectModule { label: labels[i].clone(), name: move name, is_class })
+        parsed.push(move module)
     }
+    if diags.len() > 0 {
+        return .Err(move diags)
+    }
+    if parsed.is_empty() {
+        return .Err([Diagnostic {
+            module_name: "project",
+            stage: .Bind,
+            kind: .InvalidSource,
+            code: "VB2133",
+            message: "the project has no modules",
+            span: Span {},
+        }])
+    }
+    compile_modules(infos.view_of(), parsed.view_of(), profile)
 }
 
-priv fn entry_diag(vp: VerifiedProgram, message: str) -> RunOutcome {
-    let diag = Diagnostic {
-        module_name: vp.program.module_name.clone(),
-        stage: .Bind,
-        kind: .InvalidSource,
-        code: "VB2100",
-        message: message.clone(),
-        span: Span { module_id: 0u32, start: 0, end: 0, line: 1u32, col: 1u32 },
-    }
-    .Failed { diagnostics: [move diag] }
-}
-
-priv fn run_proc(vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaValue>, limits: Limits) -> RunOutcome {
-    match run_with_args(vp, proc_id, move args, limits) {
-        .Ok(result) => .Completed { output: result.output.clone(), value: result.value.clone() },
-        .Err(diag) => .Failed { diagnostics: [move diag] },
-    }
-}
-
-/// Runs the public parameterless `Sub Main` of a compiled program in fresh state.
-pub fn run_main(vp: VerifiedProgram, limits: Limits) -> RunOutcome {
-    match vp.entry() {
-        .Some(id) => run_proc(vp, id, [], limits),
-        .None => entry_diag(vp, "module has no public parameterless Sub Main to run"),
-    }
-}
-
-/// Name that qualifies this module's procedures: `VB_Name`, or the file name
-/// without its folder and extension.
-priv fn qualifier_of(prog: Program) -> str {
-    if !prog.vb_name.is_empty() {
-        return prog.vb_name.clone()
-    }
-    let path = prog.module_name
+/// File name of a path without its extension.
+priv fn base_name(path: str) -> str {
     let start: u64 = 0
     let end = path.len()
     for i in 0..path.len() {
@@ -234,40 +256,55 @@ priv fn qualifier_of(prog: Program) -> str {
     path[start..std.num.max(start, end)].clone()
 }
 
-/// Runs a public procedure, named as `Proc` or `Module.Proc`, with one text for each
-/// of its parameters. Those must be `ByVal` and a String or a Variant.
-pub fn run_entry(vp: VerifiedProgram, entry: str, move texts: Vec<str>, limits: Limits) -> RunOutcome {
-    let parts = entry.split(".")
-    let proc_name = parts[parts.len() - 1].clone()
-    let qualifier = qualifier_of(vp.program)
-    if parts.len() > 2 || (parts.len() == 2 && !ascii_eq_ignore_case(parts[0], qualifier)) {
-        return entry_diag(vp, "entry '$entry' is not in module '$qualifier'")
+/// Checks a single VBA source buffer in memory without running it.
+/// A module needs no `Main` to pass.
+pub fn check_buffer(module_name: str, raw: [u8], profile: Profile, limits: Limits) -> CheckOutcome {
+    match compile_buffer(module_name, raw, profile, limits) {
+        .Ok(_) => .Ok,
+        .Err(diagnostics) => .Failed { diagnostics: move diagnostics },
     }
-    let .Some(id) = vp.find_proc(proc_name) else {
-        return entry_diag(vp, "module has no procedure '$proc_name'")
+}
+
+/// Runs the public parameterless `Sub Main` of a compiled program in fresh state.
+pub fn run_main(vp: VerifiedProgram, limits: Limits) -> RunOutcome {
+    match vp.entry() {
+        .Some(id) => run_proc(vp, id, [], limits),
+        .None => entry_failure(vp, "module has no public parameterless Sub Main to run"),
+    }
+}
+
+priv fn entry_failure(vp: VerifiedProgram, message: str) -> RunOutcome {
+    project_failure(vp.program, .InvalidSource, .Bind, "VB2100", message)
+}
+
+priv fn run_proc(vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaValue>, limits: Limits) -> RunOutcome {
+    match run_with_args(vp, proc_id, move args, limits) {
+        .Ok(result) => .Completed { output: result.output.clone(), value: result.value.clone() },
+        .Err(diag) => .Failed { diagnostics: [move diag] },
+    }
+}
+
+/// Runs a public procedure, named as `Proc` or `Module.Proc`, in fresh state with one
+/// text for each of its parameters. Those must be `ByVal` and a String or a Variant.
+pub fn run_entry(vp: VerifiedProgram, entry: str, move texts: Vec<str>, limits: Limits) -> RunOutcome {
+    let id = match vp.resolve_entry(entry) {
+        .Ok(found) => found,
+        .Err(message) => return entry_failure(vp, message),
     }
     let proc = vp.program.procs[id.to_u64()]
-    if !proc.is_public {
-        return entry_diag(vp, "entry '$proc_name' is Private")
-    }
-    let wanted = proc.param_kinds.len()
-    if texts.len() != wanted {
-        return entry_diag(vp, if texts.is_empty() {
-            "entry '$proc_name' has parameters"
-        } else {
-            "entry '$proc_name' has $wanted parameters, got ${texts.len()} arguments"
-        })
-    }
-    for i in 0..wanted {
-        if proc.param_kinds[i] != .Str && proc.param_kinds[i] != .Var {
-            return entry_diag(vp, "parameter ${i + 1} of entry '$proc_name' must be ByVal, and a String or a Variant")
+    for i in 0..proc.param_kinds.len() {
+        if texts.len() == proc.param_kinds.len() && proc.param_kinds[i] != .Str && proc.param_types[i].ty != .Variant {
+            return entry_failure(vp, "parameter ${i + 1} of entry '${proc.name}' must be ByVal, and a String or a Variant")
         }
     }
-    let args: Vec<VbaValue> = Vec.with_capacity(wanted)
+    let args: Vec<VbaValue> = Vec.with_capacity(texts.len())
     for text in move texts {
         args.push(.Str(move text))
     }
-    run_proc(vp, id, move args, limits)
+    match vp.convert_args(id, move args) {
+        .Ok(values) => run_proc(vp, id, move values, limits),
+        .Err(message) => entry_failure(vp, message),
+    }
 }
 
 /// Compiles and runs a single VBA source buffer in memory without touching IO.

@@ -1,5 +1,5 @@
-/// Reads VBA projects in Office files for the CLI: a report for `vb inspect`, and
-/// the choice of one module for `vb check` and `vb run`. Nothing here runs code.
+/// Reads VBA projects in Office files for the CLI: a report for `vb inspect`, and the
+/// modules for `vb check` and `vb run`. Nothing here runs code.
 namespace cli
 
 /// Why a file could not be used, with the process exit code.
@@ -129,78 +129,75 @@ priv fn describe_project(project: ovba.ExtractedProject) -> str {
     out
 }
 
-/// The module that a command works on.
-priv struct PickedModule {
-    name: str,
-    /// Source as UTF-8 text.
-    text: str,
-    /// Procedure to run, without its module name.
-    entry: Option<str>,
+/// The modules of an Office file that can run.
+priv struct LoadedProject {
+    modules: Vec<engine.ModuleSource>,
     warnings: Vec<str>,
 }
 
-/// Picks a module by `--module`, else by the module part of `--entry`, else the
-/// only standard module.
-priv fn select_module(data: [u8], module: Option<str>, entry: Option<str>) -> Result<PickedModule, Problem> {
+/// Whether a module has more than the attribute lines that every document module has.
+priv fn has_code(text: str) -> bool {
+    for line in text.lines() {
+        let word = engine.ascii_lower(line.trim())
+        if !word.is_empty() && !word.starts_with("attribute ") && !word.starts_with("option ") && !word.starts_with("'") {
+            return true
+        }
+    }
+    false
+}
+
+/// Takes every standard and class module, or only the one that `--module` names.
+priv fn load_project(path: str, data: [u8], only: Option<str>) -> Result<LoadedProject, Problem> {
     let project = match open_project(data, false) {
         .Ok(opened) => move opened,
         .Err(problem) => return .Err(move problem),
     }
-    let procedure = entry.clone()
-    let wanted = module.clone()
-    if entry is .Some(name) {
-        let parts = name.split(".")
-        if parts.len() == 2 {
-            if wanted is .Some(chosen) {
-                if !engine.ascii_eq_ignore_case(chosen, parts[0]) {
-                    return .Err(invalid("entry '$name' is not in module '$chosen'"))
-                }
-            }
-            wanted = .Some(parts[0].clone())
-            procedure = .Some(parts[1].clone())
-        }
-    }
-
-    let standard: Vec<str> = []
-    let found: Option<u64> = .None
-    for i in 0..project.modules.len() {
-        let m = project.modules[i]
-        if m.kind == .Standard {
-            standard.push(printable(m.name))
-        }
-        let matches = match wanted {
-            .Some(name) => engine.ascii_eq_ignore_case(m.name, name),
-            .None => m.kind == .Standard,
-        }
-        if matches {
-            found = .Some(i)
-        }
-    }
-    let list = std.text.join(standard, ", ")
-    if wanted.is_none() && standard.len() > 1 {
-        return .Err(invalid("file has ${standard.len()} standard modules; choose one with --module: $list"))
-    }
-    let .Some(index) = found else {
-        if wanted is .Some(name) {
-            return .Err(invalid("file has no module '$name'; standard modules: ${if list.is_empty() { "none" } else { list }}"))
-        }
-        return .Err(invalid("file has no standard module"))
-    }
-
-    let picked = project.modules[index]
-    if picked.kind != .Standard {
-        return .Err(unsupported("module '${printable(picked.name)}' is a ${kind_name(picked.kind)} module; only standard modules can run yet"))
-    }
-    let .Some(text) = picked.text else {
-        return .Err(unsupported("source of '${printable(picked.name)}' uses code page ${project.code_page}, which cannot be decoded yet"))
-    }
+    let modules: Vec<engine.ModuleSource> = []
     let warnings: Vec<str> = []
-    for d in project.diagnostics {
-        if d is .ModuleListMismatch { module: name } {
-            if name == picked.name {
+    let names: Vec<str> = []
+    let has_standard = false
+    for m in project.modules {
+        let name = printable(m.name)
+        let is_wanted = if only is .Some(chosen) { engine.ascii_eq_ignore_case(m.name, chosen) } else { true }
+        let can_run = m.kind == .Standard || m.kind == .Class
+        if m.kind == .Standard {
+            names.push(name.clone())
+        }
+        if !is_wanted {
+            continue
+        }
+        if !can_run {
+            if only.is_some() {
+                return .Err(unsupported("module '$name' is a ${kind_name(m.kind)} module, which cannot run yet"))
+            }
+            // Its procedures react to events of the document, which never happen here.
+            if has_code(m.text ?? "x") {
+                warnings.push("${kind_name(m.kind)} module '$name' is left out")
+            }
+            continue
+        }
+        let .Some(text) = m.text else {
+            return .Err(unsupported("source of '$name' uses code page ${project.code_page}, which cannot be decoded yet"))
+        }
+        has_standard = has_standard || m.kind == .Standard
+        modules.push(engine.ModuleSource {
+            label: "$path!$name",
+            kind: if m.kind == .Class { .Class } else { .Standard },
+            bytes: std.bytes.of_str(text),
+        })
+        for d in project.diagnostics {
+            if d is .ModuleListMismatch { module: listed } && listed == m.name {
                 warnings.push(describe_note(d))
             }
         }
     }
-    .Ok(PickedModule { name: printable(picked.name), text: text.clone(), entry: move procedure, warnings: move warnings })
+    if !has_standard {
+        let list = if names.is_empty() { "none" } else { std.text.join(names, ", ") }
+        return .Err(invalid(if only is .Some(chosen) {
+            "file has no standard module '$chosen'; standard modules: $list"
+        } else {
+            "file has no standard module"
+        }))
+    }
+    .Ok(LoadedProject { modules: move modules, warnings: move warnings })
 }

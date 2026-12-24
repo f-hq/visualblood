@@ -29,6 +29,7 @@ if str(DIFF_DIR) not in sys.path:
 import compare  # noqa: E402
 import pack_xlsm  # noqa: E402
 
+GENERIC_MODULE_NAME = "case"
 RESERVED_MODULE_NAMES = {"thisworkbook", "sheet1", "batchrunner"}
 MAX_VBA_MODULE_NAME_LEN = 31
 REQUIRED_MANIFEST_KEYS = (
@@ -247,10 +248,16 @@ def discover_cases(conformance_dir: Path) -> list[CaseEntry]:
 
         mod_map: dict[Path, str] = {}
         entry_mod_renamed = ""
-        for idx, bas_path in enumerate(bas_paths):
+        for bas_path in bas_paths:
             orig_name = _extract_vb_name(bas_path, bas_path.read_bytes())
-            label = f"C_{slug}" if len(bas_paths) == 1 else f"C_{slug}_{idx + 1}"
-            new_name = allocate_module_name(label, used_names)
+            if orig_name.lower() == GENERIC_MODULE_NAME:
+                new_name = allocate_module_name(f"C_{slug}", used_names)
+            else:
+                # Other modules of the case refer to this name, so it cannot change.
+                new_name = orig_name
+                if new_name.lower() in used_names:
+                    raise ValueError(f"{bas_path}: module name {new_name!r} is already used by another case")
+                used_names.add(new_name.lower())
             mod_map[bas_path] = new_name
             if orig_name == entry_mod:
                 entry_mod_renamed = new_name
@@ -324,7 +331,7 @@ def pack_conformance_xlsm(
             for bas_path in entry.bas_paths:
                 new_name = entry.module_names[bas_path]
                 rewritten = rewrite_vb_name(bas_path.read_bytes(), new_name)
-                out_bas = tmp_dir / f"{new_name}.bas"
+                out_bas = tmp_dir / f"{new_name}{bas_path.suffix.lower()}"
                 out_bas.write_bytes(rewritten)
                 module_paths.append(out_bas)
 
