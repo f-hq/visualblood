@@ -1,0 +1,221 @@
+/// Checked narrow typed arithmetic and Variant operator table for VBA semantics.
+namespace engine
+
+/// Adds two declared VBA Integer (i16) values, returning Error 6 on overflow.
+pub fn vba_add_i16(a: i16, b: i16) -> Result<i16, VbaRuntimeErr> {
+    i64_to_i16_checked(a.to_i64() + b.to_i64())
+}
+
+/// Subtracts two declared VBA Integer (i16) values, returning Error 6 on overflow.
+pub fn vba_sub_i16(a: i16, b: i16) -> Result<i16, VbaRuntimeErr> {
+    i64_to_i16_checked(a.to_i64() - b.to_i64())
+}
+
+/// Multiplies two declared VBA Integer (i16) values, returning Error 6 on overflow.
+pub fn vba_mul_i16(a: i16, b: i16) -> Result<i16, VbaRuntimeErr> {
+    i64_to_i16_checked(a.to_i64() * b.to_i64())
+}
+
+/// Adds two declared VBA Long (i32) values, returning Error 6 on overflow.
+pub fn vba_add_i32(a: i32, b: i32) -> Result<i32, VbaRuntimeErr> {
+    i64_to_i32_checked(a.to_i64() + b.to_i64())
+}
+
+/// Subtracts two declared VBA Long (i32) values, returning Error 6 on overflow.
+pub fn vba_sub_i32(a: i32, b: i32) -> Result<i32, VbaRuntimeErr> {
+    i64_to_i32_checked(a.to_i64() - b.to_i64())
+}
+
+/// Multiplies two declared VBA Long (i32) values, returning Error 6 on overflow.
+pub fn vba_mul_i32(a: i32, b: i32) -> Result<i32, VbaRuntimeErr> {
+    i64_to_i32_checked(a.to_i64() * b.to_i64())
+}
+
+@derive(Copy, Eq, Show)
+priv enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+@derive(Copy, Eq, Show)
+priv enum NumVal {
+    Int(i16),
+    Lng(i32),
+    Dbl(f64),
+}
+
+priv fn eval_i64_op(op: ArithOp, a: i64, b: i64) -> i64 {
+    match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => a * b,
+    }
+}
+
+priv fn eval_f64_op(op: ArithOp, a: f64, b: f64) -> Result<VbaValue, VbaRuntimeErr> {
+    let r = match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => a * b,
+    }
+    if std.f64.is_infinite(r) {
+        .Err(VbaRuntimeErr.overflow())
+    } else {
+        .Ok(.Double(r))
+    }
+}
+
+priv fn promote_i64_to_i16_or_i32(n: i64) -> VbaValue {
+    if n >= -32768 && n <= 32767 {
+        .Integer(n.to_i16())
+    } else {
+        .Long(n.to_i32())
+    }
+}
+
+priv fn promote_i64_to_i32_or_f64(n: i64) -> VbaValue {
+    if n >= -2147483648 && n <= 2147483647 {
+        .Long(n.to_i32())
+    } else {
+        .Double(n.to_f64())
+    }
+}
+
+priv fn to_num_val(v: VbaValue) -> Result<NumVal, VbaRuntimeErr> {
+    match v {
+        .Empty => .Ok(.Int(0i16)),
+        .Integer(n) => .Ok(.Int(n)),
+        .Long(n) => .Ok(.Lng(n)),
+        .Double(x) => .Ok(.Dbl(x)),
+        .Bool(true) => .Ok(.Int(-1i16)),
+        .Bool(false) => .Ok(.Int(0i16)),
+        .Str(s) => match parse_vba_number_str(s) {
+            .Ok(x) => .Ok(.Dbl(x)),
+            .Err(e) => .Err(e),
+        },
+        .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+    }
+}
+
+priv fn eval_numeric_variant(op: ArithOp, a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    let na = match to_num_val(a) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(e),
+    }
+    let nb = match to_num_val(b) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(e),
+    }
+    match (na, nb) {
+        (.Int(x), .Int(y)) => .Ok(promote_i64_to_i16_or_i32(eval_i64_op(op, x.to_i64(), y.to_i64()))),
+        (.Int(x), .Lng(y)) => .Ok(promote_i64_to_i32_or_f64(eval_i64_op(op, x.to_i64(), y.to_i64()))),
+        (.Lng(x), .Int(y)) => .Ok(promote_i64_to_i32_or_f64(eval_i64_op(op, x.to_i64(), y.to_i64()))),
+        (.Lng(x), .Lng(y)) => .Ok(promote_i64_to_i32_or_f64(eval_i64_op(op, x.to_i64(), y.to_i64()))),
+        (.Dbl(x), .Dbl(y)) => eval_f64_op(op, x, y),
+        (.Dbl(x), .Int(y)) => eval_f64_op(op, x, y.to_f64()),
+        (.Dbl(x), .Lng(y)) => eval_f64_op(op, x, y.to_f64()),
+        (.Int(x), .Dbl(y)) => eval_f64_op(op, x.to_f64(), y),
+        (.Lng(x), .Dbl(y)) => eval_f64_op(op, x.to_f64(), y),
+    }
+}
+
+priv fn eval_variant_arith(op: ArithOp, a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    if a is .ErrVal(_) || b is .ErrVal(_) {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    if a is .Null || b is .Null {
+        return .Ok(.Null)
+    }
+    eval_numeric_variant(op, a, b)
+}
+
+/// Variant `+` operator with Null propagation, Empty-as-zero, and widening on overflow.
+/// Two String operands concatenate; String + Empty yields String.
+pub fn vba_variant_add(a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    if a is .ErrVal(_) || b is .ErrVal(_) {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    if a is .Null || b is .Null {
+        return .Ok(.Null)
+    }
+    match (a, b) {
+        (.Str(sa), .Str(sb)) => {
+            let out = sa.clone()
+            out.push(sb)
+            .Ok(.Str(out))
+        },
+        (.Str(sa), .Empty) => .Ok(.Str(sa.clone())),
+        (.Empty, .Str(sb)) => .Ok(.Str(sb.clone())),
+        (lhs, rhs) => eval_numeric_variant(.Add, lhs, rhs),
+    }
+}
+
+/// Variant `-` operator with Null propagation, Empty-as-zero, and widening on overflow.
+pub fn vba_variant_sub(a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    eval_variant_arith(.Sub, a, b)
+}
+
+/// Variant `*` operator with Null propagation, Empty-as-zero, and widening on overflow.
+pub fn vba_variant_mul(a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    eval_variant_arith(.Mul, a, b)
+}
+
+/// Variant `&` string concatenation operator.
+/// Null & Null yields Null; Null & x and Empty & x yield CStr(x).
+pub fn vba_variant_concat(a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    if a is .ErrVal(_) || b is .ErrVal(_) {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    match (a, b) {
+        (.Null, .Null) => .Ok(.Null),
+        (.Null, rhs) => match vba_cstr(rhs) {
+            .Ok(s) => .Ok(.Str(s)),
+            .Err(e) => .Err(e),
+        },
+        (lhs, .Null) => match vba_cstr(lhs) {
+            .Ok(s) => .Ok(.Str(s)),
+            .Err(e) => .Err(e),
+        },
+        (lhs, rhs) => {
+            let sa = match vba_cstr(lhs) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            }
+            let sb = match vba_cstr(rhs) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            }
+            let out = sa
+            out.push(sb)
+            .Ok(.Str(out))
+        },
+    }
+}
+
+/// VBA logical/bitwise `Not`: preserves Bool, inverts bits for integers, propagates Null.
+pub fn vba_bitwise_not(v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    match v {
+        .Empty => .Ok(.Integer(-1i16)),
+        .Null => .Ok(.Null),
+        .Bool(b) => .Ok(.Bool(!b)),
+        .Integer(n) => .Ok(.Integer((-1i64 - n.to_i64()).to_i16())),
+        .Long(n) => .Ok(.Long((-1i64 - n.to_i64()).to_i32())),
+        .Double(x) => match vba_clng(.Double(x)) {
+            .Ok(n) => .Ok(.Long((-1i64 - n.to_i64()).to_i32())),
+            .Err(e) => .Err(e),
+        },
+        .Str(s) => match parse_vba_number_str(s) {
+            .Err(e) => .Err(e),
+            .Ok(x) => match bankers_round_f64(x) {
+                .Err(e) => .Err(e),
+                .Ok(r) => match i64_to_i32_checked(r) {
+                    .Err(e) => .Err(e),
+                    .Ok(n) => .Ok(.Long((-1i64 - n.to_i64()).to_i32())),
+                },
+            },
+        },
+        .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+    }
+}

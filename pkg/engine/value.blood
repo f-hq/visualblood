@@ -1,0 +1,382 @@
+/// VBA runtime value representation, VarType tags, Banker's rounding, and coercions.
+namespace engine
+
+/// Standard MS-VBAL runtime error codes supported by the core engine.
+@derive(Copy, Eq, Show)
+pub enum VbaErrCode {
+    InvalidProcedureCall,
+    Overflow,
+    SubscriptOutOfRange,
+    DivisionByZero,
+    TypeMismatch,
+    InvalidUseOfNull,
+}
+
+pub fn VbaErrCode.number(code: VbaErrCode) -> i32 {
+    match code {
+        .InvalidProcedureCall => 5i32,
+        .Overflow => 6i32,
+        .SubscriptOutOfRange => 9i32,
+        .DivisionByZero => 11i32,
+        .TypeMismatch => 13i32,
+        .InvalidUseOfNull => 94i32,
+    }
+}
+
+pub fn VbaErrCode.default_message(code: VbaErrCode) -> str {
+    match code {
+        .InvalidProcedureCall => "Invalid procedure call or argument",
+        .Overflow => "Overflow",
+        .SubscriptOutOfRange => "Subscript out of range",
+        .DivisionByZero => "Division by zero",
+        .TypeMismatch => "Type mismatch",
+        .InvalidUseOfNull => "Invalid use of Null",
+    }
+}
+
+/// Structured VBA runtime error carrying an MS-VBAL error number and message.
+@derive(Eq, Show)
+pub struct VbaRuntimeErr {
+    pub number: i32,
+    pub message: str,
+}
+
+pub fn VbaRuntimeErr.new(number: i32, message: str) -> VbaRuntimeErr {
+    VbaRuntimeErr { number: number, message: message.clone() }
+}
+
+pub fn VbaRuntimeErr.from_code(code: VbaErrCode) -> VbaRuntimeErr {
+    VbaRuntimeErr {
+        number: code.number(),
+        message: code.default_message(),
+    }
+}
+
+pub fn VbaRuntimeErr.invalid_procedure_call() -> VbaRuntimeErr {
+    VbaRuntimeErr.from_code(.InvalidProcedureCall)
+}
+
+pub fn VbaRuntimeErr.overflow() -> VbaRuntimeErr {
+    VbaRuntimeErr.from_code(.Overflow)
+}
+
+pub fn VbaRuntimeErr.subscript_out_of_range() -> VbaRuntimeErr {
+    VbaRuntimeErr.from_code(.SubscriptOutOfRange)
+}
+
+pub fn VbaRuntimeErr.division_by_zero() -> VbaRuntimeErr {
+    VbaRuntimeErr.from_code(.DivisionByZero)
+}
+
+pub fn VbaRuntimeErr.type_mismatch() -> VbaRuntimeErr {
+    VbaRuntimeErr.from_code(.TypeMismatch)
+}
+
+pub fn VbaRuntimeErr.invalid_use_of_null() -> VbaRuntimeErr {
+    VbaRuntimeErr.from_code(.InvalidUseOfNull)
+}
+
+/// Tagged runtime value for VBA Variant storage and dynamic operations.
+@derive(Eq, Show)
+pub enum VbaValue {
+    Empty,
+    Null,
+    Integer(i16),
+    Long(i32),
+    Double(f64),
+    Str(str),
+    ErrVal(i32),
+    Bool(bool),
+}
+
+/// Returns the exact MS-VBAL VarType numeric tag for a runtime value.
+pub fn vba_var_type(v: VbaValue) -> i32 {
+    match v {
+        .Empty => 0i32,
+        .Null => 1i32,
+        .Integer(_) => 2i32,
+        .Long(_) => 3i32,
+        .Double(_) => 5i32,
+        .Str(_) => 8i32,
+        .ErrVal(_) => 10i32,
+        .Bool(_) => 11i32,
+    }
+}
+
+pub fn vba_is_empty(v: VbaValue) -> bool {
+    v is .Empty
+}
+
+pub fn vba_is_null(v: VbaValue) -> bool {
+    v is .Null
+}
+
+/// Bounds-checks an i64 value against VBA Integer [-32768, 32767] before narrowing.
+pub fn i64_to_i16_checked(n: i64) -> Result<i16, VbaRuntimeErr> {
+    if n < -32768 || n > 32767 {
+        .Err(VbaRuntimeErr.overflow())
+    } else {
+        .Ok(n.to_i16())
+    }
+}
+
+/// Bounds-checks an i64 value against VBA Long [-2147483648, 2147483647] before narrowing.
+pub fn i64_to_i32_checked(n: i64) -> Result<i32, VbaRuntimeErr> {
+    if n < -2147483648 || n > 2147483647 {
+        .Err(VbaRuntimeErr.overflow())
+    } else {
+        .Ok(n.to_i32())
+    }
+}
+
+/// Rounds an IEEE 754 f64 to the nearest integer, ties to even (Banker's rounding).
+/// Returns VBA Error 6 (Overflow) for NaN, infinities, or values outside i64 range.
+pub fn bankers_round_f64(x: f64) -> Result<i64, VbaRuntimeErr> {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) {
+        return .Err(VbaRuntimeErr.overflow())
+    }
+    let rounded = std.f64.round_ties_even(x)
+    // -2^63 is exact in f64; 2^63 is exact in f64 and equals i64::MAX + 1.
+    if rounded < -9223372036854775808.0 || rounded >= 9223372036854775808.0 {
+        return .Err(VbaRuntimeErr.overflow())
+    }
+    .Ok(rounded.to_i64())
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+priv fn is_valid_vba_decimal(s: str) -> bool {
+    let n = s.len()
+    if n == 0 {
+        return false
+    }
+    let idx: u64 = if s.byte(0) == 0x2Bu8 || s.byte(0) == 0x2Du8 {
+        1
+    } else {
+        0
+    }
+    if idx >= n {
+        return false
+    }
+    let saw_digit = false
+    let saw_dot = false
+    let i = idx
+    let cur = loop (pos: u64 = i, digit: bool = saw_digit, dot: bool = saw_dot) {
+        if pos >= n {
+            break (pos, digit, dot)
+        }
+        let b = s.byte(pos)
+        if is_ascii_digit(b) {
+            continue(pos + 1, true, dot)
+        } else if b == 0x2Eu8 && !dot {
+            continue(pos + 1, digit, true)
+        } else {
+            break (pos, digit, dot)
+        }
+    }
+    if !cur.1 {
+        return false
+    }
+    let pos = cur.0
+    if pos == n {
+        return true
+    }
+    let exp_b = s.byte(pos)
+    if exp_b != 0x65u8 && exp_b != 0x45u8 {
+        return false
+    }
+    let epos = pos + 1
+    if epos >= n {
+        return false
+    }
+    let epos2 = if s.byte(epos) == 0x2Bu8 || s.byte(epos) == 0x2Du8 {
+        epos + 1
+    } else {
+        epos
+    }
+    if epos2 >= n {
+        return false
+    }
+    loop (p: u64 = epos2) {
+        if p >= n {
+            break true
+        }
+        if !is_ascii_digit(s.byte(p)) {
+            break false
+        }
+        continue(p + 1)
+    }
+}
+
+priv fn ascii_eq_ignore_case(a: str, lower_target: str) -> bool {
+    if a.len() != lower_target.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= a.len() {
+            break true
+        }
+        let b = a.byte(i)
+        let lb = if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+        if lb != lower_target.byte(i) {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+/// Parses a trimmed VBA numeric string into a finite f64.
+/// Non-numeric syntax yields Error 13 (Type mismatch); overflow to infinity yields Error 6.
+pub fn parse_vba_number_str(s: str) -> Result<f64, VbaRuntimeErr> {
+    let trimmed = s.trim()
+    if !is_valid_vba_decimal(trimmed) {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    let parsed: Result<f64, VbaRuntimeErr> = try {
+        .Ok(std.num.parse_f64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .Err(VbaRuntimeErr.type_mismatch()),
+    }
+    match parsed {
+        .Err(e) => .Err(e),
+        .Ok(x) => {
+            if std.f64.is_finite(x) {
+                .Ok(x)
+            } else {
+                .Err(VbaRuntimeErr.overflow())
+            }
+        },
+    }
+}
+
+/// Converts a VBA value to Integer (i16) using Banker's rounding and checked bounds.
+pub fn vba_cint(v: VbaValue) -> Result<i16, VbaRuntimeErr> {
+    match v {
+        .Empty => .Ok(0i16),
+        .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .Integer(n) => .Ok(n),
+        .Long(n) => i64_to_i16_checked(n.to_i64()),
+        .Double(x) => {
+            match bankers_round_f64(x) {
+                .Ok(r) => i64_to_i16_checked(r),
+                .Err(e) => .Err(e),
+            }
+        },
+        .Bool(true) => .Ok(-1i16),
+        .Bool(false) => .Ok(0i16),
+        .Str(s) => {
+            match parse_vba_number_str(s) {
+                .Err(e) => .Err(e),
+                .Ok(x) => match bankers_round_f64(x) {
+                    .Ok(r) => i64_to_i16_checked(r),
+                    .Err(e) => .Err(e),
+                },
+            }
+        },
+        .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+    }
+}
+
+/// Converts a VBA value to Long (i32) using Banker's rounding and checked bounds.
+pub fn vba_clng(v: VbaValue) -> Result<i32, VbaRuntimeErr> {
+    match v {
+        .Empty => .Ok(0i32),
+        .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .Integer(n) => .Ok(n.to_i32()),
+        .Long(n) => .Ok(n),
+        .Double(x) => {
+            match bankers_round_f64(x) {
+                .Ok(r) => i64_to_i32_checked(r),
+                .Err(e) => .Err(e),
+            }
+        },
+        .Bool(true) => .Ok(-1i32),
+        .Bool(false) => .Ok(0i32),
+        .Str(s) => {
+            match parse_vba_number_str(s) {
+                .Err(e) => .Err(e),
+                .Ok(x) => match bankers_round_f64(x) {
+                    .Ok(r) => i64_to_i32_checked(r),
+                    .Err(e) => .Err(e),
+                },
+            }
+        },
+        .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+    }
+}
+
+/// Converts a VBA value to Double (f64).
+pub fn vba_cdbl(v: VbaValue) -> Result<f64, VbaRuntimeErr> {
+    match v {
+        .Empty => .Ok(0.0),
+        .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .Integer(n) => .Ok(n.to_f64()),
+        .Long(n) => .Ok(n.to_f64()),
+        .Double(x) => .Ok(x),
+        .Bool(true) => .Ok(-1.0),
+        .Bool(false) => .Ok(0.0),
+        .Str(s) => parse_vba_number_str(s),
+        .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+    }
+}
+
+/// Converts a VBA value to Boolean (0 -> false, non-zero -> true, Null -> Error 94).
+pub fn vba_cbool(v: VbaValue) -> Result<bool, VbaRuntimeErr> {
+    match v {
+        .Empty => .Ok(false),
+        .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .Integer(n) => .Ok(n != 0i16),
+        .Long(n) => .Ok(n != 0i32),
+        .Double(x) => {
+            if std.f64.is_nan(x) {
+                .Err(VbaRuntimeErr.overflow())
+            } else {
+                .Ok(x != 0.0)
+            }
+        },
+        .Bool(b) => .Ok(b),
+        .Str(s) => {
+            let trimmed = s.trim()
+            if ascii_eq_ignore_case(trimmed, "true") {
+                .Ok(true)
+            } else if ascii_eq_ignore_case(trimmed, "false") {
+                .Ok(false)
+            } else {
+                match parse_vba_number_str(trimmed) {
+                    .Ok(x) => .Ok(x != 0.0),
+                    .Err(e) => .Err(e),
+                }
+            }
+        },
+        .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+    }
+}
+
+priv fn format_vba_f64(x: f64) -> str {
+    if x == 0.0 {
+        return "0"
+    }
+    let raw = "$x"
+    try {
+        std.text.strip_suffix(raw, ".0")?
+    } catch {
+        std.NotFound { .. } => raw,
+    }
+}
+
+/// Converts a VBA value to String. Null produces Error 94.
+pub fn vba_cstr(v: VbaValue) -> Result<str, VbaRuntimeErr> {
+    match v {
+        .Empty => .Ok(""),
+        .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .Integer(n) => .Ok("$n"),
+        .Long(n) => .Ok("$n"),
+        .Double(x) => .Ok(format_vba_f64(x)),
+        .Str(s) => .Ok(s.clone()),
+        .Bool(true) => .Ok("True"),
+        .Bool(false) => .Ok("False"),
+        .ErrVal(code) => .Ok("Error $code"),
+    }
+}

@@ -1,0 +1,195 @@
+namespace engine
+
+test "var_type returns exact MS-VBAL tags for all variants" {
+    assert vba_var_type(.Empty) == 0i32
+    assert vba_var_type(.Null) == 1i32
+    assert vba_var_type(.Integer(42i16)) == 2i32
+    assert vba_var_type(.Long(42i32)) == 3i32
+    assert vba_var_type(.Double(3.5)) == 5i32
+    assert vba_var_type(.Str("hi")) == 8i32
+    assert vba_var_type(.ErrVal(6i32)) == 10i32
+    assert vba_var_type(.Bool(true)) == 11i32
+
+    assert vba_is_empty(.Empty)
+    assert !vba_is_empty(.Null)
+    assert vba_is_null(.Null)
+    assert !vba_is_null(.Empty)
+}
+
+test "error codes match MS-VBAL numbers" {
+    assert VbaErrCode.InvalidProcedureCall.number() == 5i32
+    assert VbaErrCode.Overflow.number() == 6i32
+    assert VbaErrCode.SubscriptOutOfRange.number() == 9i32
+    assert VbaErrCode.DivisionByZero.number() == 11i32
+    assert VbaErrCode.TypeMismatch.number() == 13i32
+    assert VbaErrCode.InvalidUseOfNull.number() == 94i32
+}
+
+test "bankers rounding ties to even including negative halves" {
+    assert bankers_round_f64(0.5) == .Ok(0i64)
+    assert bankers_round_f64(1.5) == .Ok(2i64)
+    assert bankers_round_f64(2.5) == .Ok(2i64)
+    assert bankers_round_f64(3.5) == .Ok(4i64)
+    assert bankers_round_f64(-0.5) == .Ok(0i64)
+    assert bankers_round_f64(-1.5) == .Ok(-2i64)
+    assert bankers_round_f64(-2.5) == .Ok(-2i64)
+    assert bankers_round_f64(-3.5) == .Ok(-4i64)
+
+    assert bankers_round_f64(std.f64.NAN) == .Err(VbaRuntimeErr.overflow())
+    assert bankers_round_f64(std.f64.INFINITY) == .Err(VbaRuntimeErr.overflow())
+    assert bankers_round_f64(std.f64.NEG_INFINITY) == .Err(VbaRuntimeErr.overflow())
+    assert bankers_round_f64(9223372036854775808.0) == .Err(VbaRuntimeErr.overflow())
+}
+
+test "vba_cint handles booleans, rounding, bounds, Empty, Null, and Str" {
+    assert vba_cint(.Empty) == .Ok(0i16)
+    assert vba_cint(.Null) == .Err(VbaRuntimeErr.invalid_use_of_null())
+    assert vba_cint(.Bool(true)) == .Ok(-1i16)
+    assert vba_cint(.Bool(false)) == .Ok(0i16)
+
+    assert vba_cint(.Double(2.5)) == .Ok(2i16)
+    assert vba_cint(.Double(3.5)) == .Ok(4i16)
+    assert vba_cint(.Double(-2.5)) == .Ok(-2i16)
+    assert vba_cint(.Double(-3.5)) == .Ok(-4i16)
+
+    assert vba_cint(.Long(32767i32)) == .Ok(32767i16)
+    assert vba_cint(.Long(32768i32)) == .Err(VbaRuntimeErr.overflow())
+    assert vba_cint(.Long(-32768i32)) == .Ok(-32768i16)
+    assert vba_cint(.Long(-32769i32)) == .Err(VbaRuntimeErr.overflow())
+
+    assert vba_cint(.Str(" 2.5 ")) == .Ok(2i16)
+    assert vba_cint(.Str("3.5")) == .Ok(4i16)
+    assert vba_cint(.Str("32768")) == .Err(VbaRuntimeErr.overflow())
+    assert vba_cint(.Str("abc")) == .Err(VbaRuntimeErr.type_mismatch())
+    assert vba_cint(.Str("")) == .Err(VbaRuntimeErr.type_mismatch())
+    assert vba_cint(.Str("NaN")) == .Err(VbaRuntimeErr.type_mismatch())
+    assert vba_cint(.Str("inf")) == .Err(VbaRuntimeErr.type_mismatch())
+    assert vba_cint(.Str("True")) == .Err(VbaRuntimeErr.type_mismatch())
+    assert vba_cint(.ErrVal(6i32)) == .Err(VbaRuntimeErr.type_mismatch())
+}
+
+test "vba_clng, vba_cdbl, vba_cbool, and vba_cstr coercions" {
+    assert vba_clng(.Empty) == .Ok(0i32)
+    assert vba_clng(.Null) == .Err(VbaRuntimeErr.invalid_use_of_null())
+    assert vba_clng(.Bool(true)) == .Ok(-1i32)
+    assert vba_clng(.Double(2147483647.0)) == .Ok(2147483647i32)
+    assert vba_clng(.Double(2147483648.0)) == .Err(VbaRuntimeErr.overflow())
+    assert vba_clng(.Double(-2147483648.0)) == .Ok(-2147483648i32)
+    assert vba_clng(.Double(-2147483649.0)) == .Err(VbaRuntimeErr.overflow())
+
+    assert vba_cdbl(.Empty) == .Ok(0.0)
+    assert vba_cdbl(.Null) == .Err(VbaRuntimeErr.invalid_use_of_null())
+    assert vba_cdbl(.Bool(true)) == .Ok(-1.0)
+    assert vba_cdbl(.Str("12.5")) == .Ok(12.5)
+    assert vba_cdbl(.Str("1e309")) == .Err(VbaRuntimeErr.overflow())
+    assert vba_cdbl(.Str("bad")) == .Err(VbaRuntimeErr.type_mismatch())
+
+    assert vba_cbool(.Empty) == .Ok(false)
+    assert vba_cbool(.Null) == .Err(VbaRuntimeErr.invalid_use_of_null())
+    assert vba_cbool(.Integer(0i16)) == .Ok(false)
+    assert vba_cbool(.Integer(-1i16)) == .Ok(true)
+    assert vba_cbool(.Long(5i32)) == .Ok(true)
+    assert vba_cbool(.Double(0.0)) == .Ok(false)
+    assert vba_cbool(.Double(0.1)) == .Ok(true)
+    assert vba_cbool(.Str("True")) == .Ok(true)
+    assert vba_cbool(.Str("false")) == .Ok(false)
+    assert vba_cbool(.Str("0")) == .Ok(false)
+    assert vba_cbool(.Str("7")) == .Ok(true)
+    assert vba_cbool(.Str("nope")) == .Err(VbaRuntimeErr.type_mismatch())
+
+    assert vba_cstr(.Empty) == .Ok("")
+    assert vba_cstr(.Null) == .Err(VbaRuntimeErr.invalid_use_of_null())
+    assert vba_cstr(.Bool(true)) == .Ok("True")
+    assert vba_cstr(.Bool(false)) == .Ok("False")
+    assert vba_cstr(.Integer(-1i16)) == .Ok("-1")
+    assert vba_cstr(.Long(730000i32)) == .Ok("730000")
+    assert vba_cstr(.Str("hello")) == .Ok("hello")
+    assert vba_cstr(.Double(0.0)) == .Ok("0")
+    assert vba_cstr(.Double(2.5)) == .Ok("2.5")
+    assert vba_cstr(.Double(4.0)) == .Ok("4")
+}
+
+test "checked i16 and i32 arithmetic matches probe overflow semantics" {
+    assert vba_mul_i16(2000i16, 365i16) == .Err(VbaRuntimeErr.overflow())
+    assert vba_mul_i32(2000i32, 365i32) == .Ok(730000i32)
+
+    assert vba_add_i16(32767i16, 1i16) == .Err(VbaRuntimeErr.overflow())
+    assert vba_sub_i16(-32768i16, 1i16) == .Err(VbaRuntimeErr.overflow())
+    assert vba_add_i16(100i16, -50i16) == .Ok(50i16)
+    assert vba_sub_i16(100i16, 150i16) == .Ok(-50i16)
+
+    assert vba_add_i32(2147483647i32, 1i32) == .Err(VbaRuntimeErr.overflow())
+    assert vba_sub_i32(-2147483648i32, 1i32) == .Err(VbaRuntimeErr.overflow())
+    assert vba_mul_i32(50000i32, 50000i32) == .Err(VbaRuntimeErr.overflow())
+}
+
+test "variant arithmetic, concat, Null propagation, and bitwise Not" {
+    assert vba_variant_add(.Null, .Integer(1i16)) == .Ok(.Null)
+    assert vba_variant_add(.Integer(1i16), .Null) == .Ok(.Null)
+    assert vba_variant_sub(.Null, .Long(5i32)) == .Ok(.Null)
+    assert vba_variant_mul(.Double(2.0), .Null) == .Ok(.Null)
+
+    assert vba_variant_add(.Empty, .Integer(1i16)) == .Ok(.Integer(1i16))
+    assert vba_variant_add(.Empty, .Long(5i32)) == .Ok(.Long(5i32))
+    assert vba_variant_add(.Empty, .Empty) == .Ok(.Integer(0i16))
+
+    // Variant Integer + Integer promotes to Long on i16 overflow.
+    assert vba_variant_add(.Integer(32767i16), .Integer(1i16)) == .Ok(.Long(32768i32))
+    assert vba_variant_mul(.Integer(2000i16), .Integer(365i16)) == .Ok(.Long(730000i32))
+    assert vba_variant_add(.Str("1"), .Str("2")) == .Ok(.Str("12"))
+    assert vba_variant_add(.Str("1"), .Empty) == .Ok(.Str("1"))
+    assert vba_variant_add(.Str("1"), .Integer(2i16)) == .Ok(.Double(3.0))
+
+    // Variant Long overflow promotes to Double.
+    assert vba_variant_add(.Long(2147483647i32), .Long(1i32)) == .Ok(.Double(2147483648.0))
+
+    // Concatenation (&)
+    assert vba_variant_concat(.Str("1"), .Str("2")) == .Ok(.Str("12"))
+    assert vba_variant_concat(.Null, .Str("x")) == .Ok(.Str("x"))
+    assert vba_variant_concat(.Str("x"), .Null) == .Ok(.Str("x"))
+    assert vba_variant_concat(.Null, .Null) == .Ok(.Null)
+    assert vba_variant_concat(.Empty, .Str("x")) == .Ok(.Str("x"))
+    assert vba_variant_concat(.Integer(1i16), .Long(2i32)) == .Ok(.Str("12"))
+
+    // Bitwise / logical Not
+    assert vba_bitwise_not(.Bool(true)) == .Ok(.Bool(false))
+    assert vba_bitwise_not(.Bool(false)) == .Ok(.Bool(true))
+    assert vba_bitwise_not(.Integer(-1i16)) == .Ok(.Integer(0i16))
+    assert vba_bitwise_not(.Integer(0i16)) == .Ok(.Integer(-1i16))
+    assert vba_bitwise_not(.Integer(-32768i16)) == .Ok(.Integer(32767i16))
+    assert vba_bitwise_not(.Long(-1i32)) == .Ok(.Long(0i32))
+    assert vba_bitwise_not(.Long(0i32)) == .Ok(.Long(-1i32))
+    assert vba_bitwise_not(.Null) == .Ok(.Null)
+    assert vba_bitwise_not(.Empty) == .Ok(.Integer(-1i16))
+}
+
+test "property: checked i16 overflow and bankers rounding symmetry" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    let a = t.int_span(-32768, 32767)
+    let b = t.int_span(-32768, 32767)
+
+    let add_wide = a + b
+    let add_got = vba_add_i16(a.to_i16(), b.to_i16())
+    if add_wide < -32768 || add_wide > 32767 {
+        assert add_got == .Err(VbaRuntimeErr.overflow())
+    } else {
+        assert add_got == .Ok(add_wide.to_i16())
+    }
+
+    let mul_wide = a * b
+    let mul_got = vba_mul_i16(a.to_i16(), b.to_i16())
+    if mul_wide < -32768 || mul_wide > 32767 {
+        assert mul_got == .Err(VbaRuntimeErr.overflow())
+    } else {
+        assert mul_got == .Ok(mul_wide.to_i16())
+    }
+
+    // Banker's rounding symmetry across integer and quarter-step values.
+    let k = t.int_span(-1000000, 1000000)
+    let frac = t.pick(4)
+    let x = k.to_f64() + (frac.to_f64() * 0.25)
+    match (bankers_round_f64(x), bankers_round_f64(-x)) {
+        (.Ok(pos), .Ok(neg)) => assert neg == -pos,
+        _ => assert false,
+    }
+}
