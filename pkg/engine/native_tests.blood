@@ -1,0 +1,110 @@
+/// Tests of the run time of native programs, driven the way generated code does it.
+/// `tools/native/check_native.py` compares whole programs.
+namespace engine
+
+test "lines come back from their runs" {
+    assert lines_of(5, [0, 3, 2, 4, 4, 9]) == [3u32, 3u32, 4u32, 4u32, 9u32]
+    assert lines_of(2, [0, 7]) == [7u32, 7u32]
+    assert lines_of(0, []).is_empty()
+}
+
+/// Tables of a program with one procedure of 6 instructions on lines 2 to 4.
+priv fn one_procedure() -> Program {
+    let main = ProcCode {
+        name: "Main",
+        param_kinds: [],
+        return_kind: .Void,
+        num_long_regs: 1u16,
+        num_bool_regs: 0u16,
+        num_str_regs: 0u16,
+        code: [],
+        stmt_lines: lines_of(6, [0, 2, 2, 3, 5, 4]),
+        call_arg_regs: [],
+        stmt_starts: [0u32, 2u32, 5u32],
+    }
+    Program {
+        module_name: "m",
+        string_consts: [],
+        procs: [move main],
+        entry_proc: .Some(0u32),
+        modules: [ModuleInfo { name: "m", label: "m.bas", is_class: false }],
+    }
+}
+
+priv fn steps(max_instructions: u64) -> Limits {
+    Limits { max_instructions, ..Limits.default() }
+}
+
+/// How a program ended, as `vb` shows it.
+priv fn ending(move rt: Native) -> str {
+    match rt.finish() {
+        .Ok(.Completed { output, .. }) => output.clone(),
+        .Ok(.Failed { diagnostics }) => diagnostics[0].format(),
+        .Err(i) => "text $i is not UTF-8",
+    }
+}
+
+test "a frame opens, prints and closes" {
+    let .Ok(rt) = Native.start(one_procedure(), [], .None, [], steps(100)) else { assert false; return }
+    assert rt.next_frame(0) == .Some(0u32)
+    assert !rt.spend(0u32, 2)
+    assert !rt.print_long(1u32, 42i32)
+    rt.leave()
+    assert rt.next_frame(0) == .None
+    assert !rt.busy
+    assert rt.steps() == 2
+    assert ending(move rt) == "42\n"
+}
+
+test "the limit stops at the instruction that it does not allow" {
+    // Instruction 3 of the ones counted together is the first one behind the limit.
+    let .Ok(rt) = Native.start(one_procedure(), [], .None, [], steps(3)) else { assert false; return }
+    assert rt.next_frame(0) == .Some(0u32)
+    assert rt.spend(0u32, 6)
+    assert rt.next_frame(0) == .None
+    assert ending(move rt) == "m.bas:3:1: [run/VB5002] instruction count exceeds limit of 3"
+}
+
+test "an error in front of the limit comes first" {
+    let .Ok(rt) = Native.start(one_procedure(), [], .None, [], steps(3)) else { assert false; return }
+    assert rt.next_frame(0) == .Some(0u32)
+    // All 6 are counted, and the second one fails, so 4 did not run.
+    assert !rt.plan(0u32, 6)
+    rt.overflow(1u32, 4)
+    assert rt.next_frame(0) == .None
+    assert rt.steps() == 2
+    assert ending(move rt) == "m.bas:2:1: [run/VB4006] Overflow (Error 6)"
+}
+
+test "an error behind the limit never happens" {
+    let .Ok(rt) = Native.start(one_procedure(), [], .None, [], steps(3)) else { assert false; return }
+    assert rt.next_frame(0) == .Some(0u32)
+    assert !rt.plan(0u32, 6)
+    rt.overflow(5u32, 0)
+    assert rt.next_frame(0) == .None
+    assert ending(move rt) == "m.bas:3:1: [run/VB5002] instruction count exceeds limit of 3"
+}
+
+test "a handler goes on at the next statement" {
+    let .Ok(rt) = Native.start(one_procedure(), [], .None, [], steps(100)) else { assert false; return }
+    assert rt.next_frame(0) == .Some(0u32)
+    rt.on_error(.ResumeNext)
+    assert !rt.plan(0u32, 2)
+    rt.overflow(1u32, 0)
+    assert rt.next_frame(1) == .None
+    // It goes on behind the failed instruction, which therefore has no result.
+    assert rt.has_moved(2u32)
+    assert rt.place() == 2u32
+    assert rt.err_number() == 6i32
+}
+
+test "calls without a frame count for the depth and the storage" {
+    let .Ok(rt) = Native.start(one_procedure(), [], .None, [], steps(100)) else { assert false; return }
+    assert rt.next_frame(0) == .Some(0u32)
+    for _ in 0..255 {
+        assert !rt.call(1u32, 80)
+    }
+    assert rt.call(1u32, 80)
+    assert rt.next_frame(0) == .None
+    assert ending(move rt) == "m.bas:2:1: [run/VB5001] call depth exceeds limit of 256 frames"
+}

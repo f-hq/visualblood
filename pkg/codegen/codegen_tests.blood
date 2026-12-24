@@ -1,0 +1,271 @@
+namespace codegen
+
+/// Files of a program, or a message about why there are none.
+priv fn files_of(source: str, entry: Option<str>) -> Result<Vec<File>, str> {
+    let raw = std.bytes.of_str(source)
+    match engine.compile_buffer("m.bas", raw.view_of(), engine.Profile.default(), engine.Limits.default()) {
+        .Ok(vp) => {
+            let options = Options { entry: entry.clone(), limits: engine.Limits.default(), toolchain: "0.0.21" }
+            generate(vp, [Source { label: "m.bas", text: source.clone() }], options)
+        },
+        .Err(diagnostics) => .Err(diagnostics[0].format()),
+    }
+}
+
+/// Text of one file, or the message.
+priv fn file_text(source: str, path: str) -> str {
+    match files_of(source, .None) {
+        .Ok(files) => {
+            for file in files {
+                if file.path == path {
+                    return file.text.clone()
+                }
+            }
+            "no file $path"
+        },
+        .Err(message) => message,
+    }
+}
+
+/// The procedures of a module without a name of its own.
+priv fn code_of(source: str) -> str {
+    file_text(source, "vba_prog/m_m_module.blood")
+}
+
+/// Depth of the braces at the end of a source, or -1 when one closes too much.
+priv fn final_depth(text: str) -> i64 {
+    let depth: i64 = 0
+    for line in text.lines() {
+        let in_text = false
+        let i: u64 = 0
+        while i < line.len() {
+            let c = line.byte(i)
+            if in_text {
+                if c == 0x5Cu8 {
+                    i = i + 1
+                } else if c == 0x22u8 {
+                    in_text = false
+                }
+            } else if c == 0x22u8 {
+                in_text = true
+            } else if c == 0x2Fu8 && i + 1 < line.len() && line.byte(i + 1) == 0x2Fu8 {
+                break
+            } else if c == 0x7Bu8 {
+                depth = depth + 1
+            } else if c == 0x7Du8 {
+                depth = depth - 1
+                if depth < 0 {
+                    return -1
+                }
+            }
+            i = i + 1
+        }
+        if in_text {
+            return -1
+        }
+    }
+    depth
+}
+
+priv const NUMBERS: str = "Function Sum(ByVal n As Long) As Long\nDim i As Long\nFor i = 1 To n\nSum = Sum + i\nIf Sum > 50 Then Exit For\nNext\nEnd Function\nSub Main()\nDebug.Print Sum(20)\nEnd Sub\n"
+
+test "a procedure on numbers is a function on Blood variables" {
+    let code = code_of(NUMBERS)
+    assert code.contains("fn vba_Sum(mut rt: engine.Native, n0: i32) -> i32 {")
+    assert code.contains("loop {")
+    assert code.contains("let t1 = n1.to_i64() + n2.to_i64()")
+    assert code.contains("// 4: Sum = Sum + i")
+    // It has no frame, and the caller says what it takes.
+    assert !code[0..code.find("fn vba_Main")?].contains("rt.leave()")
+    assert code.contains("let t1 = vba_Sum(mut rt, n0)")
+}
+
+test "the program has no capabilities and no code of the compiler" {
+    assert file_text(NUMBERS, "vba_prog/package.blood").contains("\n    caps: []\n")
+    let tables = file_text(NUMBERS, "vba_prog/tables.blood")
+    assert tables.contains("code: [],")
+    assert !tables.contains("Instr")
+    assert file_text(NUMBERS, "app_main/package.blood").contains("Dep { name: \"vba_prog\", caps: [] }")
+}
+
+test "the same program gives the same text" {
+    let first = files_of(NUMBERS, .None)
+    let second = files_of(NUMBERS, .None)
+    let .Ok(a) = first else { assert false; return }
+    let .Ok(b) = second else { assert false; return }
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i].path == b[i].path
+        assert a[i].text == b[i].text
+    }
+}
+
+test "an entry that cannot start is refused" {
+    let cases: [(Option<str>, str)] = [
+        (.Some("Nope"), "module has no procedure 'Nope'"),
+        (.Some("Hidden"), "entry 'Hidden' is Private"),
+        (.None, "module has no public parameterless Sub Main to run"),
+    ]
+    for case in cases {
+        let made = files_of("Sub Work()\nEnd Sub\nPrivate Sub Hidden()\nEnd Sub\n", case.0)
+        assert if made is .Err(message) { message == case.1 } else { false }
+    }
+}
+
+test "a Main with parameters takes the texts of the command line" {
+    assert files_of("Sub Main(ByVal s As String)\nDebug.Print s\nEnd Sub\n", .None).is_ok()
+}
+
+test "On Error and Resume become numbered steps" {
+    let code = code_of("Sub Main()\nDim n As Long\nOn Error GoTo Oops\nn = 1 \\ n\nDebug.Print n\nExit Sub\nOops:\nn = 1\nResume\nEnd Sub\n")
+    assert code.contains("match pc {")
+    assert code.contains("rt.on_error(.GoToLabel { target_ip: ")
+    assert code.contains("rt.resume(")
+    assert code.contains("pc = resolve(mut rt, me)")
+}
+
+test "a jump out of two loops leaves both" {
+    let code = code_of("Function F() As Long\nDim i As Long, k As Long\nFor i = 1 To 9\nFor k = 1 To 9\nIf i * k = 12 Then GoTo Out\nF = F + 1\nNext\nNext\nF = -F\nOut:\nF = F * 2\nEnd Function\nSub Main()\nDebug.Print F\nEnd Sub\n")
+    assert code.contains(" = 0\n")
+    assert code.contains("let leave")
+    assert !code.contains("match pc {")
+    assert final_depth(code) == 0
+}
+
+test "a long chain of tests stays flat" {
+    let source = "Function F(ByVal n As Long) As Long\nSelect Case n\n"
+    for i in 0..30 {
+        source.push("Case $i\nF = n * $i\n")
+    }
+    source.push("End Select\nF = F + 1\nEnd Function\nSub Main()\nDebug.Print F(3)\nEnd Sub\n")
+    let deepest: u64 = 0
+    for line in code_of(source).lines() {
+        deepest = std.num.max(deepest, line.len() - line.trim_start().len())
+    }
+    assert deepest <= 6 * 4
+}
+
+test "a long procedure becomes several functions" {
+    let source = "Sub Main()\nDim n As Long\n"
+    for i in 0..200 {
+        source.push("n = (n * 3 + $i) Mod 1009\n")
+    }
+    source.push("Debug.Print n\nEnd Sub\n")
+    let code = code_of(source)
+    assert code.contains("struct vba_Main_numbers {")
+    assert code.contains("fn vba_Main_part1(")
+    assert final_depth(code) == 0
+}
+
+test "names and texts cannot break out of the source" {
+    assert quoted("a\"b\\c$$d\n\r\t\u{0}\u{202E}é") == "\"a\\\"b\\\\c$$$$d\\n\\r\\t\\u{0}\\u{202E}é\""
+    assert comment_text("x\u{2028}fn evil() {}\u{0}") == "x?fn evil() {}?"
+    assert plain_name("Größe 1") == "Gr__e_1"
+    let code = code_of("Sub Main()\nDebug.Print \"}\"\" // $${n}\" ' \u{202E} } comment\nEnd Sub\n")
+    assert code.contains("\"}\\\" // $$$${n}\"")
+    assert !code.contains("\u{202E}")
+    assert final_depth(code) == 0
+}
+
+test "procedures with the same name get different functions" {
+    let modules: [engine.ModuleSource] = [
+        engine.ModuleSource { label: "a.bas", kind: .Standard, bytes: std.bytes.of_str("Private Function F() As Long\nF = 1\nEnd Function\nSub Main()\nDebug.Print F\nOther\nEnd Sub\n") },
+        engine.ModuleSource { label: "b.bas", kind: .Standard, bytes: std.bytes.of_str("Private Function F() As Long\nF = 2\nEnd Function\nSub Other()\nDebug.Print F\nEnd Sub\n") },
+    ]
+    match engine.compile_project(modules, engine.Profile.default(), engine.Limits.default()) {
+        .Ok(vp) => {
+            let facts = study(vp.program())
+            for i in 0..facts.len() {
+                for k in 0..i {
+                    assert facts[i].name != facts[k].name
+                }
+            }
+        },
+        .Err(_) => {
+            assert false
+        },
+    }
+}
+
+/// Adds random statements. `depth` limits how they nest.
+priv fn add_statements(mut text: str, mut t: std.Tape, count: u64, depth: u64) {
+    let simple: [str] = [
+        "n = n + 1", "n = n * m", "m = n \\ 3", "d = d / n", "b = n > m", "s = s & n", "s = Mid(s, n, 2)", "v = v & s", "v = Null", "a(n) = m", "m = a(2)",
+        "Bump n", "Bump a(1)", "n = Twice(m)", "Debug.Print v", "Set c = New Collection", "c.Add n", "v = c(1)", "If n > 9 Then Exit Sub", "If b Then GoTo L1",
+        "If m = 2 Then GoTo L2", "Err.Raise n", "On Error Resume Next", "On Error GoTo L2", "On Error GoTo 0", "ReDim Preserve q(n)", "g = g + 1",
+    ]
+    for pick in t.bytes(count) {
+        let kind = pick.to_u64()
+        if depth == 0 || kind < 170 {
+            // Most programs have no handler, so that loops and branches get their own form.
+            let line = simple[kind % simple.len]
+            text.push(if line.starts_with("On Error") && kind < 140 { "n = 2" } else { line })
+            text.push("\n")
+            continue
+        }
+        match kind % 6 {
+            0 => {
+                text.push("If n < m Then\n")
+                add_statements(mut text, mut t, 2, depth - 1)
+                text.push("ElseIf b Then\n")
+                add_statements(mut text, mut t, 1, depth - 1)
+                text.push("Else\n")
+                add_statements(mut text, mut t, 2, depth - 1)
+                text.push("End If\n")
+            },
+            1 => {
+                text.push("For i$depth = 1 To m\n")
+                add_statements(mut text, mut t, 2, depth - 1)
+                text.push("If b Then Exit For\nNext\n")
+            },
+            2 => {
+                text.push("Do While n < 5\n")
+                add_statements(mut text, mut t, 2, depth - 1)
+                text.push("If n = 3 Then Exit Do\nn = n + 1\nLoop\n")
+            },
+            3 => {
+                text.push("Do\n")
+                add_statements(mut text, mut t, 1, depth - 1)
+                text.push("Loop Until n > m\n")
+            },
+            4 => {
+                text.push("Select Case n\nCase 1, 2\n")
+                add_statements(mut text, mut t, 1, depth - 1)
+                text.push("Case 3 To 7\n")
+                add_statements(mut text, mut t, 1, depth - 1)
+                text.push("Case Else\n")
+                add_statements(mut text, mut t, 1, depth - 1)
+                text.push("End Select\n")
+            },
+            _ => {
+                text.push("While b\nb = n > 2\n")
+                add_statements(mut text, mut t, 1, depth - 1)
+                text.push("Wend\n")
+            },
+        }
+    }
+}
+
+test "property: every program becomes text that is whole and always the same" (seed: u64, mut t: std.Tape) {
+    let text = "Private g As Long, a(3) As Long\nSub Bump(x As Long)\nx = x + 1\nEnd Sub\nFunction Twice(ByVal x As Long) As Long\nTwice = x * 2\nEnd Function\nSub Main()\nDim n As Long, m As Long, i1 As Long, i2 As Long, i3 As Long, d As Double, s As String, b As Boolean, v, q(), c As New Collection\n"
+    add_statements(mut text, mut t, 6, 3)
+    text.push("L1:\n")
+    add_statements(mut text, mut t, 5, 3)
+    text.push("L2:\nn = 0\nEnd Sub\n")
+    let ended = match (files_of(text, .None), files_of(text, .None)) {
+        (.Ok(files), .Ok(again)) => {
+            let found = "ok"
+            for i in 0..files.len() {
+                if files[i].text != again[i].text {
+                    found = "${files[i].path} differs"
+                } else if final_depth(files[i].text) != 0 {
+                    found = "${files[i].path} has braces that do not match"
+                }
+            }
+            found
+        },
+        (.Err(message), _) => message,
+        _ => "only the second one failed",
+    }
+    assert ended == "ok"
+}

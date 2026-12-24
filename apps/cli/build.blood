@@ -233,22 +233,35 @@ priv fn build_program(args: BuildArgs) -> u8 needs { std.sys.Fs, std.sys.Env, st
             return EXIT_BUILD
         },
     }
-    let code = compile_workspace(files.view_of(), engine_dir, dir, file.opt ?? "3", output)
-    if (try std.sys.Fs.remove_tree(dir)).is_err() {
-        std.sys.Stdio.eprintln("vb: warning: the temporary folder '$dir' is still there")
+    let level = file.opt ?? "3"
+    let job = Job { engine_dir, dir, level: level.clone(), output: output.clone() }
+    let code = compile_workspace(files.view_of(), job)
+    if (try std.sys.Fs.remove_tree(job.dir)).is_err() {
+        std.sys.Stdio.eprintln("vb: warning: the temporary folder '${job.dir}' is still there")
     }
-    if code == 0u8 { launch.write_stdout("built $output\n") } else { code }
+    if code == 0u8 { launch.write_stdout("built ${job.output}\n") } else { code }
 }
 
-/// Builds the program in a temporary folder and puts it in its place.
-priv fn compile_workspace(files: [codegen.File], engine_dir: str, dir: str, level: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    if (try write_workspace(files, engine_dir, dir)).is_err() {
+/// One run of the Blood compiler.
+priv struct Job {
+    engine_dir: str,
+    /// The temporary folder.
+    dir: str,
+    /// Value of `--opt`.
+    level: str,
+    output: str,
+}
+
+/// Builds the program in the temporary folder and puts it in its place.
+priv fn compile_workspace(files: [codegen.File], job: Job) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let dir = job.dir
+    if (try write_workspace(files, job.engine_dir, dir)).is_err() {
         std.sys.Stdio.eprintln("vb: cannot write to the temporary folder '$dir'")
         return EXIT_BUILD
     }
     let made = "$dir/program"
-    let options: Vec<str> = ["build", "app_main.main", "--opt", level.clone()]
-    if level != "0" {
+    let options: Vec<str> = ["build", "app_main.main", "--opt", job.level.clone()]
+    if job.level != "0" {
         options.push("--lto")
         options.push("thin")
     }
@@ -268,7 +281,7 @@ priv fn compile_workspace(files: [codegen.File], engine_dir: str, dir: str, leve
         std.sys.Stdio.eprintln(first_lines("${result.stdout}${result.stderr}", 20))
         return EXIT_BUILD
     }
-    place_program(made, output)
+    place_program(made, job.output)
 }
 
 priv fn first_lines(text: str, count: u64) -> str {

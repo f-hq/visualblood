@@ -14,6 +14,7 @@ The sections, which all run when none is named:
     refusals   builds that must fail with a clear message and leave no file
     random     random programs under random limits against `vb run`
     repeat     two builds of the same program give the same bytes
+    contents   a native program has no lexer, parser, compiler, verifier or interpreter loop
 
 Exit status: 0 when nothing differs, 1 on a difference, 2 on bad input.
 """
@@ -53,8 +54,13 @@ EXCEL = "vba71-win64-excel-en-SG"
 CSCRIPT = "vbscript-win64-en-SG"
 RUN_TIMEOUT = 20
 RUNNER = "NativeRunner"
-# Words that only the lexer, the parser and the compiler have.
-FRONTEND_WORDS = (b"expected a variable name", b"unterminated string", b"VB2001", b"VB3004")
+# Words that only the lexer, the parser and the verifier have.
+FRONTEND_WORDS = (b"unterminated string", b"VB2001", b"VB3004")
+# Functions of the engine that no native program may have, with the file that defines each.
+LEFT_OUT = {
+    "Vm.run_fast": "vm", "Vm.step": "vm", "Vm.exec": "vm", "Vm.advance": "vm", "Vm.exec_object": "objects", "Vm.exec_array": "array_ops",
+    "parse_module": "parser", "compile_modules": "compiler", "verify_program": "verifier", "lex_module": "lexer",
+}
 
 Result = tuple[int, str, str]
 
@@ -321,9 +327,30 @@ def check_repeat(vb: Path, work: Path) -> Report:
     return report
 
 
+def check_contents(vb: Path, work: Path) -> Report:
+    """A build with symbols shows which functions of the engine a program has."""
+    report = Report()
+    engine = REPO_ROOT / "pkg" / "engine"
+    for name, file in LEFT_OUT.items():
+        source = (engine / f"{file}.blood").read_text(encoding="utf-8")
+        report.expect(f"{name} in {file}.blood", True, re.search(rf"^(?:pub |priv )?fn {re.escape(name)}\(", source, re.MULTILINE) is not None)
+    for word in FRONTEND_WORDS:
+        report.expect(f"{word.decode()} in vb", True, word in vb.read_bytes())
+    script = check_tasks.TASKS / "vbs-inventory" / "inventory.vbs"
+    code, _, message = run([str(vb), "build", str(script), "--emit-blood", str(work / "source")])
+    report.expect("source", (0, ""), (code, message))
+    command = ["blood", "build", "app_main.main", "--opt", "3", "--lto", "thin", "--symbols", "--db", str(work / "db"), "-o", str(work / "program")]
+    subprocess.run(command, cwd=work / "source", capture_output=True, timeout=bundle.BUILD_TIMEOUT, check=True)
+    data = (work / "program").read_bytes()
+    report.expect("a symbol that has to be there", True, b"engine.Native.next_frame" in data)
+    report.expect("functions of the front end and the interpreter", [], [name for name in LEFT_OUT if f"engine.{name}$".encode() in data])
+    return report
+
+
 SECTIONS = {
     "excel": check_excel, "scripts": check_scripts, "probes": check_probes, "errors": check_errors,
     "tasks": check_task_folder, "refusals": check_refusals, "random": check_random, "repeat": check_repeat,
+    "contents": check_contents,
 }
 
 

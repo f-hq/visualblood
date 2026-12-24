@@ -19,13 +19,13 @@ git diff --check "$(git hash-object -t tree /dev/null)" HEAD -- '*.blood' '*.c' 
     || fail "there are white space errors"
 
 echo "== Limits of access"
-for package in pkg/engine pkg/host formats/ovba formats/vbp bindings/c bindings/wasm apps/vb98; do
+for package in pkg/codegen pkg/engine pkg/host formats/ovba formats/vbp bindings/c bindings/wasm apps/vb98; do
     for field in caps test_caps; do
         # The field of the package itself stands four spaces in. A dependency has its own.
         [ "$(grep -E "^    $field:" "$package/package.blood")" = "    $field: []" ] || fail "$package: $field is not []"
     done
 done
-echo "7 packages declare no capability"
+echo "8 packages declare no capability"
 
 echo "== Tracked files"
 binaries="$(git ls-files --eol | awk '$1 == "i/-text"')"
