@@ -118,7 +118,7 @@ static void test_program_failures(void) {
     expect_failure(run("Sub Main()\nDebug.Print \"hi\"\nx = = 1\nEnd Sub\n", NULL), VB_STATUS_INVALID, "t.bas:3:5: [parse/VB2001]");
     expect_failure(run("Sub Other()\nEnd Sub\n", NULL), VB_STATUS_INVALID, "VB2100");
     expect_failure(run("Sub Main()\nDebug.Print 2147483647 + 1\nEnd Sub\n", NULL), VB_STATUS_VBA_ERROR, "VB4006");
-    expect_failure(run("Sub Main()\nOn Error Resume Next\nEnd Sub\n", NULL), VB_STATUS_UNSUPPORTED, "VB2911");
+    expect_failure(run("Sub Main()\nGoSub Done\nEnd Sub\n", NULL), VB_STATUS_UNSUPPORTED, "VB2911");
 }
 
 static void test_limits(void) {

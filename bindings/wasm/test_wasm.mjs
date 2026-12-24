@@ -55,7 +55,7 @@ test("a late syntax error gives a diagnostic and no output", () => {
 
 test("VBA errors and unsupported statements keep their status", () => {
   assertFails(vb.run("Sub Main()\nDebug.Print 2147483647 + 1\nEnd Sub\n"), STATUS.VBA_ERROR, "VB4006");
-  assertFails(vb.run("Sub Main()\nOn Error Resume Next\nEnd Sub\n"), STATUS.UNSUPPORTED, "VB2911");
+  assertFails(vb.run("Sub Main()\nGoSub Done\nEnd Sub\n"), STATUS.UNSUPPORTED, "VB2911");
 });
 
 test("a budget stops an endless loop, and the engine still works", () => {
