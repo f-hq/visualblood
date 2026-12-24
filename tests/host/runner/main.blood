@@ -1,0 +1,118 @@
+/// Usage: word_runner ENTRY TEXT SELECTION MODE FILE...
+///
+/// The arguments are those of `WordHarness.RunScenario`: TEXT is hexadecimal UTF-16, and MODE is
+/// "protected" or something else. It prints the same report as the harness does in Word, except that
+/// it cannot save a document. `tools/reference/word_observation.py` describes the report.
+namespace word_runner
+
+/// Text of a report field: four digits for each UTF-16 unit.
+fn to_hex(units: [u16]) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for unit in units {
+        for shift in [12u16, 8u16, 4u16, 0u16] {
+            let d = ((unit >> shift) & 15u16).to_u64()
+            out.push(digits[d..d + 1])
+        }
+    }
+    out
+}
+
+fn from_hex(text: str) -> Option<Vec<u16>> {
+    let units: Vec<u16> = []
+    if text.len() % 4 != 0 {
+        return .None
+    }
+    let unit = 0u16
+    for i in 0..text.len() {
+        let .Some(digit) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        unit = (unit << 4) | digit.to_u16()
+        if i % 4 == 3 {
+            units.push(unit)
+            unit = 0u16
+        }
+    }
+    .Some(move units)
+}
+
+/// Text, bold units and selection.
+fn state(doc: host.MockWordHost) -> str {
+    let mask = ""
+    for i in 0..doc.units.len() {
+        mask.push(if doc.is_bold_at(i) { "b" } else { "-" })
+    }
+    "${to_hex(doc.units)}|$mask|${doc.selection_start}|${doc.selection_end}"
+}
+
+/// Compiles the files, runs `entry` on `doc` and returns the report, or an error for the user.
+fn run_scenario(sources: [engine.ModuleSource], entry: str, move doc: host.MockWordHost) -> Result<str, str> {
+    let limits = engine.Limits.default()
+    let program = match engine.compile_project_for_host(sources, ["ActiveDocument"], engine.Profile.default(), limits) {
+        .Ok(p) => move p,
+        .Err(diagnostics) => return .Err(diagnostics[0].format()),
+    }
+    let report = "before|${state(doc)}\n"
+    let session = match engine.Session.open_with_host(move program, limits, move doc) {
+        .Ok(s) => move s,
+        .Err(diagnostic) => return .Err(diagnostic.format()),
+    }
+    match session.call_entry(entry, []) {
+        .Completed { value, .. } => {
+            let answer = if value is .Some(v) { engine.vba_display(v) } else { "" }
+            report.push("error|0|\nanswer|${to_hex(host.utf8_to_utf16(answer))}\n")
+        },
+        // Not an error that the macro could have handled.
+        .Failed { diagnostics } => report.push("stopped|${diagnostics[0].code}\n"),
+    }
+    if session.host.closed {
+        report.push("closed|\n")
+    } else {
+        report.push("after|${state(session.host)}\n")
+        for held in session.host.live_ranges() {
+            report.push("range|${held.0}|${held.1}\n")
+        }
+    }
+    .Ok(move report)
+}
+
+priv fn read_source(path: str) -> Result<engine.ModuleSource, str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Ok(engine.ModuleSource { label: path.clone(), kind: .Standard, bytes: std.bytes.of_str(text).clone() })
+    } catch {
+        _ => .Err("cannot read $path"),
+    }
+}
+
+priv fn run(args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    if args.len < 5 {
+        return .Err("usage: word_runner ENTRY TEXT SELECTION MODE FILE...")
+    }
+    let .Some(units) = from_hex(args[1]) else { return .Err("TEXT is not hexadecimal UTF-16") }
+    let selection = std.num.parse_u32(args[2]) ?? 0u32
+    let doc = host.MockWordHost.with_text(1, host.utf16_to_utf8(units), args[3] == "protected")
+    doc.selection_start = selection
+    doc.selection_end = selection
+    let sources: Vec<engine.ModuleSource> = []
+    for path in args[4..args.len] {
+        sources.push(read_source(path)?)
+    }
+    run_scenario(sources, args[0], move doc)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        match run(std.os.args().view_of()) {
+            .Ok(report) => try {
+                std.sys.Stdio.write_out(std.bytes.of_str(report).view_of())?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => 2u8,
+            },
+            .Err(message) => {
+                std.sys.Stdio.eprintln("word_runner: $message")
+                2u8
+            },
+        }
+    }
+}

@@ -1,13 +1,15 @@
 /// In-memory mock Word document host implementing the host protocol of the engine.
 /// Tracks text as UTF-16 code units with per-unit bold flags, preserves the
-/// final paragraph mark (CR, U+000D), enforces read-only and close/generation
+/// final paragraph mark (CR, U+000D), enforces protection and close/generation
 /// invalidation, and records every call in an audit log.
+///
+/// Edits follow what Word did in tests/host/observations. `make check-word` compares them.
 namespace host
 
 priv const DOC_OBJECT_ID: u32 = 1u32
 priv const WD_UNDEFINED_BOLD: i32 = 9999999i32
 priv const WD_ERR_VALUE_OUT_OF_RANGE: i32 = 4608i32
-priv const WD_ERR_COMMAND_NOT_AVAILABLE: i32 = 4605i32
+priv const WD_ERR_PROTECTED_AREA: i32 = 6124i32
 priv const VBA_TYPE_MISMATCH: i32 = 13i32
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
@@ -227,7 +229,9 @@ pub struct MockWordHost {
     pub bold: Vec<bool>,
     pub selection_start: u32,
     pub selection_end: u32,
-    pub read_only: bool,
+    /// Protected against changes, as by `Document.Protect`. A document that is only opened
+    /// read-only takes edits in Word, and refuses to be saved.
+    pub is_protected: bool,
     pub closed: bool,
     doc_generation: u32,
     next_object_id: u32,
@@ -242,7 +246,7 @@ pub fn MockWordHost.new(session_id: u64) -> MockWordHost {
 }
 
 /// Creates a document initialized with `initial_text` (appending final `\r` if missing).
-pub fn MockWordHost.with_text(session_id: u64, initial_text: str, read_only: bool) -> MockWordHost {
+pub fn MockWordHost.with_text(session_id: u64, initial_text: str, is_protected: bool) -> MockWordHost {
     let units = utf8_to_utf16(initial_text)
     if units.len() == 0 || units[units.len() - 1] != 0x000Du16 {
         units.push(0x000Du16)
@@ -258,7 +262,7 @@ pub fn MockWordHost.with_text(session_id: u64, initial_text: str, read_only: boo
         bold: move bold,
         selection_start: sel_pos,
         selection_end: sel_pos,
-        read_only,
+        is_protected,
         closed: false,
         doc_generation: 1u32,
         next_object_id: 2u32,
@@ -277,6 +281,17 @@ pub fn MockWordHost.live_handles(h: MockWordHost) -> u64 {
         }
     }
     live
+}
+
+/// Start and end of each range that a program still holds.
+pub fn MockWordHost.live_ranges(h: MockWordHost) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for r in h.ranges {
+        if !r.is_released {
+            out.push((r.start, r.end))
+        }
+    }
+    out
 }
 
 /// Returns the full document story text (including the final paragraph mark `\r`).
@@ -391,6 +406,23 @@ priv fn long_of(v: engine.HostValue) -> Result<i32, engine.HostError> {
     }
 }
 
+/// Whether text at a position without a length is bold: as the unit before it, or as the unit after
+/// it at the start of a paragraph.
+priv fn bold_at_position(h: MockWordHost, position: u64) -> bool {
+    let is_first = position == 0 || h.units[position - 1] == 0x000Du16
+    h.is_bold_at(if is_first { position } else { position - 1 })
+}
+
+/// Where a position goes when `start..end` is deleted and `inserted` units take its place. A
+/// position at the place of the insertion stays in front of the new text.
+priv fn moved(position: u32, start: u32, end: u32, inserted: u32) -> u32 {
+    if position <= end {
+        std.num.min(position, start)
+    } else {
+        position - (end - start) + inserted
+    }
+}
+
 priv fn replace_units_preserving_mark(
     mut h: MockWordHost,
     start: u32,
@@ -410,13 +442,11 @@ priv fn replace_units_preserving_mark(
     }
     let rep_start = if eff_start > rep_end { rep_end } else { eff_start }
 
-    // Inherit bold from the first replaced unit, or preceding unit on empty insertion.
-    let inherit_bold = if rep_start < rep_end && rep_start.to_u64() < h.bold.len() {
-        h.bold[rep_start.to_u64()]
-    } else if rep_start > 0u32 && (rep_start - 1u32).to_u64() < h.bold.len() {
-        h.bold[(rep_start - 1u32).to_u64()]
+    // New text looks like the first unit that it replaces.
+    let inherit_bold = if rep_start < rep_end {
+        h.is_bold_at(rep_start.to_u64())
     } else {
-        false
+        bold_at_position(h, rep_start.to_u64())
     }
 
     let next_units: Vec<u16> = Vec.with_capacity(
@@ -441,7 +471,16 @@ priv fn replace_units_preserving_mark(
 
     h.units = move next_units
     h.bold = move next_bold
-    (rep_start, rep_start + replacement.len().to_u32())
+
+    let inserted = replacement.len().to_u32()
+    h.selection_start = moved(h.selection_start, rep_start, rep_end, inserted)
+    h.selection_end = moved(h.selection_end, rep_start, rep_end, inserted)
+    for r in mut h.ranges {
+        r.start = moved(r.start, rep_start, rep_end, inserted)
+        r.end = moved(r.end, rep_start, rep_end, inserted)
+    }
+    // A range that held the final mark still does.
+    (rep_start, rep_start + inserted + (eff_end - rep_end))
 }
 
 priv fn invoke_document(
@@ -460,7 +499,8 @@ priv fn invoke_document(
         let start_i32 = long_of(args[0])?
         let end_i32 = long_of(args[1])?
         let doc_len = h.units.len().to_i64()
-        if start_i32.to_i64() < 0 || end_i32.to_i64() < start_i32.to_i64() || end_i32.to_i64() > doc_len {
+        // No range starts after the final mark.
+        if start_i32.to_i64() < 0 || start_i32.to_i64() >= doc_len || end_i32.to_i64() < start_i32.to_i64() || end_i32.to_i64() > doc_len {
             return .Err(.VbaError {
                 number: WD_ERR_VALUE_OUT_OF_RANGE,
                 message: "Value out of range",
@@ -524,10 +564,10 @@ priv fn invoke_range(
                 .Long(n) => "$n",
                 _ => return .Err(.InvalidArgs { message: "Range.Text expects String" }),
             }
-            if h.read_only {
+            if h.is_protected {
                 return .Err(.VbaError {
-                    number: WD_ERR_COMMAND_NOT_AVAILABLE,
-                    message: "This command is not available because the document is read-only",
+                    number: WD_ERR_PROTECTED_AREA,
+                    message: "You are not allowed to edit this selection because it is protected.",
                 })
             }
             let r_start = h.ranges[range_index].start
@@ -582,8 +622,9 @@ priv fn invoke_font(
             if args.len() != 0 {
                 return .Err(.InvalidArgs { message: "Font.Bold get takes no arguments" })
             }
+            // Word answers with a Long: -1, 0, or wdUndefined for a mixed range.
             if s >= e {
-                return .Ok(.Bool(false))
+                return .Ok(.Long(if bold_at_position(h, s) { -1i32 } else { 0i32 }))
             }
             let saw_true = false
             let saw_false = false
@@ -593,7 +634,7 @@ priv fn invoke_font(
             if saw_true && saw_false {
                 return .Ok(.Long(WD_UNDEFINED_BOLD))
             }
-            return .Ok(.Bool(saw_true))
+            return .Ok(.Long(if saw_true { -1i32 } else { 0i32 }))
         }
         if call_kind is .PropertyLet {
             if args.len() != 1 {
@@ -605,11 +646,9 @@ priv fn invoke_font(
                 .Long(n) if n >= -1i32 && n <= 1i32 => n != 0i32,
                 _ => return .Err(.InvalidArgs { message: "Font.Bold expects Boolean" }),
             }
-            if h.read_only {
-                return .Err(.VbaError {
-                    number: WD_ERR_COMMAND_NOT_AVAILABLE,
-                    message: "This command is not available because the document is read-only",
-                })
+            // Word ignores this in a protected document, without an error.
+            if h.is_protected {
+                return .Ok(.Empty)
             }
             for i in s..e {
                 h.bold[i] = flag

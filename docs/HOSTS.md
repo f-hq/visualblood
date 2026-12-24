@@ -65,14 +65,14 @@ End Sub
 
 Resolve ActiveDocument, then invoke Range with positional start and end arguments.
 Implement Range.Text assignment, Range.Font lookup and Font.Bold assignment. Test this path first against a mock call log.
-[word_macro_tests.blood](../pkg/host/word_macro_tests.blood) runs this macro through the engine on `MockWordHost`, with the edge and failure cases of the list below. The runs in Word itself are open.
+[word_macro_tests.blood](../pkg/host/word_macro_tests.blood) runs this macro through the engine on `MockWordHost`, with the edge and failure cases of the list below. The [comparison with Word](#what-word-did) covers the same cases.
 Use [Word's Range model](https://learn.microsoft.com/en-us/office/vba/api/word.range), [Document.Range](https://learn.microsoft.com/en-us/office/vba/api/word.document.range) and [Font](https://learn.microsoft.com/en-us/office/vba/api/word.font) to define the supported members.
 
 1. Run the same reviewed source in Word and capture the main story text as UTF-16, the range boundaries, per-character bold state and final selection.
 2. Compare the editor's document model after each operation. Preserve the paragraph mark. Check whether the host updates the selection as a result of text replacement.
 3. Save both outputs and reopen them. Compare visible text and formatting through normalized document observations. Ignore unrelated package metadata such as timestamps.
 4. Add a zero-length insertion and a replacement that crosses a formatting boundary. Include an astral character and a separate paragraph so code unit and document-position mistakes become visible.
-5. Attempt an invalid range, write to a read-only document and close a document with a live child handle. Capture the error and any effects already applied. Never infer that an error rolled back earlier successful edits.
+5. Attempt an invalid range, write to a read-only and to a protected document and close a document with a live child handle. Capture the error and any effects already applied. Never infer that an error rolled back earlier successful edits.
 
 Extend the supported surface one operation at a time. Prioritize Paragraphs, Range duplication, InsertAfter, Find and Replace, bookmarks, styles and tables using real reviewed programs.
 Track [the special final paragraph behavior of InsertAfter](https://learn.microsoft.com/en-us/office/vba/api/word.range.insertafter) independently.
@@ -81,6 +81,25 @@ Expose broad Application or Selection access only after the adapter can enforce 
 For F-Office, place the Word signatures and behavior tests here. The application maps the calls to its public editing operations.
 Keep the dependency direction from the application to the bindings. Avoid embedding an editor or a second document model in the compiler.
 If an edit cannot be represented in the host, report the missing operation and keep the case open.
+
+### What Word did
+
+The macro and 34 more scenarios of [tests/host](../tests/host/WordScenarios.bas) ran in Word 16.0.20729.20116, 64 bits, locale en-SG. Two separate Word processes gave the same [result](../tests/host/observations/word-win64-en-SG.json).
+`make check-word` runs the same source through the engine on `MockWordHost`. 34 of 35 scenarios match in text, bold, selection, range and returned values. Each edited document was also saved and opened again in Word, and came back the same.
+
+Word showed these rules, and the mock now follows them:
+
+- An edit deletes its old text and then inserts the new text. Positions behind it move along. A position inside the old text goes to its start, and a position where the new text goes in stays in front of it. This holds for the selection and for every range that the program holds. After the macro above, the selection is at 0.
+- New text looks like the first character that it replaces. Inserted text looks like the character before it, or at the start of a paragraph like the character after it.
+- Text for a range with the final paragraph mark leaves the mark in place, and the range still contains it.
+- `Font.Bold` gives a Long: -1, 0, or 9999999 for a mixed range.
+- A range that starts behind the final mark, ends too late, runs backwards or is negative raises Error 4608, "Value out of range".
+- **A document that is opened read-only takes edits.** Only saving is refused. This page and the mock had expected Error 4605.
+- A protected document refuses new text with Error 6124. It ignores `Font.Bold = True` without any error.
+
+One difference is on purpose. A range of a closed document raises Error 5825 in Word, and the macro can go on. Here the engine ends the session with `VB4002`.
+
+[capture_word.sh](../tools/reference/capture_word.sh) repeats the capture. It covers one Word build. Undo, tracked changes, tables, fields and the order of Word's own events are not in it.
 
 ### Excel and later hosts
 

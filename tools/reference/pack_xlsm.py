@@ -552,9 +552,14 @@ def build_vba_project_bin(
     bas_modules: list[VbaModule],
     project_name: str = "VBAProject",
     sys_kind: int = SYSKIND_WIN64,
+    document_modules: list[VbaModule] | None = None,
 ) -> bytes:
-    """Build a complete MS-OVBA `vbaProject.bin` CFB v3 binary."""
-    doc_modules = [
+    """Build a complete MS-OVBA `vbaProject.bin` CFB v3 binary.
+
+    `document_modules` are the modules of the host's own objects. The default is a workbook with
+    one sheet.
+    """
+    doc_modules = document_modules or [
         VbaModule(
             name="ThisWorkbook",
             is_document=True,
@@ -663,13 +668,13 @@ STYLES_XML = """\
 """
 
 
-def pack_xlsm(module_paths: list[Path], output_path: Path, sys_kind: int = SYSKIND_WIN64) -> None:
-    """Pack one or more `.bas` and `.cls` files into a minimal `.xlsm` workbook."""
+def read_modules(module_paths: list[Path], reserved_names: set[str]) -> list[VbaModule]:
+    """Read `.bas` and `.cls` files and refuse a name that is used twice."""
     if not module_paths:
         raise ValueError("At least one module is required")
 
     modules: list[VbaModule] = []
-    seen_names: set[str] = {"thisworkbook", "sheet1"}
+    seen_names = set(reserved_names)
     for path in module_paths:
         raw = path.read_bytes()
         name = _infer_module_name(path, raw)
@@ -679,25 +684,36 @@ def pack_xlsm(module_paths: list[Path], output_path: Path, sys_kind: int = SYSKI
         is_class = path.suffix.lower() == ".cls"
         source = _class_stream_source(raw) if is_class else raw
         modules.append(VbaModule(name=name, source_bytes=source, is_class=is_class))
+    return modules
 
-    vba_bin = build_vba_project_bin(modules, sys_kind=sys_kind)
 
+def write_package(output_path: Path, parts: list[tuple[str, bytes]]) -> None:
+    """Write an Office package whose bytes depend on its parts only."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fixed_dt = (2026, 1, 1, 0, 0, 0)
-    parts: list[tuple[str, bytes]] = [
-        ("[Content_Types].xml", CONTENT_TYPES_XML.encode("utf-8")),
-        ("_rels/.rels", ROOT_RELS_XML.encode("utf-8")),
-        ("xl/workbook.xml", WORKBOOK_XML.encode("utf-8")),
-        ("xl/_rels/workbook.xml.rels", WORKBOOK_RELS_XML.encode("utf-8")),
-        ("xl/worksheets/sheet1.xml", SHEET1_XML.encode("utf-8")),
-        ("xl/styles.xml", STYLES_XML.encode("utf-8")),
-        ("xl/vbaProject.bin", vba_bin),
-    ]
     with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for arcname, content in parts:
             info = zipfile.ZipInfo(arcname, date_time=fixed_dt)
             info.compress_type = zipfile.ZIP_DEFLATED
             zf.writestr(info, content)
+
+
+def pack_xlsm(module_paths: list[Path], output_path: Path, sys_kind: int = SYSKIND_WIN64) -> None:
+    """Pack one or more `.bas` and `.cls` files into a minimal `.xlsm` workbook."""
+    modules = read_modules(module_paths, {"thisworkbook", "sheet1"})
+    vba_bin = build_vba_project_bin(modules, sys_kind=sys_kind)
+    write_package(
+        output_path,
+        [
+            ("[Content_Types].xml", CONTENT_TYPES_XML.encode("utf-8")),
+            ("_rels/.rels", ROOT_RELS_XML.encode("utf-8")),
+            ("xl/workbook.xml", WORKBOOK_XML.encode("utf-8")),
+            ("xl/_rels/workbook.xml.rels", WORKBOOK_RELS_XML.encode("utf-8")),
+            ("xl/worksheets/sheet1.xml", SHEET1_XML.encode("utf-8")),
+            ("xl/styles.xml", STYLES_XML.encode("utf-8")),
+            ("xl/vbaProject.bin", vba_bin),
+        ],
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

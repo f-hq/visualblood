@@ -21,7 +21,7 @@ case "$ACTUAL_VER" in
 esac
 
 blood check
-blood lint cli engine host ovba vb_cabi vb_wasm
+blood lint cli engine host ovba vb_cabi vb_wasm word_runner
 blood test
 mkdir -p target
 blood build cli.main -o target/vb
