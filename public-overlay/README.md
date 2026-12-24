@@ -8,6 +8,8 @@ Visual Blood is an independent interpreter and native compiler for classic Visua
 It runs VBA and VBScript from the command line, and reads VB6 `.vbp` projects as well as `.xlsm` and `.docm` macros without Microsoft Office.
 With `vb build`, it also compiles Visual Basic into standalone native executables.
 
+Try the live browser desktop (one zero-import WebAssembly module) at **[vb.f-office.org](https://vb.f-office.org)**.
+
 ## Build from source
 
 Install [Blood](https://blood-lang.org/) `0.0.21` and `clang`.
