@@ -70,6 +70,8 @@ struct Body {
     written: Banks,
     /// Whether the function asks for its level.
     has_level: bool,
+    /// Instructions behind the current one that are counted already.
+    left: u64,
     cond: str,
     unless: str,
 
@@ -105,6 +107,7 @@ fn Body.new(u: Unit, id: u64, form: Form) -> Body {
         used: Banks.new(proc),
         written: Banks.new(proc),
         has_level: false,
+        left: 0,
         cond: "",
         unless: "",
         lists: [],
@@ -144,14 +147,18 @@ priv fn Body.block(mut b: Body, u: Unit, block: Block) -> Exit {
     let code = u.prog.procs[b.id].code.view_of()
     let i = block.from
     while i < block.to {
-        let end = i
-        while is_simple(code[end]) && end + 1 < block.to {
-            end = end + 1
-        }
+        let (end, name) = b.group(code, i, block.to)
         b.show_line(u, i)
-        b.out.line("if rt.spend(${b.address(u, i)}, ${end + 1 - i}) { return${b.zero} }")
+        if u.facts[b.id].counts {
+            let n = end + 1 - i
+            b.out.line("steps = steps + $n")
+            b.out.line("if steps > limit && rt.reach_limit(steps, ${b.address(u, i)}, $n) { return${b.zero} }")
+        } else {
+            b.out.line("if rt.$name(${b.address(u, i)}, ${end + 1 - i}) { return${b.zero} }")
+        }
         while i <= end {
             b.show_line(u, i)
+            b.left = end - i
             let exit = b.instruction(u, code[i], i)
             if !(exit is .Next) {
                 return exit
@@ -160,6 +167,31 @@ priv fn Body.block(mut b: Body, u: Unit, block: Block) -> Exit {
         }
     }
     .Goto { to: block.to }
+}
+
+/// The last instruction that counts together with the one at `from`, and the function that
+/// counts them. `plan` is for several of which one in front can fail.
+priv fn Body.group(b: Body, code: [engine.Instr], from: u64, to: u64) -> (u64, str) {
+    let end = from
+    let can_fail = false
+    loop {
+        let is_checked = is_checked_number(code[end])
+        if !is_checked {
+            // What works on the frame has to know that it may run.
+            let needs_frame = !is_simple(code[end]) || (is_end(code[end]) && b.form != .Plain)
+            if needs_frame && can_fail {
+                return (end - 1, "plan")
+            }
+            if needs_frame {
+                return (end, "spend")
+            }
+        }
+        if end + 1 == to {
+            return (end, if can_fail { "plan" } else { "spend" })
+        }
+        can_fail = can_fail || is_checked
+        end = end + 1
+    }
 }
 
 fn Body.address(b: Body, u: Unit, at: u64) -> u32 {

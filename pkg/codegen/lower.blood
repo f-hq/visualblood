@@ -128,6 +128,11 @@ priv fn Body.way_out(mut b: Body) -> str {
     }
 }
 
+/// Gives the engine the count of a function that counts itself.
+priv fn Body.tell_steps(b: Body, u: Unit) -> str {
+    if u.facts[b.id].counts { "rt.set_steps(steps); " } else { "" }
+}
+
 /// A call after which nothing goes on here.
 priv fn Body.fail(mut b: Body, call: str) -> Exit {
     b.out.line("let _ = $call")
@@ -145,11 +150,11 @@ priv fn Body.fail(mut b: Body, call: str) -> Exit {
 priv fn Body.checked(mut b: Body, u: Unit, reg: u16, kind: engine.RegKind, value: str, error: str) {
     let way = b.way_out()
     if !u.facts[b.id].boxed.has(kind, reg) {
-        b.set(u, kind, reg, "$value ?? { rt.$error; $way }")
+        b.set(u, kind, reg, "$value ?? { ${b.tell_steps(u)}rt.$error; $way }")
         return
     }
     let t = b.temp()
-    b.out.line("let $t = $value ?? { rt.$error; $way }")
+    b.out.line("let $t = $value ?? { ${b.tell_steps(u)}rt.$error; $way }")
     b.set(u, kind, reg, t)
 }
 
@@ -213,9 +218,18 @@ fn group_table(proc: engine.ProcCode, start: u32, groups: u8, has_value: bool) -
     reg_list(table[start.to_u64()..end + (if has_value { 1 } else { 0 })])
 }
 
+/// Sets a Long register to an exact 64-bit result, unless that does not fit.
+priv fn Body.exact(mut b: Body, u: Unit, reg: u16, at: u64, value: str, type_name: str) {
+    let t = b.temp()
+    let way = b.way_out()
+    b.out.line("let $t = $value")
+    b.out.line("if !engine.fits_$type_name($t) { ${b.tell_steps(u)}rt.overflow(${b.address(u, at)}, ${b.left}); $way }")
+    b.set(u, .Long, reg, "$t.to_i32()")
+}
+
 /// A number plus a constant, as one would write it.
 priv fn sum_text(x: str, n: i32) -> str {
-    if n < 0i32 && n > std.i32.MIN { "$x.checked_sub(${0i32 - n})" } else { "$x.checked_add($n)" }
+    if n < 0i32 { "$x.to_i64() - ${0 - n.to_i64()}" } else { "$x.to_i64() + $n" }
 }
 
 /// Writes one instruction.
@@ -238,26 +252,26 @@ fn Body.instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) -> Exit 
             let x = b.num(u, .Double, src)
             b.set(u, .Double, dst, x)
         },
-        .AddLong { dst, lhs, rhs } => b.long_op(u, dst, lhs, rhs, "checked_add", here),
-        .SubLong { dst, lhs, rhs } => b.long_op(u, dst, lhs, rhs, "checked_sub", here),
-        .MulLong { dst, lhs, rhs } => b.long_op(u, dst, lhs, rhs, "checked_mul", here),
+        .AddLong { dst, lhs, rhs } => b.long_op(u, dst, lhs, rhs, "+", at),
+        .SubLong { dst, lhs, rhs } => b.long_op(u, dst, lhs, rhs, "-", at),
+        .MulLong { dst, lhs, rhs } => b.long_op(u, dst, lhs, rhs, "*", at),
         .AddLongImm { dst, src, imm } => {
             let x = b.num(u, .Long, src)
-            b.checked(u, dst, .Long, sum_text(x, imm), "overflow($here)")
+            b.exact(u, dst, at, sum_text(x, imm), "long")
         },
         .MulLongImm { dst, src, imm } => {
             let x = b.num(u, .Long, src)
-            b.checked(u, dst, .Long, "$x.checked_mul($imm)", "overflow($here)")
+            b.exact(u, dst, at, "$x.to_i64() * $imm", "long")
         },
         .NegLong { dst, src } => {
             let x = b.num(u, .Long, src)
-            b.checked(u, dst, .Long, "0i32.checked_sub($x)", "overflow($here)")
+            b.exact(u, dst, at, "0 - $x.to_i64()", "long")
         },
         .DivLong { dst, lhs, rhs } | .ModLong { dst, lhs, rhs } => {
             let x = b.num(u, .Long, lhs)
             let y = b.num(u, .Long, rhs)
             let name = if instr is .DivLong { .. } { "divide" } else { "remainder" }
-            b.checked(u, dst, .Long, "engine.$name($x, $y)", "division_error($here, $x, $y)")
+            b.checked(u, dst, .Long, "engine.$name($x, $y)", "division_error($here, ${b.left}, $x, $y)")
         },
         .ModLongImm { dst, src, imm } => {
             let x = b.num(u, .Long, src)
@@ -276,7 +290,7 @@ fn Body.instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) -> Exit 
         .CheckInteger { src } => {
             let x = b.num(u, .Long, src)
             let way = b.way_out()
-            b.out.line("if !engine.is_integer($x) { rt.overflow($here); $way }")
+            b.out.line("if !engine.is_integer($x) { ${b.tell_steps(u)}rt.overflow($here, ${b.left}); $way }")
         },
         .CmpLongLt { dst, lhs, rhs } => b.compare_longs(u, .Lt, dst, lhs, rhs),
         .CmpLongLe { dst, lhs, rhs } => b.compare_longs(u, .Le, dst, lhs, rhs),
@@ -313,7 +327,15 @@ fn Body.instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) -> Exit 
             let x = b.num(u, .Double, lhs)
             let y = b.num(u, .Double, rhs)
             let name = case_of("$op")
-            b.checked(u, dst, .Double, "engine.double_op($name, $x, $y)", "double_error($here, $name, $x, $y)")
+            if op == .Add || op == .Sub || op == .Mul {
+                let t = b.temp()
+                let way = b.way_out()
+                b.out.line("let $t = $x ${if op == .Add { "+" } else if op == .Sub { "-" } else { "*" }} $y")
+                b.out.line("if !engine.fits_double($t) { ${b.tell_steps(u)}rt.overflow($here, ${b.left}); $way }")
+                b.set(u, .Double, dst, t)
+                return .Next
+            }
+            b.checked(u, dst, .Double, "engine.double_op($name, $x, $y)", "double_error($here, ${b.left}, $name, $x, $y)")
         },
         .CmpDouble { op, dst, lhs, rhs } => {
             let x = b.num(u, .Double, lhs)
@@ -323,7 +345,7 @@ fn Body.instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) -> Exit 
         .MathDouble { function, dst, src } => {
             let x = b.num(u, .Double, src)
             let name = case_of("$function")
-            b.checked(u, dst, .Double, "engine.math($name, $x)", "math_error($here, $name, $x)")
+            b.checked(u, dst, .Double, "engine.math($name, $x)", "math_error($here, ${b.left}, $name, $x)")
         },
         .Jump { target } => return .Goto { to: target.to_u64() },
         .JumpIfFalse { cond, target } => {
@@ -357,8 +379,7 @@ fn Body.instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) -> Exit 
         },
         .NextLong { counter, limit, step, target } | .NextInteger { counter, limit, step, target } => {
             let x = b.num(u, .Long, counter)
-            let next = if instr is .NextLong { .. } { sum_text(x, step) } else { "engine.next_integer($x, $step)" }
-            b.checked(u, counter, .Long, next, "overflow($here)")
+            b.exact(u, counter, at, sum_text(x, step), if instr is .NextLong { .. } { "long" } else { "integer" })
             let now = b.num(u, .Long, counter)
             let end = b.num(u, .Long, limit)
             b.cond = "$now ${if step >= 0i32 { "<=" } else { ">=" }} $end"
@@ -370,9 +391,7 @@ fn Body.instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) -> Exit 
             b.call(u, at, proc_id.to_u64(), args, if has_dst { .Some(dst) } else { .None })
         },
         .ReturnVoid => {
-            if b.form != .Plain {
-                b.out.line("rt.leave()")
-            }
+            b.leave(u)
             b.out.line("return")
             return .Gone
         },
@@ -426,17 +445,24 @@ fn Body.instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) -> Exit 
     .Next
 }
 
-priv fn Body.long_op(mut b: Body, u: Unit, dst: u16, lhs: u16, rhs: u16, name: str, here: u32) {
+priv fn Body.long_op(mut b: Body, u: Unit, dst: u16, lhs: u16, rhs: u16, sign: str, at: u64) {
     let x = b.num(u, .Long, lhs)
     let y = b.num(u, .Long, rhs)
-    b.checked(u, dst, .Long, "$x.$name($y)", "overflow($here)")
+    b.exact(u, dst, at, "$x.to_i64() $sign $y.to_i64()", "long")
+}
+
+/// What a function does before it returns normally.
+priv fn Body.leave(mut b: Body, u: Unit) {
+    if b.form != .Plain {
+        b.out.line("rt.leave()")
+    } else if u.facts[b.id].counts {
+        b.out.line("rt.set_steps(steps)")
+    }
 }
 
 priv fn Body.return_number(mut b: Body, u: Unit, kind: engine.RegKind, src: u16) -> Exit {
     let x = b.num(u, kind, src)
-    if b.form != .Plain {
-        b.out.line("rt.leave()")
-    }
+    b.leave(u)
     b.out.line("return $x")
     .Gone
 }

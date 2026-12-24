@@ -25,6 +25,9 @@ pub struct Native {
     failed_at: u32,
     /// Whether the current procedure has just caught an error.
     has_caught: bool,
+    /// Where the instruction limit lies inside the instructions that `plan` counted last, or
+    /// `ENDED`.
+    short_at: u32,
 }
 
 /// Who gets the value of a procedure that was found at run time.
@@ -107,10 +110,12 @@ pub fn Native.start(
         .Ok(opened) => move opened,
         .Err(diag) => return .Err(outcome_of(lent, .Failed { diagnostics: [move diag] })),
     }
+    // The module-level frame has its zeros by now.
+    vm.is_native = true
     if vm.start_lent(vp, id, move values, lent.view_of()) is .Err(diag) {
         return .Err(outcome_of(lent, .Failed { diagnostics: [diag.clone()] }))
     }
-    .Ok(Native { vm: move vm, vp: move vp, lent: move lent, ended: .None, busy: false, failed_at: 0u32, has_caught: false })
+    .Ok(Native { vm: move vm, vp: move vp, lent: move lent, ended: .None, busy: false, failed_at: 0u32, has_caught: false, short_at: ENDED })
 }
 
 priv fn VerifiedProgram.main_arguments(vp: VerifiedProgram) -> Result<(u32, Vec<VbaValue>), str> {
@@ -142,6 +147,9 @@ priv fn outcome_of(lent: Vec<LentText>, move outcome: RunOutcome) -> Result<RunO
 /// none, `busy` tells whether the frame has ended.
 pub fn Native.next_frame(mut rt: Native, me: u64) -> Option<u32> {
     rt.has_caught = false
+    if rt.short_at != ENDED && rt.ended.is_none() {
+        rt.stop_at_limit(rt.proc_at(rt.short_at), rt.line_at(rt.short_at))
+    }
     loop {
         if rt.ended.is_some() || rt.vm.top < me {
             rt.busy = true
@@ -236,10 +244,63 @@ pub fn Native.spend(mut rt: Native, at: u32, n: u64) -> bool {
 
 @inline(never)
 priv fn Native.run_over(mut rt: Native, at: u32, n: u64) {
+    let stop = if rt.short_at != ENDED { rt.short_at } else { rt.limit_in(at, n) }
+    rt.stop_at_limit(rt.proc_at(stop), rt.line_at(stop))
+}
+
+/// Instructions that have run, for a function that counts in a variable of its own.
+@inline(always)
+pub fn Native.steps(rt: Native) -> u64 {
+    rt.vm.steps
+}
+
+@inline(always)
+pub fn Native.step_limit(rt: Native) -> u64 {
+    rt.vm.limits.max_instructions
+}
+
+@inline(always)
+pub fn Native.set_steps(mut rt: Native, steps: u64) {
+    rt.vm.steps = steps
+}
+
+/// `plan` for such a function, which has found that the limit lies before the end of the `n`
+/// instructions from `at` on. `steps` has them already.
+@inline(never)
+pub fn Native.reach_limit(mut rt: Native, steps: u64, at: u32, n: u64) -> bool {
+    rt.vm.steps = steps
+    rt.run_short(at, n)
+}
+
+/// The first of the `n` instructions counted last that lies behind the limit.
+priv fn Native.limit_in(rt: Native, at: u32, n: u64) -> u32 {
     let before = rt.vm.steps - n
     let max = rt.vm.limits.max_instructions
-    let stop = at + (if max > before { (max - before).to_u32() } else { 0u32 })
-    rt.stop_at_limit(rt.proc_at(stop), rt.line_at(stop))
+    at + (if max > before { (max - before).to_u32() } else { 0u32 })
+}
+
+/// `spend` for instructions of which several can fail, and which only change variables of
+/// the function. The one that fails tells how many behind it did not run. When the limit
+/// lies between them, they run nevertheless, and the program stops behind them. Nobody can
+/// see the difference, and an error in front of the limit still comes first.
+@inline(always)
+@overflow(wrap)
+pub fn Native.plan(mut rt: Native, at: u32, n: u64) -> bool {
+    rt.vm.steps = rt.vm.steps + n
+    if rt.vm.steps <= rt.vm.limits.max_instructions {
+        return false
+    }
+    rt.run_short(at, n)
+}
+
+@inline(never)
+priv fn Native.run_short(mut rt: Native, at: u32, n: u64) -> bool {
+    if rt.short_at != ENDED || rt.vm.steps - n >= rt.vm.limits.max_instructions {
+        rt.run_over(at, n)
+        return true
+    }
+    rt.short_at = rt.limit_in(at, n)
+    false
 }
 
 priv fn Native.stop_at_limit(mut rt: Native, id: u32, line: u32) {
@@ -304,9 +365,18 @@ priv fn Native.raise_in(mut rt: Native, id: u32, line: u32, fault: Fault) {
     }
 }
 
-/// The error of an instruction on numbers, which has not told the frame where it is.
+/// The error of an instruction on numbers, which has not told the frame where it is. `left`
+/// is how many instructions behind it are counted already.
 @inline(never)
-priv fn Native.raise_number(mut rt: Native, at: u32, err: VbaRuntimeErr) {
+priv fn Native.raise_number(mut rt: Native, at: u32, left: u64, err: VbaRuntimeErr) {
+    rt.vm.steps = rt.vm.steps - left
+    if rt.short_at != ENDED {
+        if at >= rt.short_at {
+            rt.stop_at_limit(rt.proc_at(rt.short_at), rt.line_at(rt.short_at))
+            return
+        }
+        rt.short_at = ENDED
+    }
     rt.note_place(at)
     rt.raise(at, vba_fault(err))
 }
@@ -320,27 +390,27 @@ priv fn Native.note_place(mut rt: Native, at: u32) {
     }
 }
 
-pub fn Native.overflow(mut rt: Native, at: u32) {
-    rt.raise_number(at, VbaRuntimeErr.overflow())
+pub fn Native.overflow(mut rt: Native, at: u32, left: u64) {
+    rt.raise_number(at, left, VbaRuntimeErr.overflow())
 }
 
 /// The error of `\` or `Mod` on these numbers.
-pub fn Native.division_error(mut rt: Native, at: u32, a: i32, b: i32) {
-    rt.raise_number(at, match vba_int_div_i32(a, b) {
+pub fn Native.division_error(mut rt: Native, at: u32, left: u64, a: i32, b: i32) {
+    rt.raise_number(at, left, match vba_int_div_i32(a, b) {
         .Err(e) => e.clone(),
         .Ok(_) => VbaRuntimeErr.overflow(),
     })
 }
 
-pub fn Native.double_error(mut rt: Native, at: u32, op: BinaryOp, a: f64, b: f64) {
-    rt.raise_number(at, match vba_f64_binary(op, a, b) {
+pub fn Native.double_error(mut rt: Native, at: u32, left: u64, op: BinaryOp, a: f64, b: f64) {
+    rt.raise_number(at, left, match vba_f64_binary(op, a, b) {
         .Err(e) => e.clone(),
         .Ok(_) => VbaRuntimeErr.overflow(),
     })
 }
 
-pub fn Native.math_error(mut rt: Native, at: u32, function: MathFunction, x: f64) {
-    rt.raise_number(at, match vba_math(function, x) {
+pub fn Native.math_error(mut rt: Native, at: u32, left: u64, function: MathFunction, x: f64) {
+    rt.raise_number(at, left, match vba_math(function, x) {
         .Err(e) => e.clone(),
         .Ok(_) => VbaRuntimeErr.overflow(),
     })
@@ -377,11 +447,10 @@ pub fn math(function: MathFunction, x: f64) -> Option<f64> {
     }
 }
 
-/// Counter of a `For` loop with an Integer after its step, or `.None` for an overflow.
+/// Whether the result of an operator on Doubles is a Double.
 @inline(always)
-pub fn next_integer(n: i32, step: i32) -> Option<i32> {
-    let next = n.to_i64() + step.to_i64()
-    if next >= -32768 && next <= 32767 { .Some(next.to_i32()) } else { .None }
+pub fn fits_double(x: f64) -> bool {
+    x >= std.f64.MIN && x <= std.f64.MAX
 }
 
 /// Whether a number fits a 16-bit Integer.
@@ -683,7 +752,32 @@ priv fn Native.is_quick(mut rt: Native, live: Option<u64>) -> bool {
 
 // ---- Texts --------------------------------------------------------------
 
+@inline(always)
 pub fn Native.set_text(mut rt: Native, at: u32, dst: u16, text: str) -> bool {
+    let to = rt.text_slot(dst)
+    // In a loop the register mostly has the text already.
+    if rt.vm.loans.is_empty() && is_short_twin(rt.vm.strs[to], text) && rt.vm.live_bytes + text.len() <= rt.vm.limits.max_storage_bytes {
+        return false
+    }
+    rt.replace_text(at, dst, text)
+}
+
+/// Whether two texts are the same and too short to cost more than the instruction.
+@inline(always)
+priv fn is_short_twin(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len || a.len > 8 {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+@inline(never)
+priv fn Native.replace_text(mut rt: Native, at: u32, dst: u16, text: str) -> bool {
     let to = rt.text_slot(dst)
     if rt.vm.loans.is_empty() && rt.is_quick(quick_copy(mut rt.vm.strs, rt.vm.marks, rt.room(), to, text)) {
         return false
@@ -721,16 +815,34 @@ pub fn Native.join_text(mut rt: Native, at: u32, dst: u16, lhs: u16, rhs: u16) -
 
 /// A comparison of two Strings.
 pub fn Native.compare_texts(mut rt: Native, op: BinaryOp, lhs: u16, rhs: u16) -> bool {
-    let found = compare_bytes(op, rt.vm.text_bytes(rt.text_slot(lhs), rt.lent), rt.vm.text_bytes(rt.text_slot(rhs), rt.lent))
+    let l = rt.text_slot(lhs)
+    let r = rt.text_slot(rhs)
+    if rt.vm.loans.is_empty() && first_order(rt.vm.strs[l], rt.vm.strs[r]) is .Some(order) {
+        return order_satisfies(op, order)
+    }
+    let found = compare_bytes(op, rt.vm.text_bytes(l, rt.lent), rt.vm.text_bytes(r, rt.lent))
     rt.vm.charge_bytes(found.read)
     found.holds
 }
 
 /// A comparison of a String with a text of the program.
 pub fn Native.compare_text_with(mut rt: Native, op: BinaryOp, lhs: u16, text: str) -> bool {
-    let found = compare_bytes(op, rt.vm.text_bytes(rt.text_slot(lhs), rt.lent), text)
+    let l = rt.text_slot(lhs)
+    if rt.vm.loans.is_empty() && first_order(rt.vm.strs[l], text) is .Some(order) {
+        return order_satisfies(op, order)
+    }
+    let found = compare_bytes(op, rt.vm.text_bytes(l, rt.lent), text)
     rt.vm.charge_bytes(found.read)
     found.holds
+}
+
+/// Order of two texts of which one is short, when their first characters decide it.
+@inline(always)
+priv fn first_order(a: [u8], b: [u8]) -> Option<i32> {
+    if a.len == 0 || b.len == 0 || a[0] == b[0] || a[0] >= 0x80u8 || b[0] >= 0x80u8 || std.num.min(a.len, b.len) >= BYTES_PER_STEP {
+        return .None
+    }
+    .Some(if a[0] < b[0] { -1i32 } else { 1i32 })
 }
 
 pub fn Native.text_to_long(mut rt: Native, at: u32, src: u16) -> i32 {
@@ -1020,6 +1132,15 @@ pub fn Native.refer_field(mut rt: Native, at: u32, dst: u16, field: u16, ty: Vba
 }
 
 pub fn Native.refer_element(mut rt: Native, at: u32, dst: u16, array: ArrayId, indices: [i32]) -> bool {
+    if array.scope == .Local || array.scope == .Global {
+        let slot = if array.scope == .Local { rt.value_slot(array.index) } else { array.index.to_u64() }
+        if offset_in(rt.vm.vars[slot], indices) is .Some(i) {
+            let owner = if array.scope == .Local { rt.vm.top } else { 0 }
+            let loc = RefLocation { depth: 1u8, path: [i.to_u32(), 0u32, 0u32], ..RefLocation.local(owner.to_u32(), rt.vm.frames[owner].generation, array.index) }
+            rt.vm.refs[rt.vm.frames[rt.vm.top].bases.refs + dst.to_u64()] = VarRef { loc, ty: elem_kind_of(rt.vm.vars[slot]) }
+            return false
+        }
+    }
     rt.begin(at)
     rt.keep_ref(at, dst, rt.vm.element_ref(array, indices))
 }

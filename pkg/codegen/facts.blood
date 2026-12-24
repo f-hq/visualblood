@@ -23,6 +23,9 @@ struct Facts {
     bytes: u64,
     /// Number registers that stay in the frame, because a reference can name them.
     boxed: Banks,
+    /// Whether the function counts its instructions in a variable. It calls nothing that
+    /// counts too.
+    counts: bool,
 }
 
 /// Marks on number registers.
@@ -80,6 +83,7 @@ fn study(prog: engine.Program) -> Vec<Facts> {
             entry,
             bytes: engine.frame_bytes(proc),
             boxed: boxed_registers(prog, proc),
+            counts: is_plain && works_alone(proc),
         })
         entry = entry + proc.code.len().to_u32()
     }
@@ -108,6 +112,15 @@ priv fn function_name(prog: engine.Program, proc: engine.ProcCode, id: u64, mut 
     let name = if names.contains(base) { "${base}_$id" } else { move base }
     names.insert(name.clone(), id)
     name
+}
+
+priv fn works_alone(proc: engine.ProcCode) -> bool {
+    for instr in proc.code {
+        if !is_simple(instr) && !is_checked_number(instr) {
+            return false
+        }
+    }
+    true
 }
 
 priv fn can_catch(proc: engine.ProcCode) -> bool {
@@ -142,12 +155,10 @@ priv fn is_plain_proc(prog: engine.Program, proc: engine.ProcCode) -> bool {
         let ok = match instr {
             .LoadElem { array, ty, .. } | .StoreElem { array, ty, .. } => is_number_array(prog, array, ty),
             .LoadGlobal { ty, .. } | .StoreGlobal { ty, .. } | .LoadRef { ty, .. } | .StoreRef { ty, .. } => is_number(engine.bank_of(ty)),
-            .Call { .. } | .AddLong { .. } | .SubLong { .. } | .MulLong { .. } | .NegLong { .. } | .AddLongImm { .. } | .MulLongImm { .. }
-            | .DivLong { .. } | .ModLong { .. } | .CheckInteger { .. } | .BinaryDouble { .. } | .MathDouble { .. } | .NextLong { .. }
-            | .NextInteger { .. } => true,
+            .Call { .. } => true,
             .RefLocal { .. } | .RefGlobal { .. } | .SetHandler { .. } | .ErrNumber { .. } | .ErrClear | .EndHandler | .IsNothing { .. }
             | .ReturnStr { .. } | .ReturnVar { .. } => false,
-            _ => is_simple(instr),
+            _ => is_simple(instr) || is_checked_number(instr),
         }
         if !ok {
             return false
@@ -196,6 +207,16 @@ priv fn boxed_registers(prog: engine.Program, proc: engine.ProcCode) -> Banks {
         }
     }
     boxed
+}
+
+/// Whether an instruction works on numbers alone and can fail.
+fn is_checked_number(instr: engine.Instr) -> bool {
+    match instr {
+        .AddLong { .. } | .SubLong { .. } | .MulLong { .. } | .NegLong { .. } | .AddLongImm { .. } | .MulLongImm { .. }
+        | .DivLong { .. } | .ModLong { .. } | .CheckInteger { .. } | .BinaryDouble { .. } | .MathDouble { .. } | .NextLong { .. }
+        | .NextInteger { .. } => true,
+        _ => false,
+    }
 }
 
 /// Whether an instruction always goes on to the next one and changes nothing that the

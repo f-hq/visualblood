@@ -16,7 +16,7 @@ priv const LONG_MAX_I64: i64 = 2_147_483_647
 
 /// Every this many bytes built or copied cost one extra instruction, so a single
 /// instruction cannot hide unbounded work from the budget.
-priv const BYTES_PER_STEP: u64 = 256
+const BYTES_PER_STEP: u64 = 256
 
 /// Storage charged for one array element or Variant register, without its text.
 priv const VALUE_BYTES: u64 = 32
@@ -130,6 +130,9 @@ enum Fault {
 struct Vm {
     limits: Limits,
     is_script: bool,
+    /// The number registers of a frame do not start with 0, because the functions of a native
+    /// program set those that they use.
+    is_native: bool,
     steps: u64,
     /// Bytes held by registers, text and arrays of all live frames.
     live_bytes: u64,
@@ -278,6 +281,10 @@ fn Vm.append_str(mut vm: Vm, at: u64, from: u64) -> Result<(), Fault> {
 }
 
 fn Vm.store_var(mut vm: Vm, at: u64, move raw: VbaValue) -> Result<(), Fault> {
+    if is_simple(raw) && is_simple(vm.vars[at]) {
+        vm.vars[at] = move raw
+        return .Ok(())
+    }
     let v: VbaValue = if raw is .Arr(_) || vm.vars[at] is .Arr(_) {
         if vm.refuse_value(vm.vars[at]) is .Some(refused) {
             return move refused
@@ -535,6 +542,9 @@ priv fn layout_of(prog: Program, linked: Linked, proc_id: u32) -> view ProcCode 
 
 /// Clears `count` registers from `base`, and first grows the bank when it is short.
 priv fn clear_window<T: std.Copy>(mut bank: Vec<T>, base: u64, count: u64, zero: T) {
+    if count == 0 {
+        return
+    }
     let end = base + count
     if bank.len() < end {
         let size = std.num.max(end, std.num.max(bank.len() * 2, 64))
@@ -587,9 +597,15 @@ fn Vm.open_frame(
         vm.frames.push(frame.clone())
     }
     vm.frames[vm.top] = move frame
-    clear_window(mut vm.longs, bases.longs, proc.num_long_regs.to_u64(), 0i32)
-    clear_window(mut vm.bools, bases.bools, proc.num_bool_regs.to_u64(), false)
-    clear_window(mut vm.doubles, bases.doubles, proc.num_double_regs.to_u64(), 0.0)
+    let longs = proc.num_long_regs.to_u64()
+    let bools = proc.num_bool_regs.to_u64()
+    let doubles = proc.num_double_regs.to_u64()
+    let has_room = bases.longs + longs <= vm.longs.len() && bases.bools + bools <= vm.bools.len() && bases.doubles + doubles <= vm.doubles.len()
+    if !vm.is_native || !has_room {
+        clear_window(mut vm.longs, bases.longs, longs, 0i32)
+        clear_window(mut vm.bools, bases.bools, bools, false)
+        clear_window(mut vm.doubles, bases.doubles, doubles, 0.0)
+    }
     for _ in 0..proc.num_str_regs.to_u64() {
         vm.strs.push("")
     }
@@ -606,6 +622,9 @@ fn Vm.open_frame(
         vm.vars[bases.vars + reg.to_u64()] = .LongLong(0)
     }
     clear_window(mut vm.refs, bases.refs, proc.num_ref_regs.to_u64(), NO_REF)
+    if proc.arrays.is_empty() {
+        return .Ok(())
+    }
     vm.place_arrays(.Slot { at: bases.vars }, proc.arrays.view_of())
 }
 
@@ -1819,13 +1838,15 @@ priv fn jump_to(target: u32) -> u64 {
     target.to_u64().black_box()
 }
 
+/// Whether an exact result is a Long.
 @inline(always)
-priv fn fits_long(r: i64) -> bool {
+pub fn fits_long(r: i64) -> bool {
     r >= LONG_MIN_I64 && r <= LONG_MAX_I64
 }
 
+/// Whether it is a 16-bit Integer.
 @inline(always)
-priv fn fits_integer(r: i64) -> bool {
+pub fn fits_integer(r: i64) -> bool {
     r >= -32768 && r <= 32767
 }
 
@@ -1880,6 +1901,7 @@ priv fn new_vm(limits: Limits) -> Vm {
     Vm {
         limits,
         is_script: false,
+        is_native: false,
         steps: 0,
         live_bytes: 0,
         output: "",
