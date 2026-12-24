@@ -1,0 +1,37 @@
+namespace vb_cabi
+
+test "zero limits select the engine defaults and large ones are kept" {
+    let zero = RunLimits { max_source_bytes: 0, max_instructions: 0, max_output_bytes: 0, max_string_bytes: 0, max_call_frames: 0 }
+    assert engine_limits(zero) == engine.Limits.default()
+    let set = engine_limits(RunLimits {
+        max_source_bytes: 1,
+        max_instructions: 2,
+        max_output_bytes: 3,
+        max_string_bytes: 4,
+        max_call_frames: std.u64.MAX,
+    })
+    assert set.max_source_bytes == 1
+    assert set.max_instructions == 2
+    assert set.max_output_bytes == 3
+    assert set.max_string_bytes == 4
+    assert set.max_call_frames == std.u32.MAX
+}
+
+test "Office errors map to the documented status" {
+    assert status_of(.ExpandedTooLarge { limit: 1 }) == STATUS_POLICY
+    assert status_of(.Cfb { error: .TooManyEntries { count: 2, limit: 1 } }) == STATUS_POLICY
+    assert status_of(.Package { error: .Zip { error: .InflatedTooLarge { limit: 1 } } }) == STATUS_POLICY
+    assert status_of(.ProtectedProject) == STATUS_UNSUPPORTED
+    assert status_of(.UnsupportedCodePage { code_page: 1200 }) == STATUS_UNSUPPORTED
+    assert status_of(.Cfb { error: .UnsupportedVersion { major: 4 } }) == STATUS_UNSUPPORTED
+    assert status_of(.Cfb { error: .ChainCycle { sector: 1 } }) == STATUS_INVALID
+    assert status_of(.Package { error: .Zip { error: .CrcMismatch } }) == STATUS_INVALID
+}
+
+test "a failed run keeps every diagnostic and no output" {
+    let r = run_source("m", std.bytes.of_str("Sub Main()\nDebug.Print 2147483647 + 1\nEnd Sub\n"), engine.Limits.default())
+    assert r.status == 4
+    assert r.output == ""
+    assert r.diagnostics.starts_with("m:2:1: [run/VB4006]")
+    assert r.diagnostics.ends_with("\n")
+}

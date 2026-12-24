@@ -1,0 +1,377 @@
+/// The exported C functions. `include/visualblood.h` documents them for callers.
+///
+/// Every input is checked and copied before the engine sees it, so no caller pointer reaches VBA
+/// data. A result is one `malloc` block: a header, a table of module names, and the text bytes.
+/// It holds no Blood value, so any thread may read or release it.
+///
+/// A pointer that may be NULL is an `Option`, because Blood traps on NULL for a plain `Ptr`.
+namespace vb_cabi
+
+pub const ABI_VERSION: u32 = 1u32
+
+/// The process exit codes of `vb`, which this ABI shares.
+priv const STATUS_OK: u32 = 0u32
+priv const STATUS_INVALID: u32 = 3u32
+priv const STATUS_POLICY: u32 = 5u32
+priv const STATUS_UNSUPPORTED: u32 = 6u32
+priv const STATUS_INTERNAL: u32 = 70u32
+
+priv const DEFAULT_MODULE_NAME: str = "module"
+priv const MAX_NAME_BYTES: u64 = 1024
+
+priv extern service CMemory {
+    fn alloc(size: u64) -> Option<std.ffi.MutPtr<u8>> = "malloc"
+    fn release(block: std.ffi.MutPtr<ResultHeader>) = "free"
+    fn copy_in(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, len: u64) = "memcpy"
+    fn copy_out(to: std.ffi.MutPtr<u8>, @ptr from: [u8], len: u64) = "memcpy"
+}
+
+/// Start of every result block. The name table, the output, the diagnostics and the names follow.
+@repr(C)
+@derive(Copy)
+pub struct ResultHeader {
+    status: u32,
+    module_count: u32,
+    output_len: u64,
+    diag_len: u64,
+}
+
+/// Where one module name is, counted from the start of the block.
+@repr(C)
+@derive(Copy)
+priv struct NameSpan {
+    offset: u64,
+    len: u64,
+}
+
+/// `vb_limits` in the header. Zero selects the engine default for that field.
+@repr(C)
+@derive(Copy)
+pub struct RunLimits {
+    max_source_bytes: u64,
+    max_instructions: u64,
+    max_output_bytes: u64,
+    max_string_bytes: u64,
+    max_call_frames: u64,
+}
+
+/// What an operation found, before it is copied into C memory.
+@derive(Eq, Show)
+struct Report {
+    status: u32,
+    output: str = "",
+    diagnostics: str = "",
+    modules: Vec<str> = [],
+}
+
+fn refuse(status: u32, message: str) -> Report {
+    Report { status, diagnostics: message.clone() }
+}
+
+/// Reads a caller buffer into Blood memory. It refuses a null pointer, a length that no C object
+/// can have, and a length above `limit`, all before it touches the bytes.
+priv fn read_input(
+    data: Option<std.ffi.Ptr<u8>>,
+    len: u64,
+    limit: u64,
+    what: str,
+) -> Result<Vec<u8>, Report> needs { CMemory } {
+    let .Some(start) = data else {
+        return .Err(refuse(STATUS_INVALID, "$what pointer is NULL"))
+    }
+    if len > std.i64.MAX.to_u64() || start.raw() > std.u64.MAX - len {
+        return .Err(refuse(STATUS_INVALID, "$what length $len overflows the address space"))
+    }
+    if len > limit {
+        return .Err(refuse(STATUS_POLICY, "$what length $len exceeds the limit of $limit bytes"))
+    }
+    let bytes = Vec.zeroed_u8(len)
+    if len > 0 {
+        CMemory.copy_in(mut bytes, start, len)
+    }
+    .Ok(move bytes)
+}
+
+priv fn read_name(data: Option<std.ffi.Ptr<u8>>, len: u64) -> Result<str, Report> needs { CMemory } {
+    if data.is_none() && len == 0 {
+        return .Ok(DEFAULT_MODULE_NAME)
+    }
+    let bytes = read_input(data, len, MAX_NAME_BYTES, "module name")?
+    try { .Ok(std.text.from_utf8(bytes)?) } catch {
+        std.Malformed { .. } => .Err(refuse(STATUS_INVALID, "module name is not valid UTF-8")),
+    }
+}
+
+priv fn or_default(value: u64, fallback: u64) -> u64 {
+    if value == 0 { fallback } else { value }
+}
+
+fn engine_limits(l: RunLimits) -> engine.Limits {
+    let d = engine.Limits.default()
+    engine.Limits {
+        max_source_bytes: or_default(l.max_source_bytes, d.max_source_bytes),
+        max_instructions: or_default(l.max_instructions, d.max_instructions),
+        max_output_bytes: or_default(l.max_output_bytes, d.max_output_bytes),
+        max_string_bytes: or_default(l.max_string_bytes, d.max_string_bytes),
+        max_call_frames: std.num.min(or_default(l.max_call_frames, d.max_call_frames.to_u64()), std.u32.MAX.to_u64()).to_u32(),
+        ..d
+    }
+}
+
+priv fn read_limits(limits: Option<std.ffi.Ptr<RunLimits>>) -> engine.Limits needs { std.Unsafe } {
+    if limits is .Some(l) { engine_limits(l.read()) } else { engine.Limits.default() }
+}
+
+priv fn failed(diagnostics: [engine.Diagnostic]) -> Report {
+    let lines = ""
+    for d in diagnostics {
+        lines.push(d.format())
+        lines.push("\n")
+    }
+    Report {
+        status: engine.exit_code_for_diagnostics(diagnostics).to_u32(),
+        diagnostics: move lines,
+    }
+}
+
+fn check_source(name: str, source: [u8], limits: engine.Limits) -> Report {
+    match engine.check_buffer(name, source, engine.Profile.default(), limits) {
+        .Ok => Report { status: STATUS_OK },
+        .Failed { diagnostics } => failed(diagnostics),
+    }
+}
+
+fn run_source(name: str, source: [u8], limits: engine.Limits) -> Report {
+    match engine.run_buffer(name, source, engine.Profile.default(), limits) {
+        .Completed { output } => Report { status: STATUS_OK, output: move output },
+        .Failed { diagnostics } => failed(diagnostics),
+    }
+}
+
+fn status_of(error: ovba.OvbaError) -> u32 {
+    match error {
+        .InputTooLarge { .. } | .ExpandedTooLarge { .. } | .SourceTooLarge { .. } => STATUS_POLICY,
+        .Cfb { error: .TooManyEntries { .. } } => STATUS_POLICY,
+        .Package { error: .Zip { error: .TooManyEntries { .. } | .ArchiveTooLarge { .. } |
+            .EntryTooLarge { .. } | .AggregateTooLarge { .. } | .InflatedTooLarge { .. } } } => STATUS_POLICY,
+        .ProtectedProject | .UnsupportedCodePage { .. } => STATUS_UNSUPPORTED,
+        .Cfb { error: .UnsupportedVersion { .. } } => STATUS_UNSUPPORTED,
+        .Package { error: .Zip { error: .Unsupported { .. } } } => STATUS_UNSUPPORTED,
+        _ => STATUS_INVALID,
+    }
+}
+
+/// Lists the VBA modules of an Office package, or of a bare `vbaProject.bin` compound file.
+fn inspect_office(data: [u8]) -> Report {
+    let is_compound = data.len >= 4 && data[0] == 0xD0 && data[1] == 0xCF && data[2] == 0x11 && data[3] == 0xE0
+    let limits = ovba.Limits {}
+    let project = try {
+        if is_compound { ovba.extract_vba_project(data, limits)? } else { ovba.extract_office_file(data, limits)? }
+    } catch {
+        e => return refuse(status_of(e), "$e\n"),
+    }
+    let notes = ""
+    for d in project.diagnostics {
+        notes.push("$d\n")
+    }
+    Report {
+        status: STATUS_OK,
+        diagnostics: move notes,
+        modules: project.modules.map { m => m.name.clone() },
+    }
+}
+
+/// Copies a report into one C block. Returns null when `malloc` fails.
+priv fn publish(r: Report) -> Option<std.ffi.MutPtr<ResultHeader>> needs { CMemory, std.Unsafe } {
+    let header_len = std.mem.size_of<ResultHeader>()
+    let text_at = header_len + r.modules.len() * std.mem.size_of<NameSpan>()
+    let total = text_at + r.output.len() + r.diagnostics.len()
+    for name in r.modules {
+        total = total + name.len()
+    }
+    let .Some(block) = CMemory.alloc(total) else { return .None }
+    let header = std.ffi.MutPtr.from_raw<ResultHeader>(block.raw())
+    header.write(ResultHeader {
+        status: r.status,
+        module_count: r.modules.len().to_u32(),
+        output_len: r.output.len(),
+        diag_len: r.diagnostics.len(),
+    })
+    let at = put_text(block, text_at, r.output)
+    at = put_text(block, at, r.diagnostics)
+    let table = std.ffi.MutPtr.from_raw<NameSpan>(block.raw() + header_len)
+    for i: u64 in 0u64..r.modules.len() {
+        table.write_at(i, NameSpan { offset: at, len: r.modules[i].len() })
+        at = put_text(block, at, r.modules[i])
+    }
+    .Some(header)
+}
+
+/// Writes `text` at `at` and returns the offset after it.
+priv fn put_text(block: std.ffi.MutPtr<u8>, at: u64, text: str) -> u64 needs { CMemory, std.Unsafe } {
+    if text.len() > 0 {
+        CMemory.copy_out(block.add(at), std.bytes.of_str(text), text.len())
+    }
+    at + text.len()
+}
+
+@export("vb_abi_version")
+pub fn vb_abi_version() -> u32 {
+    ABI_VERSION
+}
+
+@export("vb_check_utf8")
+pub fn vb_check_utf8(
+    name: Option<std.ffi.Ptr<u8>>,
+    name_len: u64,
+    source: Option<std.ffi.Ptr<u8>>,
+    source_len: u64,
+    limits: Option<std.ffi.Ptr<RunLimits>>,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    provide { CMemory, std.Unsafe } {
+        let bounds = read_limits(limits)
+        publish(match read_module(name, name_len, source, source_len, bounds) {
+            .Ok(m) => check_source(m.name, m.source, bounds),
+            .Err(r) => move r,
+        })
+    }
+}
+
+@export("vb_run_utf8")
+pub fn vb_run_utf8(
+    name: Option<std.ffi.Ptr<u8>>,
+    name_len: u64,
+    source: Option<std.ffi.Ptr<u8>>,
+    source_len: u64,
+    limits: Option<std.ffi.Ptr<RunLimits>>,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    provide { CMemory, std.Unsafe } {
+        let bounds = read_limits(limits)
+        publish(match read_module(name, name_len, source, source_len, bounds) {
+            .Ok(m) => run_source(m.name, m.source, bounds),
+            .Err(r) => move r,
+        })
+    }
+}
+
+priv struct ModuleInput {
+    name: str,
+    source: Vec<u8>,
+}
+
+priv fn read_module(
+    name: Option<std.ffi.Ptr<u8>>,
+    name_len: u64,
+    source: Option<std.ffi.Ptr<u8>>,
+    source_len: u64,
+    limits: engine.Limits,
+) -> Result<ModuleInput, Report> needs { CMemory } {
+    let module_name = read_name(name, name_len)?
+    let bytes = read_input(source, source_len, limits.max_source_bytes, "source")?
+    .Ok(ModuleInput { name: move module_name, source: move bytes })
+}
+
+@export("vb_inspect_office_bytes")
+pub fn vb_inspect_office_bytes(data: Option<std.ffi.Ptr<u8>>, len: u64) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    provide { CMemory, std.Unsafe } {
+        publish(match read_input(data, len, ovba.Limits {}.max_input_bytes, "Office file") {
+            .Ok(bytes) => inspect_office(bytes),
+            .Err(r) => move r,
+        })
+    }
+}
+
+/// The header of a result. A null result reads as an internal failure without any text.
+priv fn header_of(result: Option<std.ffi.Ptr<ResultHeader>>) -> ResultHeader needs { std.Unsafe } {
+    if result is .Some(r) {
+        r.read()
+    } else {
+        ResultHeader { status: STATUS_INTERNAL, module_count: 0, output_len: 0, diag_len: 0 }
+    }
+}
+
+/// A pointer into a result block, or null for a null result.
+priv fn text_at(result: Option<std.ffi.Ptr<ResultHeader>>, offset: u64) -> Option<std.ffi.Ptr<u8>> needs { std.Unsafe } {
+    if result is .Some(r) { .Some(std.ffi.Ptr.from_raw(r.raw() + offset)) } else { .None }
+}
+
+priv fn output_offset(h: ResultHeader) -> u64 {
+    std.mem.size_of<ResultHeader>() + h.module_count.to_u64() * std.mem.size_of<NameSpan>()
+}
+
+@export("vb_result_status")
+pub fn vb_result_status(result: Option<std.ffi.Ptr<ResultHeader>>) -> u32 {
+    provide { std.Unsafe } { header_of(result).status }
+}
+
+@export("vb_result_output_ptr")
+pub fn vb_result_output_ptr(result: Option<std.ffi.Ptr<ResultHeader>>) -> Option<std.ffi.Ptr<u8>> {
+    provide { std.Unsafe } { text_at(result, output_offset(header_of(result))) }
+}
+
+@export("vb_result_output_len")
+pub fn vb_result_output_len(result: Option<std.ffi.Ptr<ResultHeader>>) -> u64 {
+    provide { std.Unsafe } { header_of(result).output_len }
+}
+
+@export("vb_result_diag_ptr")
+pub fn vb_result_diag_ptr(result: Option<std.ffi.Ptr<ResultHeader>>) -> Option<std.ffi.Ptr<u8>> {
+    provide { std.Unsafe } {
+        let h = header_of(result)
+        text_at(result, output_offset(h) + h.output_len)
+    }
+}
+
+@export("vb_result_diag_len")
+pub fn vb_result_diag_len(result: Option<std.ffi.Ptr<ResultHeader>>) -> u64 {
+    provide { std.Unsafe } { header_of(result).diag_len }
+}
+
+@export("vb_result_module_count")
+pub fn vb_result_module_count(result: Option<std.ffi.Ptr<ResultHeader>>) -> u64 {
+    provide { std.Unsafe } { header_of(result).module_count.to_u64() }
+}
+
+/// The name span at `index`, or `.None` when there is no such module.
+priv fn name_span(result: Option<std.ffi.Ptr<ResultHeader>>, index: u64) -> Option<NameSpan> needs { std.Unsafe } {
+    let .Some(r) = result else { return .None }
+    if index >= r.read().module_count.to_u64() {
+        return .None
+    }
+    let table = std.ffi.Ptr.from_raw<NameSpan>(r.raw() + std.mem.size_of<ResultHeader>())
+    .Some(table.read_at(index))
+}
+
+@export("vb_result_module_name_ptr")
+pub fn vb_result_module_name_ptr(result: Option<std.ffi.Ptr<ResultHeader>>, index: u64) -> Option<std.ffi.Ptr<u8>> {
+    provide { std.Unsafe } {
+        match name_span(result, index) {
+            .Some(s) => text_at(result, s.offset),
+            .None => .None,
+        }
+    }
+}
+
+@export("vb_result_module_name_len")
+pub fn vb_result_module_name_len(result: Option<std.ffi.Ptr<ResultHeader>>, index: u64) -> u64 {
+    provide { std.Unsafe } {
+        match name_span(result, index) {
+            .Some(s) => s.len,
+            .None => 0,
+        }
+    }
+}
+
+/// Releases the result in `*slot` and stores null there, so a second call does nothing.
+@export("vb_result_free")
+pub fn vb_result_free(slot: Option<std.ffi.MutPtr<std.ffi.MutPtr<ResultHeader>>>) {
+    provide { CMemory, std.Unsafe } {
+        if slot is .Some(s) {
+            let block = s.read()
+            if !block.is_null() {
+                s.write(std.ffi.MutPtr.null())
+                CMemory.release(block)
+            }
+        }
+    }
+}
