@@ -1,0 +1,206 @@
+/// Reads VBA projects in Office files for the CLI: a report for `vb inspect`, and
+/// the choice of one module for `vb check` and `vb run`. Nothing here runs code.
+namespace cli
+
+/// Why a file could not be used, with the process exit code.
+@derive(Eq, Show)
+priv struct Problem {
+    exit_code: u8,
+    message: str,
+}
+
+priv const EXIT_INVALID: u8 = 3u8
+priv const EXIT_LIMIT: u8 = 5u8
+priv const EXIT_UNSUPPORTED: u8 = 6u8
+
+priv fn invalid(message: str) -> Problem {
+    Problem { exit_code: EXIT_INVALID, message: message.clone() }
+}
+
+priv fn over_limit(message: str) -> Problem {
+    Problem { exit_code: EXIT_LIMIT, message: message.clone() }
+}
+
+priv fn unsupported(message: str) -> Problem {
+    Problem { exit_code: EXIT_UNSUPPORTED, message: message.clone() }
+}
+
+priv fn has_extension(path: str, extension: str) -> bool {
+    engine.ascii_lower(path).ends_with(extension)
+}
+
+priv fn is_office_file(path: str) -> bool {
+    has_extension(path, ".xlsm") || has_extension(path, ".docm")
+}
+
+/// Makes a name from an untrusted file safe to print: control and text-direction
+/// characters, which could forge output lines, become `<U+000A>` and the like.
+priv fn printable(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for c in name.chars() {
+        let is_control = c < 0x20u32 || (c >= 0x7Fu32 && c < 0xA0u32) || c == 0x2028u32 || c == 0x2029u32
+        let is_direction = (c >= 0x200Eu32 && c <= 0x200Fu32) || (c >= 0x202Au32 && c <= 0x202Eu32) ||
+            (c >= 0x2066u32 && c <= 0x2069u32)
+        if is_control || is_direction {
+            out.push_str("<U+")
+            for shift in [12u32, 8u32, 4u32, 0u32] {
+                let digit = ((c >> shift) & 0xFu32).to_u8()
+                out.push_byte(if digit < 10u8 { 0x30u8 + digit } else { 0x37u8 + digit })
+            }
+            out.push_str(">")
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn describe_error(e: ovba.OvbaError) -> Problem {
+    match e {
+        .InputTooLarge { limit, .. } => over_limit("file exceeds limit of $limit bytes"),
+        .ExpandedTooLarge { limit } => over_limit("unpacked data exceeds limit of $limit bytes"),
+        .SourceTooLarge { limit } => over_limit("module source exceeds limit of $limit bytes"),
+        .Cfb { error: .TooManyEntries { limit, .. } } => over_limit("VBA project exceeds limit of $limit streams"),
+        .Cfb { error: .NotCompoundFile } => invalid("not a VBA project file"),
+        .Cfb { error: .UnsupportedVersion { major } } => unsupported("compound file version $major is not supported"),
+        .ProtectedProject => unsupported("VBA project is protected with a password or locked for viewing"),
+        .UnsupportedCodePage { code_page } => unsupported("code page $code_page is not supported"),
+        .Package { error } => match error {
+            .EncryptedOrLegacyFile => unsupported("encrypted files and pre-2007 Office files are not supported"),
+            .MissingRelationship => invalid("file contains no VBA project"),
+            .Zip { error: .TooManyEntries { limit, .. } } => over_limit("package exceeds limit of $limit parts"),
+            .Zip { error: .ArchiveTooLarge { limit, .. } } | .Zip { error: .EntryTooLarge { limit, .. } }
+            | .Zip { error: .AggregateTooLarge { limit, .. } } | .Zip { error: .InflatedTooLarge { limit } } => {
+                over_limit("unpacked data exceeds limit of $limit bytes")
+            },
+            .Zip { error: .Unsupported { .. } } => unsupported("package uses a ZIP feature that is not supported"),
+            .Zip { error } => invalid("not a readable Office package ($error)"),
+            _ => invalid("damaged Office package ($error)"),
+        },
+        _ => invalid("damaged VBA project ($e)"),
+    }
+}
+
+/// Extracts the project of an Office package, or of a bare `vbaProject.bin`.
+priv fn open_project(data: [u8], is_bin: bool) -> Result<ovba.ExtractedProject, Problem> {
+    let limits = ovba.Limits {}
+    try {
+        if is_bin {
+            .Ok(ovba.extract_vba_project(data, limits)?)
+        } else {
+            .Ok(ovba.extract_office_file(data, limits)?)
+        }
+    } catch {
+        e => .Err(describe_error(e)),
+    }
+}
+
+priv fn kind_name(kind: ovba.ModuleKind) -> str {
+    match kind {
+        .Standard => "standard",
+        .Class => "class",
+        .Document => "document",
+        .Form => "form",
+        .Unlisted => "unlisted",
+    }
+}
+
+priv fn describe_note(d: ovba.Diagnostic) -> str {
+    match d {
+        .SourceOnly => "only source text was read; Office may run cached compiled code that differs from it",
+        .CompiledCodeIgnored { module, bytes } => "$bytes bytes of cached compiled code ignored in ${printable(module)}",
+        .ReferenceNotLoaded { name } => "reference not loaded: ${printable(name)}",
+        .FormNotSupported { module } => "form layout not read: ${printable(module)}",
+        .SourceNotDecoded { module, code_page } => "source not decoded from code page $code_page: ${printable(module)}",
+        .ModuleListMismatch { module } => "project records disagree about module ${printable(module)}",
+    }
+}
+
+/// Report of `vb inspect`. A name comes last on its line because it may contain
+/// spaces.
+priv fn describe_project(project: ovba.ExtractedProject) -> str {
+    let out = "project: ${printable(project.name)}\ncode page: ${project.code_page}\nmodules: ${project.modules.len()}\n"
+    for m in project.modules {
+        out.push("module: ${kind_name(m.kind)} ${m.source.len()} bytes ${printable(m.name)}\n")
+    }
+    for d in project.diagnostics {
+        out.push("note: ${describe_note(d)}\n")
+    }
+    out
+}
+
+/// The module that a command works on.
+priv struct PickedModule {
+    name: str,
+    /// Source as UTF-8 text.
+    text: str,
+    /// Procedure to run, without its module name.
+    entry: Option<str>,
+    warnings: Vec<str>,
+}
+
+/// Picks a module by `--module`, else by the module part of `--entry`, else the
+/// only standard module.
+priv fn select_module(data: [u8], module: Option<str>, entry: Option<str>) -> Result<PickedModule, Problem> {
+    let project = match open_project(data, false) {
+        .Ok(opened) => move opened,
+        .Err(problem) => return .Err(move problem),
+    }
+    let procedure = entry.clone()
+    let wanted = module.clone()
+    if entry is .Some(name) {
+        let parts = name.split(".")
+        if parts.len() == 2 {
+            if wanted is .Some(chosen) {
+                if !engine.ascii_eq_ignore_case(chosen, parts[0]) {
+                    return .Err(invalid("entry '$name' is not in module '$chosen'"))
+                }
+            }
+            wanted = .Some(parts[0].clone())
+            procedure = .Some(parts[1].clone())
+        }
+    }
+
+    let standard: Vec<str> = []
+    let found: Option<u64> = .None
+    for i in 0..project.modules.len() {
+        let m = project.modules[i]
+        if m.kind == .Standard {
+            standard.push(printable(m.name))
+        }
+        let matches = match wanted {
+            .Some(name) => engine.ascii_eq_ignore_case(m.name, name),
+            .None => m.kind == .Standard,
+        }
+        if matches {
+            found = .Some(i)
+        }
+    }
+    let list = std.text.join(standard, ", ")
+    if wanted.is_none() && standard.len() > 1 {
+        return .Err(invalid("file has ${standard.len()} standard modules; choose one with --module: $list"))
+    }
+    let .Some(index) = found else {
+        if wanted is .Some(name) {
+            return .Err(invalid("file has no module '$name'; standard modules: ${if list.is_empty() { "none" } else { list }}"))
+        }
+        return .Err(invalid("file has no standard module"))
+    }
+
+    let picked = project.modules[index]
+    if picked.kind != .Standard {
+        return .Err(unsupported("module '${printable(picked.name)}' is a ${kind_name(picked.kind)} module; only standard modules can run yet"))
+    }
+    let .Some(text) = picked.text else {
+        return .Err(unsupported("source of '${printable(picked.name)}' uses code page ${project.code_page}, which cannot be decoded yet"))
+    }
+    let warnings: Vec<str> = []
+    for d in project.diagnostics {
+        if d is .ModuleListMismatch { module: name } {
+            if name == picked.name {
+                warnings.push(describe_note(d))
+            }
+        }
+    }
+    .Ok(PickedModule { name: printable(picked.name), text: text.clone(), entry: move procedure, warnings: move warnings })
+}

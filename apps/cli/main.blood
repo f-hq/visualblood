@@ -4,79 +4,88 @@ namespace cli
 
 pub const VERSION: str = "visualblood 0.1.0-dev"
 
-priv const USAGE: str = "usage: vb check <file.bas>\n       vb run [--entry NAME] [--max-instructions N] <file.bas>\n       vb --version\n       vb --help\n"
+priv const USAGE: str = r#"usage: vb check [--module NAME] <file.bas|file.xlsm|file.docm>
+       vb run [--module NAME] [--entry NAME] [--max-instructions N] <file.bas|file.xlsm|file.docm>
+       vb inspect <file.xlsm|file.docm|vbaProject.bin>
+       vb --version
+       vb --help
+"#
+
+/// File and options of one command. An option the command does not take is
+/// rejected while parsing.
+priv struct FileArgs {
+    path: str,
+    module: Option<str>,
+    entry: Option<str>,
+    max_instructions: Option<u64>,
+}
 
 priv enum Command {
     Help,
     Version,
-    Check { path: str },
-    Run { path: str, entry: Option<str>, limits: engine.Limits },
+    Check { args: FileArgs },
+    Run { args: FileArgs },
+    Inspect { path: str },
     BadArgs { message: str },
 }
 
-/// Parses the arguments after `run`. Options may stand before or after the path.
-priv fn parse_run_args(args: [str]) -> Command {
-    let path: Option<str> = .None
-    let entry: Option<str> = .None
-    let max_instructions: Option<u64> = .None
+/// Parses the arguments after a subcommand. Options may stand before or after the
+/// path. The error is a message for the user.
+priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<FileArgs, str> {
+    let paths: Vec<str> = []
+    let values = Map.new<str, str>()
     let i: u64 = 0
     while i < args.len {
         let arg = args[i]
-        if arg == "--entry" {
-            if entry.is_some() {
-                return .BadArgs { message: "--entry given more than once" }
-            }
-            if i + 1 >= args.len {
-                return .BadArgs { message: "--entry needs a procedure name" }
-            }
-            entry = .Some(args[i + 1].clone())
-            i = i + 2
+        if !arg.starts_with("-") {
+            paths.push(arg.clone())
+            i = i + 1
             continue
         }
-        if arg == "--max-instructions" {
-            if max_instructions.is_some() {
-                return .BadArgs { message: "--max-instructions given more than once" }
-            }
-            if i + 1 >= args.len {
-                return .BadArgs { message: "--max-instructions needs a number" }
-            }
-            let count = try {
-                std.num.parse_u64(args[i + 1])?
-            } catch {
-                std.Malformed { .. } | std.Overflow { .. } => 0u64,
-            }
-            if count == 0 {
-                return .BadArgs { message: "--max-instructions needs a positive number, got '${args[i + 1]}'" }
-            }
-            max_instructions = .Some(count)
-            i = i + 2
-            continue
+        let known = false
+        for option in allowed {
+            known = known || option == arg
         }
-        if arg.starts_with("-") {
-            return .BadArgs { message: "unknown option '$arg'" }
+        if !known {
+            return .Err("unknown option '$arg'")
         }
-        if path.is_some() {
-            return .BadArgs { message: "run requires exactly one source file path" }
+        if values.contains(arg) {
+            return .Err("$arg given more than once")
         }
-        path = .Some(arg.clone())
-        i = i + 1
+        if i + 1 >= args.len {
+            return .Err("$arg needs ${if arg == "--max-instructions" { "a number" } else { "a name" }}")
+        }
+        values.insert(arg.clone(), args[i + 1].clone())
+        i = i + 2
     }
-    let .Some(source) = path else {
-        return .BadArgs { message: "run requires exactly one source file path" }
+    if paths.len() != 1 {
+        return .Err("$command requires exactly one file path")
     }
-    let defaults = engine.Limits.default()
-    .Run {
-        path: move source,
-        entry: move entry,
-        limits: engine.Limits { max_instructions: max_instructions ?? defaults.max_instructions, ..defaults },
+    let max_instructions: Option<u64> = .None
+    if values.lookup("--max-instructions") is .Some(text) {
+        let count = try {
+            std.num.parse_u64(text)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0u64,
+        }
+        if count == 0 {
+            return .Err("--max-instructions needs a positive number, got '$text'")
+        }
+        max_instructions = .Some(count)
     }
+    let module = values.lookup("--module")
+    if module.is_some() && !is_office_file(paths[0]) {
+        return .Err("--module needs an .xlsm or .docm file")
+    }
+    .Ok(FileArgs { path: paths[0].clone(), module: move module, entry: values.lookup("--entry"), max_instructions })
 }
 
 priv fn parse_args(args: [str]) -> Command {
     if args.len == 0 {
-        return .BadArgs { message: "missing subcommand (expected check or run)" }
+        return .BadArgs { message: "missing subcommand (expected check, run or inspect)" }
     }
     let first = args[0]
+    let rest = args[1..args.len]
     if first == "-h" || first == "--help" {
         return .Help
     }
@@ -84,13 +93,22 @@ priv fn parse_args(args: [str]) -> Command {
         return .Version
     }
     if first == "check" {
-        if args.len != 2 {
-            return .BadArgs { message: "check requires exactly one source file path" }
+        return match parse_file_args(first, rest, ["--module"]) {
+            .Ok(parsed) => .Check { args: move parsed },
+            .Err(message) => .BadArgs { message: move message },
         }
-        return .Check { path: args[1].clone() }
     }
     if first == "run" {
-        return parse_run_args(args[1..args.len])
+        return match parse_file_args(first, rest, ["--module", "--entry", "--max-instructions"]) {
+            .Ok(parsed) => .Run { args: move parsed },
+            .Err(message) => .BadArgs { message: move message },
+        }
+    }
+    if first == "inspect" {
+        return match parse_file_args(first, rest, []) {
+            .Ok(parsed) => .Inspect { path: parsed.path.clone() },
+            .Err(message) => .BadArgs { message: move message },
+        }
     }
     .BadArgs { message: "unknown command '$first'" }
 }
@@ -127,6 +145,79 @@ priv fn print_diagnostics(diagnostics: [engine.Diagnostic]) needs { std.sys.Stdi
     }
 }
 
+/// Reads at most one byte more than `limit`, so that the reader behind it can see
+/// and report an oversized file while a huge or endless one is never read whole.
+priv fn read_bounded(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer {
+        // The data is already read, so a failed close changes nothing.
+        let _ = try std.sys.Fs.close(move fd)
+    }
+    let data = std.bytes.Bytes.new()
+    while data.len() <= limit && std.sys.Fs.read_some(fd, mut data)? > 0 {}
+    data.truncate(limit + 1)
+    std.bytes.Bytes.into_vec(move data)
+}
+
+/// Source text ready for the engine, or the exit code after an error was printed.
+priv struct Source {
+    /// Name for diagnostics.
+    label: str,
+    bytes: Vec<u8>,
+    entry: Option<str>,
+}
+
+priv fn load_source(args: FileArgs) -> Result<Source, u8> needs { std.sys.Fs, std.sys.Stdio } {
+    let is_office = is_office_file(args.path)
+    let limit = if is_office { ovba.Limits {}.max_input_bytes } else { engine.Limits.default().max_source_bytes }
+    let raw = match read_file(args.path, limit) {
+        .Ok(bytes) => move bytes,
+        .Err(code) => return .Err(code),
+    }
+    if !is_office {
+        return .Ok(Source { label: args.path.clone(), bytes: move raw, entry: args.entry.clone() })
+    }
+    let picked = match select_module(raw.view_of(), args.module, args.entry) {
+        .Ok(picked) => move picked,
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("vb: ${args.path}: ${problem.message}")
+            return .Err(problem.exit_code)
+        },
+    }
+    for warning in picked.warnings {
+        std.sys.Stdio.eprintln("vb: ${args.path}: warning: $warning")
+    }
+    .Ok(Source {
+        label: "${args.path}!${picked.name}",
+        bytes: std.bytes.of_str(picked.text),
+        entry: picked.entry.clone(),
+    })
+}
+
+priv fn read_file(path: str, limit: u64) -> Result<Vec<u8>, u8> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        .Ok(read_bounded(path, limit)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vb: cannot read '$path'")
+            .Err(3u8)
+        },
+    }
+}
+
+priv fn inspect_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match read_file(path, ovba.Limits {}.max_input_bytes) {
+        .Err(code) => code,
+        .Ok(raw) => match open_project(raw.view_of(), has_extension(path, ".bin")) {
+            .Ok(project) => write_stdout(describe_project(project)),
+            .Err(problem) => {
+                std.sys.Stdio.eprintln("vb: $path: ${problem.message}")
+                problem.exit_code
+            },
+        },
+    }
+}
+
 pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let profile = engine.Profile.default()
     match parse_args(args) {
@@ -137,16 +228,13 @@ pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             std.sys.Stdio.eprintln(USAGE)
             2u8
         },
-        .Check { path } => {
-            let raw: Vec<u8> = try {
-                std.sys.Fs.read(path)?
-            } catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("vb: cannot read '$path'")
-                    return 3u8
-                },
+        .Inspect { path } => inspect_file(path),
+        .Check { args: file } => {
+            let source = match load_source(file) {
+                .Ok(loaded) => move loaded,
+                .Err(code) => return code,
             }
-            match engine.check_buffer(path, raw.view_of(), profile, engine.Limits.default()) {
+            match engine.check_buffer(source.label, source.bytes.view_of(), profile, engine.Limits.default()) {
                 .Ok => 0u8,
                 .Failed { diagnostics } => {
                     print_diagnostics(diagnostics.view_of())
@@ -154,16 +242,15 @@ pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 },
             }
         },
-        .Run { path, entry, limits } => {
-            let raw: Vec<u8> = try {
-                std.sys.Fs.read(path)?
-            } catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("vb: cannot read '$path'")
-                    return 3u8
-                },
+        .Run { args: file } => {
+            let source = match load_source(file) {
+                .Ok(loaded) => move loaded,
+                .Err(code) => return code,
             }
-            match engine.run_buffer(path, raw.view_of(), entry, profile, limits) {
+            let defaults = engine.Limits.default()
+            let max_instructions = file.max_instructions ?? defaults.max_instructions
+            let limits = engine.Limits { max_instructions, ..defaults }
+            match engine.run_buffer(source.label, source.bytes.view_of(), source.entry, profile, limits) {
                 .Completed { output, value } => write_stdout(render_run(output, value)),
                 .Failed { diagnostics } => {
                     print_diagnostics(diagnostics.view_of())

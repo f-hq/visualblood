@@ -1,0 +1,217 @@
+/// Tests for Office files in the CLI: `inspect`, and `check` and `run` on a workbook.
+///
+/// `tools/reference/pack_xlsm.py` wrote the two workbooks. `Alpha` prints "alpha" from
+/// `Sub Main`. `Beta.Probe` returns "café", stored as Windows-1252.
+namespace cli
+
+priv fn workbook(base64: str) -> Vec<u8> fails { std.Malformed } {
+    let text = base64.replace("\n", "")
+    std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?
+}
+
+/// Runs `args` with both workbooks on disk and checks all three results.
+priv fn expect_office(args: [str], exit: u8, stdout: str, stderr_part: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.write("one.xlsm", workbook(ONE_XLSM)?)?
+    std.sys.Fs.write("TWO.XLSM", workbook(TWO_XLSM)?)?
+    let rc = exec_args(args)
+    assert std.sys.Stdio.CaptureControl.stdout_text()? == stdout
+    let err = std.sys.Stdio.CaptureControl.stderr_text()?
+    assert if stderr_part.is_empty() { err == "" } else { err.contains(stderr_part) }
+    assert rc == exit
+}
+
+test "inspect lists the project and runs nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_office(["inspect", "one.xlsm"], 0u8, "project: VBAProject\ncode page: 1252\nmodules: 3\nmodule: document 305 bytes ThisWorkbook\nmodule: document 299 bytes Sheet1\nmodule: standard 75 bytes Alpha\nnote: only source text was read; Office may run cached compiled code that differs from it\n", "")?
+    }
+}
+
+test "run executes the only standard module" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_office(["run", "one.xlsm"], 0u8, "alpha\n", "")?
+    }
+}
+
+test "check accepts a workbook and prints nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_office(["check", "one.xlsm"], 0u8, "", "")?
+    }
+}
+
+test "the module comes from --module or from --entry" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_office(["run", "TWO.XLSM", "--module", "ALPHA"], 0u8, "alpha\n", "")?
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_office(["run", "TWO.XLSM", "--entry", "beta.probe"], 0u8, "café\n", "")?
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_office(["run", "TWO.XLSM", "--module", "Beta", "--entry", "Probe"], 0u8, "café\n", "")?
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_office(["check", "--module", "Beta", "TWO.XLSM"], 0u8, "", "")?
+    }
+}
+
+test "an unclear or unusable module choice runs nothing" {
+    let cases: [([str], u8, str)] = [
+        (["run", "TWO.XLSM"], 3u8, "2 standard modules; choose one with --module: Alpha, Beta"),
+        (["check", "TWO.XLSM"], 3u8, "choose one with --module"),
+        (["run", "TWO.XLSM", "--module", "Gamma"], 3u8, "no module 'Gamma'; standard modules: Alpha, Beta"),
+        (["run", "TWO.XLSM", "--module", "ThisWorkbook"], 6u8, "is a document module"),
+        (["run", "TWO.XLSM", "--module", "Alpha", "--entry", "Beta.Probe"], 3u8, "is not in module 'Alpha'"),
+        (["run", "one.xlsm", "--entry", "Absent"], 3u8, "one.xlsm!Alpha:1:1: [bind/VB2100]"),
+        (["inspect", "TWO.XLSM", "--module", "Alpha"], 2u8, "unknown option '--module'"),
+        (["inspect"], 2u8, "inspect requires exactly one file path"),
+        (["run", "m.bas", "--module", "Alpha"], 2u8, "--module needs an .xlsm or .docm file"),
+        (["check", "m.bas", "--entry", "Main"], 2u8, "unknown option '--entry'"),
+    ]
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            expect_office(case.0, case.1, "", case.2)?
+        }
+    }
+}
+
+test "files that hold no readable project are refused" {
+    let legacy: Vec<u8> = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+    let cases: [(str, [u8], u8, str)] = [
+        ("legacy.docm", legacy.view_of(), 6u8, "encrypted files and pre-2007"),
+        ("text.xlsm", std.bytes.of_str("Sub Main()").view_of(), 3u8, "not a readable Office package"),
+        ("empty.bin", [], 3u8, "not a VBA project file"),
+    ]
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            std.sys.Fs.write(case.0, case.1.to_vec())?
+            let args: Vec<str> = ["inspect", case.0.clone()]
+            assert exec_args(args.view_of()) == case.2
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
+            assert std.sys.Stdio.CaptureControl.stderr_text()?.contains(case.3)
+        }
+    }
+}
+
+test "limits and protection map to their exit codes" {
+    assert describe_error(.InputTooLarge { size: 9, limit: 8 }).exit_code == 5u8
+    assert describe_error(.ExpandedTooLarge { limit: 8 }).exit_code == 5u8
+    assert describe_error(.SourceTooLarge { limit: 8 }).exit_code == 5u8
+    assert describe_error(.Cfb { error: .TooManyEntries { count: 9, limit: 8 } }).exit_code == 5u8
+    assert describe_error(.Package { error: .Zip { error: .TooManyEntries { count: 9, limit: 8 } } }).exit_code == 5u8
+    assert describe_error(.ProtectedProject).exit_code == 6u8
+    assert describe_error(.UnsupportedCodePage { code_page: 1200u16 }).exit_code == 6u8
+    assert describe_error(.MalformedProjectStream).exit_code == 3u8
+    assert describe_error(.Package { error: .ExternalRelationship }).exit_code == 3u8
+}
+
+test "a read stops just past its limit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("big", "0123456789")?
+        assert read_bounded("big", 4)?.len() == 5
+        assert read_bounded("big", 10)?.len() == 10
+    }
+}
+
+test "names from a file cannot forge output lines" {
+    assert printable("A\nmodule: x\u{1B}[2J") == "A<U+000A>module: x<U+001B>[2J"
+    assert printable("a\u{202E}b") == "a<U+202E>b"
+    assert printable("Modul é 1") == "Modul é 1"
+}
+
+/// Workbook packed from Alpha.bas.
+priv const ONE_XLSM: str = r#"
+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
+FQsAAAAA
+"#
+
+/// Workbook packed from Alpha.bas and Beta.bas.
+priv const TWO_XLSM: str = r#"
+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
+"#
