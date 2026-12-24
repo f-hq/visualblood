@@ -38,13 +38,12 @@ Notes:
 
 The two WebAssembly modules import nothing.
 
-## What the web pages contain
+## What the web page contains
 
 | Part | License |
 |---|---|
-| `demo/web`, the HTML desktop | Our own code, icons and programs, MIT |
-| `demo/blood-ui`, the page of the Blood desktop | Our own code, MIT |
-| `abi.js`, `editor.js`, `host.js`, `render.js`, `trap.js` and `window.js` next to it | Blood package `ui.web` 0.1.0, unchanged, MIT, Copyright (c) 2026 Anomaly. [demo/web/serve.sh](demo/web/serve.sh) adds [the license](demo/blood-ui/BLOOD-LICENSE.txt) |
+| `demo/web`, the page that starts `vb98.wasm`, and the VBA programs | Our own code, MIT |
+| `abi.js`, `editor.js`, `host.js`, `render.js`, `trap.js` and `window.js` next to it | Blood package `ui.web` 0.1.0, MIT, Copyright (c) 2026 Anomaly. [apps/vb98/build.sh](apps/vb98/build.sh) adds one line to `window.js`, and the others are unchanged. [demo/web/serve.sh](demo/web/serve.sh) adds [the license](demo/web/BLOOD-LICENSE.txt) |
 
 No fonts, images or scripts are loaded from other sites.
 

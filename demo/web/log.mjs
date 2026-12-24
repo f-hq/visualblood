@@ -1,5 +1,5 @@
-// Writes a server log in memory. It is the start of the log that bench/cases/vbgrep/gen_log.py
-// writes, byte for byte, so a count here is a count there.
+// Writes a server log in memory, for the Node test of the engine. It is the start of the log that
+// bench/cases/vbgrep/gen_log.py writes, byte for byte, so a count here is a count there.
 
 /** 41,600 lines are 4.0 MiB. */
 export const LOG_LINES = 41_600;

@@ -309,11 +309,11 @@ The other builds and checks:
 | `make check-wasm` | Builds `visualblood.wasm`, tests it in Node and plays the games |
 | `make check-parity` | The same programs in all four builds |
 | `make check-word` | The Word scenarios |
-| `make check-blood-ui` | Builds `vb98.wasm` and uses both desktops in Chrome |
+| `make check-blood-ui` | Builds `vb98.wasm`, tests the desktop, and uses it in Chrome |
 | `make check-reproducible` | Two builds from nothing, compared bit for bit |
 | `make check-all` | All of the above |
 | `make check-rc1` | `make check-all`, the commands of this section, the licenses and the limits of access |
-| `demo/web/serve.sh` | Serves both desktops on this machine |
+| `demo/web/serve.sh` | Serves the desktop on this machine |
 
 ## Ways to use it
 

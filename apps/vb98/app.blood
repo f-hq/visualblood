@@ -2,10 +2,24 @@
 namespace vb98
 
 @derive(Copy, Eq, Hash, Show)
-pub enum App { Dungeon, Snake, Mines, Probes, Grep, Pad }
+pub enum App { Dungeon, Snake, Mines, Probes, Grep, Runaway, Pad, About }
 
-pub const APPS: [App; 6] = [.Dungeon, .Snake, .Mines, .Probes, .Grep, .Pad]
+pub const APPS: [App; 8] = [.Dungeon, .Snake, .Mines, .Probes, .Grep, .Runaway, .Pad, .About]
 
+pub fn App.index(a: App) -> u64 {
+    match a {
+        .Dungeon => 0,
+        .Snake => 1,
+        .Mines => 2,
+        .Probes => 3,
+        .Grep => 4,
+        .Runaway => 5,
+        .Pad => 6,
+        .About => 7,
+    }
+}
+
+/// The name under the icon, in the taskbar and in the Start menu.
 pub fn App.title(a: App) -> str {
     match a {
         .Dungeon => "Dungeon 3D",
@@ -13,26 +27,32 @@ pub fn App.title(a: App) -> str {
         .Mines => "BloodSweeper 98",
         .Probes => "12 Cursed Probes",
         .Grep => "vbgrep 98",
+        .Runaway => "Runaway Macro",
         .Pad => "VBA Scratchpad",
-    }
-}
-
-/// A name for the taskbar of a phone.
-pub fn App.short_title(a: App) -> str {
-    match a {
-        .Dungeon => "Dungeon",
-        .Snake => "Snake",
-        .Mines => "Mines",
-        .Probes => "Probes",
-        .Grep => "vbgrep",
-        .Pad => "Pad",
+        .About => "My Computer",
     }
 }
 
 pub enum Msg {
+    /// Opens a window, or brings it to the front.
     Open(App)
     Close
     Minimize
+    ToggleMaximized
+    /// Icons go by their number: that of the application, and then the Recycle Bin.
+    Select(u64)
+    Deselect
+    OpenIcon(u64)
+    OpenSelected
+    MoveIcon { icon: u64, x: f32, y: f32 }
+    /// A right click on the desk, or on an icon.
+    ShowMenu { x: f32, y: f32, icon: Option<u64> }
+    CloseMenu
+    Arrange
+    Refresh
+    Properties(u64)
+    ShutDown
+    TurnOn
     ToggleStart
     ToggleDrips
     DripTick
@@ -55,12 +75,18 @@ pub enum Msg {
     /// Searches for one of `NEEDLES`.
     PickNeedle(u64)
     Search
-    Preset(u64)
+    Launch
+    /// Shows the program of a window in the scratchpad.
+    ViewSource(App)
+    ToggleList
+    Choose(u64)
     SelectLine(u64)
     Edit(ui.FieldChange)
     SplitLine
     DeleteLine
     RunPad
+    CheckPad
+    Restore
 }
 
 pub const FORWARD: u32 = 1u32
@@ -72,51 +98,129 @@ pub const STEP_RIGHT: u32 = 32u32
 pub const MAP: u32 = 64u32
 
 priv const PICTURE_MS: u64 = 33
-priv const DRIP_MS: u64 = 110
+priv const DRIP_MS: u64 = 90
 /// Frames that a tap on an on-screen button walks.
 priv const NUDGE_FRAMES: u32 = 7u32
 
+/// A message box.
 @derive(Eq)
 pub struct Notice {
     pub icon: Icon,
     pub title: str,
     pub text: str,
+    /// The window that asked for it.
+    pub from: Option<App> = .None,
+    /// Its program stopped, so the answer opens the source.
+    pub failed: bool = false,
 }
 
-pub struct Preset {
-    pub name: str,
+/// A program that the scratchpad can show.
+pub struct Program {
+    pub file: str,
     pub source: str,
-    pub entry: Option<str>,
-    pub budget: u64,
+    pub entry: Option<str> = .None,
+    pub budget: u64 = 1_000_000,
+    /// The window that plays it. A program without one runs in the scratchpad.
+    pub app: Option<App> = .None,
 }
 
-pub fn presets() -> Vec<Preset> {
+/// The number of an application's program.
+pub fn App.program(a: App) -> Option<u64> {
+    match a {
+        .Dungeon => .Some(1),
+        .Snake => .Some(2),
+        .Mines => .Some(3),
+        .Probes => .Some(4),
+        .Grep => .Some(5),
+        .Runaway => .Some(6),
+        .Pad | .About => .None,
+    }
+}
+
+pub fn programs() -> Vec<Program> {
     [
-        Preset { name: "hello.bas", source: vb98.sources.HELLO.clone(), entry: .None, budget: 1_000_000 },
-        Preset { name: "fib_batch.bas", source: vb98.sources.FIBONACCI.clone(), entry: .None, budget: 100_000_000 },
-        Preset { name: "infinite_loop.bas", source: vb98.sources.RUNAWAY.clone(), entry: .None, budget: 1_000_000 },
-        Preset { name: "VbaProbes.bas", source: vb98.sources.PROBES.clone(), entry: .Some("VbaProbes.ProbeReport"), budget: 1_000_000 },
+        Program { file: "hello.bas", source: vb98.sources.HELLO.clone() },
+        Program { file: "raycaster3d.bas", source: vb98.sources.DUNGEON.clone(), app: .Some(.Dungeon) },
+        Program { file: "snake.bas", source: vb98.sources.SNAKE.clone(), app: .Some(.Snake) },
+        Program { file: "minesweeper.bas", source: vb98.sources.MINES.clone(), app: .Some(.Mines) },
+        Program { file: "VbaProbes.bas", source: vb98.sources.PROBES.clone(), entry: .Some(PROBES_ENTRY), app: .Some(.Probes) },
+        Program { file: "vbgrep.bas", source: vb98.sources.GREP.clone(), app: .Some(.Grep) },
+        Program { file: "infinite_loop.bas", source: vb98.sources.RUNAWAY.clone() },
+        Program { file: "fib_batch.bas", source: vb98.sources.FIBONACCI.clone(), budget: 100_000_000 },
     ]
 }
 
+priv const PROBES_ENTRY: str = "VbaProbes.ProbeReport"
+priv const RUNAWAY_BUDGET: u64 = 1_000_000
+
 pub struct Scratchpad {
-    pub preset: u64 = 0,
+    pub program: u64 = 0,
     pub lines: Vec<str> = [],
     /// The line in the text field. A browser text field holds one line, so lines are edited one by one.
     pub line: u64 = 0,
     pub field: ui.TextField = ui.TextField {},
+    /// What was typed into the programs that are not shown, by their number.
+    priv drafts: Vec<str> = [],
+    /// The list of programs is open.
+    pub choosing: bool = false,
     pub report: Option<Report> = .None,
+    pub status: str = "Ready",
+    pub message: str = "Ready. No ActiveX controls were installed.",
+    pub us: u32 = 0u32,
 }
 
-pub fn Scratchpad.open(preset: u64) -> Scratchpad {
-    let lines = presets()[preset].source.lines()
-    let field = ui.TextField {}
-    field.set(lines[0])
-    Scratchpad { preset, lines: move lines, field: move field }
+pub fn Scratchpad.new() -> Scratchpad {
+    let drafts: Vec<str> = []
+    for p in programs() {
+        drafts.push(p.source.clone())
+    }
+    let pad = Scratchpad { drafts: move drafts }
+    pad.load(0)
+    pad
+}
+
+priv fn Scratchpad.load(mut p: Scratchpad, program: u64) {
+    p.program = program
+    p.lines = []
+    for line in p.drafts[program].lines() {
+        p.lines.push(line.clone())
+    }
+    if p.lines.is_empty() {
+        p.lines.push("")
+    }
+    p.choosing = false
+    p.report = .None
+    p.status = "Ready"
+    p.message = "Ready. No ActiveX controls were installed."
+    p.us = 0u32
+    p.select(0)
+}
+
+/// Shows another program and keeps what was typed into this one.
+pub fn Scratchpad.choose(mut p: Scratchpad, program: u64) {
+    if program == p.program {
+        p.choosing = false
+        return
+    }
+    p.drafts[p.program] = p.source()
+    p.load(program)
+}
+
+/// Whether the text differs from the program in the repository.
+pub fn Scratchpad.is_changed(p: Scratchpad) -> bool {
+    let all = programs()
+    p.source() != std.text.join(all[p.program].source.lines(), "\n")
 }
 
 pub fn Scratchpad.source(p: Scratchpad) -> str {
     std.text.join(p.lines, "\n")
+}
+
+/// Shows the outcome of a run or a check.
+priv fn Scratchpad.show(mut p: Scratchpad, move report: Report, status: str, message: str) {
+    p.report = .Some(move report)
+    p.status = status.clone()
+    p.message = message.clone()
 }
 
 @derive(Copy, Eq)
@@ -125,15 +229,52 @@ pub struct Offset {
     pub y: f32 = 0.0,
 }
 
+/// The number of the Recycle Bin among the icons.
+pub const BIN: u64 = 8
+pub const ICONS: u64 = 9
+
+/// The menu of a right click.
+@derive(Copy, Eq)
+pub struct ContextMenu {
+    pub x: f32,
+    pub y: f32,
+    /// The icon that it belongs to, or none for the desk.
+    pub icon: Option<u64>,
+}
+
+/// A program that runs once. The page times it like a frame of a game.
+@derive(Copy, Eq)
+pub enum Job { Probes, Pad, Runaway }
+
+/// What the page tells the desktop, which has no clock and cannot see its own file.
+@derive(Copy, Eq)
+pub struct Facts {
+    /// Minutes since midnight, or 1440 before the page has told.
+    pub minute: u32 = 1440u32,
+    /// Size of vb98.wasm in bytes, as it is and packed by gzip.
+    pub size: u32 = 0u32,
+    pub packed: u32 = 0u32,
+}
+
 pub struct Desktop {
-    /// The window on the desk. The others that are open wait in the taskbar.
-    pub front: Option<App> = .None,
+    /// Windows that are open, in the order of the taskbar.
     pub open: Vec<App> = [],
+    /// Windows on the desk, the front one last. The others are minimized.
+    pub stack: Vec<App> = [],
     pub start_open: bool = false,
+    pub is_off: bool = false,
+    /// Where an icon was dropped. The others stand in the grid.
+    pub spots: [Option<Offset>; 9] = [Option.None; 9],
+    pub selected: Option<u64> = .None,
+    pub menu: Option<ContextMenu> = .None,
     pub notice: Option<Notice> = .None,
-    /// Position of the window relative to its own place, and the same while it is dragged.
-    pub offset: Offset = Offset {},
+    /// How far each window is from its own place, by the number of its application.
+    pub moved: [Offset; 8] = [Offset {}; 8],
+    /// The same for the front window while it is dragged.
     pub drag: Offset = Offset {},
+    /// The scratchpad covers the whole desk.
+    pub maximized: bool = false,
+    pub facts: Facts = Facts {},
     pub drips: bool = true,
     pub reduced: bool = false,
     pub drip_age: u64 = 0,
@@ -152,8 +293,13 @@ pub struct Desktop {
     pub flagging: bool = false,
     pub probes: Vec<str> = [],
     pub probes_failure: str = "",
+    pub probes_us: u32 = 0u32,
+    priv probes_source: str = vb98.sources.PROBES,
+    pub runaway: str = "Contained",
     pub search: Search,
     pub pad: Scratchpad,
+    priv jobs: Vec<Job> = [],
+    priv timed: Option<Job> = .None,
 
     /// Counts what happened. It is the only source of chance, because there is no clock here.
     pub events: u64 = 0,
@@ -165,13 +311,12 @@ pub struct Desktop {
 pub fn Desktop.new(reduced: bool) -> Desktop {
     Desktop {
         reduced,
-        drips: !reduced,
         glances: if reduced { 0u32 } else { 86u32 },
         dungeon: Game.new(vb98.sources.DUNGEON),
         snake: Game.new(vb98.sources.SNAKE),
         mines: Game.new(vb98.sources.MINES),
         search: Search.new(vb98.sources.GREP),
-        pad: Scratchpad.open(0),
+        pad: Scratchpad.new(),
     }
 }
 
@@ -180,17 +325,22 @@ priv fn Desktop.chance(s: Desktop) -> i32 {
     ((s.events * 631) % 7875).to_i32()
 }
 
-pub fn Desktop.has_work(s: Desktop) -> bool {
-    s.dungeon.has_work() || s.snake.has_work() || s.mines.has_work() || s.search.has_work()
+pub fn Desktop.front(s: Desktop) -> Option<App> {
+    if s.stack.is_empty() { .None } else { .Some(s.stack[s.stack.len() - 1]) }
 }
 
-/// Makes the next VBA call that a game asked for, and nothing else. `us` is the time that the call
+pub fn Desktop.has_work(s: Desktop) -> bool {
+    s.dungeon.has_work() || s.snake.has_work() || s.mines.has_work() || s.search.has_work() || !s.jobs.is_empty()
+}
+
+/// Makes the next VBA call that a window asked for, and nothing else. `us` is the time that the call
 /// before this one took. Returns false when no call waits; the desktop then needs a new frame.
 pub fn Desktop.work(mut s: Desktop, us: u32, now_ms: u64) -> bool {
     s.dungeon.time(us, now_ms)
     s.snake.time(us, now_ms)
     s.mines.time(us, now_ms)
     s.search.time(us)
+    s.time_job(us)
     if s.dungeon.work() {
         s.report_game(.Dungeon)
     } else if s.snake.work() {
@@ -199,10 +349,56 @@ pub fn Desktop.work(mut s: Desktop, us: u32, now_ms: u64) -> bool {
         s.report_game(.Mines)
     } else if s.search.work() {
         s.report_game(.Grep)
+    } else if !s.jobs.is_empty() {
+        let job = s.jobs.remove(0) ?? Job.Pad
+        s.timed = .Some(job)
+        match job {
+            .Probes => s.run_probes(),
+            .Pad => s.run_pad(),
+            .Runaway => s.run_runaway(),
+        }
     } else {
         return false
     }
     true
+}
+
+/// Notes how long the last job took, as the page measured it.
+priv fn Desktop.time_job(mut s: Desktop, us: u32) {
+    let .Some(job) = s.timed else { return }
+    s.timed = .None
+    match job {
+        .Probes => s.probes_us = us,
+        .Pad => s.pad.us = us,
+        .Runaway => {
+            let took = "${milliseconds_text(us)} ms"
+            s.runaway = "${s.runaway} after $took"
+            if std.mem.take(mut s.notice) is .Some(n) {
+                s.notice = .Some(Notice { icon: n.icon, title: n.title.clone(), text: "${n.text}\n\nTime to halt: $took", from: n.from, failed: n.failed })
+            }
+        },
+    }
+}
+
+/// Takes a number from the page: 1 is the minute of the day, 2 and 3 are the sizes of the module.
+pub fn Desktop.learn(mut s: Desktop, which: u32, value: u32) {
+    match which {
+        1u32 => s.facts.minute = value,
+        2u32 => s.facts.size = value,
+        3u32 => s.facts.packed = value,
+        _ => {},
+    }
+}
+
+/// The time of day, as Windows 98 wrote it.
+pub fn Facts.clock(f: Facts) -> str {
+    if f.minute >= 1440u32 {
+        return ""
+    }
+    let hour = f.minute / 60u32
+    let minute = f.minute % 60u32
+    let shown = if hour % 12u32 == 0u32 { 12u32 } else { hour % 12u32 }
+    "$shown:${minute / 10u32}${minute % 10u32} ${if hour < 12u32 { "AM" } else { "PM" }}"
 }
 
 /// How many probe rows equal the recording from Excel.
@@ -217,7 +413,7 @@ pub fn Desktop.probes_matched(s: Desktop) -> u64 {
 }
 
 priv fn Desktop.is_front(s: Desktop, a: App) -> bool {
-    s.front == .Some(a) && s.notice.is_none()
+    s.front() == .Some(a) && s.notice.is_none()
 }
 
 priv fn milliseconds(ms: u64) -> std.time.Duration {
@@ -233,11 +429,11 @@ priv fn Desktop.report_game(mut s: Desktop, a: App) {
         _ => (s.dungeon.failure.clone(), s.dungeon.picture.value("MSGBOX")),
     }
     if failure != "" {
-        s.notice = .Some(Notice { icon: .Skull, title: a.title(), text: failure })
+        s.notice = .Some(Notice { icon: .Skull, title: a.title(), text: "$failure\nThe source opens in the VBA Scratchpad.", from: .Some(a), failed: true })
     } else if message != "" {
         let parts = message.split("|")
-        let icon: Icon = if parts[0] == "critical" { .Drop } else { .Computer }
-        s.notice = .Some(Notice { icon, title: a.title(), text: parts[parts.len() - 1].clone() })
+        let icon: Icon = if parts[0] == "critical" { .Drop } else { .Info }
+        s.notice = .Some(Notice { icon, title: a.title(), text: parts[parts.len() - 1].clone(), from: .Some(a) })
     }
     if s.notice.is_some() {
         s.held = 0u32
@@ -318,9 +514,12 @@ priv fn Desktop.schedule_snake(s: Desktop, mut cmds: ui.Cmds<Msg>) {
 
 /// Makes a window the front one and starts what belongs to it.
 priv fn Desktop.show(mut s: Desktop, a: App, mut cmds: ui.Cmds<Msg>) {
-    s.front = .Some(a)
+    s.stack.retain { b => b != a }
+    s.stack.push(a)
     s.start_open = false
-    s.offset = Offset {}
+    s.menu = .None
+    s.selected = .None
+    s.pad.choosing = false
     s.drag = Offset {}
     if !s.open.contains(a) {
         s.open.push(a)
@@ -328,12 +527,42 @@ priv fn Desktop.show(mut s: Desktop, a: App, mut cmds: ui.Cmds<Msg>) {
     s.wake(mut cmds)
 }
 
+priv fn Desktop.open_icon(mut s: Desktop, icon: u64, mut cmds: ui.Cmds<Msg>) {
+    s.menu = .None
+    s.start_open = false
+    if icon < APPS.len {
+        s.show(APPS[icon], mut cmds)
+    } else {
+        s.notice = .Some(Notice { icon: .Info, title: "Recycle Bin", text: "The Recycle Bin is empty. Blood has no garbage collector." })
+    }
+}
+
+/// What the Properties of an icon say.
+priv fn properties(icon: u64) -> Notice {
+    if icon >= APPS.len {
+        return Notice { icon: .Bin, title: "Recycle Bin Properties", text: "Contents: 0 objects.\nReason: Blood has no garbage collector." }
+    }
+    let a = APPS[icon]
+    let title = "${a.title()} Properties"
+    let program = match a.program() {
+        .Some(i) => i,
+        .None => return Notice { icon: a.icon(), title, text: "Type: part of vb98.wasm, written in Blood.\nHost imports: 0." },
+    }
+    let all = programs()
+    let p = all[program]
+    Notice {
+        icon: a.icon(),
+        title,
+        text: "Type: Visual Basic program.\nSource: ${p.file}, ${p.source.lines().len()} lines, ${grouped("${p.source.len()}")} bytes.\nRuns in: Visual Blood, with no access to anything outside its memory.",
+    }
+}
+
 /// Restarts the timers of the front window after something stopped them.
 priv fn Desktop.wake(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
     s.generation = s.generation + 1
     s.walking = false
     s.held = 0u32
-    let .Some(front) = s.front else { return }
+    let .Some(front) = s.front() else { return }
     match front {
         .Dungeon => {
             if s.dungeon.state == "" {
@@ -356,8 +585,8 @@ priv fn Desktop.wake(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
             cmds.after(milliseconds(1000), .SecondTick(s.generation))
         },
         .Probes => {
-            if s.probes.is_empty() {
-                s.run_probes()
+            if s.probes.is_empty() && s.probes_failure == "" {
+                s.ask_job(.Probes)
             }
         },
         .Grep => {
@@ -365,9 +594,9 @@ priv fn Desktop.wake(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
                 s.search.ask()
             }
         },
-        .Pad => {},
+        .Runaway | .Pad | .About => {},
     }
-    if s.drips && !s.drips_running {
+    if s.drips && !s.reduced && !s.drips_running {
         s.drips_running = true
         cmds.after(milliseconds(DRIP_MS), .DripTick)
     }
@@ -375,7 +604,7 @@ priv fn Desktop.wake(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
 
 /// Starts the game in the front window again.
 priv fn Desktop.new_game(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
-    let .Some(front) = s.front else { return }
+    let .Some(front) = s.front() else { return }
     match front {
         .Dungeon => s.dungeon.restart(),
         // The best score is part of the state, so the snake restarts itself.
@@ -391,8 +620,16 @@ priv fn Desktop.new_game(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
     s.wake(mut cmds)
 }
 
+// ---- Programs that run once ----
+
+priv fn Desktop.ask_job(mut s: Desktop, job: Job) {
+    if !s.jobs.contains(job) {
+        s.jobs.push(job)
+    }
+}
+
 priv fn Desktop.run_probes(mut s: Desktop) {
-    let report = run_program(vb98.sources.PROBES, .Some("VbaProbes.ProbeReport"), 1_000_000)
+    let report = run_program(s.probes_source, .Some(PROBES_ENTRY), 1_000_000)
     s.probes = []
     for line in report.output.lines() {
         if line != "" {
@@ -400,6 +637,69 @@ priv fn Desktop.run_probes(mut s: Desktop) {
         }
     }
     s.probes_failure = report.diagnostics.clone()
+}
+
+priv fn Desktop.run_runaway(mut s: Desktop) {
+    let report = run_program(vb98.sources.RUNAWAY, .None, RUNAWAY_BUDGET)
+    let was_halted = report.diagnostics.contains("VB5002")
+    s.runaway = if was_halted { "Halted" } else { "Ended" }
+    // The module has no host imports, so the macro had nothing to touch a file with.
+    let text = if was_halted {
+        "Macro halted at ${grouped("$RUNAWAY_BUDGET")} instructions. Zero files touched. No Windows 98 was harmed."
+    } else {
+        "${report.output}${report.diagnostics}"
+    }
+    s.notice = .Some(Notice { icon: .Skull, title: "Runaway Macro Sandbox", text, from: .Some(.Runaway) })
+}
+
+priv fn Desktop.run_pad(mut s: Desktop) {
+    let all = programs()
+    let program = all[s.pad.program]
+    let report = run_program(s.pad.source(), program.entry, program.budget)
+    if report.ok {
+        s.pad.show(move report, "Finished", "The program finished.")
+    } else if report.diagnostics.contains("VB5002") {
+        s.pad.show(move report, "Halted", "Halted at ${grouped("${program.budget}")} instructions. Zero files touched.")
+    } else {
+        s.pad.show(move report, "Stopped", "The program stopped.")
+    }
+}
+
+/// Compiles the text of the scratchpad and says what is wrong with it. Returns whether it compiles.
+priv fn Desktop.check_pad(mut s: Desktop) -> bool {
+    s.pad.us = 0u32
+    match open_session(s.pad.source()) {
+        .Ok(_) => {
+            s.pad.show(Report { ok: true }, "Checked", "No objections. Nothing ran.")
+            true
+        },
+        .Err(diagnostics) => {
+            s.pad.show(Report { diagnostics: describe(diagnostics) }, "Not compiled", "The program does not compile.")
+            false
+        },
+    }
+}
+
+/// Hands the text of the scratchpad to the window that plays the program, and shows that window.
+priv fn Desktop.apply_pad(mut s: Desktop, a: App, mut cmds: ui.Cmds<Msg>) {
+    if !s.check_pad() {
+        return
+    }
+    let source = s.pad.source()
+    s.pad.status = "Applied"
+    s.pad.message = "Applied. The window runs your version now."
+    match a {
+        .Dungeon => s.dungeon = Game.new(source),
+        .Snake => s.snake = Game.new(source),
+        .Mines => s.mines = Game.new(source),
+        .Grep => s.search.replace(source),
+        _ => {
+            s.probes_source = move source
+            s.probes = []
+            s.probes_failure = ""
+        },
+    }
+    s.show(a, mut cmds)
 }
 
 // ---- Input ----
@@ -457,28 +757,86 @@ priv fn Scratchpad.delete(mut p: Scratchpad) {
     p.select(p.line)
 }
 
+priv fn Desktop.view_source(mut s: Desktop, from: Option<App>, mut cmds: ui.Cmds<Msg>) {
+    if from is .Some(a) && a.program() is .Some(program) {
+        s.pad.choose(program)
+    }
+    s.show(.Pad, mut cmds)
+}
+
 // ---- Update ----
 
 pub fn update(mut s: Desktop, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     s.events = s.events + 1
     match move msg {
         .Open(a) => s.show(a, mut cmds),
-        .Close | .Minimize if s.front.is_none() => {},
+        .Close | .Minimize | .ToggleMaximized if s.stack.is_empty() => {},
         .Close => {
-            if s.front is .Some(front) {
+            if s.front() is .Some(front) {
+                s.stack.retain { a => a != front }
                 s.open.retain { a => a != front }
             }
-            s.front = .None
+            s.wake(mut cmds)
         },
-        .Minimize => s.front = .None,
-        .ToggleStart => s.start_open = !s.start_open,
+        .Minimize => {
+            if s.front() is .Some(front) {
+                s.stack.retain { a => a != front }
+            }
+            s.wake(mut cmds)
+        },
+        .ToggleMaximized => s.maximized = !s.maximized,
+        .Select(icon) => s.selected = .Some(icon),
+        .Deselect => s.selected = .None,
+        .OpenIcon(icon) => s.open_icon(icon, mut cmds),
+        .OpenSelected => {
+            if s.selected is .Some(icon) {
+                s.open_icon(icon, mut cmds)
+            }
+        },
+        .MoveIcon { icon, x, y } => {
+            s.selected = .Some(icon)
+            s.spots[icon] = .Some(Offset { x, y })
+        },
+        .ShowMenu { x, y, icon } => {
+            s.start_open = false
+            s.selected = icon
+            s.menu = .Some(ContextMenu { x, y, icon })
+        },
+        .CloseMenu => s.menu = .None,
+        .Arrange => {
+            s.menu = .None
+            s.spots = [Option.None; 9]
+        },
+        .Refresh => {
+            s.menu = .None
+            s.selected = .None
+        },
+        .Properties(icon) => {
+            s.menu = .None
+            s.notice = .Some(properties(icon))
+        },
+        .ShutDown => {
+            s.start_open = false
+            s.held = 0u32
+            s.generation = s.generation + 1
+            s.is_off = true
+        },
+        .TurnOn => {
+            s.is_off = false
+            s.wake(mut cmds)
+        },
+        .ToggleStart => {
+            s.start_open = !s.start_open
+            s.menu = .None
+        },
         .ToggleDrips => {
             s.drips = !s.drips
             s.start_open = false
+            s.menu = .None
             s.wake(mut cmds)
         },
         .DripTick => {
-            s.drips_running = s.drips && s.front.is_some()
+            s.drips_running = s.drips && !s.stack.is_empty() && !s.is_off
             if s.drips_running {
                 s.drip_age = s.drip_age + 1
                 cmds.after(milliseconds(DRIP_MS), .DripTick)
@@ -486,16 +844,24 @@ pub fn update(mut s: Desktop, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds
         },
         .Drag { dx, dy, done } => {
             if done {
-                s.offset = Offset { x: s.offset.x + dx, y: s.offset.y + dy }
+                if s.front() is .Some(front) {
+                    let from = s.moved[front.index()]
+                    s.moved[front.index()] = Offset { x: from.x + dx, y: from.y + dy }
+                }
                 s.drag = Offset {}
             } else {
                 s.drag = Offset { x: dx, y: dy }
             }
         },
         .Dismiss => {
-            s.notice = .None
-            let over = s.front == .Some(.Snake) && s.snake.failure == ""
-            if over { s.new_game(mut cmds) } else { s.wake(mut cmds) }
+            let .Some(answered) = std.mem.take(mut s.notice) else { return cmds }
+            if answered.failed {
+                s.view_source(answered.from, mut cmds)
+            } else if answered.from == .Some(.Snake) && s.front() == .Some(.Snake) {
+                s.new_game(mut cmds)
+            } else {
+                s.wake(mut cmds)
+            }
         },
         .NewGame => s.new_game(mut cmds),
         .Press(key) => s.press(key, mut cmds),
@@ -532,7 +898,8 @@ pub fn update(mut s: Desktop, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds
             s.mines.ask([action, (index % 9).to_i32(), (index / 9).to_i32(), s.chance()])
         },
         .ToggleFlags => s.flagging = !s.flagging,
-        .RunProbes => s.run_probes(),
+        .RunProbes => s.ask_job(.Probes),
+        .Launch => s.ask_job(.Runaway),
         .Needle(change) => {
             let _ = s.search.field.apply_change(change)
         },
@@ -542,7 +909,9 @@ pub fn update(mut s: Desktop, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds
             s.search.ask()
         },
         .Search => s.search.ask(),
-        .Preset(i) => s.pad = Scratchpad.open(i),
+        .ViewSource(a) => s.view_source(.Some(a), mut cmds),
+        .ToggleList => s.pad.choosing = !s.pad.choosing,
+        .Choose(i) => s.pad.choose(i),
         .SelectLine(line) => {
             s.pad.select(line)
             cmds.focus(field_id(s.pad.line))
@@ -560,9 +929,19 @@ pub fn update(mut s: Desktop, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds
             cmds.focus(field_id(s.pad.line))
         },
         .RunPad => {
-            let all = presets()
-            let preset = all[s.pad.preset]
-            s.pad.report = .Some(run_program(s.pad.source(), preset.entry, preset.budget))
+            let all = programs()
+            match all[s.pad.program].app {
+                .Some(a) => s.apply_pad(a, mut cmds),
+                .None => s.ask_job(.Pad),
+            }
+        },
+        .CheckPad => {
+            let _ = s.check_pad()
+        },
+        .Restore => {
+            let all = programs()
+            s.pad.drafts[s.pad.program] = all[s.pad.program].source.clone()
+            s.pad.load(s.pad.program)
         },
     }
     cmds

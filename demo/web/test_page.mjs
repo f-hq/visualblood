@@ -1,5 +1,5 @@
 // Plays the desktop in headless Chrome, with real pointer and key events:
-//   node demo/blood-ui/test_page.mjs [folder for screenshots]
+//   node demo/web/test_page.mjs [folder for screenshots]
 // The assembled site must be in target/web. CHROME names another browser.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -67,14 +67,16 @@ function call(method, params = {}, sessionId = undefined) {
   return new Promise((done, failed) => waiting.set(id, { done, failed }));
 }
 
-// Everything that the page paints as text ends up here, so the test reads what a visitor reads.
+// Everything that the page paints as text ends up here, so the test reads what a visitor reads. Each
+// frame starts with the wallpaper.
 const RECORDER = `{
-  const { fillRect, fillText } = CanvasRenderingContext2D.prototype;
+  const { drawImage, fillText } = CanvasRenderingContext2D.prototype;
   window.painted = [];
   window.paints = 0;
-  CanvasRenderingContext2D.prototype.fillRect = function (x, y, w, h) {
-    if (x === 0 && y === 0 && w === this.canvas.width && h === this.canvas.height) { window.painted = []; window.paints++; }
-    return fillRect.call(this, x, y, w, h);
+  CanvasRenderingContext2D.prototype.drawImage = function (...all) {
+    window.painted = [];
+    window.paints++;
+    return drawImage.apply(this, all);
   };
   CanvasRenderingContext2D.prototype.fillText = function (text, ...rest) {
     window.painted.push(text);
@@ -122,6 +124,40 @@ class Page {
       return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
     })()`);
   }
+  /** The icon of an application is the first control with its name. */
+  icon(name) {
+    return this.eval(`(() => {
+      const b = [...document.querySelectorAll("#desk button")].find((b) => b.ariaLabel.trim() === ${JSON.stringify(name)});
+      const r = b.getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    })()`);
+  }
+  /** Opens an application from the Start menu. */
+  async open(name) {
+    await this.click("Start");
+    await this.until(`!!document.querySelector('#access-overlay [aria-label="Shut Down..."]')`, "the Start menu opens");
+    await this.click(name);
+  }
+  async mouse(type, at, button, clickCount) {
+    const buttons = type === "mousePressed" ? (button === "right" ? 2 : 1) : 0;
+    await this.call("Input.dispatchMouseEvent", { type, ...at, button, buttons, clickCount });
+  }
+  /** Presses and releases a mouse button at a point, `times` in a row. */
+  async press(at, button = "left", times = 1) {
+    await this.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...at });
+    for (let i = 1; i <= times; i++) {
+      await this.mouse("mousePressed", at, button, i);
+      await this.mouse("mouseReleased", at, button, i);
+    }
+  }
+  async drag(from, dx, dy) {
+    await this.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...from });
+    await this.mouse("mousePressed", from, "left", 1);
+    for (const part of [0.3, 0.7, 1]) {
+      await this.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: from.x + dx * part, y: from.y + dy * part, button: "left", buttons: 1 });
+    }
+    await this.mouse("mouseReleased", { x: from.x + dx, y: from.y + dy }, "left", 1);
+  }
   async click(name, button = "left") {
     const at = await this.place(name);
     assert(at, `no control "${name}"`);
@@ -130,10 +166,7 @@ class Page {
       await this.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
       return;
     }
-    const buttons = button === "right" ? 2 : 1;
-    await this.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...at });
-    await this.call("Input.dispatchMouseEvent", { type: "mousePressed", ...at, button, buttons, clickCount: 1 });
-    await this.call("Input.dispatchMouseEvent", { type: "mouseReleased", ...at, button, buttons: 0, clickCount: 1 });
+    await this.press(at, button);
   }
   key(type, key, code, text) {
     const windowsVirtualKeyCode = { Enter: 13, Escape: 27, End: 35, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, ArrowLeft: 37, Backspace: 8 }[key];
@@ -155,26 +188,33 @@ const still = [{ name: "prefers-reduced-motion", value: "reduce" }];
 
 async function ready(page) {
   await page.until(`document.documentElement?.dataset.ready === "yes"`, "the page starts");
-  await page.reads("VBA Scratchpad");
+  await page.reads("Recycle Bin");
 }
 
 async function desktop() {
-  const page = await Page.open("/blood-ui/", 1280, 800, false, still);
+  const page = await Page.open("/", 1280, 800, false, still);
   await ready(page);
-  await page.shot("desk");
+  // The canvas is the whole window: no part of the page is HTML that a visitor sees.
+  assert.deepEqual(await page.eval(`(() => {
+    const r = document.getElementById("picture").getBoundingClientRect();
+    return [r.x, r.y, r.width, r.height, document.querySelectorAll("header, a, img, svg").length, document.body.innerText.trim()];
+  })()`), [0, 0, 1280, 800, 0, ""]);
   const imports = await page.eval(`fetch("vb98.wasm").then((r) => r.arrayBuffer()).then((b) => WebAssembly.compile(b)).then((m) => WebAssembly.Module.imports(m).length)`);
   assert.equal(imports, 0);
+  await page.reads("0 imports \u00b7 Pure Blood");
+  await page.until(`painted.some((t) => /^\\d{1,2}:\\d\\d [AP]M$/.test(t))`, "the clock");
 
-  await page.click("Dungeon 3D");
-  await page.reads("raycaster3d.bas");
+  // The dungeon is open from the start.
+  await page.reads("raycaster3d.bas compiled once, in ");
+  await page.shot("dungeon");
   const start = await page.picture();
   await page.key("keyDown", "ArrowUp", "ArrowUp");
   const before = await page.eval("paints");
   await sleep(1000);
   const rate = await page.eval("paints") - before;
-  await page.reads(" FPS. raycaster3d.bas compiled once, in ");
+  await page.reads(" FPS");
   const timing = await page.eval(`painted.find((t) => t.startsWith("VBA frame"))`);
-  assert.match(timing, /^VBA frame \d+\.\d\d ms, median \d+\.\d\d ms, \d+ FPS\./);
+  assert.match(timing, /^VBA frame \d+\.\d\d ms, median \d+\.\d\d ms, \d+ FPS$/);
   assert(rate >= 10, `only ${rate} pictures in a second`);
   await page.key("keyUp", "ArrowUp", "ArrowUp");
   await sleep(120);
@@ -185,11 +225,9 @@ async function desktop() {
   await page.tap("d", "KeyD");
   await sleep(80);
   assert.notEqual(await page.picture(), walked, "D turns");
-  await page.shot("dungeon");
   console.log(`Dungeon 3D: ${rate} pictures in one second of walking. The window says: ${timing}`);
 
-  await page.click("Minimize");
-  await page.click("Blood Snake 98");
+  await page.open("Blood Snake 98");
   await page.reads("Press an arrow key to start");
   const waits = await page.picture();
   await page.tap("ArrowRight");
@@ -205,20 +243,30 @@ async function desktop() {
   await page.tap("Enter");
   await page.reads("Press an arrow key to start");
 
-  await page.click("BloodSweeper 98");
+  await page.open("BloodSweeper 98");
   await page.reads("Right click marks a cell");
   await page.click("Row 1, column 1: covered", "right");
-  await page.reads("009");
+  await page.until(`!!document.querySelector('[aria-label="Row 1, column 1: flag"]')`, "a right click sets a flag");
+  await page.shot("mines");
+  await page.click("Row 1, column 1: flag", "right");
+  await page.until(`!!document.querySelector('[aria-label="Row 1, column 1: covered"]')`, "a right click takes the flag away");
   await page.click("Row 5, column 5: covered");
   await page.until(`!!document.querySelector('[aria-label^="Row 5, column 5: open"]')`, "a cell opens");
   await page.reads("VBA frame ");
-  await page.shot("mines");
+  // Three windows are on the desk, and all of them can be seen.
+  await page.reads("Blood Snake 98 - Sheet1");
+  await page.shot("three-windows");
+}
 
-  await page.click("12 Cursed Probes");
+async function programs() {
+  const page = await Page.open("/", 1280, 800, false, still);
+  await ready(page);
+  await page.click("Close");
+  await page.open("12 Cursed Probes");
   await page.reads("12/12 MATCH");
   await page.shot("probes");
 
-  await page.click("vbgrep 98");
+  await page.open("vbgrep 98");
   await page.reads(`2,118 of 41,600 lines contain "ERROR"`);
   await page.click("NEEDLE_A");
   await page.reads(`42 of 41,600 lines contain "NEEDLE_A"`);
@@ -230,11 +278,18 @@ async function desktop() {
   await page.tap("Enter", "Enter", "\r");
   await page.reads(`1,318 of 41,600 lines contain "svc-17"`);
   await page.shot("vbgrep");
-  console.log(`vbgrep 98: ${await page.eval(`painted.find((t) => t.includes("MiB/s"))`)}`);
+  console.log(`vbgrep 98: ${await page.eval(`painted[painted.indexOf("MiB/s") - 1]`)} MiB/s`);
 
-  await page.click("VBA Scratchpad");
+  await page.open("Runaway Macro");
+  await page.click("Launch macro");
+  await page.reads("Macro halted at 1,000,000 instructions.");
+  await page.shot("runaway");
+  await page.tap("Enter");
+  await page.reads("Halted after ");
+
+  await page.open("VBA Scratchpad");
   await page.click("Run");
-  await page.until(`painted.filter((t) => t.includes("Hello, Visual Blood")).length === 2`, "hello.bas prints");
+  await page.until(`painted.includes("Hello, Visual Blood")`, "hello.bas prints");
   await page.click(`Debug.Print "Hello, Visual Blood"`);
   await page.until(`document.activeElement.tagName === "INPUT" && document.activeElement.value.includes("Debug.Print")`, "a line becomes a text field");
   await page.tap("End");
@@ -244,35 +299,119 @@ async function desktop() {
   await page.click("Run");
   await page.until(`painted.includes("42")`, "the typed line runs");
   await page.shot("scratchpad");
+  await page.click("hello.bas");
   await page.click("infinite_loop.bas");
   await page.click("Run");
-  await page.reads("Halted at 1000000 instructions");
+  await page.reads("Halted at 1,000,000 instructions");
+
+  // An edited game runs in its window.
+  await page.click("infinite_loop.bas");
+  await page.click("snake.bas");
+  await page.reads("Apply & Run");
+  await page.shot("source");
+  await page.click("Apply & Run");
+  await page.reads("Blood Snake 98 - Sheet1");
+}
+
+/** What a visitor of 1998 did with the mouse on a desktop. */
+async function mouse() {
+  const page = await Page.open("/", 1280, 800, false, []);
+  await ready(page);
+  await page.click("Close");
+  const home = await page.icon("vbgrep 98");
+  await page.press(home);
+  await sleep(100);
+  assert.equal(await page.eval(`painted.includes("vbgrep 98 - server.log")`), false, "one click only selects");
+  await page.shot("icon-selected");
+  await page.tap("Enter");
+  await page.reads("vbgrep 98 - server.log");
+  await page.click("Close");
+  await sleep(500);
+  await page.press(home, "left", 2);
+  await page.reads("vbgrep 98 - server.log");
+
+  // The title bar moves its window.
+  const close = await page.place("Close");
+  await page.drag({ x: close.x - 300, y: close.y }, 120, -60);
+  const moved = await page.place("Close");
+  assert.deepEqual([moved.x - close.x, moved.y - close.y], [120, -60], "the window follows its title bar");
+  await page.click("Minimize");
+  await page.until(`!painted.includes("vbgrep 98 - server.log")`, "the window is minimized");
+  await page.click("vbgrep 98");
+  await page.reads("vbgrep 98 - server.log");
   await page.click("Close");
 
-  await page.click("Start");
-  await page.reads("Start blood drips");
-  await page.shot("start-menu");
-  await page.click("Start blood drips");
-  await page.click("Dungeon 3D");
-  await sleep(1500);
-  await page.shot("drips");
+  await page.drag(home, 560, 130);
+  const away = await page.icon("vbgrep 98");
+  assert.deepEqual([away.x - home.x, away.y - home.y], [560, 130], "the icon goes along");
+  const bare = { x: 420, y: 560 };
+  await page.press(bare, "right");
+  await page.reads("Arrange Icons");
+  await page.shot("desk-menu");
+  await page.click("Arrange Icons");
+  await page.until(`!painted.includes("Arrange Icons")`, "the menu closes");
+  assert.deepEqual(await page.icon("vbgrep 98"), home, "Arrange Icons puts it back");
+
+  await page.press(bare, "right");
+  await page.reads("Refresh");
+  await page.tap("Escape");
+  await page.until(`!painted.includes("Refresh")`, "Escape closes the menu");
+  await page.press(home, "right");
+  await page.reads("View .bas Source");
+  await page.shot("icon-menu");
+  await page.press(bare);
+  await page.until(`!painted.includes("View .bas Source")`, "a click beside the menu closes it");
+  await page.press(home, "right");
+  await page.click("View .bas Source");
+  await page.reads("VBA Scratchpad - [vbgrep.bas (Code)]");
+  await page.click("Close");
+  await page.press(bare, "right");
+  await page.click("About Visual Blood 98");
+  await page.reads("Packed with gzip");
+  await page.until(`painted.some((t) => / bytes$/.test(t))`, "the size of the module");
+  await page.shot("about");
+
+  // The desktop follows the size of the browser window.
+  await page.call("Emulation.setDeviceMetricsOverride", { width: 1000, height: 640, deviceScaleFactor: 1.5, mobile: false });
+  await page.until(`document.getElementById("picture").width === 1500`, "the canvas has the new size");
+  await page.reads("Packed with gzip");
+  const edge = await page.place("Close");
+  assert(edge.x < 1000, "the window stays on the desk");
+  await page.shot("resized");
+
+  // Blood drips from the title bar until the menu stops it.
+  const drops = await page.picture();
+  await sleep(700);
+  assert.notEqual(await page.picture(), drops, "the drips move");
+  await page.open("Blood Drips");
+  await sleep(250);
+  const dry = await page.picture();
+  await sleep(400);
+  assert.equal(await page.picture(), dry, "the drips are off");
 }
 
 async function phone() {
-  const page = await Page.open("/blood-ui/", 390, 844, true, still);
+  const page = await Page.open("/", 390, 844, true, still);
   await ready(page);
-  await page.shot("phone-desk");
   assert.equal(await page.eval("document.documentElement.scrollWidth"), 390);
-
-  await page.click("Dungeon 3D");
   await page.reads("VBA frame ");
   const start = await page.picture();
   await page.click("Up");
   await sleep(500);
   assert.notEqual(await page.picture(), start, "a tap on Up walks");
+  // A finger that stays on Up walks on and is no right click.
+  const up = await page.place("Up");
+  await page.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [up] });
+  await sleep(700);
+  const early = await page.picture();
+  await sleep(300);
+  assert.notEqual(await page.picture(), early, "a held button walks on");
+  await page.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   await page.shot("phone-dungeon");
   await page.click("Close");
+  await page.shot("phone-desk");
 
+  // One tap on an icon opens it.
   await page.click("Blood Snake 98");
   await page.reads("Press an arrow key to start");
   await page.click("Down");
@@ -283,8 +422,13 @@ async function phone() {
   await page.click("BloodSweeper 98");
   await page.click("Flags");
   await page.click("Row 2, column 3: covered");
-  await page.reads("009");
+  await page.until(`!!document.querySelector('[aria-label="Row 2, column 3: flag"]')`, "a tap sets a flag");
   await page.click("Flags");
+  // A long touch is the right button.
+  const cell = await page.place("Row 9, column 1: covered");
+  await page.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [cell] });
+  await page.until(`!!document.querySelector('[aria-label="Row 9, column 1: flag"]')`, "a long touch sets a flag");
+  await page.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   await page.click("Row 8, column 8: covered");
   await page.until(`!!document.querySelector('[aria-label^="Row 8, column 8: open"]')`, "a cell opens");
   await page.shot("phone-mines");
@@ -292,7 +436,6 @@ async function phone() {
 
   await page.click("12 Cursed Probes");
   await page.reads("12/12 MATCH");
-  await page.shot("phone-probes");
   await page.click("Close");
   await page.click("vbgrep 98");
   await page.click("svc-17");
@@ -300,82 +443,19 @@ async function phone() {
   await page.shot("phone-vbgrep");
   await page.click("Close");
   await page.click("VBA Scratchpad");
-  await page.click("Fib");
+  await page.click("hello.bas");
+  await page.click("fib_batch.bas");
   await page.click("Run");
   await page.reads("676500");
   await page.shot("phone-scratchpad");
 }
 
-/** The HTML desktop at /, whose games run in sessions of the engine's own module. */
-async function htmlDesktop() {
-  const page = await Page.open("/", 1280, 800, false, still);
-  const readout = (name) => `document.querySelector("#window-${name} .timing").textContent`;
-  const hold = async (key, code, ms) => {
-    await page.key("keyDown", key, code);
-    await sleep(ms);
-    await page.key("keyUp", key, code);
-  };
-  await page.until(`${readout("dungeon")}.startsWith("VBA frame")`, "the first dungeon frame");
-  assert.match(await page.eval(`document.querySelector("#window-dungeon .timing").title`), /^raycaster3d\.bas compiled once, in \d/);
-  await hold("ArrowRight", "ArrowRight", 1000);
-  const timing = await page.eval(readout("dungeon"));
-  assert.match(timing, /^VBA frame \d+\.\d\d ms, median \d+\.\d\d ms, \d+ FPS$/);
-  console.log(`HTML desktop, Dungeon 3D: ${timing}`);
-
-  await page.eval(`document.querySelector('.shortcuts [data-open="snake"]').click()`);
-  await page.until(`${readout("snake")}.startsWith("VBA frame")`, "the first snake frame");
-  await page.tap("ArrowRight");
-  await sleep(500);
-  console.log(`HTML desktop, Blood Snake 98: ${await page.eval(readout("snake"))}`);
-
-  // F5 in the editor compiles the changed source, and the window plays it.
-  await page.eval(`document.querySelector("#window-snake .view-source").click()`);
-  await page.until(`document.getElementById("source").value.includes("Press an arrow key to start")`, "the editor opens snake.bas");
-  await page.eval(`(() => {
-    const source = document.getElementById("source");
-    source.value = source.value.replace("Press an arrow key to start", "Edited and compiled again");
-    source.dispatchEvent(new Event("input", { bubbles: true }));
-    document.getElementById("run").click();
-  })()`);
-  await page.until(`document.querySelector("#window-snake .hint").textContent === "Edited and compiled again"`, "the edited program runs");
-
-  await page.eval(`document.querySelector('.shortcuts [data-open="grep"]').click()`);
-  const answers = (words) => page.until(`document.querySelector("#window-grep .verdict").textContent === ${JSON.stringify(words)}`, words);
-  await answers(`2,118 of 41,600 lines contain "ERROR"`);
-  await page.eval(`document.querySelector("#window-grep .needle").select()`);
-  await page.call("Input.insertText", { text: "timeout" });
-  await page.tap("Enter", "Enter", "\r");
-  await answers(`0 of 41,600 lines contain "timeout"`);
-  await page.eval(`(() => { document.querySelector("#window-grep .needle").value = "NEEDLE_A"; document.querySelector("#window-grep .search").click(); })()`);
-  await answers(`42 of 41,600 lines contain "NEEDLE_A"`);
-  console.log(`HTML desktop, vbgrep 98: ${await page.eval(`document.querySelector("#window-grep .speed").textContent`)}`);
-  await page.shot("html-vbgrep");
-  // An edited vbgrep.bas searches again by itself.
-  await page.eval(`document.querySelector("#window-grep .view-source").click()`);
-  await page.eval(`(() => {
-    const source = document.getElementById("source");
-    source.value = source.value.replace("CountMatches = count", "CountMatches = -count");
-    source.dispatchEvent(new Event("input", { bubbles: true }));
-    document.getElementById("run").click();
-  })()`);
-  await answers(`-42 of 41,600 lines contain "NEEDLE_A"`);
-}
-
-async function links() {
-  const page = await Page.open("/", 1280, 800, false, still);
-  await page.until(`!!document.querySelector('a[href="./blood-ui/"]')`, "the HTML desktop links here");
-  await page.call("Page.navigate", { url: `${base}/blood-ui/` });
-  await ready(page);
-  await page.eval(`document.querySelector("header a").click()`);
-  await page.until(`location.pathname === "/"`, "the way back");
-}
-
 let bell;
 const late = new Promise((_, failed) => { bell = setTimeout(() => failed(Error("the check took more than 60 seconds")), 60_000); });
 try {
-  await Promise.race([late, Promise.all([desktop(), phone(), htmlDesktop(), links()])]);
+  await Promise.race([late, Promise.all([desktop(), programs(), mouse(), phone()])]);
   assert.deepEqual(problems, [], "the console stays empty");
-  console.log("Browser check: PASS (Blood desktop, phone, HTML desktop and links, no console errors)");
+  console.log("Browser check: PASS (games, programs, mouse and phone, no console errors)");
 } catch (error) {
   console.error(error, problems);
   process.exitCode = 1;

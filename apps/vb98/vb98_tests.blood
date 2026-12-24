@@ -46,7 +46,9 @@ fn Rig.name(r: Rig, i: u64) -> str {
 }
 
 fn Rig.find(r: Rig, name: str) -> Option<u64> {
-    for i in 0..r.surface.controls.len() {
+    // The last one is the topmost: windows, the taskbar and menus come after the icons.
+    for back in 1..r.surface.controls.len() + 1 {
+        let i = r.surface.controls.len() - back
         if r.name(i) == name {
             return .Some(i)
         }
@@ -68,6 +70,44 @@ fn Rig.press(mut r: Rig, name: str) {
     r.step(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, (id & 0xFFFF_FFFF).to_u32().to_i32(), (id >> 32).to_u32().to_i32())
 }
 
+/// The icon of an application, or of the Recycle Bin, is the first control with its name.
+fn Rig.icon(r: Rig, name: str) -> ui.Rect {
+    for i in 0..r.surface.controls.len() {
+        if r.name(i) == name {
+            let c = r.surface.controls[i]
+            return ui.Rect.new(c.x, c.y, c.w, c.h)
+        }
+    }
+    assert name == "an icon with this name"
+    ui.Rect.zero()
+}
+
+/// Moves the pointer to a point and presses a button there: 0 is the left one, 1 the right one.
+fn Rig.click_at(mut r: Rig, x: f32, y: f32, button: u32) {
+    let (px, py) = ((x * 16.0).to_i32(), (y * 16.0).to_i32())
+    r.step(ui.engine.EV_MOVE, 0u32, px, py)
+    r.step(ui.engine.EV_DOWN, button << 16, px, py)
+    r.step(ui.engine.EV_UP, button << 16, px, py)
+}
+
+/// Moves something with the left button held, in two steps.
+fn Rig.drag(mut r: Rig, x: f32, y: f32, dx: f32, dy: f32) {
+    let (px, py) = ((x * 16.0).to_i32(), (y * 16.0).to_i32())
+    let (tx, ty) = (((x + dx) * 16.0).to_i32(), ((y + dy) * 16.0).to_i32())
+    r.step(ui.engine.EV_MOVE, 0u32, px, py)
+    r.step(ui.engine.EV_DOWN, 0u32, px, py)
+    r.step(ui.engine.EV_MOVE, 0u32, (px + tx) / 2, (py + ty) / 2)
+    r.step(ui.engine.EV_MOVE, 0u32, tx, ty)
+    r.step(ui.engine.EV_UP, 0u32, tx, ty)
+}
+
+/// Opens an application from the Start menu.
+fn Rig.launch(mut r: Rig, a: App) {
+    r.press("Start")
+    r.press(a.title())
+    assert r.desktop.front() == .Some(a)
+}
+
 /// Presses the pointer in the middle of a control. `button` is 1 for the right one.
 fn Rig.click(mut r: Rig, name: str, button: u32) {
     let .Some(i) = r.find(name) else {
@@ -75,11 +115,7 @@ fn Rig.click(mut r: Rig, name: str, button: u32) {
         return
     }
     let c = r.surface.controls[i]
-    let x = ((c.x + c.w * 0.5) * 16.0).to_i32()
-    let y = ((c.y + c.h * 0.5) * 16.0).to_i32()
-    r.step(ui.engine.EV_MOVE, 0u32, x, y)
-    r.step(ui.engine.EV_DOWN, button << 16, x, y)
-    r.step(ui.engine.EV_UP, button << 16, x, y)
+    r.click_at(c.x + c.w * 0.5, c.y + c.h * 0.5, button)
 }
 
 fn Rig.strokes(r: Rig) -> u32 {
@@ -94,28 +130,27 @@ test "the desk opens with its shortcuts and the wallpaper" {
     for a in APPS {
         assert r.has(a.title())
     }
-    assert r.has("    Start")
-    assert r.strokes() > 1000u32
+    assert r.has("Recycle Bin") && r.has("Start")
+    assert r.strokes() > 500u32
 }
 
 test "every window opens, waits in the taskbar and closes" {
     for size in [ui.Size { w: 1280.0, h: 800.0 }, ui.Size { w: 390.0, h: 844.0 }] {
         let r = Rig.open(size.w, size.h)
         for a in APPS {
-            r.press("    Start")
+            r.press("Start")
             assert r.desktop.start_open
             r.press(a.title())
-            assert r.desktop.front == .Some(a)
+            assert r.desktop.front() == .Some(a)
             assert !r.desktop.start_open
             assert r.desktop.notice.is_none()
             r.press("Minimize")
-            assert r.desktop.front.is_none()
+            assert r.desktop.front().is_none()
         }
-        assert r.desktop.open.len() == 6
-        r.press("    Start")
-        r.press("VBA Scratchpad")
+        assert r.desktop.open.len() == 8
+        r.launch(.Pad)
         r.press("Close")
-        assert r.desktop.open.len() == 5
+        assert r.desktop.open.len() == 7
     }
 }
 
@@ -123,10 +158,11 @@ test "nothing that a window shows is outside of it" {
     for size in [ui.Size { w: 1280.0, h: 800.0 }, ui.Size { w: 900.0, h: 640.0 }, ui.Size { w: 390.0, h: 844.0 }, ui.Size { w: 360.0, h: 640.0 }] {
         for a in APPS {
             let r = Rig.open(size.w, size.h)
-            r.press(a.title())
+            r.launch(a)
             for i in 0..r.surface.controls.len() {
                 let c = r.surface.controls[i]
                 assert c.x >= -0.5 && c.x + c.w <= size.w + 0.5
+                assert c.y >= -0.5 && c.y + c.h <= size.h + 0.5
             }
         }
     }
@@ -134,7 +170,7 @@ test "nothing that a window shows is outside of it" {
 
 test "the dungeon turns and walks while a key is held" {
     let r = Rig.open(1280.0, 800.0)
-    r.press("Dungeon 3D")
+    r.launch(.Dungeon)
     assert r.desktop.dungeon.failure == ""
     let start = r.desktop.dungeon.state.clone()
     assert r.desktop.dungeon.picture.cells.len() == 96 * 60
@@ -156,7 +192,7 @@ test "the dungeon turns and walks while a key is held" {
 
 test "the buttons on a phone walk for a moment" {
     let r = Rig.open(390.0, 844.0)
-    r.press("Dungeon 3D")
+    r.launch(.Dungeon)
     let start = r.desktop.dungeon.state.clone()
     r.press("Up")
     r.wait(400)
@@ -165,14 +201,14 @@ test "the buttons on a phone walk for a moment" {
     r.wait(200)
     assert r.desktop.dungeon.state == after
     r.press("Close")
-    r.press("Blood Snake 98")
+    r.launch(.Snake)
     r.press("Down")
     assert r.desktop.snake.picture.value("HINT") == ""
 }
 
 test "the snake waits, moves by itself and ends with a message box" {
     let r = Rig.open(1280.0, 800.0)
-    r.press("Blood Snake 98")
+    r.launch(.Snake)
     assert r.desktop.snake.picture.value("HINT") != ""
     let before = r.desktop.snake.state.clone()
     r.wait(500)
@@ -192,7 +228,7 @@ test "the snake waits, moves by itself and ends with a message box" {
 
 test "a snake that meets itself reports a circular reference" {
     let r = Rig.open(1280.0, 800.0)
-    r.press("Blood Snake 98")
+    r.launch(.Snake)
     // The head is above its own tail end, so a turn to the left runs into the body.
     r.desktop.snake.state = "00010038000000090000000501430163016201420141"
     r.key(ui.engine.HOST_KEY_LEFT)
@@ -207,7 +243,7 @@ test "a snake that meets itself reports a circular reference" {
 
 test "the mine field opens, takes flags and shows its mines" {
     let r = Rig.open(1280.0, 800.0)
-    r.press("BloodSweeper 98")
+    r.launch(.Mines)
     r.click("Row 1, column 1: covered", 1u32)
     assert r.has("Row 1, column 1: flag")
     assert r.desktop.mines.picture.value("MINES") == "9"
@@ -235,7 +271,7 @@ test "the mine field opens, takes flags and shows its mines" {
 
 test "all twelve probes match the recording from Excel" {
     let r = Rig.open(1280.0, 800.0)
-    r.press("12 Cursed Probes")
+    r.launch(.Probes)
     assert r.desktop.probes_failure == ""
     assert r.desktop.probes_matched() == 12
     assert r.desktop.probes.len() == 12
@@ -243,9 +279,10 @@ test "all twelve probes match the recording from Excel" {
 
 test "the scratchpad runs, edits and halts programs" {
     let r = Rig.open(1280.0, 800.0)
-    r.press("VBA Scratchpad")
+    r.launch(.Pad)
     r.press("Run")
     assert r.desktop.pad.report == .Some(Report { ok: true, output: "Hello, Visual Blood\n" })
+    assert r.desktop.pad.us == 1250u32
     // Line 4 is the only Debug.Print. Choosing it moves the keyboard focus into the text field.
     r.press("    Debug.Print \"Hello, Visual Blood\"")
     assert r.desktop.pad.line == 3
@@ -262,9 +299,11 @@ test "the scratchpad runs, edits and halts programs" {
     r.press("Delete line")
     assert r.desktop.pad.lines.len() == count
 
+    r.press("hello.bas")
     r.press("fib_batch.bas")
     r.press("Run")
     assert r.desktop.pad.report == .Some(Report { ok: true, output: "676500\n" })
+    r.press("fib_batch.bas")
     r.press("infinite_loop.bas")
     r.press("Run")
     let .Some(halted) = r.desktop.pad.report else {
@@ -272,40 +311,217 @@ test "the scratchpad runs, edits and halts programs" {
         return
     }
     assert !halted.ok && halted.diagnostics.contains("VB5002")
+    // What was typed is still there, until it is thrown away.
+    r.press("infinite_loop.bas")
+    r.press("hello.bas")
+    assert r.desktop.pad.lines[3] == "Debug.Print 6 * 7"
+    r.press("Restore original")
+    assert r.desktop.pad.lines[3] == "    Debug.Print \"Hello, Visual Blood\""
+}
+
+test "a changed program goes to its window, unless it does not compile" {
+    let r = Rig.open(1280.0, 800.0)
+    r.launch(.Snake)
+    r.press("View / Edit .bas")
+    assert r.desktop.front() == .Some(.Pad) && r.desktop.pad.program == 2
+    for i in 0..r.desktop.pad.lines.len() {
+        r.desktop.pad.lines[i] = r.desktop.pad.lines[i].replace("Press an arrow key to start", "Edited here")
+    }
+    r.press("Apply & Run")
+    assert r.desktop.front() == .Some(.Snake)
+    assert r.desktop.snake.picture.value("HINT") == "Edited here"
+    r.press("View / Edit .bas")
+    r.desktop.pad.lines[0] = "x = = 1"
+    r.press("Apply & Run")
+    assert r.desktop.front() == .Some(.Pad)
+    let .Some(report) = r.desktop.pad.report else {
+        assert false
+        return
+    }
+    assert !report.ok && report.diagnostics.contains(":1:")
 }
 
 test "drips move only when they are on" {
     let r = Rig.open(1280.0, 800.0)
-    r.press("12 Cursed Probes")
+    r.launch(.Probes)
     r.wait(500)
-    assert !r.desktop.drips && r.desktop.drip_age == 0
-    r.press("    Start")
-    r.press("Start blood drips")
+    // A visitor who wants less motion sees drips that have dried.
+    assert r.desktop.drips && r.desktop.drip_age == 0
+    r.desktop.reduced = false
+    r.press("Start")
+    r.press("Blood Drips")
+    assert !r.desktop.drips
+    r.press("Start")
+    r.press("Blood Drips")
     r.wait(600)
     assert r.desktop.drip_age >= 3
-    r.press("    Start")
-    r.press("Stop blood drips")
+    r.press("Start")
+    r.press("Blood Drips")
     let age = r.desktop.drip_age
     r.wait(600)
     assert r.desktop.drip_age <= age + 1
 }
 
-test "a window follows the pointer and stays on the desk" {
+test "a window follows its title bar and stays on the desk" {
     let r = Rig.open(1280.0, 800.0)
-    r.press("12 Cursed Probes")
+    r.launch(.Probes)
     let m = metrics(ui.Size { w: 1280.0, h: 800.0 })
     let from = window_rect(r.desktop, .Probes, m)
-    let x = ((from.x + 200.0) * 16.0).to_i32()
-    let y = ((from.y + 12.0) * 16.0).to_i32()
-    r.step(ui.engine.EV_MOVE, 0u32, x, y)
-    r.step(ui.engine.EV_DOWN, 0u32, x, y)
-    r.step(ui.engine.EV_MOVE, 0u32, x + 80 * 16, y + 40 * 16)
-    r.step(ui.engine.EV_UP, 0u32, x + 80 * 16, y + 40 * 16)
+    r.drag(from.x + 200.0, from.y + 12.0, 80.0, 40.0)
     let to = window_rect(r.desktop, .Probes, m)
     assert to.x == from.x + 80.0 && to.y == from.y + 40.0
-    r.desktop.offset = Offset { x: -5000.0, y: 5000.0 }
+    // Another window has a place of its own, and this one keeps its place when it comes back.
+    r.launch(.Mines)
+    r.launch(.Probes)
+    assert window_rect(r.desktop, .Probes, m).x == to.x
+    r.desktop.moved[App.Probes.index()] = Offset { x: -5000.0, y: 5000.0 }
     let edge = window_rect(r.desktop, .Probes, m)
-    assert edge.x == ICONS_W && edge.y + edge.h <= 766.5
+    assert edge.x == 0.0 && edge.y + edge.h <= 766.5
+}
+
+test "windows lie over each other, and a click brings one to the front" {
+    let r = Rig.open(1280.0, 800.0)
+    r.launch(.Dungeon)
+    r.launch(.Snake)
+    assert r.desktop.stack.len() == 2
+    r.press("Bring Dungeon 3D to the front")
+    assert r.desktop.front() == .Some(.Dungeon) && r.desktop.stack.len() == 2
+    r.press("Close")
+    assert r.desktop.front() == .Some(.Snake)
+    r.press("Minimize")
+    assert r.desktop.front().is_none() && r.desktop.open.len() == 1
+    // Its button in the taskbar brings it back.
+    r.press("Blood Snake 98")
+    assert r.desktop.front() == .Some(.Snake)
+}
+
+test "an icon is selected by a click, opens by two, and can be moved" {
+    let r = Rig.open(1280.0, 800.0)
+    let from = r.icon("vbgrep 98")
+    r.click_at(from.x + 40.0, from.y + 20.0, 0u32)
+    assert r.desktop.selected == .Some(4) && r.desktop.front().is_none()
+    // Enter opens what is selected.
+    r.key(13i32)
+    assert r.desktop.front() == .Some(.Grep)
+    r.press("Close")
+
+    r.wait(1000)
+    r.click_at(from.x + 40.0, from.y + 20.0, 0u32)
+    r.click_at(from.x + 40.0, from.y + 20.0, 0u32)
+    assert r.desktop.front() == .Some(.Grep)
+    r.press("Close")
+
+    r.drag(from.x + 40.0, from.y + 20.0, 500.0, 100.0)
+    let to = r.icon("vbgrep 98")
+    assert to.x == from.x + 500.0 && to.y == from.y + 100.0
+    assert r.desktop.front().is_none()
+    // It stays above the taskbar.
+    r.drag(to.x + 40.0, to.y + 20.0, 2000.0, 2000.0)
+    let low = r.icon("vbgrep 98")
+    assert low.x + low.w <= 1280.0 && low.y + low.h <= 766.0
+    r.click_at(700.0, 300.0, 1u32)
+    r.press("Arrange Icons")
+    let back = r.icon("vbgrep 98")
+    assert back.x == from.x && back.y == from.y
+    // A click on the bare desk takes the selection away.
+    r.click_at(from.x + 40.0, from.y + 20.0, 0u32)
+    r.click_at(700.0, 300.0, 0u32)
+    assert r.desktop.selected.is_none()
+}
+
+test "a right click opens a menu, and Escape or a click beside it closes it" {
+    let r = Rig.open(1280.0, 800.0)
+    r.click_at(700.0, 300.0, 1u32)
+    assert r.has("Refresh") && r.has("About Visual Blood 98")
+    r.key(27i32)
+    assert r.desktop.menu.is_none() && !r.has("Refresh")
+    r.click_at(700.0, 300.0, 1u32)
+    r.click_at(300.0, 600.0, 0u32)
+    assert r.desktop.menu.is_none()
+    r.click_at(700.0, 300.0, 1u32)
+    r.press("Blood Drips")
+    assert !r.desktop.drips && r.desktop.menu.is_none()
+    // At the edge the whole menu is still on the desk.
+    r.click_at(1270.0, 760.0, 1u32)
+    for i in 0..r.surface.controls.len() {
+        let c = r.surface.controls[i]
+        assert c.x + c.w <= 1280.0 && c.y + c.h <= 800.0
+    }
+    r.press("About Visual Blood 98")
+    assert r.desktop.front() == .Some(.About)
+    r.press("Close")
+
+    let snake = r.icon("Blood Snake 98")
+    r.click_at(snake.x + 40.0, snake.y + 20.0, 1u32)
+    assert r.has("Open") && r.has("View .bas Source")
+    r.press("Properties")
+    let .Some(n) = r.desktop.notice else {
+        assert false
+        return
+    }
+    assert n.text.contains("snake.bas, 155 lines")
+    r.press("OK")
+    r.click_at(snake.x + 40.0, snake.y + 20.0, 1u32)
+    r.press("View .bas Source")
+    assert r.desktop.front() == .Some(.Pad) && r.desktop.pad.program == 2
+    let bin = r.icon("Recycle Bin")
+    r.press("Close")
+    r.click_at(bin.x + 40.0, bin.y + 20.0, 1u32)
+    // The Recycle Bin has no program.
+    assert !r.has("View .bas Source")
+    r.press("Open")
+    assert r.desktop.notice.is_some()
+}
+
+test "a press on a window does not reach what is under it" {
+    let r = Rig.open(1280.0, 800.0)
+    r.launch(.Probes)
+    r.desktop.moved[App.Probes.index()] = Offset { x: -5000.0, y: -5000.0 }
+    r.surface.win.invalidate()
+    r.wait(50)
+    // The note under the table lies over the icon of the macro.
+    let under = r.icon("Runaway Macro")
+    let (x, y) = (under.x + 40.0, under.y + 20.0)
+    assert x < 388.0 && y < 480.0
+    r.click_at(x, y, 0u32)
+    assert r.desktop.selected.is_none()
+    r.click_at(x, y, 1u32)
+    assert r.desktop.menu.is_none()
+    r.drag(x, y, 300.0, 50.0)
+    assert r.icon("Runaway Macro").x == under.x
+}
+
+test "the runaway macro halts at its budget" {
+    let r = Rig.open(1280.0, 800.0)
+    r.launch(.Runaway)
+    r.press("Launch macro")
+    let .Some(n) = r.desktop.notice else {
+        assert false
+        return
+    }
+    assert n.text.starts_with("Macro halted at 1,000,000 instructions. Zero files touched.")
+    assert n.text.ends_with("Time to halt: 1.25 ms")
+    r.press("OK")
+    assert r.desktop.runaway == "Halted after 1.25 ms"
+}
+
+test "the tray shows the time that the page told" {
+    let r = Rig.open(1280.0, 800.0)
+    assert r.desktop.facts.clock() == ""
+    r.desktop.learn(1u32, 0u32)
+    assert r.desktop.facts.clock() == "12:00 AM"
+    r.desktop.learn(1u32, 18u32 * 60u32 + 5u32)
+    assert r.desktop.facts.clock() == "6:05 PM"
+}
+
+test "the desktop shuts down and starts again" {
+    let r = Rig.open(1280.0, 800.0)
+    r.launch(.Snake)
+    r.press("Start")
+    r.press("Shut Down...")
+    assert r.desktop.is_off
+    r.press("Click to start again")
+    assert !r.desktop.is_off && r.desktop.front() == .Some(.Snake)
 }
 
 test "a game that breaks its protocol says so" {
@@ -319,22 +535,20 @@ test "a game that breaks its protocol says so" {
     assert bad.failure.contains("Module1.bas:2:")
 }
 
-test "the wallpaper keeps all of its dots on a wide desk" {
-    // The right end of the lowest full row, where a canvas with too many strokes would lose its dots.
-    for w in [390.0f32, 1280.0, 1900.0, 2560.0, 5120.0] {
-        let r = Rig.open(w, 800.0)
-        let strokes = r.surface.shell.core.fb.strokes.view_of()
-        let far: f32 = 0.0
-        let low: f32 = 0.0
-        for s in strokes {
-            if s.end_w.lane(0) > far && s.end_w.lane(1) > 600.0 {
-                far = s.end_w.lane(0)
-            }
-            low = std.num.max(low, s.end_w.lane(1))
-        }
-        assert far > w - 25.0
-        assert low < 800.0
+test "the wallpaper has its drop of blood in the middle of its place" {
+    let out: Vec<u32> = Vec.filled(1280 * 800, 0u32)
+    wallpaper(1280, 800, mut out)
+    let blood: u64 = 0
+    let bright: u64 = 0
+    for pixel in out {
+        assert pixel >> 24u32 == 0xFFu32
+        if pixel == 0xFF1F1086u32 { blood = blood + 1 }
+        if pixel == 0xFF2E1AC3u32 { bright = bright + 1 }
     }
+    assert blood > 60_000 && bright > 10_000 && blood < 200_000
+    // The light on the drop is at its left, and the upper left corner of the desk is bare.
+    assert out[455 * 1280 + 810] == 0xFF2E1AC3u32
+    assert out[10 * 1280 + 10] == 0xFF05030Bu32
 }
 
 test "a game is compiled once, keeps its module variables and shows its times" {
@@ -384,7 +598,7 @@ test "vbgrep counts the lines of the log that the benchmark writes" {
     assert std.enc.hex_str(digest) == "4de87c69659e6d134dbb85ddf32a929ad58d1553b3f413b149719d615d9fc36c"
 
     let r = Rig.open(1280.0, 800.0)
-    r.press("vbgrep 98")
+    r.launch(.Grep)
     assert r.desktop.search.failure == ""
     assert r.desktop.search.searched == "ERROR" && r.desktop.search.matches == "2118"
     assert r.desktop.search.search_us == 1250u32 && r.desktop.search.speed() == 3195

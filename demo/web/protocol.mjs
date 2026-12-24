@@ -1,4 +1,5 @@
-// How the desktop talks to a game that is written in Visual Basic.
+// How a page talks to a game that is written in Visual Basic. The desktop does the same in Blood, in
+// apps/vb98/game.blood. The Node test of the engine uses this file.
 //
 // A game is a function, `Frame(state, ...)`. The desktop compiles the source once and calls Frame
 // in that session for each picture. The result is the new state, a line with `---`, and drawing

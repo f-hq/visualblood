@@ -1,16 +1,15 @@
 // Gives vb98.wasm a canvas, a clock and the visitor's input. The desktop, the games and the VBA
 // engine are all inside of the module. This file knows none of them.
 //
-// The files in blood/ are the browser host of Blood's own ui.web package, as its release has them.
-// Its `start` paints no canvas strokes and forwards no arrow keys, so this page has its own loop
-// around the same parts.
+// The files in blood/ are the browser host of Blood's own ui.web package. Its `start` paints no
+// canvas strokes and forwards no arrow keys, so this page has its own loop around the same parts.
 import { semantics } from "./blood/host.js";
 import { openWindow } from "./blood/window.js";
-import { decodeHalf, drawQuads2d, labels } from "./blood/render.js";
-import { CLIP, EV, NO_CLIP, STRIDE } from "./blood/abi.js";
+import { decodeHalf, drawQuads2d } from "./blood/render.js";
+import { CLIP, EV, FACE, NO_CLIP, QUAD, QUAD_OVERLAY, STRIDE } from "./blood/abi.js";
 
 const $ = (id) => document.getElementById(id);
-const desk = $("desk"), canvas = $("picture"), facts = $("facts");
+const desk = $("desk"), canvas = $("picture");
 const ctx = canvas.getContext("2d", { alpha: false });
 
 function fail(error) {
@@ -39,18 +38,23 @@ function ink(low, high) {
   return css;
 }
 
-/** Paints the straight strokes of one layer. The desktop draws all of its pixels with them. */
-function strokes(frame, scale, overlay) {
-  if (!frame.strokeCount) return;
-  const data = new DataView(frame.strokes.buffer, frame.strokes.byteOffset, frame.strokeCount * STRIDE.stroke);
-  const clips = frame.clipCount
-    ? new DataView(frame.clips.buffer, frame.clips.byteOffset, frame.clipCount * STRIDE.clip) : null;
+/** Offsets of the caps word of a stroke, whose bits hold the layer and the band. */
+const CAPS = 56, KIND = 60;
+
+/**
+ * Paints the straight strokes of one layer from number `from` on, up to the first one of a later
+ * band. Returns where the next band goes on. Blood sends the strokes in the order of their bands.
+ */
+function strokes(frame, data, clips, overlay, band, from) {
   let current = NO_CLIP;
+  let i = from;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.save();
-  for (let i = 0; i < frame.strokeCount; i++) {
+  for (; i < frame.strokeCount; i++) {
     const at = i * STRIDE.stroke;
-    if (!!(data.getUint32(at + 56, true) & 4) !== overlay || data.getUint32(at + 60, true) !== 0) continue;
+    const caps = data.getUint32(at + CAPS, true);
+    if (!!(caps & 4) !== overlay || data.getUint32(at + KIND, true) !== 0) continue;
+    if (((caps >>> 8) & 0xff) > band) break;
     const clip = data.getUint32(at + 48, true);
     if (clip !== current) {
       ctx.restore();
@@ -77,6 +81,97 @@ function strokes(frame, scale, overlay) {
     ctx.fillRect(left, top, right - left, bottom - top);
   }
   ctx.restore();
+  return i;
+}
+
+// ---- Words ----
+
+const SANS = 'Tahoma, "MS Sans Serif", "Liberation Sans", Arial, sans-serif';
+const CODE = '"Lucida Console", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace';
+const ALIGNS = ["left", "center", "right"];
+const fonts = new Map();
+
+/** The CSS font of a run, and how far its baseline is below the middle of a line, as CSS puts it. */
+function fontOf({ face, size }) {
+  const key = face * 4096 + size;
+  let font = fonts.get(key);
+  if (font === undefined) {
+    const isCode = face === FACE.mono || face === FACE.tabularMono;
+    const css = `${face === FACE.bold || face === FACE.semibold ? "bold " : ""}${size}px ${isCode ? CODE : SANS}`;
+    ctx.font = css;
+    const { fontBoundingBoxAscent: up, fontBoundingBoxDescent: down } = ctx.measureText("x");
+    font = { css, drop: (Math.round(up) - Math.round(down)) / 2 };
+    fonts.set(key, font);
+  }
+  return font;
+}
+
+/** Breaks a text at its line ends, and between words where it is wider than `width`. */
+function wrapped(text, width) {
+  const lines = [];
+  for (const part of text.split("\n")) {
+    let line = "";
+    for (const word of part.split(" ")) {
+      const longer = line === "" ? word : `${line} ${word}`;
+      if (line !== "" && ctx.measureText(longer).width > width) {
+        lines.push(line);
+        line = word;
+      } else {
+        line = longer;
+      }
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+
+/** Writes the words of one band. Every baseline is on a whole pixel, so that letters stay sharp. */
+function words(runs, overlay, band) {
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.textBaseline = "alphabetic";
+  for (const run of runs) {
+    if (run.overlay !== overlay || run.band !== band || !(run.w > 0 && run.h > 0)) continue;
+    const { css, drop } = fontOf(run);
+    const [x, y, w, h] = run.bounds;
+    ctx.save();
+    // An empty clip at the origin means that there is none.
+    if (x !== 0 || y !== 0 || w !== 0 || h !== 0) {
+      ctx.beginPath();
+      ctx.rect(x, y, w, h);
+      ctx.clip();
+    }
+    ctx.font = css;
+    ctx.textAlign = ALIGNS[run.align];
+    ctx.fillStyle = run.ink;
+    const left = run.x + (run.align * run.w) / 2;
+    const middle = run.y + run.h / 2 + drop;
+    // Blood gives a text of several lines as one run, in a box that has room for them.
+    const isTall = run.h > run.size * 2.2 && (run.text.includes("\n") || ctx.measureText(run.text).width > run.w);
+    const lines = isTall ? wrapped(run.text, run.w) : [run.text];
+    const step = Math.min(Math.round(run.size * 1.4), run.h / lines.length);
+    lines.forEach((line, i) => {
+      const y = middle + (i - (lines.length - 1) / 2) * step;
+      ctx.fillText(line, left, Math.round(y * scale) / scale, run.w);
+    });
+    ctx.restore();
+  }
+}
+
+// ---- Wallpaper ----
+
+const wallpaper = document.createElement("canvas");
+
+/** Blood paints the wallpaper once for each size. A frame then only copies it. Without memory for it the desk stays dark. */
+function paintWallpaper() {
+  const { blood_alloc, blood_free, memory, paint_wallpaper } = ui.exports;
+  const bytes = width * height * 4;
+  const at = blood_alloc(bytes, 16) >>> 0;
+  wallpaper.width = width;
+  wallpaper.height = height;
+  if (at === 0) return;
+  paint_wallpaper(width, height, at, width * height);
+  wallpaper.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(memory.buffer, at, bytes).slice(), width, height), 0, 0);
+  blood_free(at, bytes);
 }
 
 // ---- The loop ----
@@ -85,17 +180,40 @@ let ui, sync, last;
 let width = 0, height = 0, scale = 1;
 let raf = 0, timer = 0;
 let byPointer = false;
-let moduleSize = "";
-const times = [];
 
+/**
+ * Paints a frame. Inside of a layer, Blood gives everything a band: boxes, strokes and words of a
+ * band lie above all of the band before. This is how a window covers what is behind it.
+ */
 function paint(frame) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = "#0b0305";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(wallpaper, 0, 0, canvas.width, canvas.height);
+  const quads = new DataView(frame.quads.buffer, frame.quads.byteOffset, frame.count * STRIDE.quad);
+  const lines = new DataView(frame.strokes.buffer, frame.strokes.byteOffset, frame.strokeCount * STRIDE.stroke);
+  const clips = frame.clipCount
+    ? new DataView(frame.clips.buffer, frame.clips.byteOffset, frame.clipCount * STRIDE.clip) : null;
+  const last = { base: -1, overlay: -1 };
+  const note = (isOverlay, band) => {
+    const layer = isOverlay ? "overlay" : "base";
+    if (band > last[layer]) last[layer] = band;
+  };
+  for (let i = 0; i < frame.count; i++) {
+    const flags = quads.getUint32(i * STRIDE.quad + QUAD.flags, true);
+    note(flags & QUAD_OVERLAY, (flags >>> 8) & 0xff);
+  }
+  for (let i = 0; i < frame.strokeCount; i++) {
+    const caps = lines.getUint32(i * STRIDE.stroke + CAPS, true);
+    note(caps & 4, (caps >>> 8) & 0xff);
+  }
+  for (const run of frame.runs) note(run.overlay, run.band);
   for (const layer of ["base", "overlay"]) {
-    drawQuads2d(ctx, frame, width, height, scale, layer, false);
-    strokes(frame, scale, layer === "overlay");
-    labels(ctx, frame.runs, width, height, scale, layer, false);
+    let next = 0;
+    for (let band = 0; band <= last[layer]; band++) {
+      drawQuads2d(ctx, frame, width, height, scale, layer, false, band);
+      next = strokes(frame, lines, clips, layer === "overlay", band, next);
+      words(frame.runs, layer === "overlay", band);
+    }
   }
 }
 
@@ -126,9 +244,7 @@ function send(kind = 0, mods = 0, a = 0, b = 0) {
   let frame;
   try {
     if (kind === EV.key) byPointer = false;
-    const start = performance.now();
     frame = step(kind, mods, a, b);
-    times.push(performance.now() - start);
     frame.pointerFocus = byPointer;
     last = frame;
     paint(frame);
@@ -161,7 +277,9 @@ function edit(id, op, anchor, caret, text, basis) {
 function resize() {
   const w = desk.clientWidth, h = desk.clientHeight, s = Math.min(devicePixelRatio || 1, 3);
   if (!w || !h || (w === width && h === height && s === scale)) return;
+  const isNew = w !== width || h !== height;
   [width, height, scale] = [w, h, s];
+  if (isNew) paintWallpaper();
   canvas.width = Math.round(w * s);
   canvas.height = Math.round(h * s);
   send(EV.resize, 0, w * 16, h * 16);
@@ -173,6 +291,8 @@ const ARROWS = { ArrowUp: 63232, ArrowDown: 63233, ArrowLeft: 63234, ArrowRight:
 /** What the module calls each direction that can be held. The release of one is a key of its own. */
 const HOLDS = { ArrowUp: 1, KeyW: 1, ArrowDown: 2, KeyS: 2, ArrowLeft: 4, KeyA: 4, ArrowRight: 8, KeyD: 8, KeyQ: 16, KeyE: 32 };
 const RELEASED = 0xe000;
+/** Two more keys that no keyboard has: the desktop is on the screen, and Ctrl with Enter. */
+const WELCOME = 0xe100, RUN = 0xe10d;
 const held = new Set();
 
 function release(code) {
@@ -181,7 +301,13 @@ function release(code) {
 
 // This runs before the handlers of the host, which know no arrow keys and no release.
 window.addEventListener("keydown", (e) => {
-  if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.target.closest?.("header")) return;
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    e.preventDefault();
+    e.stopPropagation();
+    send(EV.key, 0, RUN);
+    return;
+  }
+  if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
   const inField = e.target.tagName === "INPUT";
   const wanted = inField ? ["Enter", "ArrowUp", "ArrowDown"].includes(e.key) : e.key.length === 1 || e.key in ARROWS || e.key === "Enter" || e.key === "Escape";
   if (!wanted) return;
@@ -198,6 +324,23 @@ window.addEventListener("keyup", (e) => release(e.code), true);
 
 let pointer = null, button = 0;
 
+/** An event of this module alone: may a finger that rests here be a right click? */
+const EV_REST = 96;
+const REST_MS = 450;
+let rest = 0, restX = 0, restY = 0;
+
+/** A finger has no right button, so a long touch without a movement is one. */
+function startRest(e) {
+  [restX, restY] = [e.clientX, e.clientY];
+  rest = setTimeout(() => {
+    if (pointer !== e.pointerId || ui.step(performance.now(), EV_REST).selection[0] === 0) return;
+    pointer = null;
+    send(EV.blur);
+    point(EV.down, e, 1 << 16);
+    point(EV.up, e, 1 << 16);
+  }, REST_MS);
+}
+
 function point(kind, e, mods = 0) {
   const box = desk.getBoundingClientRect();
   return send(kind, mods, Math.round((e.clientX - box.left) * 16), Math.round((e.clientY - box.top) * 16));
@@ -211,18 +354,22 @@ desk.addEventListener("pointerdown", (e) => {
   // Blood counts the right button as 1, in the bits above the keys.
   button = e.button === 2 ? 1 << 16 : 0;
   desk.setPointerCapture(pointer);
+  if (e.pointerType === "touch") startRest(e);
   const frame = point(EV.down, e, button);
   if (frame && !frame.focus) desk.focus({ preventScroll: true });
 });
 desk.addEventListener("pointermove", (e) => {
+  if (Math.hypot(e.clientX - restX, e.clientY - restY) > 8) clearTimeout(rest);
   if (e.isPrimary && e.target.tagName !== "INPUT" && (pointer === null || pointer === e.pointerId)) point(EV.move, e);
 });
 desk.addEventListener("pointerup", (e) => {
+  clearTimeout(rest);
   if (pointer !== e.pointerId) return;
   pointer = null;
   point(EV.up, e, button);
 });
 const cancel = (e) => {
+  clearTimeout(rest);
   if (pointer !== e.pointerId) return;
   pointer = null;
   send(EV.blur);
@@ -245,29 +392,45 @@ window.addEventListener("blur", () => {
   send(EV.blur);
 });
 
-// ---- Start ----
+// ---- Facts ----
 
-function report() {
-  if (!times.length) return;
-  const mean = times.reduce((sum, t) => sum + t, 0) / times.length;
-  times.length = 0;
-  facts.textContent = `${moduleSize}, 0 imports. ${mean.toFixed(1)} ms a frame`;
+/** An event of this module alone: it tells the desktop a number that it cannot know. */
+const EV_FACT = 97;
+const FACT = { minute: 1, size: 2, packed: 3 };
+
+function tell(fact, value) {
+  ui.step(performance.now(), EV_FACT, fact, value);
+  send();
 }
+
+function tellTime() {
+  const now = new Date();
+  tell(FACT.minute, now.getHours() * 60 + now.getMinutes());
+  setTimeout(tellTime, 60_000 - (now.getTime() % 60_000));
+}
+
+async function tellSizes(bytes) {
+  tell(FACT.size, bytes.byteLength);
+  const packed = new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"));
+  tell(FACT.packed, (await new Response(packed).arrayBuffer()).byteLength);
+}
+
+// ---- Start ----
 
 try {
   const response = await fetch("vb98.wasm");
   if (!response.ok) throw Error(`vb98.wasm: HTTP ${response.status}`);
   const bytes = await response.arrayBuffer();
-  moduleSize = `${(bytes.byteLength / 1e6).toFixed(2)} MB`;
   // This refuses a module that imports anything.
   ui = await openWindow(bytes, desk.clientWidth, desk.clientHeight, matchMedia("(prefers-reduced-motion: reduce)").matches);
   sync = semantics($("access"), $("access-overlay"), send, edit, () => byPointer);
   resize();
   new ResizeObserver(resize).observe(desk);
   window.addEventListener("resize", resize);
-  report();
-  setInterval(report, 1000);
+  tellTime();
+  send(EV.key, 0, WELCOME);
   document.documentElement.dataset.ready = "yes";
+  await tellSizes(bytes);
 } catch (error) {
   fail(error);
 }

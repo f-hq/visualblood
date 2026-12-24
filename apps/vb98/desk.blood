@@ -1,0 +1,507 @@
+/// The desk: icons, taskbar, Start menu, the menus of a right click and message boxes.
+namespace vb98
+
+// ---- Icons ----
+
+/// The words under an icon, in at most two lines.
+priv fn icon_words(i: u64) -> [str; 2] {
+    match i {
+        0 => ["Dungeon 3D", ""],
+        1 => ["Blood Snake", "98"],
+        2 => ["BloodSweeper", "98"],
+        3 => ["12 Cursed", "Probes"],
+        4 => ["vbgrep 98", ""],
+        5 => ["Runaway", "Macro"],
+        6 => ["VBA", "Scratchpad"],
+        7 => ["My Computer", ""],
+        _ => ["Recycle Bin", ""],
+    }
+}
+
+priv fn icon_name(i: u64) -> str {
+    if i < APPS.len { APPS[i].title() } else { "Recycle Bin" }
+}
+
+priv fn icon_picture(i: u64) -> Icon {
+    if i < APPS.len { APPS[i].icon() } else { .Bin }
+}
+
+priv fn icon_height(i: u64) -> f32 {
+    if icon_words(i)[1] == "" { 65.0 } else { 80.0 }
+}
+
+/// Place of an icon. Those that nobody has moved stand in columns, or in rows of three on a phone.
+priv fn icon_rect(s: Desktop, m: Metrics, i: u64) -> ui.Rect {
+    if m.narrow {
+        let gap = std.f32.floor((m.vw - 324.0) * 0.5)
+        return ui.Rect.new(gap + (i % 3).to_f32() * 110.0, 10.0 + (i / 3).to_f32() * 94.0, 104.0, 88.0)
+    }
+    let h = icon_height(i)
+    if s.spots[i] is .Some(spot) {
+        return ui.Rect.new(
+            std.num.clamp(spot.x, 0.0, std.num.max(m.vw - 84.0, 0.0)),
+            std.num.clamp(spot.y, 0.0, std.num.max(m.vh - m.taskbar - h, 0.0)), 84.0, h,
+        )
+    }
+    let x: f32 = 8.0
+    let y: f32 = 12.0
+    for j in 0..i + 1 {
+        if y > 12.0 && y + icon_height(j) > m.vh - m.taskbar {
+            x = x + 90.0
+            y = 12.0
+        }
+        if j < i {
+            y = y + icon_height(j) + 6.0
+        }
+    }
+    ui.Rect.new(x, y, 84.0, h)
+}
+
+/// White words with a hard black shadow, as they stand on any wallpaper.
+priv fn desk_words(mut v: ui.View<Msg>, words: str, y: f32, w: f32) {
+    let f = ui.Font.aligned(TEXT, ui.FACE_REGULAR, .Center)
+    write_at(mut v, words, 1.0, y + 1.0, w, f, INK)
+    write_at(mut v, words, 0.0, y, w, f, PAPER)
+}
+
+priv fn desk_icon(mut v: ui.View<Msg>, s: Desktop, m: Metrics, i: u64) {
+    let r = icon_rect(s, m, i)
+    let is_selected = s.selected == .Some(i)
+    v.col_at("place", i, ui.Box { w: .Fixed(r.right()), h: .Fixed(r.bottom()), pad: ui.Insets { left: r.x, top: r.y } }) { mut v =>
+        v.stack("icon", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h) }) { mut v =>
+            let style = clear(mut v)
+            // A finger has no double click, so a tap opens.
+            v.button_box("open", icon_name(i), .Fill, .Fill, style, if m.narrow { .OpenIcon(i) } else { .Select(i) })
+            v.on_key(.Enter, ui.Mods {}, .OpenIcon(i))
+            if !m.narrow {
+                v.on_drag { e => match e.kind {
+                    .Move | .End => .Some(Msg.MoveIcon { icon: i, x: e.rect.x + e.dx, y: e.rect.y + e.dy }),
+                    _ => .None,
+                } }
+            }
+            v.on_input { move e => match e.kind {
+                .Down { button: .Left, clicks } if clicks == 2u32 && !m.narrow => .Send(Msg.OpenIcon(i)),
+                .Down { button: .Right, .. } => .Send(Msg.ShowMenu { x: e.rect.x + e.x, y: e.rect.y + e.y, icon: .Some(i) }),
+                _ => .Pass,
+            } }
+            let top: f32 = if m.narrow { 10.0 } else { 6.0 }
+            v.col("face", ui.Box { h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets { top } }) { mut v =>
+                icon(mut v, "picture", icon_picture(i), 2.0)
+                let words = icon_words(i)
+                let one_line = m.narrow && words[1] != "" && icon_name(i).len() < 15
+                let is_long = words[1] != "" && !one_line
+                let back = v.style(ui.Style {
+                    bg: .Some(if is_selected { rgb(BLOOD) } else { ui.Color.clear() }),
+                    border: .Some(if is_selected { rgb(0xFFB3BAu32) } else { ui.Color.clear() }),
+                    border_w: if is_selected { 1.0 } else { 0.0 },
+                    transition: .Snap,
+                })
+                let w = r.w - 4.0
+                v.stack("label", ui.Box { w: .Fixed(w), h: .Fixed(if is_long { 32.0 } else { 18.0 }), style: back }) { mut v =>
+                    desk_words(mut v, if one_line { icon_name(i) } else { words[0] }, 1.0, w)
+                    if is_long {
+                        desk_words(mut v, words[1], 15.0, w)
+                    }
+                }
+            }
+            v.decorative()
+        }
+    }
+}
+
+/// The bare desk under everything. It has the wallpaper, which the page keeps as a picture.
+priv fn ground(mut v: ui.View<Msg>, m: Metrics) {
+    v.col("ground", ui.Box { h: .Fixed(m.vh - m.taskbar) }) { mut v =>
+        let style = clear(mut v)
+        v.rect("bare", ui.Box { w: .Fill, h: .Fill, style })
+        v.on_click(.Deselect)
+        v.decorative()
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button: .Right, .. } => .Send(Msg.ShowMenu { x: e.rect.x + e.x, y: e.rect.y + e.y, icon: .None }),
+        _ => .Pass,
+    } }
+}
+
+// ---- Taskbar ----
+
+priv fn taskbar(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
+    let face = fill(mut v, FACE_COLOUR)
+    let light = fill(mut v, PAPER)
+    let pale = fill(mut v, PALE)
+    v.col("bar", ui.Box { h: .Fixed(m.taskbar), pad: ui.Insets { top: 1.0 }, style: pale }) { mut v =>
+        v.col("light", ui.Box { h: .Fill, pad: ui.Insets { top: 1.0 }, style: light }) { mut v =>
+            v.row("items", ui.Box { h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets.xy(4.0, 0.0), style: face }) { mut v =>
+                start_button(mut v, s.start_open)
+                v.canvas_static("rule", ui.Size { w: 3.0, h: 24.0 }) { mut c =>
+                    bar(mut c, 0.0, 0.0, 1.0, 24.0, rgb(PAPER))
+                    bar(mut c, 1.0, 0.0, 1.0, 24.0, rgb(FACE_COLOUR))
+                    bar(mut c, 2.0, 0.0, 1.0, 24.0, rgb(SHADE))
+                }
+                let tray: f32 = if m.narrow { 72.0 } else { 224.0 }
+                v.row("tasks", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    let room = (m.vw - 96.0 - tray) / std.num.max(s.open.len(), 1).to_f32() - 3.0
+                    for i in 0..s.open.len() {
+                        task_button(mut v, s, s.open[i], i, std.num.min(room, if m.narrow { 34.0 } else { 160.0 }), m.narrow)
+                    }
+                }
+                if !m.narrow {
+                    well(mut v, "badge", .Fixed(146.0), 25.0) { mut v =>
+                        icon(mut v, "drop", .Drop, 1.0)
+                        plain(mut v, "words", " 0 imports \u{B7} Pure Blood", .Fill)
+                    }
+                }
+                well(mut v, "clock", .Fixed(66.0), 25.0) { mut v =>
+                    let style = font(mut v, TEXT, ui.FACE_REGULAR, .Center, INK)
+                    label(mut v, "time", s.facts.clock(), .Fill, 16.0, style)
+                }
+            }
+        }
+    }
+}
+
+priv fn start_button(mut v: ui.View<Msg>, is_open: bool) {
+    v.stack("start", ui.Box { w: .Fixed(68.0), h: .Fixed(26.0) }) { mut v =>
+        let style = v.style(ui.Style {
+            bg: .Some(rgb(FACE_COLOUR)),
+            color: .Some(rgb(INK)),
+            pad: ui.Insets { left: 27.0 },
+            font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Left),
+            transition: .Snap,
+        })
+        let frame = open_edge(mut v, "press", .Fill, .Fill, if is_open { .Sunken } else { .Raised }, FACE_COLOUR, !is_open)
+        v.button_box("button", "Start", .Fill, .Fill, style, .ToggleStart)
+        close_bevel(mut v, move frame)
+        v.col("drop", ui.Box { w: .Fixed(26.0), h: .Fill, justify: .Center, pad: ui.Insets { left: 5.0 } }) { mut v => icon(mut v, "icon", .Drop, 1.25) }
+        v.decorative()
+    }
+}
+
+priv fn task_button(mut v: ui.View<Msg>, s: Desktop, a: App, i: u64, w: f32, is_small: bool) {
+    let down = s.front() == .Some(a)
+    v.stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(26.0) }) { mut v =>
+        let style = v.style(ui.Style {
+            bg: .Some(rgb(if down { DOWN_FACE } else { FACE_COLOUR })),
+            color: .Some(if is_small { ui.Color.clear() } else { rgb(INK) }),
+            pad: ui.Insets { left: 26.0 },
+            font: ui.Font.aligned(TEXT, if down { ui.FACE_BOLD } else { ui.FACE_REGULAR }, .Left),
+            transition: .Snap,
+        })
+        let frame = open_edge(mut v, "press", .Fill, .Fill, if down { .Sunken } else { .Raised }, FACE_COLOUR, !down)
+        v.button_box("button", a.title(), .Fill, .Fill, style, if down { .Minimize } else { .Open(a) })
+        if down {
+            v.describe(ui.SELECTABLE | ui.SELECTED, "")
+        }
+        close_bevel(mut v, move frame)
+        v.col("sign", ui.Box { w: .Fixed(25.0), h: .Fill, justify: .Center, pad: ui.Insets { left: if is_small { 9.0 } else { 7.0 } } }) { mut v => icon(mut v, "icon", a.icon(), 1.0) }
+        v.decorative()
+    }
+}
+
+// ---- Menus ----
+
+/// A layer over everything. A press beside the menu closes it with `away`.
+priv fn menu_layer(mut v: ui.View<Msg>, key: str, away: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let over = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(INK).with_alpha(0.004)), transition: .Snap })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: over }) { mut v =>
+        v.key(.Escape, ui.Mods {}, away.clone())
+        v.col("beside", ui.Box { h: .Fill }) { mut v =>
+            let style = clear(mut v)
+            v.rect("away", ui.Box { w: .Fill, h: .Fill, style })
+            v.on_click(away.clone())
+            v.decorative()
+        }
+        v.on_input { move e => match e.kind {
+            .Down { .. } => .Send(away.clone()),
+            _ => .Pass,
+        } }
+        body(mut v)
+    }
+}
+
+/// The groove between the parts of a menu.
+priv fn groove(mut v: ui.View<Msg>, key: str) {
+    let shade = fill(mut v, SHADE)
+    let light = fill(mut v, PAPER)
+    v.col(key, ui.Box { h: .Fixed(8.0), pad: ui.Insets.xy(2.0, 3.0) }) { mut v =>
+        v.rect("dark", ui.Box { w: .Fill, h: .Fixed(1.0), style: shade })
+        v.rect("light", ui.Box { w: .Fill, h: .Fixed(1.0), style: light })
+    }
+    v.decorative()
+}
+
+/// One line of a menu. `picture` takes its icon, or a check mark if `is_on`. Without a message the
+/// words are grey.
+priv fn menu_item(mut v: ui.View<Msg>, key: str, words: str, h: f32, left: f32, picture: Option<Icon>, is_on: bool, is_bold: bool, msg: Option<Msg>) {
+    v.stack(key, ui.Box { h: .Fixed(h) }) { mut v =>
+        let f = ui.Font.aligned(TEXT, if is_bold { ui.FACE_BOLD } else { ui.FACE_REGULAR }, .Left)
+        if msg is .Some(wanted) {
+            let style = v.style(ui.Style {
+                bg: .Some(rgb(FACE_COLOUR)),
+                hover_bg: .Some(rgb(BLOOD)),
+                pressed_bg: .Some(rgb(BLOOD)),
+                color: .Some(rgb(INK)),
+                hover_color: .Some(rgb(PAPER)),
+                pressed_color: .Some(rgb(PAPER)),
+                font: f,
+                pad: ui.Insets { left },
+                transition: .Snap,
+            })
+            v.button_box("button", words, .Fill, .Fill, style, wanted.clone())
+        } else {
+            v.stack("dead", ui.Box { h: .Fill }) { mut v =>
+                let top = std.f32.floor((h - 16.0) * 0.5)
+                write_at(mut v, words, left + 1.0, top + 1.0, 200.0, f, PAPER)
+                write_at(mut v, words, left, top, 200.0, f, SHADE)
+            }
+            v.decorative()
+        }
+        if picture is .Some(which) {
+            v.col("face", ui.Box { w: .Fixed(left), h: .Fill, justify: .Center, pad: ui.Insets { left: 8.0 } }) { mut v => icon(mut v, "icon", which, 1.5) }
+            v.decorative()
+        } else if is_on {
+            v.col("mark", ui.Box { w: .Fixed(left), h: .Fill, justify: .Center, pad: ui.Insets { left: std.f32.floor(left * 0.5) - 4.0 } }) { mut v =>
+                let is_lit = v.hover_within(v.scope_id())
+                v.canvas_static("check", ui.Size { w: 7.0, h: 7.0 }) { mut c => check_mark(mut c, 0.0, 0.0, if is_lit { PAPER } else { INK }) }
+            }
+            v.decorative()
+        }
+    }
+}
+
+priv fn start_menu(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
+    let row: f32 = if m.narrow { 42.0 } else { 33.0 }
+    menu_layer(mut v, "start-layer", .ToggleStart) { mut v =>
+        start_panel(mut v, s, m, row)
+    }
+}
+
+/// The menu of a right click on the desk or on an icon.
+priv fn context_menu(mut v: ui.View<Msg>, s: Desktop, m: Metrics, menu: ContextMenu) {
+    let row: f32 = if m.narrow { 34.0 } else { 22.0 }
+    let w: f32 = 190.0
+    let h = 6.0 + (if menu.icon.is_some() { row * 3.0 + 8.0 } else { row * 5.0 + 16.0 })
+    let x = std.f32.floor(std.num.clamp(menu.x, 0.0, std.num.max(m.vw - w, 0.0)))
+    let y = std.f32.floor(std.num.clamp(menu.y, 0.0, std.num.max(m.vh - m.taskbar - h, 0.0)))
+    menu_layer(mut v, "menu-layer", .CloseMenu) { mut v =>
+        context_panel(mut v, s, menu, row, w, x, y)
+    }
+}
+
+/// The open list of programs, under its box in the scratchpad.
+priv fn program_list(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
+    let r = window_rect(s, .Pad, m)
+    let x = r.x + (if m.narrow { 6.0 } else { 62.0 })
+    let y = r.y + 3.0 + m.title + 6.0 + m.button
+    let row: f32 = if m.narrow { 34.0 } else { 20.0 }
+    menu_layer(mut v, "list-layer", .ToggleList) { mut v =>
+        program_items(mut v, s, row, x, y)
+    }
+}
+
+// ---- Boxes over everything ----
+
+priv fn message_box(mut v: ui.View<Msg>, n: Notice, m: Metrics) {
+    let over = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(INK).with_alpha(0.004)), transition: .Snap })
+    let w = std.num.min(m.vw - 24.0, 400.0)
+    v.col("box-layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: over }) { mut v =>
+        let frame = open_bevel(mut v, "box", .Fixed(w), .Hug, .Window, FACE_COLOUR)
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.key(.Enter, ui.Mods {}, .Dismiss)
+        v.key(.Space, ui.Mods {}, .Dismiss)
+        v.col("inside", ui.Box { h: .Hug, pad: ui.Insets.all(1.0) }) { mut v =>
+            title_bar(mut v, n.title, .None, w - 6.0, m.title, true) { mut v => v.spacer("end", .Fixed(1.0), .Fixed(1.0)) }
+            v.row("text", ui.Box { align: .Center, gap: 16.0, pad: ui.Insets { left: 16.0, top: 18.0, right: 16.0, bottom: 14.0 } }) { mut v =>
+                icon(mut v, "icon", n.icon, 2.0)
+                let style = font(mut v, TEXT, ui.FACE_REGULAR, .Left, INK)
+                v.text_box("words", n.text, .Fixed(w - 90.0), .Hug, style)
+            }
+            v.row("answer", ui.Box { justify: .Center, pad: ui.Insets { top: 4.0, bottom: 12.0 } }) { mut v => button(mut v, m, "ok", "OK", 80.0, .Dismiss) }
+        }
+        close_bevel(mut v, move frame)
+        v.describe_dialog()
+    }
+}
+
+priv fn switched_off(mut v: ui.View<Msg>) {
+    let over = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(INK)), transition: .Snap })
+    v.col("off", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 28.0, style: over }) { mut v =>
+        v.key(.Enter, ui.Mods {}, .TurnOn)
+        v.key(.Escape, ui.Mods {}, .TurnOn)
+        let big = font(mut v, 24.0, ui.FACE_MONO, .Center, 0xE0303Fu32)
+        label(mut v, "one", "It is now safe to", .Fill, 32.0, big)
+        label(mut v, "two", "turn off your macros.", .Fill, 32.0, big)
+        let style = v.style(ui.Style { bg: .Some(rgb(INK)), color: .Some(rgb(0x8D5A5Fu32)), hover_color: .Some(rgb(0xE0303Fu32)), font: ui.Font.aligned(14.0, ui.FACE_MONO, .Center), pad: ui.Insets.zero(), transition: .Snap })
+        v.button_box("on", "Click to start again", .Fixed(240.0), .Fixed(30.0), style, .TurnOn)
+    }
+}
+
+// ---- Keys ----
+
+/// The page sends the release of a held key as a character of the private use area, because a
+/// message can only be bound to a key press.
+pub const RELEASED: u32 = 0xE000u32
+
+/// The page sends this once, when the desktop is on the screen.
+pub const WELCOME_KEY: u32 = 0xE100u32
+
+priv fn game_keys(mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    v.key(.Up, none, .Press(FORWARD))
+    v.key(.Down, none, .Press(BACK))
+    v.key(.Left, none, .Press(LEFT))
+    v.key(.Right, none, .Press(RIGHT))
+    let letters: [(u32, u32); 7] = [
+        (0x77u32, FORWARD), (0x73u32, BACK), (0x61u32, LEFT), (0x64u32, RIGHT), (0x71u32, STEP_LEFT), (0x65u32, STEP_RIGHT), (0x6Du32, MAP),
+    ]
+    for l in letters {
+        v.key(.Char { ch: l.0 }, none, .Press(l.1))
+    }
+    for bit in [FORWARD, BACK, LEFT, RIGHT, STEP_LEFT, STEP_RIGHT] {
+        v.key(.Char { ch: RELEASED + bit }, none, .Release(bit))
+    }
+}
+
+pub fn draw(s: Desktop, mut v: ui.View<Msg>) {
+    let size = v.vp()
+    let m = metrics(size)
+    v.key(.Char { ch: WELCOME_KEY }, ui.Mods {}, .Open(.Dungeon))
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        ground(mut v, m)
+        for i in 0..ICONS {
+            desk_icon(mut v, s, m, i)
+        }
+        let front = s.front()
+        if s.selected.is_some() {
+            v.key(.Enter, ui.Mods {}, .OpenSelected)
+        } else if front == .Some(.Pad) && takes_text(s, .Pad) {
+            v.key(.Enter, ui.Mods {}, .SplitLine)
+            v.key(.Up, ui.Mods {}, .SelectLine(s.pad.line - std.num.min(s.pad.line, 1)))
+            v.key(.Down, ui.Mods {}, .SelectLine(s.pad.line + 1))
+        }
+        if front == .Some(.Dungeon) || front == .Some(.Snake) {
+            game_keys(mut v)
+        }
+        // A phone shows the front window only.
+        let first = if m.narrow && !s.stack.is_empty() { s.stack.len() - 1 } else { 0 }
+        for i in first..s.stack.len() {
+            let a = s.stack[i]
+            let r = window_rect(s, a, m)
+            v.stack_ix(a.index(), ui.Box { w: .Fixed(r.right() + 3.0), h: .Fixed(r.bottom() + 3.0), pad: ui.Insets { left: r.x, top: r.y } }) { mut v =>
+                if !m.narrow && !(a == .Pad && s.maximized) {
+                    // The hard shadow of Windows 98, on the right and below.
+                    let shadow = rgb(INK).with_alpha(0.45)
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.right(), r.y + 3.0, 3.0, r.h), fill: shadow })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x + 3.0, r.bottom(), r.w - 3.0, 3.0), fill: shadow })
+                }
+                window(mut v, s, a, m, r)
+                if front != .Some(a) {
+                    // The first click on a window behind others only brings it to the front.
+                    let style = clear(mut v)
+                    v.button_box("raise", "Bring ${a.title()} to the front", .Fixed(r.w), .Fixed(r.h), style, .Open(a))
+                }
+            }
+        }
+        v.col("bottom", ui.Box { h: .Fill, justify: .End }) { mut v => taskbar(mut v, s, m) }
+        if s.pad.choosing && front == .Some(.Pad) {
+            program_list(mut v, s, m)
+        }
+        if s.start_open {
+            start_menu(mut v, s, m)
+        }
+        if s.menu is .Some(menu) {
+            context_menu(mut v, s, m, menu)
+        }
+        if s.notice is .Some(n) {
+            message_box(mut v, n, m)
+        }
+        if s.is_off {
+            switched_off(mut v)
+        }
+    }
+}
+
+/// The panel of the Start menu, above its button.
+priv fn start_panel(mut v: ui.View<Msg>, s: Desktop, m: Metrics, row: f32) {
+    v.col("low", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 4.0, bottom: m.taskbar - 3.0 } }) { mut v =>
+        let frame = open_bevel(mut v, "menu", .Fixed(236.0), .Hug, .Window, FACE_COLOUR)
+        v.row("inside", ui.Box { h: .Hug, pad: ui.Insets.all(1.0) }) { mut v =>
+            let height = row * 10.0 + 16.0
+            v.stack("spine", ui.Box { w: .Fixed(30.0), h: .Fixed(height) }) { mut v =>
+                v.col("paint", ui.Box { h: .Fill }) { mut v =>
+                    let dark = gradient(mut v, 0x1B0205u32, BLOOD_DEEP, true)
+                    let bright = gradient(mut v, BLOOD_DEEP, BLOOD_BRIGHT, true)
+                    v.rect("dark", ui.Box { w: .Fill, h: .Fixed(std.f32.floor(height * 0.4)), style: dark })
+                    v.rect("bright", ui.Box { w: .Fill, h: .Fill, style: bright })
+                }
+                v.canvas_static("name", ui.Size { w: 30.0, h: height }) { mut c => upward(mut c, 8.0, height - 8.0, 2.0, "Visual Blood 98") }
+            }
+            v.decorative()
+            v.col("items", ui.Box { h: .Hug }) { mut v =>
+                for i in 0..APPS.len {
+                    if i == 3 {
+                        groove(mut v, "groove")
+                    }
+                    menu_item(mut v, "app$i", APPS[i].title(), row, 41.0, .Some(APPS[i].icon()), false, false, .Some(.Open(APPS[i])))
+                }
+                groove(mut v, "groove2")
+                menu_item(mut v, "drips", "Blood Drips", row, 41.0, .None, s.drips, false, .Some(.ToggleDrips))
+                menu_item(mut v, "off", "Shut Down...", row, 41.0, .Some(.Computer), false, false, .Some(.ShutDown))
+            }
+        }
+        close_bevel(mut v, move frame)
+    }
+}
+
+/// The items of a right click, at a point of the desk.
+priv fn context_panel(mut v: ui.View<Msg>, s: Desktop, menu: ContextMenu, row: f32, w: f32, x: f32, y: f32) {
+    v.col("at", ui.Box { pad: ui.Insets { left: x, top: y } }) { mut v =>
+        let frame = open_bevel(mut v, "menu", .Fixed(w), .Hug, .Window, FACE_COLOUR)
+        v.col("items", ui.Box { h: .Hug, pad: ui.Insets.all(1.0) }) { mut v =>
+            match menu.icon {
+                .Some(i) => {
+                    let source: Option<Msg> = if i < APPS.len && APPS[i].program().is_some() { .Some(.ViewSource(APPS[i])) } else { .None }
+                    menu_item(mut v, "open", "Open", row, 24.0, .None, false, true, .Some(.OpenIcon(i)))
+                    menu_item(mut v, "source", "View .bas Source", row, 24.0, .None, false, false, source)
+                    groove(mut v, "groove")
+                    menu_item(mut v, "properties", "Properties", row, 24.0, .None, false, false, .Some(.Properties(i)))
+                },
+                .None => {
+                    menu_item(mut v, "arrange", "Arrange Icons", row, 24.0, .None, false, false, .Some(.Arrange))
+                    menu_item(mut v, "refresh", "Refresh", row, 24.0, .None, false, false, .Some(.Refresh))
+                    groove(mut v, "groove")
+                    menu_item(mut v, "drips", "Blood Drips", row, 24.0, .None, s.drips, false, .Some(.ToggleDrips))
+                    menu_item(mut v, "pad", "Open VBA Scratchpad", row, 24.0, .None, false, false, .Some(.Open(.Pad)))
+                    groove(mut v, "groove2")
+                    menu_item(mut v, "about", "About Visual Blood 98", row, 24.0, .None, false, false, .Some(.Open(.About)))
+                },
+            }
+        }
+        close_bevel(mut v, move frame)
+    }
+}
+
+/// The names of all programs.
+priv fn program_items(mut v: ui.View<Msg>, s: Desktop, row: f32, x: f32, y: f32) {
+    v.col("at", ui.Box { pad: ui.Insets { left: x, top: y } }) { mut v =>
+        let line = fill(mut v, INK)
+        v.col("list", ui.Box { w: .Fixed(150.0), h: .Hug, pad: ui.Insets.all(1.0), style: line }) { mut v =>
+            let all = programs()
+            for i in 0..all.len() {
+                v.col_ix(i, ui.Box {}) { mut v =>
+                    let is_shown = i == s.pad.program
+                    let style = v.style(ui.Style {
+                        bg: .Some(rgb(if is_shown { BLOOD } else { PAPER })),
+                        hover_bg: .Some(rgb(BLOOD)),
+                        color: .Some(rgb(if is_shown { PAPER } else { INK })),
+                        hover_color: .Some(rgb(PAPER)),
+                        font: ui.Font.aligned(TEXT, ui.FACE_REGULAR, .Left),
+                        pad: ui.Insets { left: 5.0 },
+                        transition: .Snap,
+                    })
+                    v.button_box("item", all[i].file, .Fill, .Fixed(row), style, .Choose(i))
+                }
+            }
+        }
+    }
+}

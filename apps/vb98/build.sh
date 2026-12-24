@@ -39,3 +39,17 @@ PACKAGE="${XDG_CACHE_HOME:-$HOME/.cache}/blood/pkgs/$HASH/js"
 for name in abi editor host render trap window; do
     cp -f "$PACKAGE/$name.js" "$HOST/$name.js"
 done
+
+# One line is added to the copies: the page needs the exports of the module for the wallpaper. A
+# release of Blood without this place must stop the build.
+chmod u+w "$HOST/window.js"
+python3 - "$HOST/window.js" <<'PATCH'
+import pathlib, sys
+
+path = pathlib.Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+place = "    get dead() { return dead },\n"
+if text.count(place) != 1:
+    sys.exit("window.js of Blood's ui.web has changed: there is no single place for the exports")
+path.write_text(text.replace(place, f"{place}    exports: e,\n"), encoding="utf-8")
+PATCH

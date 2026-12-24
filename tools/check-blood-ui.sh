@@ -1,5 +1,5 @@
 #!/bin/sh
-# Check, test and build the desktop whose user interface is in Blood too, then play it in Chrome.
+# Check, test and build Visual Blood 98, then play it in Chrome.
 #
 # Usage: tools/check-blood-ui.sh [folder for screenshots]
 set -eu
@@ -24,7 +24,7 @@ apps/vb98/build.sh --workspace-only
     blood test vb98
 )
 
-# This builds target/vb98.wasm and puts both desktops into target/web.
+# This builds target/vb98.wasm and puts the site into target/web.
 demo/web/serve.sh --assemble-only
 node -e '
 const { readFileSync } = require("node:fs");
@@ -35,6 +35,6 @@ console.log("Imports:         0");
 echo "Raw bytes:       $(wc -c < "$OUT_WASM" | tr -d ' ')"
 echo "gzip -9 bytes:   $(gzip -9 -n -c "$OUT_WASM" | wc -c | tr -d ' ')"
 
-node --check demo/blood-ui/shell.js
-node demo/blood-ui/test_page.mjs ${SHOTS:+"$SHOTS"}
+node --check demo/web/shell.js
+node demo/web/test_page.mjs ${SHOTS:+"$SHOTS"}
 echo "Blood UI check: PASS"

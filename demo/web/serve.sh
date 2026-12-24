@@ -10,22 +10,14 @@ REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 SITE="$REPO_ROOT/target/web"
 cd "$REPO_ROOT"
 
-mkdir -p target "$SITE/examples"
-blood build bindings/wasm --target wasm32-unknown --emit cdylib --opt 3 --lto thin -o target/visualblood.wasm
-cp target/visualblood.wasm bindings/wasm/visualblood.mjs "$SITE/"
-cp demo/web/index.html demo/web/style.css demo/web/*.js demo/web/*.mjs "$SITE/"
-cp demo/web/examples/*.bas tests/examples/hello.bas bench/cases/fib_recursive/fib_batch.bas \
-    bench/cases/vbgrep/vbgrep.bas \
-    tests/probes/VbaProbes.bas "$SITE/examples/"
-# The rows that Microsoft Excel returned for VbaProbes.bas. The page compares its own run with them.
-cp tests/probes/observations/vba71-win64-excel-en-SG.json "$SITE/examples/VbaProbes.excel.json"
-
-# The same desktop with its user interface in Blood too, at /blood-ui/.
+# The desktop, its games and the VBA engine are all in vb98.wasm. The other files only start it.
 apps/vb98/build.sh
-mkdir -p "$SITE/blood-ui/blood"
-cp demo/blood-ui/index.html demo/blood-ui/style.css demo/blood-ui/shell.js target/vb98.wasm "$SITE/blood-ui/"
-cp -f target/vb98-host/*.js "$SITE/blood-ui/blood/"
-cp demo/blood-ui/BLOOD-LICENSE.txt "$SITE/blood-ui/blood/LICENSE.txt"
+# What an earlier build left must not be served.
+rm -f "$SITE"/*.* "$SITE"/blood/*.*
+mkdir -p "$SITE/blood"
+cp demo/web/index.html demo/web/style.css demo/web/shell.js target/vb98.wasm "$SITE/"
+cp target/vb98-host/*.js "$SITE/blood/"
+cp demo/web/BLOOD-LICENSE.txt "$SITE/blood/LICENSE.txt"
 echo "Assembled target/web"
 [ "${1:-}" != "--assemble-only" ] || exit 0
 
