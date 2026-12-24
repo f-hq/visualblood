@@ -33,7 +33,7 @@ Leave an unchecked row open when only part of its evidence exists. No date or co
 | [x] P09 | P08 | In-memory host receives checked calls and denies undeclared operations ([host.blood](../pkg/engine/host.blood), [host_session.blood](../pkg/engine/host_session.blood), [mock_word.blood](../pkg/host/mock_word.blood), [word_macro_tests.blood](../pkg/host/word_macro_tests.blood)) |
 | [ ] P10 | P09 | Word example produces the same text and formatting as the reviewed Word run. The example passes end to end on `MockWordHost`. The run in Word is open |
 | [x] P11 | P06 | Read-only loader extracts known module bytes from synthetic Office files ([formats/ovba/](../formats/ovba/ovba.blood), [ovba_tests.blood](../formats/ovba/ovba_tests.blood)) |
-| [ ] P12 | P09 | Native library and browser builds pass the same portable cases |
+| [x] P12 | P09 | Native library and browser builds pass the same portable cases ([check_portable_parity.py](../tools/diff/check_portable_parity.py), [check-c-abi.sh](../tools/check-c-abi.sh), [check-wasm.sh](../tools/check-wasm.sh): 456/456 matching runs across CLI, C `.so`, Rust `.a`, and zero-import WASM) |
 | [ ] P13 | P07 | Additional profiles have independent fixtures and reference results |
 | [ ] P14 | P10 and P11 and P12 | The first release candidate passes the published scope checks |
 
