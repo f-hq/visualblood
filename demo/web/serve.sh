@@ -13,8 +13,9 @@ cd "$REPO_ROOT"
 mkdir -p target "$SITE/examples"
 blood build bindings/wasm --target wasm32-unknown --emit cdylib --opt 3 --lto thin -o target/visualblood.wasm
 cp target/visualblood.wasm bindings/wasm/visualblood.mjs "$SITE/"
-cp demo/web/index.html demo/web/style.css demo/web/*.js demo/web/protocol.mjs "$SITE/"
+cp demo/web/index.html demo/web/style.css demo/web/*.js demo/web/*.mjs "$SITE/"
 cp demo/web/examples/*.bas tests/examples/hello.bas bench/cases/fib_recursive/fib_batch.bas \
+    bench/cases/vbgrep/vbgrep.bas \
     tests/probes/VbaProbes.bas "$SITE/examples/"
 # The rows that Microsoft Excel returned for VbaProbes.bas. The page compares its own run with them.
 cp tests/probes/observations/vba71-win64-excel-en-SG.json "$SITE/examples/VbaProbes.excel.json"

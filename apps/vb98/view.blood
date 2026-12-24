@@ -154,6 +154,7 @@ priv fn content_size(a: App, m: Metrics) -> ui.Size {
         .Snake => ui.Size { w: 520.0, h: 457.0 },
         .Mines => ui.Size { w: 284.0, h: 364.0 },
         .Probes => ui.Size { w: 600.0, h: 384.0 },
+        .Grep => ui.Size { w: 700.0, h: 356.0 },
         .Pad => ui.Size {
             w: std.num.min(m.vw - ICONS_W - 20.0, 860.0),
             h: std.num.min(m.vh - m.taskbar - m.title - 30.0, 620.0),
@@ -213,6 +214,7 @@ priv fn window(mut v: ui.View<Msg>, s: Desktop, a: App, m: Metrics, r: ui.Rect) 
                 .Snake => snake(mut v, s, m),
                 .Mines => mines(mut v, s, m),
                 .Probes => probes(mut v, s, m),
+                .Grep => grep(mut v, s, m),
                 .Pad => scratchpad(mut v, s, m),
             }
         }
@@ -473,6 +475,62 @@ priv fn probe_row(mut v: ui.View<Msg>, key: str, m: Metrics, back: u32, cells: [
             v.col_ix(i, ui.Box { w: .Fixed(width * shares[i]) }) { mut v => label(mut v, "t", cells[i], .Fill, 16.0, if i == 3 { last } else { style }) }
         }
     }
+}
+
+// ---- vbgrep ----
+
+priv fn grep(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
+    let g = s.search
+    v.key(.Enter, ui.Mods {}, .Search)
+    toolbar(mut v) { mut v =>
+        let frame = open_bevel(mut v, "well", .Fill, .Fixed(m.button), false, PAPER)
+        let style = v.style(ui.Style {
+            bg: .Some(rgb(0xFBE9EBu32)),
+            color: .Some(rgb(INK)),
+            caret_ink: .Some(rgb(BLOOD)),
+            font: ui.Font.aligned(12.5, ui.FACE_MONO, .Left),
+            pad: ui.Insets.xy(4.0, 0.0),
+            transition: .Snap,
+        })
+        let spec = ui.FieldSpec { h: .Fill, font: .Some(ui.Font.aligned(12.5, ui.FACE_MONO, .Left)), style }
+        v.text_field("needle", "Find", g.field, spec) { move change => .Needle(move change) }
+        close_bevel(mut v, move frame)
+        button(mut v, m, "search", "Search", 74.0, .Search)
+    }
+    v.row("needles", ui.Box { gap: 6.0, pad: ui.Insets { left: 4.0, right: 4.0, bottom: 6.0 } }) { mut v =>
+        for i in 0..NEEDLES.len {
+            button_in(mut v, "needle$i", NEEDLES[i], if m.narrow { (m.vw - 34.0) / 4.0 } else { 84.0 }, m.button, NEEDLES[i] == g.searched, .PickNeedle(i))
+        }
+    }
+    v.col("answer", ui.Box { gap: 4.0, pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 10.0 } }) { mut v =>
+        let big = font(mut v, if m.narrow { 15.0 } else { 20.0 }, ui.FACE_BOLD, .Left, TITLE)
+        let plain = font(mut v, 12.0, ui.FACE_REGULAR, .Left, INK)
+        let is_done = g.searched != ""
+        label(mut v, "count", if is_done { "${grouped(g.matches)} of ${grouped("$LOG_LINES")} lines contain \"${g.searched}\"" } else { "Writing a log" }, .Fill, 26.0, big)
+        label(mut v, "speed", if is_done { "${milliseconds_text(g.search_us)} ms in VBA, ${grouped("${g.speed()}")} MiB/s" } else { "" }, .Fill, 16.0, plain)
+    }
+    v.row("place", ui.Box { pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        let frame = open_bevel(mut v, "excerpt", .Fill, .Hug, false, PAPER)
+        v.col("lines", ui.Box { pad: ui.Insets.xy(6.0, 5.0) }) { mut v =>
+            let plain = font(mut v, 10.5, ui.FACE_MONO, .Left, INK)
+            let found = font(mut v, 10.5, ui.FACE_MONO, .Left, BLOOD)
+            for i in 0..EXCERPT_LINES {
+                let line = if i < g.excerpt.len() { g.excerpt[i].clone() } else { "" }
+                // A phone has no room for the date and the end of a line.
+                let shown = if m.narrow && line.len() > 66 { line[11..66].clone() } else { line.clone() }
+                v.col_ix(i, ui.Box {}) { mut v => label(mut v, "t", shown, .Fill, 15.0, if g.searched != "" && line.contains(g.searched) { found } else { plain }) }
+            }
+        }
+        close_bevel(mut v, move frame)
+    }
+    let made = "Log: ${grouped("$LOG_LINES")} lines, 4.0 MiB, written here in ${g.log_us / 1000u32} ms"
+    status(mut v, if g.log == "" {
+        "vbgrep.bas"
+    } else if m.narrow {
+        made
+    } else {
+        "$made. vbgrep.bas compiled once, in ${milliseconds_text(g.compile_us)} ms"
+    })
 }
 
 // ---- Scratchpad ----
@@ -741,9 +799,9 @@ pub fn draw(s: Desktop, mut v: ui.View<Msg>) {
             shortcuts(mut v, m)
         }
         if s.front is .Some(a) {
-            if a != .Pad {
+            if a != .Pad && a != .Grep {
                 game_keys(mut v)
-            } else {
+            } else if a == .Pad {
                 v.key(.Enter, ui.Mods {}, .SplitLine)
                 v.key(.Up, ui.Mods {}, .SelectLine(s.pad.line - std.num.min(s.pad.line, 1)))
                 v.key(.Down, ui.Mods {}, .SelectLine(s.pad.line + 1))

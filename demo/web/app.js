@@ -4,6 +4,7 @@ import { Drips, paintWallpaper } from "./blood.js";
 import { msgBox, openWindow, startDesktop, watchActive } from "./desktop.js";
 import { Engine, describe } from "./engine.js";
 import { connect, startDungeon, startMines, startSnake } from "./games.js";
+import { startGrep } from "./grep.js";
 import { edit, startIde } from "./ide.js";
 import { loadPrograms, programs, watchSource } from "./programs.js";
 
@@ -144,6 +145,7 @@ try {
   for (const button of document.querySelectorAll("[data-edit]")) button.onclick = () => edit(button.dataset.edit);
   $("open-ide").onclick = $("menu-ide").onclick = () => edit($("program").value);
 
+  startGrep();
   const wake = {
     "window-dungeon": connect(startDungeon()),
     "window-snake": connect(startSnake()),

@@ -20,6 +20,7 @@ SOURCES = {
     "RUNAWAY": "demo/web/examples/infinite_loop.bas",
     "PROBES": "tests/probes/VbaProbes.bas",
     "HELLO": "tests/examples/hello.bas",
+    "GREP": "bench/cases/vbgrep/vbgrep.bas",
     "FIBONACCI": "bench/cases/fib_recursive/fib_batch.bas",
 }
 EXCEL = "tests/probes/observations/vba71-win64-excel-en-SG.json"

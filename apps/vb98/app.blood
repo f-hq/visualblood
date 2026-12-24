@@ -2,9 +2,9 @@
 namespace vb98
 
 @derive(Copy, Eq, Hash, Show)
-pub enum App { Dungeon, Snake, Mines, Probes, Pad }
+pub enum App { Dungeon, Snake, Mines, Probes, Grep, Pad }
 
-pub const APPS: [App; 5] = [.Dungeon, .Snake, .Mines, .Probes, .Pad]
+pub const APPS: [App; 6] = [.Dungeon, .Snake, .Mines, .Probes, .Grep, .Pad]
 
 pub fn App.title(a: App) -> str {
     match a {
@@ -12,6 +12,7 @@ pub fn App.title(a: App) -> str {
         .Snake => "Blood Snake 98",
         .Mines => "BloodSweeper 98",
         .Probes => "12 Cursed Probes",
+        .Grep => "vbgrep 98",
         .Pad => "VBA Scratchpad",
     }
 }
@@ -23,6 +24,7 @@ pub fn App.short_title(a: App) -> str {
         .Snake => "Snake",
         .Mines => "Mines",
         .Probes => "Probes",
+        .Grep => "vbgrep",
         .Pad => "Pad",
     }
 }
@@ -49,6 +51,10 @@ pub enum Msg {
     Cell { index: u64, flag: bool }
     ToggleFlags
     RunProbes
+    Needle(ui.FieldChange)
+    /// Searches for one of `NEEDLES`.
+    PickNeedle(u64)
+    Search
     Preset(u64)
     SelectLine(u64)
     Edit(ui.FieldChange)
@@ -146,6 +152,7 @@ pub struct Desktop {
     pub flagging: bool = false,
     pub probes: Vec<str> = [],
     pub probes_failure: str = "",
+    pub search: Search,
     pub pad: Scratchpad,
 
     /// Counts what happened. It is the only source of chance, because there is no clock here.
@@ -163,6 +170,7 @@ pub fn Desktop.new(reduced: bool) -> Desktop {
         dungeon: Game.new(vb98.sources.DUNGEON),
         snake: Game.new(vb98.sources.SNAKE),
         mines: Game.new(vb98.sources.MINES),
+        search: Search.new(vb98.sources.GREP),
         pad: Scratchpad.open(0),
     }
 }
@@ -173,7 +181,7 @@ priv fn Desktop.chance(s: Desktop) -> i32 {
 }
 
 pub fn Desktop.has_work(s: Desktop) -> bool {
-    s.dungeon.has_work() || s.snake.has_work() || s.mines.has_work()
+    s.dungeon.has_work() || s.snake.has_work() || s.mines.has_work() || s.search.has_work()
 }
 
 /// Makes the next VBA call that a game asked for, and nothing else. `us` is the time that the call
@@ -182,12 +190,15 @@ pub fn Desktop.work(mut s: Desktop, us: u32, now_ms: u64) -> bool {
     s.dungeon.time(us, now_ms)
     s.snake.time(us, now_ms)
     s.mines.time(us, now_ms)
+    s.search.time(us)
     if s.dungeon.work() {
         s.report_game(.Dungeon)
     } else if s.snake.work() {
         s.report_game(.Snake)
     } else if s.mines.work() {
         s.report_game(.Mines)
+    } else if s.search.work() {
+        s.report_game(.Grep)
     } else {
         return false
     }
@@ -218,6 +229,7 @@ priv fn Desktop.report_game(mut s: Desktop, a: App) {
     let (failure, message) = match a {
         .Snake => (s.snake.failure.clone(), s.snake.picture.value("MSGBOX")),
         .Mines => (s.mines.failure.clone(), s.mines.picture.value("MSGBOX")),
+        .Grep => (s.search.failure.clone(), ""),
         _ => (s.dungeon.failure.clone(), s.dungeon.picture.value("MSGBOX")),
     }
     if failure != "" {
@@ -346,6 +358,11 @@ priv fn Desktop.wake(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
         .Probes => {
             if s.probes.is_empty() {
                 s.run_probes()
+            }
+        },
+        .Grep => {
+            if s.search.searched == "" {
+                s.search.ask()
             }
         },
         .Pad => {},
@@ -516,6 +533,15 @@ pub fn update(mut s: Desktop, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds
         },
         .ToggleFlags => s.flagging = !s.flagging,
         .RunProbes => s.run_probes(),
+        .Needle(change) => {
+            let _ = s.search.field.apply_change(change)
+        },
+        .PickNeedle(i) => {
+            s.search.field = ui.TextField {}
+            s.search.field.set(NEEDLES[i])
+            s.search.ask()
+        },
+        .Search => s.search.ask(),
         .Preset(i) => s.pad = Scratchpad.open(i),
         .SelectLine(line) => {
             s.pad.select(line)

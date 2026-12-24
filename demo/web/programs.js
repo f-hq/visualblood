@@ -1,10 +1,12 @@
-// The programs on the desktop. `source` is what runs now, `draft` what the editor shows.
+// The programs on the desktop. `source` is what runs now, `draft` what the editor shows. A program
+// with `calls` has no Main: its window calls that function.
 
 export const programs = {
-  dungeon: { file: "raycaster3d.bas", window: "dungeon" },
-  snake: { file: "snake.bas", window: "snake" },
-  mines: { file: "minesweeper.bas", window: "mines" },
+  dungeon: { file: "raycaster3d.bas", window: "dungeon", calls: "Frame" },
+  snake: { file: "snake.bas", window: "snake", calls: "Frame" },
+  mines: { file: "minesweeper.bas", window: "mines", calls: "Frame" },
   probes: { file: "VbaProbes.bas", window: "probes", entry: "VbaProbes.ProbeReport" },
+  grep: { file: "vbgrep.bas", window: "grep", calls: "CountMatches" },
   runaway: { file: "infinite_loop.bas" },
   hello: { file: "hello.bas" },
   fib: { file: "fib_batch.bas", budget: 100_000_000 },

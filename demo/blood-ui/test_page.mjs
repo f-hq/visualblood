@@ -218,6 +218,20 @@ async function desktop() {
   await page.reads("12/12 MATCH");
   await page.shot("probes");
 
+  await page.click("vbgrep 98");
+  await page.reads(`2,118 of 41,600 lines contain "ERROR"`);
+  await page.click("NEEDLE_A");
+  await page.reads(`42 of 41,600 lines contain "NEEDLE_A"`);
+  // The focus puts the caret at the end, so the selection comes after it.
+  await page.eval(`document.querySelector("#access input").focus()`);
+  await sleep(50);
+  await page.eval(`document.querySelector("#access input").select()`);
+  await page.call("Input.insertText", { text: "svc-17" });
+  await page.tap("Enter", "Enter", "\r");
+  await page.reads(`1,318 of 41,600 lines contain "svc-17"`);
+  await page.shot("vbgrep");
+  console.log(`vbgrep 98: ${await page.eval(`painted.find((t) => t.includes("MiB/s"))`)}`);
+
   await page.click("VBA Scratchpad");
   await page.click("Run");
   await page.until(`painted.filter((t) => t.includes("Hello, Visual Blood")).length === 2`, "hello.bas prints");
@@ -280,6 +294,11 @@ async function phone() {
   await page.reads("12/12 MATCH");
   await page.shot("phone-probes");
   await page.click("Close");
+  await page.click("vbgrep 98");
+  await page.click("svc-17");
+  await page.reads(`1,318 of 41,600 lines contain "svc-17"`);
+  await page.shot("phone-vbgrep");
+  await page.click("Close");
   await page.click("VBA Scratchpad");
   await page.click("Fib");
   await page.click("Run");
@@ -319,6 +338,27 @@ async function htmlDesktop() {
     document.getElementById("run").click();
   })()`);
   await page.until(`document.querySelector("#window-snake .hint").textContent === "Edited and compiled again"`, "the edited program runs");
+
+  await page.eval(`document.querySelector('.shortcuts [data-open="grep"]').click()`);
+  const answers = (words) => page.until(`document.querySelector("#window-grep .verdict").textContent === ${JSON.stringify(words)}`, words);
+  await answers(`2,118 of 41,600 lines contain "ERROR"`);
+  await page.eval(`document.querySelector("#window-grep .needle").select()`);
+  await page.call("Input.insertText", { text: "timeout" });
+  await page.tap("Enter", "Enter", "\r");
+  await answers(`0 of 41,600 lines contain "timeout"`);
+  await page.eval(`(() => { document.querySelector("#window-grep .needle").value = "NEEDLE_A"; document.querySelector("#window-grep .search").click(); })()`);
+  await answers(`42 of 41,600 lines contain "NEEDLE_A"`);
+  console.log(`HTML desktop, vbgrep 98: ${await page.eval(`document.querySelector("#window-grep .speed").textContent`)}`);
+  await page.shot("html-vbgrep");
+  // An edited vbgrep.bas searches again by itself.
+  await page.eval(`document.querySelector("#window-grep .view-source").click()`);
+  await page.eval(`(() => {
+    const source = document.getElementById("source");
+    source.value = source.value.replace("CountMatches = count", "CountMatches = -count");
+    source.dispatchEvent(new Event("input", { bubbles: true }));
+    document.getElementById("run").click();
+  })()`);
+  await answers(`-42 of 41,600 lines contain "NEEDLE_A"`);
 }
 
 async function links() {

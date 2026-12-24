@@ -19,7 +19,7 @@ const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /** Each argument as its length in four bytes, the lowest first, and then its UTF-8 text. */
 function packArgs(args) {
-  const texts = args.map((arg) => encoder.encode(String(arg)));
+  const texts = args.map((arg) => (arg instanceof Uint8Array ? arg : encoder.encode(String(arg))));
   const packed = new Uint8Array(texts.reduce((size, text) => size + 4 + text.length, 0));
   const view = new DataView(packed.buffer);
   let at = 0;
@@ -45,7 +45,7 @@ export class Session {
    * Runs a public procedure, `Proc` or `Module.Proc`, and returns `{ status, output, diagnostics }`.
    *
    * There is one argument for each parameter, which must be ByVal. Arguments go in as text and the
-   * engine converts them, so a Variant parameter gets a String. After `STATUS.VBA_ERROR` the
+   * engine converts them, so a Variant parameter gets a String. A `Uint8Array` is UTF-8 text. After `STATUS.VBA_ERROR` the
    * session goes on. After `STATUS.LIMIT` or `STATUS.INTERNAL` every later call fails.
    */
   call(entry, ...args) {

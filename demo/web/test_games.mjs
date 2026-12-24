@@ -1,8 +1,10 @@
 // Plays the desktop's games in Node: node demo/web/test_games.mjs [target/visualblood.wasm]
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { VisualBlood } from "../../bindings/wasm/visualblood.mjs";
+import { LOG_LINES, serverLog } from "./log.mjs";
 import { ENTRY, parseFrame } from "./protocol.mjs";
 
 const root = new URL("../../", import.meta.url);
@@ -288,4 +290,30 @@ test("the runaway macro stops at its budget", () => {
   const result = vb.run(read("infinite_loop.bas"), { maxInstructions: 1_000_000 });
   assert.equal(result.status, 5);
   assert.match(result.diagnostics, /VB5002/);
+});
+
+// ---- vbgrep ----
+
+test("vbgrep.bas counts the lines of the log that the benchmark writes", (t) => {
+  const start = performance.now();
+  const text = serverLog();
+  const written = performance.now() - start;
+  // The digest of `generate(41600)` in bench/cases/vbgrep/gen_log.py.
+  assert.equal(LOG_LINES, 41_600);
+  assert.equal(createHash("sha256").update(text).digest("hex"), "4de87c69659e6d134dbb85ddf32a929ad58d1553b3f413b149719d615d9fc36c");
+
+  const lines = text.split("\n").slice(0, -1);
+  const log = new TextEncoder().encode(text);
+  const session = open(readFileSync(new URL("bench/cases/vbgrep/vbgrep.bas", root), "utf8"));
+  const search = (needle) => session.call("CountMatches", log, needle);
+  for (const needle of ["ERROR", "NEEDLE_A", "svc-17", "level=", "2026", "mu", "timeout", "error"]) {
+    const result = search(needle);
+    assert.equal(result.status, 0, result.diagnostics);
+    assert.equal(Number(result.output), lines.filter((line) => line.includes(needle)).length, needle);
+  }
+  const memory = vb.memoryBytes;
+  const middle = median(() => search("ERROR"));
+  assert.equal(vb.memoryBytes, memory, "a search leaves nothing behind");
+  t.diagnostic(`vbgrep.bas: median ${middle.toFixed(2)} ms for 4.0 MiB, ${Math.round(log.length / 1048.576 / middle)} MiB/s; the log took ${Math.round(written)} ms`);
+  session.close();
 });

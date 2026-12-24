@@ -238,6 +238,8 @@ test("arguments arrive whole, whatever is in them", () => {
   }
   const long = "x".repeat(100_000);
   assert.equal(session.call("Note", long).output, `${expected}${long}|\n`);
+  assert.equal(session.call("Note", Uint8Array.of(0xc3, 0xb6)).output, `${expected}${long}|ö|\n`);
+  assertFails(session.call("Note", Uint8Array.of(0xc3, 0x28)), STATUS.INVALID, "argument 1 is not valid UTF-8");
   session.close();
 });
 
@@ -249,7 +251,7 @@ test("a call that does not fit is refused, and the session goes on", () => {
   assertFails(session.call("Hidden"), STATUS.INVALID, "is Private");
   assertFails(session.call("Missing"), STATUS.INVALID, "no procedure 'Missing'");
   assertFails(session.call("Add", ...Array(61).fill(1)), STATUS.LIMIT, "at most 60 arguments");
-  assertFails(session.call("Note", "x".repeat(1 << 20)), STATUS.LIMIT, "exceeds the limit");
+  assertFails(session.call("Note", new Uint8Array((32 << 20) - 3)), STATUS.LIMIT, "exceeds the limit of 33554432");
   assert.equal(session.call("Add", 3).output, "3\n");
   session.close();
 });

@@ -4,8 +4,6 @@ import { msgBox, openWindow, setTitle } from "./desktop.js";
 import { Engine, describe } from "./engine.js";
 import { applySource, programs } from "./programs.js";
 
-/** These have no Main. Their window calls Frame. */
-const GAMES = new Set(["dungeon", "snake", "mines"]);
 const UNLIMITED = 2n ** 64n - 1n;
 const KEYWORDS = new Set(
   ("and as attribute boolean byref byval call case const debug dim do double else elseif empty end eqv err error exit " +
@@ -73,7 +71,7 @@ export function edit(name) {
   $("source").scrollTop = 0;
   $("source").setSelectionRange(0, 0);
   $("entry").value = program.entry ?? "";
-  $("entry").placeholder = GAMES.has(name) ? "Frame, from its window" : "Main";
+  $("entry").placeholder = program.calls ? `${program.calls}, from its window` : "Main";
   $("budget").value = program.budget ?? 1_000_000;
   $("no-budget").checked = false;
   $("budget").disabled = false;
@@ -88,7 +86,7 @@ export function edit(name) {
 /** Whether Run hands the source to the program's own window. */
 function isLive() {
   const program = programs[current];
-  return GAMES.has(current)
+  return program.calls
     ? $("entry").value.trim() === ""
     : current === "probes" && $("entry").value.trim().toLowerCase() === program.entry.toLowerCase();
 }

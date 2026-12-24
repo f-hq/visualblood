@@ -1,0 +1,170 @@
+/// vbgrep 98: counts the lines of a log with vbgrep.bas. No line is searched here.
+namespace vb98
+
+/// 41,600 lines are 4.0 MiB.
+pub const LOG_LINES: u64 = 41_600
+
+/// Lines that the window shows.
+pub const EXCERPT_LINES: u64 = 12
+
+pub const NEEDLES: [str; 4] = ["ERROR", "NEEDLE_A", "svc-17", "level="]
+
+priv const WORDS: [str; 12] = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu"]
+priv const DIGITS: str = "0123456789abcdef"
+
+/// A program that is asked, compiled and timed as a `Game` is. The log is its first work.
+pub struct Search {
+    pub source: str,
+    pub field: ui.TextField = ui.TextField {},
+    /// The text and the count of the last search.
+    pub searched: str = "",
+    pub matches: str = "",
+    /// Why the search stopped, or empty.
+    pub failure: str = "",
+    pub log: str = "",
+    pub excerpt: Vec<str> = [],
+    priv session: Option<engine.Session> = .None,
+    priv waiting: Option<str> = .None,
+    priv untimed: Work = .Nothing,
+    pub log_us: u32 = 0u32,
+    pub compile_us: u32 = 0u32,
+    pub search_us: u32 = 0u32,
+}
+
+pub fn Search.new(source: str) -> Search {
+    let field = ui.TextField {}
+    field.set(NEEDLES[0])
+    Search { source: source.clone(), field: move field }
+}
+
+/// Asks for a search for the text in the field.
+pub fn Search.ask(mut s: Search) {
+    if s.field.value != "" {
+        s.waiting = .Some(s.field.value.clone())
+    }
+}
+
+pub fn Search.has_work(s: Search) -> bool {
+    s.waiting.is_some()
+}
+
+/// Writes the log, compiles the program, or searches: one of them for each call. Returns false when
+/// nothing waits.
+pub fn Search.work(mut s: Search) -> bool {
+    if !s.has_work() {
+        return false
+    }
+    if s.log == "" {
+        s.untimed = .Log
+        s.log = server_log(LOG_LINES)
+        let start = s.log[0..2000].clone()
+        for line in start.split("\n") {
+            if s.excerpt.len() < EXCERPT_LINES {
+                s.excerpt.push(line.clone())
+            }
+        }
+        return true
+    }
+    if s.session.is_none() {
+        s.untimed = .Compile
+        s.failure = ""
+        match open_session(s.source) {
+            .Ok(session) => s.session = .Some(move session),
+            .Err(diagnostics) => s.fail(diagnostics),
+        }
+        return true
+    }
+    s.untimed = .Frame
+    let needle = std.mem.take(mut s.waiting) ?? ""
+    let .Some(session) = std.mem.take(mut s.session) else { return false }
+    let outcome = session.call_entry("CountMatches", [.Str(s.log.clone()), .Str(needle.clone())])
+    s.session = .Some(move session)
+    match move outcome {
+        .Completed { value: .Some(count), .. } => {
+            s.matches = engine.vba_display(count)
+            s.searched = move needle
+        },
+        .Completed { value: .None, .. } => s.failure = "CountMatches must be a Function.",
+        .Failed { diagnostics } => s.fail(diagnostics),
+    }
+    true
+}
+
+priv fn Search.fail(mut s: Search, diagnostics: [engine.Diagnostic]) {
+    s.failure = describe(diagnostics)
+    s.waiting = .None
+    s.session = .None
+}
+
+/// Notes how long the last `work` took, as the page measured it.
+pub fn Search.time(mut s: Search, us: u32) {
+    match s.untimed {
+        .Nothing => {},
+        .Log => s.log_us = us,
+        .Compile => s.compile_us = us,
+        .Frame => s.search_us = us,
+    }
+    s.untimed = .Nothing
+}
+
+/// Whole MiB of log for each second of the last search.
+pub fn Search.speed(s: Search) -> u64 {
+    s.log.len() * 1_000_000 / std.num.max(s.search_us.to_u64(), 1) / 1_048_576
+}
+
+/// The first `lines` lines of the log that bench/cases/vbgrep/gen_log.py writes, byte for byte.
+pub fn server_log(lines: u64) -> str {
+    let out = ""
+    let s1: u64 = 7
+    let s2: u64 = 11
+    for i in 0..lines {
+        s1 = (s1 * 251 + 11) % 32749
+        s2 = (s2 * 241 + 7) % 32719
+        let r = s1 * 32719 + s2
+        out.push("2026-12-10T12:")
+        digits(mut out, i / 60 % 60, 2, 10)
+        out.push(":")
+        digits(mut out, i % 60, 2, 10)
+        out.push("Z level=")
+        out.push(match r % 20 { 0 => "ERROR", 1 => "WARN", 2 => "DEBUG", _ => "INFO" })
+        out.push(" svc=svc-")
+        digits(mut out, r % 32, 2, 10)
+        out.push(" host=node-")
+        digits(mut out, r % 128, 3, 10)
+        out.push(" req=")
+        digits(mut out, i, 7, 10)
+        out.push(" ms=")
+        digits(mut out, r % 900 + 1, 3, 10)
+        out.push(" trace=")
+        digits(mut out, r, 8, 16)
+        out.push(" msg=")
+        out.push(WORDS[r % 12])
+        out.push(if i % 997 == 0 { " NEEDLE_A\n" } else { "\n" })
+    }
+    out
+}
+
+/// Adds the last `width` digits of a number.
+priv fn digits(mut out: str, n: u64, width: u64, base: u64) {
+    let place: u64 = 1
+    for _ in 1..width {
+        place = place * base
+    }
+    while place > 0 {
+        let d = n / place % base
+        out.push(DIGITS[d..d + 1])
+        place = place / base
+    }
+}
+
+/// A number with a comma after each three digits.
+pub fn grouped(digits: str) -> str {
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(",")
+        }
+        out.push(digits[i..i + 1])
+    }
+    out
+}

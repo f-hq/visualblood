@@ -111,11 +111,11 @@ test "every window opens, waits in the taskbar and closes" {
             r.press("Minimize")
             assert r.desktop.front.is_none()
         }
-        assert r.desktop.open.len() == 5
+        assert r.desktop.open.len() == 6
         r.press("    Start")
         r.press("VBA Scratchpad")
         r.press("Close")
-        assert r.desktop.open.len() == 4
+        assert r.desktop.open.len() == 5
     }
 }
 
@@ -375,4 +375,43 @@ test "a game that never ends stops, and a restart compiles it again" {
     g.ask([0i32])
     while g.work() {}
     assert g.failure == "" && g.state == "s"
+}
+
+test "vbgrep counts the lines of the log that the benchmark writes" {
+    let log = server_log(LOG_LINES)
+    // The digest of `generate(41600)` in bench/cases/vbgrep/gen_log.py.
+    let digest = std.crypto.sha256(std.bytes.of_str(log))
+    assert std.enc.hex_str(digest) == "4de87c69659e6d134dbb85ddf32a929ad58d1553b3f413b149719d615d9fc36c"
+
+    let r = Rig.open(1280.0, 800.0)
+    r.press("vbgrep 98")
+    assert r.desktop.search.failure == ""
+    assert r.desktop.search.searched == "ERROR" && r.desktop.search.matches == "2118"
+    assert r.desktop.search.search_us == 1250u32 && r.desktop.search.speed() == 3195
+    r.press("NEEDLE_A")
+    assert r.desktop.search.matches == "42"
+    r.press("level=")
+    assert r.desktop.search.matches == "41600"
+
+    let .Some(field) = r.find("Find") else {
+        assert false
+        return
+    }
+    let id = r.surface.controls[field].id
+    // The browser tells the module first that the field has the keyboard focus.
+    r.step(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_FOCUS, (id & 0xFFFF_FFFF).to_u32().to_i32(), (id >> 32).to_u32().to_i32())
+    let all = r.desktop.search.field.value.len().to_u32()
+    assert r.surface.edit_with(mut r.desktop, id, r.now, r.desktop.search.field.rev, ui.web.EDIT_PASTE, 0u32, all, std.bytes.of_str("timeout"), draw, update)
+    r.step(0u32, 0u32, 0i32, 0i32)
+    r.press("Search")
+    assert r.desktop.search.searched == "timeout" && r.desktop.search.matches == "0"
+    assert r.strokes() > 0u32
+}
+
+test "a search program that does not compile says so" {
+    let s = Search.new("Public Function CountMatches(ByVal t As String, ByVal n As String) As Long\nCountMatches = = 1\nEnd Function")
+    s.ask()
+    while s.work() {}
+    assert s.failure.contains("Module1.bas:2:") && s.matches == ""
+    assert grouped("41600") == "41,600" && grouped("42") == "42" && grouped("1234567") == "1,234,567"
 }
