@@ -1,0 +1,686 @@
+/// Pure VBA tokenizer for Visual Blood.
+///
+/// Follows the MS-VBAL lexical rules for line endings (LF, CRLF, bare CR),
+/// explicit line continuations (` _`), doubled-quote strings, `'` and
+/// statement-start `Rem` comments, `:` separators, `:=` named arguments,
+/// decimal/hex/octal numeric literals, and identifiers with trailing type suffixes.
+///
+/// Note on `=` tokens: VBA uses `=` for both assignment and equality comparison,
+/// so the lexer always emits `.Eq`; `.Assign` is reserved for parser/lowering use.
+namespace engine
+
+const MAX_LEX_DIAGNOSTICS: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Ident,
+    IntLit,
+    FloatLit,
+    StringLit,
+    Newline,
+    Colon,
+    LParen,
+    RParen,
+    Comma,
+    Dot,
+    Assign,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Backslash,
+    Caret,
+    Amp,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    ColonEq,
+    TypeSuffix,
+    Eof,
+}
+
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind,
+    pub lexeme: str,
+    pub span: Span,
+    pub has_leading_space: bool,
+}
+
+@derive(Eq, Show)
+pub struct LexOutput {
+    pub tokens: Vec<Token>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+/// Compares two strings for ASCII case-insensitive equality without allocating.
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let n = a.len()
+    let i: u64 = 0
+    while i < n {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Returns a copy of `s` with ASCII uppercase letters (`A`-`Z`) lowercased.
+/// Non-ASCII UTF-8 bytes are preserved verbatim.
+pub fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let has_upper = false
+    let scan: u64 = 0
+    while scan < n {
+        let b = s.byte(scan)
+        if b >= 0x41u8 && b <= 0x5Au8 {
+            has_upper = true
+            break
+        }
+        scan = scan + 1
+    }
+    if !has_upper {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i = i + 1
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+priv fn is_octal_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x37u8
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 0x41u8 && b <= 0x46u8) || (b >= 0x61u8 && b <= 0x66u8)
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 0x5Fu8
+}
+
+priv fn is_horiz_space(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8
+}
+
+priv fn is_line_break(b: u8) -> bool {
+    b == 0x0Au8 || b == 0x0Du8
+}
+
+priv fn is_numeric_type_suffix(b: u8) -> bool {
+    b == 0x25u8 || b == 0x26u8 || b == 0x21u8 || b == 0x23u8 || b == 0x40u8
+}
+
+priv fn is_float_type_suffix(b: u8) -> bool {
+    b == 0x21u8 || b == 0x23u8 || b == 0x40u8
+}
+
+priv fn is_ident_type_suffix(b: u8) -> bool {
+    is_numeric_type_suffix(b) || b == 0x24u8
+}
+
+priv fn push_diag(
+    mut diags: Vec<Diagnostic>,
+    sf: SourceFile,
+    code: str,
+    message: str,
+    start: u64,
+    end: u64,
+) {
+    if diags.len() >= MAX_LEX_DIAGNOSTICS {
+        return
+    }
+    diags.push(Diagnostic {
+        module_name: sf.module_name.clone(),
+        stage: .Lex,
+        kind: .InvalidSource,
+        code: code.clone(),
+        message: message.clone(),
+        span: sf.span_at(start, end),
+    })
+}
+
+priv fn push_token(
+    mut tokens: Vec<Token>,
+    sf: SourceFile,
+    kind: TokenKind,
+    move lexeme: str,
+    start: u64,
+    end: u64,
+    has_leading_space: bool,
+) {
+    tokens.push(Token {
+        kind,
+        lexeme: move lexeme,
+        span: sf.span_at(start, end),
+        has_leading_space,
+    })
+}
+
+/// Computes the byte offset immediately after the UTF-8 scalar starting at `pos`.
+/// Guarantees strict forward progress (`result > pos`) for every `pos < n`.
+priv fn next_char_end(s: str, pos: u64, n: u64) -> u64 {
+    let b = s.byte(pos)
+    if b < 0x80u8 {
+        return pos + 1
+    }
+    let step = std.text.scalar_len(b)
+    let end = if step > 0 && pos + step <= n { pos + step } else { pos + 1 }
+    if end < n && !s.is_char_boundary(end) {
+        let cur = end
+        while cur < n && !s.is_char_boundary(cur) {
+            cur = cur + 1
+        }
+        cur
+    } else {
+        end
+    }
+}
+
+/// Checks whether a line continuation starting at `_` (`pos`) extends to a line
+/// terminator or EOF after optional horizontal whitespace.
+/// Returns `.Some(next_pos)` after consuming `_`, trailing spaces, and any newline.
+priv fn match_line_continuation(s: str, pos: u64, n: u64) -> Option<u64> {
+    let p = pos + 1
+    while p < n && is_horiz_space(s.byte(p)) {
+        p = p + 1
+    }
+    if p >= n {
+        return .Some(p)
+    }
+    let b = s.byte(p)
+    if b == 0x0Du8 {
+        if p + 1 < n && s.byte(p + 1) == 0x0Au8 {
+            return .Some(p + 2)
+        }
+        return .Some(p + 1)
+    }
+    if b == 0x0Au8 {
+        return .Some(p + 1)
+    }
+    .None
+}
+
+/// Advances `pos` past optional exponent digits (`e`/`E`/`d`/`D` `[+-]?` digits).
+/// Returns `(end_pos, matched_exponent)`.
+priv fn scan_exponent(s: str, pos: u64, n: u64) -> (u64, bool) {
+    if pos >= n {
+        return (pos, false)
+    }
+    let eb = s.byte(pos)
+    if eb != 0x65u8 && eb != 0x45u8 && eb != 0x64u8 && eb != 0x44u8 {
+        return (pos, false)
+    }
+    let p = pos + 1
+    if p < n && (s.byte(p) == 0x2Bu8 || s.byte(p) == 0x2Du8) {
+        p = p + 1
+    }
+    if p >= n || !is_ascii_digit(s.byte(p)) {
+        return (pos, false)
+    }
+    while p < n && is_ascii_digit(s.byte(p)) {
+        p = p + 1
+    }
+    (p, true)
+}
+
+/// Lexes a complete VBA module source buffer into tokens and bounded diagnostics.
+/// Never panics or loops forever on malformed input.
+pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
+    let sf = SourceFile.new(module_id, module_name, text)
+    let n = sf.len()
+    let tokens: Vec<Token> = []
+    let diags: Vec<Diagnostic> = []
+
+    let pos: u64 = 0
+    let saw_space = false
+    let at_stmt_start = true
+
+    while pos < n {
+        let b = sf.text.byte(pos)
+
+        // Horizontal whitespace
+        if is_horiz_space(b) {
+            saw_space = true
+            pos = pos + 1
+            continue
+        }
+
+        // Line endings: CRLF, bare CR, or LF
+        if b == 0x0Du8 {
+            let start = pos
+            let is_crlf = pos + 1 < n && sf.text.byte(pos + 1) == 0x0Au8
+            let end = if is_crlf { pos + 2 } else { pos + 1 }
+            let lex = if is_crlf { "\r\n" } else { "\r" }
+            push_token(mut tokens, sf, .Newline, lex, start, end, saw_space)
+            pos = end
+            saw_space = false
+            at_stmt_start = true
+            continue
+        }
+        if b == 0x0Au8 {
+            let start = pos
+            let end = pos + 1
+            push_token(mut tokens, sf, .Newline, "\n", start, end, saw_space)
+            pos = end
+            saw_space = false
+            at_stmt_start = true
+            continue
+        }
+
+        // Explicit line continuation: space/tab followed by '_' [space/tab]* (EOL|EOF)
+        if b == 0x5Fu8 {
+            if saw_space {
+                match match_line_continuation(sf.text, pos, n) {
+                    .Some(next_pos) => {
+                        pos = next_pos
+                        saw_space = true
+                        continue
+                    },
+                    .None => {},
+                }
+            }
+            push_diag(mut diags, sf, "VB1003", "invalid or stray line continuation '_'", pos, pos + 1)
+            pos = pos + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+
+        // Apostrophe comment to end of line (leaving the line break token intact)
+        if b == 0x27u8 {
+            pos = pos + 1
+            while pos < n && !is_line_break(sf.text.byte(pos)) {
+                pos = pos + 1
+            }
+            continue
+        }
+
+        // String literal "..." with doubled-quote escaping ""
+        if b == 0x22u8 {
+            let start = pos
+            let lead = saw_space
+            pos = pos + 1
+            let closed = false
+            while pos < n {
+                let sb = sf.text.byte(pos)
+                if sb == 0x22u8 {
+                    if pos + 1 < n && sf.text.byte(pos + 1) == 0x22u8 {
+                        pos = pos + 2
+                    } else {
+                        pos = pos + 1
+                        closed = true
+                        break
+                    }
+                } else if is_line_break(sb) {
+                    break
+                } else {
+                    pos = pos + 1
+                }
+            }
+            if !closed {
+                push_diag(mut diags, sf, "VB1001", "unterminated string literal", start, pos)
+            }
+            let lex = sf.text[start..pos].clone()
+            push_token(mut tokens, sf, .StringLit, move lex, start, pos, lead)
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+
+        // Identifiers, statement-start Rem comments, and optional trailing type suffix
+        if is_ascii_alpha(b) {
+            let start = pos
+            let lead = saw_space
+            pos = pos + 1
+            while pos < n && is_ident_continue(sf.text.byte(pos)) {
+                pos = pos + 1
+            }
+
+            // Check Rem comment ONLY at statement start, with no suffix, followed by ws/EOL/EOF
+            let is_rem_comment = false
+            if at_stmt_start && pos - start == 3 && ascii_eq_ignore_case(sf.text[start..pos], "rem") {
+                if pos >= n || is_horiz_space(sf.text.byte(pos)) || is_line_break(sf.text.byte(pos)) {
+                    is_rem_comment = true
+                }
+            }
+            if is_rem_comment {
+                while pos < n && !is_line_break(sf.text.byte(pos)) {
+                    pos = pos + 1
+                }
+                continue
+            }
+
+            // Keep optional trailing VBA type suffix attached to the identifier.
+            // Leave '&' as concatenation when immediately followed by ident/digit/quote.
+            if pos < n && is_ident_type_suffix(sf.text.byte(pos)) {
+                let sb = sf.text.byte(pos)
+                let attach = if sb == 0x26u8 {
+                    let after = pos + 1
+                    after >= n || !(is_ident_continue(sf.text.byte(after)) || sf.text.byte(after) == 0x22u8)
+                } else {
+                    true
+                }
+                if attach {
+                    pos = pos + 1
+                }
+            }
+            let lex = sf.text[start..pos].clone()
+            push_token(mut tokens, sf, .Ident, move lex, start, pos, lead)
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+
+        // Decimal integer or float literal
+        if is_ascii_digit(b) {
+            let start = pos
+            let lead = saw_space
+            let is_float = false
+            while pos < n && is_ascii_digit(sf.text.byte(pos)) {
+                pos = pos + 1
+            }
+            if pos < n && sf.text.byte(pos) == 0x2Eu8 {
+                let next_is_alpha_or_under = pos + 1 < n && (is_ascii_alpha(sf.text.byte(pos + 1)) || sf.text.byte(pos + 1) == 0x5Fu8)
+                let next_is_exp_digit = false
+                if next_is_alpha_or_under {
+                    let exp_check = scan_exponent(sf.text, pos + 1, n)
+                    next_is_exp_digit = exp_check.1
+                }
+                if !next_is_alpha_or_under || next_is_exp_digit {
+                    is_float = true
+                    pos = pos + 1
+                    while pos < n && is_ascii_digit(sf.text.byte(pos)) {
+                        pos = pos + 1
+                    }
+                }
+            }
+            let exp_res = scan_exponent(sf.text, pos, n)
+            if exp_res.1 {
+                is_float = true
+                pos = exp_res.0
+            }
+            if pos < n {
+                let sb = sf.text.byte(pos)
+                if (is_float && is_float_type_suffix(sb)) || (!is_float && is_numeric_type_suffix(sb)) {
+                    pos = pos + 1
+                }
+            }
+            let kind: TokenKind = if is_float { .FloatLit } else { .IntLit }
+            let lex = sf.text[start..pos].clone()
+            push_token(mut tokens, sf, kind, move lex, start, pos, lead)
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+
+        // Hex (&H...) or octal (&O...) literal, or '&' concatenation operator
+        if b == 0x26u8 {
+            let start = pos
+            let lead = saw_space
+            if pos + 1 < n {
+                let prefix = ascii_lower_byte(sf.text.byte(pos + 1))
+                if prefix == 0x68u8 {
+                    // Hex literal: &H[0-9A-Fa-f]+[&%]?
+                    pos = pos + 2
+                    let dstart = pos
+                    while pos < n && is_hex_digit(sf.text.byte(pos)) {
+                        pos = pos + 1
+                    }
+                    let has_bad_tail = pos < n && is_ident_continue(sf.text.byte(pos))
+                    if has_bad_tail {
+                        while pos < n && is_ident_continue(sf.text.byte(pos)) {
+                            pos = pos + 1
+                        }
+                    }
+                    if pos == dstart || has_bad_tail {
+                        push_diag(mut diags, sf, "VB1002", "malformed hexadecimal literal", start, pos)
+                    } else if pos < n && (sf.text.byte(pos) == 0x26u8 || sf.text.byte(pos) == 0x25u8) {
+                        pos = pos + 1
+                    }
+                    let lex = sf.text[start..pos].clone()
+                    push_token(mut tokens, sf, .IntLit, move lex, start, pos, lead)
+                    saw_space = false
+                    at_stmt_start = false
+                    continue
+                }
+                if prefix == 0x6Fu8 {
+                    // Octal literal: &O[0-7]+[&%]?
+                    pos = pos + 2
+                    let dstart = pos
+                    while pos < n && is_octal_digit(sf.text.byte(pos)) {
+                        pos = pos + 1
+                    }
+                    let has_bad_tail = pos < n && is_ident_continue(sf.text.byte(pos))
+                    if has_bad_tail {
+                        while pos < n && is_ident_continue(sf.text.byte(pos)) {
+                            pos = pos + 1
+                        }
+                    }
+                    if pos == dstart || has_bad_tail {
+                        push_diag(mut diags, sf, "VB1002", "malformed octal literal", start, pos)
+                    } else if pos < n && (sf.text.byte(pos) == 0x26u8 || sf.text.byte(pos) == 0x25u8) {
+                        pos = pos + 1
+                    }
+                    let lex = sf.text[start..pos].clone()
+                    push_token(mut tokens, sf, .IntLit, move lex, start, pos, lead)
+                    saw_space = false
+                    at_stmt_start = false
+                    continue
+                }
+            }
+            push_token(mut tokens, sf, .Amp, "&", start, start + 1, lead)
+            pos = start + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+
+        // Dot or leading-dot float literal (.5, .25e-3)
+        if b == 0x2Eu8 {
+            let start = pos
+            let lead = saw_space
+            if pos + 1 < n && is_ascii_digit(sf.text.byte(pos + 1)) {
+                pos = pos + 1
+                while pos < n && is_ascii_digit(sf.text.byte(pos)) {
+                    pos = pos + 1
+                }
+                let exp_res = scan_exponent(sf.text, pos, n)
+                if exp_res.1 {
+                    pos = exp_res.0
+                }
+                if pos < n && is_float_type_suffix(sf.text.byte(pos)) {
+                    pos = pos + 1
+                }
+                let lex = sf.text[start..pos].clone()
+                push_token(mut tokens, sf, .FloatLit, move lex, start, pos, lead)
+                saw_space = false
+                at_stmt_start = false
+                continue
+            }
+            push_token(mut tokens, sf, .Dot, ".", start, start + 1, lead)
+            pos = start + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+
+        // Named-argument operator (:=) or statement separator (:)
+        if b == 0x3Au8 {
+            let start = pos
+            let lead = saw_space
+            if pos + 1 < n && sf.text.byte(pos + 1) == 0x3Du8 {
+                push_token(mut tokens, sf, .ColonEq, ":=", start, start + 2, lead)
+                pos = start + 2
+                saw_space = false
+                at_stmt_start = false
+            } else {
+                push_token(mut tokens, sf, .Colon, ":", start, start + 1, lead)
+                pos = start + 1
+                saw_space = false
+                at_stmt_start = true
+            }
+            continue
+        }
+
+        // Relational operators: <>, <=, <, >=, >, =
+        if b == 0x3Cu8 {
+            let start = pos
+            let lead = saw_space
+            if pos + 1 < n && sf.text.byte(pos + 1) == 0x3Eu8 {
+                push_token(mut tokens, sf, .Ne, "<>", start, start + 2, lead)
+                pos = start + 2
+            } else if pos + 1 < n && sf.text.byte(pos + 1) == 0x3Du8 {
+                push_token(mut tokens, sf, .Le, "<=", start, start + 2, lead)
+                pos = start + 2
+            } else {
+                push_token(mut tokens, sf, .Lt, "<", start, start + 1, lead)
+                pos = start + 1
+            }
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+        if b == 0x3Eu8 {
+            let start = pos
+            let lead = saw_space
+            if pos + 1 < n && sf.text.byte(pos + 1) == 0x3Du8 {
+                push_token(mut tokens, sf, .Ge, ">=", start, start + 2, lead)
+                pos = start + 2
+            } else {
+                push_token(mut tokens, sf, .Gt, ">", start, start + 1, lead)
+                pos = start + 1
+            }
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+        if b == 0x3Du8 {
+            push_token(mut tokens, sf, .Eq, "=", pos, pos + 1, saw_space)
+            pos = pos + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+
+        // Single-character punctuation and arithmetic operators
+        let lead = saw_space
+        if b == 0x28u8 {
+            push_token(mut tokens, sf, .LParen, "(", pos, pos + 1, lead)
+            pos = pos + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+        if b == 0x29u8 {
+            push_token(mut tokens, sf, .RParen, ")", pos, pos + 1, lead)
+            pos = pos + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+        if b == 0x2Cu8 {
+            push_token(mut tokens, sf, .Comma, ",", pos, pos + 1, lead)
+            pos = pos + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+        if b == 0x2Bu8 {
+            push_token(mut tokens, sf, .Plus, "+", pos, pos + 1, lead)
+            pos = pos + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+        if b == 0x2Du8 {
+            push_token(mut tokens, sf, .Minus, "-", pos, pos + 1, lead)
+            pos = pos + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+        if b == 0x2Au8 {
+            push_token(mut tokens, sf, .Star, "*", pos, pos + 1, lead)
+            pos = pos + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+        if b == 0x2Fu8 {
+            push_token(mut tokens, sf, .Slash, "/", pos, pos + 1, lead)
+            pos = pos + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+        if b == 0x5Cu8 {
+            push_token(mut tokens, sf, .Backslash, "\\", pos, pos + 1, lead)
+            pos = pos + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+        if b == 0x5Eu8 {
+            push_token(mut tokens, sf, .Caret, "^", pos, pos + 1, lead)
+            pos = pos + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+
+        // Standalone VBA type suffix characters (other than '&', handled above)
+        if b == 0x25u8 || b == 0x21u8 || b == 0x23u8 || b == 0x40u8 || b == 0x24u8 {
+            let lex = sf.text[pos..pos + 1].clone()
+            push_token(mut tokens, sf, .TypeSuffix, move lex, pos, pos + 1, lead)
+            pos = pos + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+
+        // Unrecognized character: emit bounded diagnostic and advance one full UTF-8 scalar
+        let end = next_char_end(sf.text, pos, n)
+        push_diag(mut diags, sf, "VB1003", "unexpected character", pos, end)
+        pos = end
+        saw_space = false
+        at_stmt_start = false
+    }
+
+    push_token(mut tokens, sf, .Eof, "", n, n, saw_space)
+    LexOutput {
+        tokens: move tokens,
+        diagnostics: move diags,
+    }
+}

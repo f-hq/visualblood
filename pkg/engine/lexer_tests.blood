@@ -1,0 +1,327 @@
+namespace engine
+
+test "SourceFile indexes LF, CRLF, and bare CR and strips UTF-8 BOM" {
+    let sf = SourceFile.new(7u32, "mix.bas", "\u{FEFF}ab\ncd\r\nef\rgh")
+    assert sf.bom_len == 3
+    assert sf.len() == 12
+    assert sf.line_count() == 4
+    assert sf.line_start(1u32) == 0
+    assert sf.line_start(2u32) == 3
+    assert sf.line_start(3u32) == 7
+    assert sf.line_start(4u32) == 10
+
+    let s1 = sf.span_at(0, 2)
+    assert s1.module_id == 7u32
+    assert s1.line == 1u32
+    assert s1.col == 1u32
+    assert sf.slice_view(s1.start, s1.end) == "ab"
+
+    let s2 = sf.span_at(3, 5)
+    assert s2.line == 2u32
+    assert s2.col == 1u32
+    assert sf.slice_view(s2.start, s2.end) == "cd"
+
+    let s3 = sf.span_at(7, 9)
+    assert s3.line == 3u32
+    assert s3.col == 1u32
+    assert sf.slice_view(s3.start, s3.end) == "ef"
+
+    let s4 = sf.span_at(10, 12)
+    assert s4.line == 4u32
+    assert s4.col == 1u32
+    assert sf.slice_view(s4.start, s4.end) == "gh"
+}
+
+test "SourceFile counts Unicode scalar columns and SourceMap resolves spans" {
+    let sf = SourceFile.new(1u32, "uni.bas", "éαx\n")
+    // 'é' is 2 bytes, 'α' is 2 bytes, 'x' is 1 byte (offset 4)
+    let sx = sf.span_at(4, 5)
+    assert sx.line == 1u32
+    assert sx.col == 3u32
+    assert sf.slice_view(4, 5) == "x"
+
+    let map = SourceMap.new()
+    let id = map.add(move sf)
+    assert id == 1u32
+    assert map.len() == 1
+    let resolved = map.span_at(1u32, 2, 4)
+    assert resolved.line == 1u32
+    assert resolved.col == 2u32
+    let missing = map.span_at(99u32, 0, 0)
+    assert missing.module_id == 99u32
+    assert missing.line == 1u32
+    assert missing.col == 1u32
+}
+
+test "ascii_eq_ignore_case and ascii_lower preserve non-ASCII bytes" {
+    assert ascii_eq_ignore_case("Rem", "rem")
+    assert ascii_eq_ignore_case("DEBUG", "debug")
+    assert !ascii_eq_ignore_case("Rem", "Remember")
+    assert !ascii_eq_ignore_case("abc", "abd")
+    assert ascii_lower("Debug.Print") == "debug.print"
+    assert ascii_lower("café") == "café"
+    assert ascii_lower("ABC-XYZ") == "abc-xyz"
+}
+
+test "colon inside string and two statements on one line" {
+    let out = lex_source(0u32, "s.bas", "a = \"x:y\" : b = 2")
+    assert out.diagnostics.len() == 0
+    assert out.tokens.len() == 8
+    assert out.tokens[0].kind == .Ident
+    assert out.tokens[0].lexeme == "a"
+    assert out.tokens[1].kind == .Eq
+    assert out.tokens[2].kind == .StringLit
+    assert out.tokens[2].lexeme == "\"x:y\""
+    assert out.tokens[3].kind == .Colon
+    assert out.tokens[4].kind == .Ident
+    assert out.tokens[4].lexeme == "b"
+    assert out.tokens[5].kind == .Eq
+    assert out.tokens[6].kind == .IntLit
+    assert out.tokens[6].lexeme == "2"
+    assert out.tokens[7].kind == .Eof
+}
+
+test "apostrophe and doubled quotes inside string literal" {
+    let out = lex_source(0u32, "q.bas", "s = \"don't say \"\"hi\"\"\" ' tail")
+    assert out.diagnostics.len() == 0
+    assert out.tokens.len() == 4
+    assert out.tokens[0].kind == .Ident
+    assert out.tokens[1].kind == .Eq
+    assert out.tokens[2].kind == .StringLit
+    assert out.tokens[2].lexeme == "\"don't say \"\"hi\"\"\""
+    assert out.tokens[3].kind == .Eof
+}
+
+test "Rem comment only at statement start vs Remember and expression Rem" {
+    let src = "Rem first comment : ignored\nRemember = 1\nx = Rem\ny = 2 : REM after colon\nRem$ = \"ok\"\nRem"
+    let out = lex_source(0u32, "rem.bas", src)
+    assert out.diagnostics.len() == 0
+    // Line 1: only Newline (Rem comment swallowed ': ignored')
+    assert out.tokens[0].kind == .Newline
+    // Line 2: Remember = 1 \n
+    assert out.tokens[1].kind == .Ident
+    assert out.tokens[1].lexeme == "Remember"
+    assert out.tokens[2].kind == .Eq
+    assert out.tokens[3].kind == .IntLit
+    assert out.tokens[4].kind == .Newline
+    // Line 3: x = Rem \n (Rem in expression stays Ident)
+    assert out.tokens[5].kind == .Ident
+    assert out.tokens[5].lexeme == "x"
+    assert out.tokens[6].kind == .Eq
+    assert out.tokens[7].kind == .Ident
+    assert out.tokens[7].lexeme == "Rem"
+    assert out.tokens[8].kind == .Newline
+    // Line 4: y = 2 : (REM after colon is comment) \n
+    assert out.tokens[9].kind == .Ident
+    assert out.tokens[9].lexeme == "y"
+    assert out.tokens[10].kind == .Eq
+    assert out.tokens[11].kind == .IntLit
+    assert out.tokens[12].kind == .Colon
+    assert out.tokens[13].kind == .Newline
+    // Line 5: Rem$ = "ok" \n (type suffix means not a comment)
+    assert out.tokens[14].kind == .Ident
+    assert out.tokens[14].lexeme == "Rem$"
+    assert out.tokens[15].kind == .Eq
+    assert out.tokens[16].kind == .StringLit
+    assert out.tokens[17].kind == .Newline
+    // Line 6: bare Rem at EOF is a comment
+    assert out.tokens[18].kind == .Eof
+}
+
+test "line continuation across LF and CRLF preserves exact line and column spans" {
+    let lf_src = "a = 1 _\n   + 2"
+    let lf_out = lex_source(1u32, "lf.bas", lf_src)
+    assert lf_out.diagnostics.len() == 0
+    assert lf_out.tokens.len() == 6
+    assert lf_out.tokens[0].lexeme == "a"
+    assert lf_out.tokens[0].span.line == 1u32
+    assert lf_out.tokens[0].span.col == 1u32
+    assert lf_out.tokens[3].kind == .Plus
+    assert lf_out.tokens[3].has_leading_space
+    assert lf_out.tokens[3].span.line == 2u32
+    assert lf_out.tokens[3].span.col == 4u32
+    assert lf_out.tokens[3].span.start == 11
+    assert lf_out.tokens[4].lexeme == "2"
+    assert lf_out.tokens[4].span.line == 2u32
+    assert lf_out.tokens[4].span.col == 6u32
+    assert lf_out.tokens[5].kind == .Eof
+
+    let crlf_src = "a = 1 _  \r\n  + 2 _\r\n  * 3"
+    let crlf_out = lex_source(2u32, "crlf.bas", crlf_src)
+    assert crlf_out.diagnostics.len() == 0
+    assert crlf_out.tokens.len() == 8
+    assert crlf_out.tokens[3].kind == .Plus
+    assert crlf_out.tokens[3].span.line == 2u32
+    assert crlf_out.tokens[3].span.col == 3u32
+    assert crlf_out.tokens[3].span.start == 13
+    assert crlf_out.tokens[5].kind == .Star
+    assert crlf_out.tokens[5].span.line == 3u32
+    assert crlf_out.tokens[5].span.col == 3u32
+    assert crlf_out.tokens[6].lexeme == "3"
+    assert crlf_out.tokens[6].span.line == 3u32
+    assert crlf_out.tokens[6].span.col == 5u32
+    assert crlf_out.tokens[7].kind == .Eof
+}
+
+test "line continuation at EOF skips cleanly and stray underscore emits VB1003" {
+    let eof_cont = lex_source(0u32, "ec.bas", "x = 1 _  ")
+    assert eof_cont.diagnostics.len() == 0
+    assert eof_cont.tokens.len() == 4
+    assert eof_cont.tokens[2].lexeme == "1"
+    assert eof_cont.tokens[3].kind == .Eof
+
+    let stray = lex_source(0u32, "bad_u.bas", "x = 1 _ + 2")
+    assert stray.diagnostics.len() == 1
+    assert stray.diagnostics[0].stage == .Lex
+    assert stray.diagnostics[0].kind == .InvalidSource
+    assert stray.diagnostics[0].code == "VB1003"
+    assert stray.diagnostics[0].span.col == 7u32
+
+    let no_space = lex_source(0u32, "ns.bas", "Foo(_\n)")
+    assert no_space.diagnostics.len() == 1
+    assert no_space.diagnostics[0].code == "VB1003"
+}
+
+test "file with no trailing newline ends with Eof at exact position" {
+    let out = lex_source(3u32, "nonl.bas", "Sub Main()")
+    assert out.diagnostics.len() == 0
+    assert out.tokens.len() == 5
+    assert out.tokens[0].lexeme == "Sub"
+    assert out.tokens[1].lexeme == "Main"
+    assert out.tokens[2].kind == .LParen
+    assert out.tokens[3].kind == .RParen
+    assert out.tokens[4].kind == .Eof
+    assert out.tokens[4].span.start == 10
+    assert out.tokens[4].span.line == 1u32
+    assert out.tokens[4].span.col == 11u32
+}
+
+test "numeric literals, type suffixes, and operators" {
+    let src = "Left$ x% y& a&b a&\"z\" 42 10& 2.5 1e5 1.5E-2 .5 &HFF &H10& &O77 := <> <= >= < > + - * / \\ ^ , . % ! # @ $"
+    let out = lex_source(0u32, "ops.bas", src)
+    assert out.diagnostics.len() == 0
+    let kinds: Vec<TokenKind> = [
+        .Ident, .Ident, .Ident,
+        .Ident, .Amp, .Ident,
+        .Ident, .Amp, .StringLit,
+        .IntLit, .IntLit,
+        .FloatLit, .FloatLit, .FloatLit, .FloatLit,
+        .IntLit, .IntLit, .IntLit,
+        .ColonEq, .Ne, .Le, .Ge, .Lt, .Gt,
+        .Plus, .Minus, .Star, .Slash, .Backslash, .Caret,
+        .Comma, .Dot,
+        .TypeSuffix, .TypeSuffix, .TypeSuffix, .TypeSuffix, .TypeSuffix,
+        .Eof,
+    ]
+    assert out.tokens.len() == kinds.len()
+    let i: u64 = 0
+    while i < kinds.len() {
+        assert out.tokens[i].kind == kinds[i]
+        i = i + 1
+    }
+    assert out.tokens[0].lexeme == "Left$"
+    assert out.tokens[1].lexeme == "x%"
+    assert out.tokens[2].lexeme == "y&"
+    assert out.tokens[3].lexeme == "a"
+    assert out.tokens[5].lexeme == "b"
+    assert out.tokens[15].lexeme == "&HFF"
+    assert out.tokens[16].lexeme == "&H10&"
+    assert out.tokens[17].lexeme == "&O77"
+}
+
+test "unterminated strings emit VB1001 and recover cleanly" {
+    let eof_str = lex_source(0u32, "u1.bas", "s = \"unterminated")
+    assert eof_str.diagnostics.len() == 1
+    assert eof_str.diagnostics[0].stage == .Lex
+    assert eof_str.diagnostics[0].kind == .InvalidSource
+    assert eof_str.diagnostics[0].code == "VB1001"
+    assert eof_str.diagnostics[0].span.col == 5u32
+
+    let nl_str = lex_source(0u32, "u2.bas", "a = \"oops\nb = 1")
+    assert nl_str.diagnostics.len() == 1
+    assert nl_str.diagnostics[0].code == "VB1001"
+    assert nl_str.tokens[3].kind == .Newline
+    assert nl_str.tokens[4].lexeme == "b"
+    assert nl_str.tokens[4].span.line == 2u32
+    assert nl_str.tokens[4].span.col == 1u32
+}
+
+test "malformed hex and octal literals emit VB1002" {
+    let cases: Vec<str> = ["&H", "&H1Z", "&O", "&O89", "&O78"]
+    assert cases.len() == 5
+    let i: u64 = 0
+    while i < cases.len() {
+        let out = lex_source(0u32, "num.bas", cases[i])
+        assert out.diagnostics.len() == 1
+        assert out.diagnostics[0].stage == .Lex
+        assert out.diagnostics[0].kind == .InvalidSource
+        assert out.diagnostics[0].code == "VB1002"
+        assert out.tokens[out.tokens.len() - 1].kind == .Eof
+        i = i + 1
+    }
+}
+
+test "diagnostics are capped per module and bad UTF-8 chars advance cleanly" {
+    let bad = "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
+    let out = lex_source(0u32, "cap.bas", bad)
+    assert out.diagnostics.len() == 32
+    assert out.diagnostics[0].code == "VB1003"
+    assert out.tokens[0].kind == .Eof
+
+    let uni = "€ x"
+    let uout = lex_source(0u32, "uni_bad.bas", uni)
+    assert uout.diagnostics.len() == 1
+    assert uout.diagnostics[0].code == "VB1003"
+    assert uout.diagnostics[0].span.start == 0
+    assert uout.diagnostics[0].span.end == 3
+    assert uout.tokens[0].kind == .Ident
+    assert uout.tokens[0].lexeme == "x"
+    assert uout.tokens[0].span.line == 1u32
+    assert uout.tokens[0].span.col == 3u32
+}
+
+test "hello.bas lexes with zero diagnostics" {
+    let src = "Option Explicit\r\n\r\nPublic Sub Main()\r\n    Debug.Print \"Hello, Visual Blood\"\r\nEnd Sub\r\n"
+    let out = lex_source(0u32, "hello.bas", src)
+    assert out.diagnostics.len() == 0
+    assert out.tokens[out.tokens.len() - 1].kind == .Eof
+    assert out.tokens[0].lexeme == "Option"
+    assert out.tokens[1].lexeme == "Explicit"
+}
+
+test "fibonacci.bas lexes with zero diagnostics" {
+    let src = "Option Explicit\r\n\r\nPrivate Function Fibonacci(ByVal n As Long) As Long\r\n    If n < 2 Then\r\n        Fibonacci = n\r\n    Else\r\n        Fibonacci = Fibonacci(n - 1) + Fibonacci(n - 2)\r\n    End If\r\nEnd Function\r\n\r\nPublic Sub Main()\r\n    Debug.Print Fibonacci(10)\r\nEnd Sub\r\n"
+    let out = lex_source(0u32, "fibonacci.bas", src)
+    assert out.diagnostics.len() == 0
+    assert out.tokens[out.tokens.len() - 1].kind == .Eof
+    assert out.tokens[0].lexeme == "Option"
+}
+
+test "VbaProbes.bas lexes with zero diagnostics" {
+    let src = "Attribute VB_Name = \"VbaProbes\"\r\nOption Explicit\r\n\r\n' Import this module into a blank Word or Excel project.\r\n' Run PrintProbes and read the Immediate window (Ctrl+G on Windows).\r\n' For automation, call ProbeReport and collect its return string.\r\n' Each row contains a case name, the numeric VBA VarType and a value.\r\n' No document, file, network or process access is required.\r\n\r\nPrivate Sub Increment(ByRef n As Long)\r\n    n = n + 1\r\nEnd Sub\r\n\r\nPrivate Function OverflowNumber() As Long\r\n    Dim x As Long\r\n    Dim a As Integer\r\n    Dim b As Integer\r\n    a = 2000\r\n    b = 365\r\n    On Error Resume Next\r\n    Err.Clear\r\n    x = a * b\r\n    OverflowNumber = Err.Number\r\n    On Error GoTo 0\r\nEnd Function\r\n\r\nPrivate Function RowText(ByVal labelText As String, ByVal value As Variant) As String\r\n    Dim s As String\r\n    If IsNull(value) Then\r\n        s = \"<Null>\"\r\n    ElseIf IsEmpty(value) Then\r\n        s = \"<Empty>\"\r\n    Else\r\n        s = CStr(value)\r\n    End If\r\n    RowText = labelText & \"|\" & CStr(VarType(value)) & \"|\" & s & vbCrLf\r\nEnd Function\r\n\r\nPublic Function ProbeReport() As String\r\n    Dim report As String\r\n    Dim v As Variant\r\n    Dim n As Long\r\n    Dim items(-2 To 3) As Integer\r\n\r\n    report = RowText(\"uninitialized\", v)\r\n    report = report & RowText(\"null_add\", Null + 1)\r\n    report = report & RowText(\"true_as_integer\", CInt(True))\r\n    report = report & RowText(\"round_2_5\", CInt(2.5))\r\n    report = report & RowText(\"round_3_5\", CInt(3.5))\r\n    report = report & RowText(\"concat\", \"1\" & \"2\")\r\n    report = report & RowText(\"lower_bound\", CLng(LBound(items)))\r\n    report = report & RowText(\"upper_bound\", CLng(UBound(items)))\r\n\r\n    n = 10\r\n    Call Increment(n)\r\n    report = report & RowText(\"byref\", n)\r\n    n = 10\r\n    Call Increment((n))\r\n    report = report & RowText(\"parenthesized\", n)\r\n\r\n    report = report & RowText(\"integer_product_error\", OverflowNumber())\r\n    report = report & RowText(\"long_product\", CLng(2000) * 365)\r\n    ProbeReport = report\r\nEnd Function\r\n\r\nPublic Sub PrintProbes()\r\n    Debug.Print ProbeReport()\r\nEnd Sub\r\n"
+    let out = lex_source(0u32, "VbaProbes.bas", src)
+    assert out.diagnostics.len() == 0
+    assert out.tokens[out.tokens.len() - 1].kind == .Eof
+    assert out.tokens[0].lexeme == "Attribute"
+    assert out.tokens[1].lexeme == "VB_Name"
+}
+
+test "property: lex_source terminates without trapping on random byte strings" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(128)
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let out = lex_source(0u32, "fuzz.bas", text)
+    assert out.tokens.len() >= 1
+    assert out.tokens[out.tokens.len() - 1].kind == .Eof
+    assert out.diagnostics.len() <= 32
+    // Verify monotonic spans and bounded offsets for every emitted token
+    let text_len = text.len()
+    let i: u64 = 0
+    while i < out.tokens.len() {
+        assert out.tokens[i].span.start <= out.tokens[i].span.end
+        assert out.tokens[i].span.end <= text_len
+        assert out.tokens[i].span.line >= 1u32
+        assert out.tokens[i].span.col >= 1u32
+        i = i + 1
+    }
+    let _ = seed
+}

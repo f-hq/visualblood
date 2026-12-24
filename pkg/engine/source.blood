@@ -1,0 +1,203 @@
+/// Source buffer, BOM handling, and physical line-start index for Visual Blood.
+///
+/// Spans store half-open byte offsets `[start, end)` into the BOM-stripped UTF-8
+/// source text. Reported line and column numbers are 1-based, and display
+/// columns count Unicode scalar values from the start of the physical line.
+namespace engine
+
+@derive(Eq, Show)
+pub struct SourceFile {
+    pub module_id: u32,
+    pub module_name: str,
+    pub text: str,
+    pub bom_len: u64,
+    line_starts: Vec<u64>,
+}
+
+/// Scans `text` for LF, CRLF, and bare CR line terminators and returns the byte
+/// offset of the start of every physical line.
+priv fn build_line_starts(text: str) -> Vec<u64> {
+    let n = text.len()
+    let starts: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 0x0Du8 {
+            if i + 1 < n && text.byte(i + 1) == 0x0Au8 {
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+            starts.push(i)
+        } else if b == 0x0Au8 {
+            i = i + 1
+            starts.push(i)
+        } else {
+            i = i + 1
+        }
+    }
+    starts
+}
+
+/// Returns `true` when `raw` starts with the 3-byte UTF-8 BOM (`EF BB BF`).
+priv fn has_utf8_bom(raw: str) -> bool {
+    raw.len() >= 3 && raw.byte(0) == 0xEFu8 && raw.byte(1) == 0xBBu8 && raw.byte(2) == 0xBFu8
+}
+
+/// Constructs a `SourceFile`, stripping an optional leading UTF-8 BOM and
+/// indexing all LF, CRLF, and bare CR physical line starts.
+pub fn SourceFile.new(module_id: u32, module_name: str, raw_text: str) -> SourceFile {
+    let bom_len: u64 = if has_utf8_bom(raw_text) { 3 } else { 0 }
+    let text: str = if bom_len > 0 {
+        raw_text[3..raw_text.len()].clone()
+    } else {
+        raw_text.clone()
+    }
+    let line_starts = build_line_starts(text)
+    SourceFile {
+        module_id,
+        module_name: module_name.clone(),
+        text: move text,
+        bom_len,
+        line_starts: move line_starts,
+    }
+}
+
+/// Returns the byte length of the BOM-stripped source text.
+pub fn SourceFile.len(sf: SourceFile) -> u64 {
+    sf.text.len()
+}
+
+/// Returns the number of physical line starts indexed in this file (at least 1).
+pub fn SourceFile.line_count(sf: SourceFile) -> u64 {
+    sf.line_starts.len()
+}
+
+/// Returns the byte offset where the given 1-based physical line begins.
+/// Out-of-range line numbers clamp to the first or last line.
+pub fn SourceFile.line_start(sf: SourceFile, line_1based: u32) -> u64 {
+    if sf.line_starts.len() == 0 {
+        return 0
+    }
+    if line_1based <= 1u32 {
+        return sf.line_starts[0]
+    }
+    let idx = (line_1based - 1u32).to_u64()
+    if idx >= sf.line_starts.len() {
+        return sf.line_starts[sf.line_starts.len() - 1]
+    }
+    sf.line_starts[idx]
+}
+
+/// Finds the 0-based line index containing `offset` using binary search.
+priv fn find_line_index(line_starts: [u64], offset: u64) -> u64 {
+    if line_starts.len == 0 {
+        return 0
+    }
+    let lo: u64 = 0
+    let hi: u64 = line_starts.len
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if line_starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Counts Unicode scalar values in `text[from..to]` by counting non-continuation
+/// UTF-8 bytes (`(b & 0xC0) != 0x80`).
+priv fn count_scalar_cols(text: str, from: u64, to: u64) -> u32 {
+    let count: u64 = 0
+    let i = from
+    while i < to {
+        if (text.byte(i) & 0xC0u8) != 0x80u8 {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    count.to_u32()
+}
+
+/// Returns the 1-based `(line, col)` position for byte `offset`, counting
+/// Unicode scalar values for `col`.
+pub fn SourceFile.line_col_at(sf: SourceFile, offset: u64) -> (u32, u32) {
+    let n = sf.text.len()
+    let clamped = if offset > n { n } else { offset }
+    let line_idx = find_line_index(sf.line_starts.view_of(), clamped)
+    let start = sf.line_starts[line_idx]
+    let line = line_idx.to_u32() + 1u32
+    let col = count_scalar_cols(sf.text, start, clamped) + 1u32
+    (line, col)
+}
+
+/// Builds a `Span` for the half-open byte range `[start, end)`, clamped to the
+/// source text bounds, with 1-based line and Unicode scalar column for `start`.
+pub fn SourceFile.span_at(sf: SourceFile, start: u64, end: u64) -> Span {
+    let n = sf.text.len()
+    let s = if start > n { n } else { start }
+    let raw_e = if end > n { n } else { end }
+    let e = if raw_e < s { s } else { raw_e }
+    let pos = sf.line_col_at(s)
+    Span {
+        module_id: sf.module_id,
+        start: s,
+        end: e,
+        line: pos.0,
+        col: pos.1,
+    }
+}
+
+/// Borrows a slice of the BOM-stripped source text without copying.
+pub fn SourceFile.slice_view(sf: SourceFile, start: u64, end: u64) -> view str {
+    let n = sf.text.len()
+    let s = if start > n { n } else { start }
+    let raw_e = if end > n { n } else { end }
+    let e = if raw_e < s { s } else { raw_e }
+    sf.text[s..e]
+}
+
+/// Collection of `SourceFile`s indexed by position / `module_id`.
+@derive(Eq, Show)
+pub struct SourceMap {
+    files: Vec<SourceFile>,
+}
+
+pub fn SourceMap.new() -> SourceMap {
+    SourceMap { files: [] }
+}
+
+/// Stores `file` in the map and returns its `module_id`.
+pub fn SourceMap.add(mut m: SourceMap, move file: SourceFile) -> u32 {
+    let id = file.module_id
+    m.files.push(move file)
+    id
+}
+
+/// Returns the number of files registered in the source map.
+pub fn SourceMap.len(m: SourceMap) -> u64 {
+    m.files.len()
+}
+
+/// Looks up a file by `module_id` and borrows it without cloning.
+pub fn SourceMap.get(m: SourceMap, module_id: u32) -> Option<view SourceFile> {
+    let i: u64 = 0
+    while i < m.files.len() {
+        if m.files[i].module_id == module_id {
+            return m.files.get_view(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// Resolves a `Span` for `module_id` and byte range `[start, end)`.
+/// If `module_id` is absent, returns a default 1:1 span carrying `module_id`.
+pub fn SourceMap.span_at(m: SourceMap, module_id: u32, start: u64, end: u64) -> Span {
+    match m.get(module_id) {
+        .Some(sf) => sf.span_at(start, end),
+        .None => Span { module_id, start, end, line: 1u32, col: 1u32 },
+    }
+}
