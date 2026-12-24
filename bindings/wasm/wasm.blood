@@ -1,0 +1,70 @@
+/// Minimal `@export` WebAssembly entrypoints exercising the pure Blood `engine` package.
+namespace vb_wasm
+
+/// Returns the Visual Blood WASM probe ABI version (1).
+@export("vb_wasm_version")
+pub fn vb_wasm_version() -> u32 {
+    1u32
+}
+
+/// Converts an IEEE 754 Double to VBA Integer using Banker's rounding (`engine.vba_cint`).
+/// Returns the rounded signed integer on success, or `-1000000 - err.number` on VBA error.
+@export("vb_cint_f64")
+pub fn vb_cint_f64(x: f64) -> i32 {
+    match engine.vba_cint(.Double(x)) {
+        .Ok(n) => n.to_i32(),
+        .Err(e) => -1000000i32 - e.number,
+    }
+}
+
+priv fn make_fib_program() -> engine.Program {
+    // Function Fib(n As Long) As Long
+    //   If n <= 1 Then Return n
+    //   Return Fib(n - 1) + Fib(n - 2)
+    let fib = engine.ProcCode {
+        name: "Fib",
+        param_kinds: [.Long],
+        return_kind: .Long,
+        num_long_regs: 7u16,
+        num_bool_regs: 1u16,
+        num_str_regs: 0u16,
+        code: [
+            .ConstLong { dst: 1u16, val: 1i32 },
+            .CmpLongLe { dst: 0u16, lhs: 0u16, rhs: 1u16 },
+            .JumpIfFalse { cond: 0u16, target: 4u32 },
+            .ReturnLong { src: 0u16 },
+            .SubLong { dst: 2u16, lhs: 0u16, rhs: 1u16 },
+            .ConstLong { dst: 1u16, val: 2i32 },
+            .SubLong { dst: 3u16, lhs: 0u16, rhs: 1u16 },
+            .Call { proc_id: 0u32, arg_start: 0u32, arg_count: 1u16, has_dst: true, dst: 4u16 },
+            .Call { proc_id: 0u32, arg_start: 1u32, arg_count: 1u16, has_dst: true, dst: 5u16 },
+            .AddLong { dst: 6u16, lhs: 4u16, rhs: 5u16 },
+            .ReturnLong { src: 6u16 },
+        ],
+        stmt_lines: [2u32, 2u32, 2u32, 3u32, 5u32, 5u32, 5u32, 5u32, 5u32, 5u32, 5u32],
+        call_arg_regs: [2u16, 3u16],
+    }
+    engine.Program {
+        module_name: "Fib.bas",
+        string_consts: Vec.new(),
+        procs: [move fib],
+        entry_proc: .Some(0u32),
+    }
+}
+
+/// Runs a verified bytecode `Fib(n)` program through the Visual Blood register VM.
+/// Returns negative error sentinel on verification/runtime failure.
+@export("vb_fib_vm")
+pub fn vb_fib_vm(n: i32) -> i32 {
+    let vp = match engine.verify_program(make_fib_program()) {
+        .Ok(p) => p,
+        .Err(_) => return -1i32,
+    }
+    match engine.run_verified(vp, 0u32, [n], engine.Limits.default()) {
+        .Ok(res) => match res.value {
+            .Long(v) => v,
+            _ => -2i32,
+        },
+        .Err(_) => -3i32,
+    }
+}
