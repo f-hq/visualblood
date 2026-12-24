@@ -308,6 +308,23 @@ document.addEventListener("selectionchange", () => fields());
 
 /** An event of this module alone: make the next VBA call that waits, and draw nothing. */
 const EV_WORK = 98;
+/** An event of this module alone: read and clear a pending external link ID. */
+const EV_LINK = 95;
+/** Strict allowlist for external URLs opened on behalf of the module. */
+const LINKS = {
+  1: "https://github.com/f-hq/visualblood",
+  2: "https://f-office.org",
+};
+
+/**
+ * Checks whether the last event requested an external link and opens it synchronously
+ * inside the user gesture so browser popup blockers allow it.
+ */
+function openPendingLink() {
+  const { selection } = ui.step(performance.now(), EV_LINK);
+  const url = LINKS[selection[0]];
+  if (url) window.open(url, "_blank", "noopener,noreferrer");
+}
 
 /**
  * Sends one event and makes the VBA calls that it led to. The module imports nothing, so it has no
@@ -340,6 +357,7 @@ function send(kind = 0, mods = 0, a = 0, b = 0) {
   try {
     if (kind === EV.key) byPointer = false;
     frame = step(kind, mods, a, b);
+    openPendingLink();
     frame.pointerFocus = byPointer;
     last = frame;
     paint(frame);

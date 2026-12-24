@@ -16,7 +16,7 @@ const shots = process.argv.slice(2).find((a) => !a.startsWith("--"));
 if (shots) mkdirSync(shots, { recursive: true });
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
-const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".json": "application/json", ".bas": "text/plain" };
+const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".json": "application/json", ".bas": "text/plain", ".svg": "image/svg+xml", ".png": "image/png" };
 const server = createServer((request, response) => {
   let path = join(site, normalize(new URL(request.url, "http://site").pathname));
   if (path.endsWith("/")) path += "index.html";
@@ -38,6 +38,8 @@ const RECORDER = `{
   const { drawImage } = CanvasRenderingContext2D.prototype;
   window.painted = [];
   window.paints = 0;
+  window.opened = [];
+  window.open = (url, target, features) => { window.opened.push({ url, target, features }); return null; };
   CanvasRenderingContext2D.prototype.drawImage = function (...all) {
     if (all.length === 5 && all[3] === this.canvas.width) { window.painted = []; window.paints++; }
     return drawImage.apply(this, all);
@@ -268,6 +270,13 @@ async function welcome() {
   await ready(page);
   await page.reads("Welcome to Visual Blood");
   await page.reads("Classic Visual Basic, written in Blood. Zero host imports.");
+  await page.click("GitHub");
+  await page.click("F-Office");
+  assert.deepEqual(await page.eval("window.opened"), [
+    { url: "https://github.com/f-hq/visualblood", target: "_blank", features: "noopener,noreferrer" },
+    { url: "https://f-office.org", target: "_blank", features: "noopener,noreferrer" },
+  ]);
+  await page.eval("window.opened = []");
   await page.click("Run Live Race");
   await page.reads("2,118 lines, right. ");
   await page.reads("676,500, right. ");
@@ -438,6 +447,31 @@ async function mouse() {
   await page.click("About Visual Blood 98");
   await page.reads("Packed with gzip");
   await page.until(`painted.some((t) => / bytes$/.test(t))`, "the size of the module");
+  await page.reads("github.com/f-hq/visualblood");
+  await page.reads("f-office.org");
+  await page.click("GitHub");
+  await page.click("F-Office");
+  assert.deepEqual(await page.eval("window.opened"), [
+    { url: "https://github.com/f-hq/visualblood", target: "_blank", features: "noopener,noreferrer" },
+    { url: "https://f-office.org", target: "_blank", features: "noopener,noreferrer" },
+  ]);
+  await page.eval("window.opened = []");
+  await page.open("GitHub");
+  await page.open("F-Office");
+  assert.deepEqual(await page.eval("window.opened"), [
+    { url: "https://github.com/f-hq/visualblood", target: "_blank", features: "noopener,noreferrer" },
+    { url: "https://f-office.org", target: "_blank", features: "noopener,noreferrer" },
+  ]);
+  await page.eval("window.opened = []");
+  await page.click("Close");
+  await sleep(100);
+  await page.press(await page.icon("F-Office"), "left", 2);
+  assert.deepEqual(await page.eval("window.opened"), [
+    { url: "https://f-office.org", target: "_blank", features: "noopener,noreferrer" },
+  ]);
+  await page.press(bare, "right");
+  await page.click("About Visual Blood 98");
+  await page.reads("Packed with gzip");
   await page.shot("about");
 
   // The desktop follows the size of the browser window.
@@ -465,6 +499,13 @@ async function phone() {
   assert.equal(await page.eval("document.documentElement.scrollWidth"), 390);
   await page.click("Run Live Race");
   await page.reads("676,500, right. ");
+  await page.click("GitHub");
+  await page.click("F-Office");
+  assert.deepEqual(await page.eval("window.opened"), [
+    { url: "https://github.com/f-hq/visualblood", target: "_blank", features: "noopener,noreferrer" },
+    { url: "https://f-office.org", target: "_blank", features: "noopener,noreferrer" },
+  ]);
+  await page.eval("window.opened = []");
   await page.shot("phone-welcome-speed");
   await tab(page, "Cursed", [["CInt(True)", "MATCH"]]);
   await page.shot("phone-welcome-cursed");
@@ -492,6 +533,13 @@ async function phone() {
   await page.shot("phone-dungeon");
   await page.click("Close");
   await page.shot("phone-desk");
+
+  // Single tap on F-Office opens https://f-office.org on phone.
+  await page.click("F-Office");
+  assert.deepEqual(await page.eval("window.opened"), [
+    { url: "https://f-office.org", target: "_blank", features: "noopener,noreferrer" },
+  ]);
+  await page.eval("window.opened = []");
 
   // One tap on an icon opens it.
   await page.click("Blood Snake 98");

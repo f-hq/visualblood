@@ -82,6 +82,8 @@ pub enum Msg {
     PickNeedle(u64)
     Search
     Launch
+    /// Opens an allowlisted external link (`LINK_GITHUB` or `LINK_FOFFICE`).
+    OpenLink(u32)
     /// The tabs and the buttons of the Welcome window.
     Tab(u64)
     StartRace
@@ -245,15 +247,42 @@ pub struct Offset {
     pub y: f32 = 0.0,
 }
 
-/// The icons stand in the order of Windows 98: My Computer, the Recycle Bin, and then the programs.
-pub const BIN: u64 = 1
-pub const ICONS: u64 = 10
+/// External link IDs polled by the browser host via `EV_LINK` (allowlisted in `demo/web/shell.js`).
+pub const LINK_GITHUB: u32 = 1u32
+pub const LINK_FOFFICE: u32 = 2u32
+pub const URL_GITHUB: str = "https://github.com/f-hq/visualblood"
+pub const URL_FOFFICE: str = "https://f-office.org"
 
-/// The application of an icon, or none for the Recycle Bin.
+pub fn link_url(id: u32) -> str {
+    if id == LINK_GITHUB {
+        URL_GITHUB
+    } else if id == LINK_FOFFICE {
+        URL_FOFFICE
+    } else {
+        ""
+    }
+}
+
+pub fn link_title(id: u32) -> str {
+    if id == LINK_GITHUB {
+        "GitHub"
+    } else if id == LINK_FOFFICE {
+        "F-Office"
+    } else {
+        "Link"
+    }
+}
+
+/// The icons stand in the order of Windows 98: My Computer, the Recycle Bin, the programs, then F-Office.
+pub const BIN: u64 = 1
+pub const FOFFICE_ICON: u64 = 10
+pub const ICONS: u64 = 11
+
+/// The application of an icon, or none for the Recycle Bin and external shortcuts.
 pub fn icon_app(icon: u64) -> Option<App> {
     if icon == 0 {
         .Some(.About)
-    } else if icon > BIN && icon < ICONS {
+    } else if icon > BIN && icon < FOFFICE_ICON {
         .Some(APPS[icon - 2])
     } else {
         .None
@@ -301,10 +330,12 @@ pub struct Desktop {
     pub start_open: bool = false,
     pub is_off: bool = false,
     /// Where an icon was dropped. The others stand in the grid.
-    pub spots: [Option<Offset>; 10] = [Option.None; 10],
+    pub spots: [Option<Offset>; 11] = [Option.None; 11],
     pub selected: Option<u64> = .None,
     pub menu: Option<ContextMenu> = .None,
     pub notice: Option<Notice> = .None,
+    /// Pending external link ID polled by the browser host (`0` = none).
+    pub pending_link: u32 = 0u32,
     /// How far each window is from its own place, by the number of its application.
     pub moved: [Offset; 9] = [Offset {}; 9],
     /// The same for the front window while it is dragged.
@@ -604,10 +635,33 @@ priv fn Desktop.show(mut s: Desktop, a: App, mut cmds: ui.Cmds<Msg>) {
     s.wake(mut cmds)
 }
 
+/// Returns and clears any pending external link ID requested by the last event.
+pub fn Desktop.take_link(mut s: Desktop) -> u32 {
+    let id = s.pending_link
+    s.pending_link = 0u32
+    id
+}
+
+priv fn Desktop.open_link(mut s: Desktop, id: u32) {
+    s.start_open = false
+    s.menu = .None
+    if id != LINK_GITHUB && id != LINK_FOFFICE {
+        return
+    }
+    if s.is_native {
+        let icon: Icon = if id == LINK_FOFFICE { .Office } else { .Repo }
+        s.notice = .Some(Notice { icon, title: link_title(id), text: link_url(id) })
+    } else {
+        s.pending_link = id
+    }
+}
+
 priv fn Desktop.open_icon(mut s: Desktop, icon: u64, mut cmds: ui.Cmds<Msg>) {
     s.menu = .None
     s.start_open = false
-    if icon_app(icon) is .Some(a) {
+    if icon == FOFFICE_ICON {
+        s.open_link(LINK_FOFFICE)
+    } else if icon_app(icon) is .Some(a) {
         s.show(a, mut cmds)
     } else {
         s.notice = .Some(Notice { icon: .Info, title: "Recycle Bin", text: "The Recycle Bin is empty. Blood has no garbage collector." })
@@ -616,6 +670,9 @@ priv fn Desktop.open_icon(mut s: Desktop, icon: u64, mut cmds: ui.Cmds<Msg>) {
 
 /// What the Properties of an icon say.
 priv fn properties(icon: u64) -> Notice {
+    if icon == FOFFICE_ICON {
+        return Notice { icon: .Office, title: "F-Office Properties", text: "Type: External link.\nDestination: $URL_FOFFICE" }
+    }
     let .Some(a) = icon_app(icon) else {
         return Notice { icon: .Bin, title: "Recycle Bin Properties", text: "Contents: 0 objects.\nReason: Blood has no garbage collector." }
     }
@@ -906,7 +963,7 @@ pub fn Desktop.handle(mut s: Desktop, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .CloseMenu => s.menu = .None,
         .Arrange => {
             s.menu = .None
-            s.spots = [Option.None; 10]
+            s.spots = [Option.None; 11]
         },
         .Refresh => {
             s.menu = .None
@@ -1003,6 +1060,7 @@ pub fn Desktop.handle(mut s: Desktop, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ToggleFlags => s.flagging = !s.flagging,
         .RunProbes => s.ask_job(.Probes),
         .Launch => s.ask_job(.Runaway),
+        .OpenLink(id) => s.open_link(id),
         .Tab(i) => s.intro.tab = i,
         .StartRace => {
             s.intro.race.is_asked = true
