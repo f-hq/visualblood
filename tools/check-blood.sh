@@ -1,6 +1,6 @@
 #!/bin/sh
 # Verify pinned Blood compiler version, typecheck, lint, test, build CLI, and
-# replay the recorded Excel observations.
+# replay the recorded Excel and VBScript observations.
 set -eu
 
 PINNED_VERSION="0.0.21"
@@ -21,7 +21,7 @@ case "$ACTUAL_VER" in
 esac
 
 blood check
-blood lint cli engine host ovba vb_cabi vb_wasm word_runner
+blood lint cli engine host ovba vb_cabi vb_wasm vbp word_runner
 blood test
 mkdir -p target
 blood build cli.main -o target/vb
@@ -35,5 +35,6 @@ python3 tools/diff/compare.py \
     --source tests/probes/VbaProbes.bas \
     --profile "$PROFILE" \
     --format scorecard
+python3 tools/diff/test_profile_fixtures.py
 python3 tools/diff/test_run_conformance.py
-python3 tools/diff/run_conformance.py --profile "$PROFILE"
+python3 tools/diff/run_conformance.py --profile all

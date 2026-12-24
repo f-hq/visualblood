@@ -1,0 +1,573 @@
+/// VBScript: what the shared parser and compiler do in another way for a script.
+///
+/// The statements outside of procedures become one procedure, which is the entry. Their
+/// variables are module-level variables, so every procedure and class sees them. Each
+/// `Class` block becomes a class module. What VBScript reports only when it reaches a
+/// statement, such as an unknown name, compiles to an instruction that raises the error.
+namespace engine
+
+/// Name of the procedure that holds the statements outside of procedures. No source can
+/// spell it.
+priv const SCRIPT_MAIN: str = "(script)"
+
+@derive(Eq, Show)
+pub struct ScriptClass {
+    pub name: str,
+    pub module: Module,
+}
+
+// ---- Parsing ------------------------------------------------------------
+
+/// Reports syntax that VBA has and VBScript does not. Gives whether it did.
+fn Parser.refuse_in_script(mut p: Parser, what: str, span: Span) -> bool {
+    if !p.profile.is_script() {
+        return false
+    }
+    p.invalid("VB2011", "$what is not part of VBScript", span)
+    true
+}
+
+/// Statement words of VBA that VBScript does not know.
+priv const NO_SCRIPT_WORDS: str = " close declare end event get global gosub goto implements let lset open print put raiseevent resume return rset static stop write "
+
+/// Refuses a statement that starts like VBA. Labels do not exist, so `name:` is a call.
+fn Parser.refuse_statement(mut p: Parser) -> bool {
+    let span = p.span()
+    let word = p.word_lower()
+    if word == "debug" && p.kind_at(1) == .Dot {
+        return p.refuse_in_script("'Debug'", span)
+    }
+    let is_directive = p.kind() == .TypeSuffix && !p.at_bang()
+    if word_in(NO_SCRIPT_WORDS, word) || p.kind() == .IntLit || is_directive {
+        let shown = p.toks[p.pos].lexeme.clone()
+        return p.refuse_in_script("a statement with '$shown'", span)
+    }
+    false
+}
+
+/// Parses a script: statements, procedures and classes in any order.
+fn Parser.parse_script(mut p: Parser) {
+    p.skip_separators()
+    if p.is_word("option") && p.is_word_at(1, "explicit") {
+        p.parse_option()
+        p.finish_stmt()
+    }
+    let start = p.span()
+    let body: Vec<u32> = []
+    p.in_script_body = true
+    p.saw_jump = false
+    let has_jumps = false
+    loop {
+        for id in p.parse_block() {
+            body.push(id)
+        }
+        has_jumps = has_jumps || p.saw_jump
+        let end = p.block_end() ?? .Eof
+        if end == .Eof {
+            break
+        }
+        p.in_script_body = false
+        if end == .ProcStart {
+            p.parse_script_item()
+        } else {
+            let shown = p.toks[p.pos].lexeme.clone()
+            let span = p.span()
+            p.invalid("VB2003", "'$shown' has no matching block start", span)
+            p.skip_stmt()
+        }
+        p.in_script_body = true
+        p.saw_jump = false
+        p.finish_block_item()
+    }
+    p.in_script_body = false
+    let end_span = p.span()
+    p.module.procs.push(ProcDecl {
+        name: SCRIPT_MAIN.clone(),
+        is_public: true,
+        is_function: false,
+        property: .None,
+        params: [],
+        return_type: .None,
+        body: move body,
+        is_static: false,
+        native: .None,
+        has_jumps,
+        span: start,
+        end_span,
+    })
+}
+
+/// Parses a class, a procedure, or variables with `Public` or `Private`.
+priv fn Parser.parse_script_item(mut p: Parser) {
+    let start = p.span()
+    if p.is_word("class") {
+        p.parse_script_class(start)
+        return
+    }
+    let is_public = !p.is_word("private")
+    let has_modifier = p.eat_word("private") || p.eat_word("public")
+    let is_default = p.is_class && p.eat_word("default")
+    if p.is_word("sub") || p.is_word("function") || (p.is_class && p.is_word("property")) {
+        if is_default {
+            let at: u64 = if p.is_word("property") { 2 } else { 1 }
+            p.module.default_member = p.toks[p.index_at(at)].lexeme.clone()
+        }
+        p.parse_proc(is_public, start)
+        return
+    }
+    if is_default || !(has_modifier || (p.is_class && p.eat_word("dim"))) {
+        p.expected("a declaration")
+        p.skip_line()
+        return
+    }
+    p.parse_module_vars(is_public)
+}
+
+/// Parses `Class name ... End Class` into a module of its own.
+priv fn Parser.parse_script_class(mut p: Parser, start: Span) {
+    p.advance()
+    let name = p.parse_name("a class name") ?? ""
+    p.finish_stmt()
+    let blank = empty_module(true)
+    blank.option_explicit = p.module.option_explicit
+    let outer = std.mem.replace(mut p.module, move blank)
+    p.is_class = true
+    loop {
+        p.skip_separators()
+        if p.kind() == .Eof || (p.is_word("end") && p.is_word_at(1, "class")) {
+            break
+        }
+        p.parse_script_item()
+        p.finish_block_item()
+    }
+    p.is_class = false
+    if p.kind() == .Eof {
+        p.invalid("VB2003", "'Class $name' has no 'End Class'", start)
+        p.no_separator = true
+    }
+    p.advance()
+    p.advance()
+    let inner = std.mem.replace(mut p.module, move outer)
+    p.module.uses_objects = true
+    p.classes.push(ScriptClass { name: move name, module: move inner })
+}
+
+/// Whether a constant of a script has a value that VBScript accepts.
+fn Parser.is_literal(p: Parser, id: u32) -> bool {
+    match p.module.exprs[id.to_u64()].kind {
+        .IntLit { .. } | .DblLit { .. } | .StrLit { .. } | .BoolLit { .. } | .EmptyLit | .NullLit | .NothingLit => true,
+        .Unary { op: .Neg, operand } => p.is_literal(operand),
+        _ => false,
+    }
+}
+
+/// Moves past `()` behind the name of a call statement.
+fn Parser.skip_empty_parens(mut p: Parser) {
+    if p.profile.is_script() && p.kind() == .LParen && p.kind_at(1) == .RParen {
+        p.advance()
+        p.advance()
+    }
+}
+
+// ---- Names --------------------------------------------------------------
+
+/// Compiles to a runtime error in a script.
+fn Compiler.raise(mut c: Compiler, number: i32) {
+    c.emit(.RaiseError { number })
+}
+
+/// All statements of a body, with the ones inside of blocks.
+priv fn flatten(m: Module, body: [u32], mut out: Vec<u32>) {
+    for id in body {
+        out.push(id)
+        match m.stmts[id.to_u64()].kind {
+            .With { body: inner, .. } | .For { body: inner, .. } | .ForEach { body: inner, .. } | .Do { body: inner, .. } => {
+                flatten(m, inner.view_of(), mut out)
+            },
+            .If { arms, else_body } => {
+                for arm in arms {
+                    flatten(m, arm.body.view_of(), mut out)
+                }
+                flatten(m, else_body.view_of(), mut out)
+            },
+            .Select { arms, else_body, .. } => {
+                for arm in arms {
+                    flatten(m, arm.body.view_of(), mut out)
+                }
+                flatten(m, else_body.view_of(), mut out)
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Lowercased names that `ReDim` turns into arrays.
+fn redim_names(m: Module, ids: [u32]) -> Vec<str> {
+    let names: Vec<str> = []
+    for id in ids {
+        if m.stmts[id.to_u64()].kind is .ReDim { items, .. } {
+            for item in items {
+                let key = ascii_lower(item.name)
+                if !names.contains(key) {
+                    names.push(move key)
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Declares the variables that the script body creates without `Dim`. A procedure sees
+/// one of them from the moment the body has given it a value; until then the name is a
+/// local variable of the procedure.
+fn Compiler.add_script_names(mut c: Compiler, m: Module) {
+    if m.procs.is_empty() || c.class != NO_CLASS {
+        return
+    }
+    let ids: Vec<u32> = []
+    flatten(m, m.procs[m.procs.len() - 1].body.view_of(), mut ids)
+    for name in redim_names(m, ids.view_of()) {
+        if !c.scopes[c.module.to_u64()].names.contains(name) {
+            let index = c.global_arrays.len()
+            c.global_arrays.push(ArrayDecl { ty: .Variant, is_fixed: false, lower: 0i32, upper: -1i32 })
+            let place: Place = .Array { id: ArrayId { scope: .Global, index: index.to_u16() }, is_fixed: false }
+            c.add_symbol(name, true, .Var { var: Variable { ty: .Variant, place } }, "VB2104", "declaration of array", Span {})
+        }
+    }
+    if c.option_explicit {
+        return
+    }
+    let names: Vec<str> = []
+    for id in ids {
+        match m.stmts[id.to_u64()].kind {
+            .Assign { name, .. } => names.push(name.clone()),
+            .For { var_name, .. } | .ForEach { var_name, .. } => names.push(var_name.clone()),
+            .AssignTo { target, .. } => if m.exprs[target.to_u64()].kind is .Name { name } {
+                names.push(name.clone())
+            },
+            .Call { args, .. } => {
+                for arg in args {
+                    if m.exprs[arg.to_u64()].kind is .Name { name } {
+                        names.push(name.clone())
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    for name in names {
+        let key = ascii_lower(name)
+        let is_known = key.is_empty() || c.scopes[c.module.to_u64()].names.contains(key) || find_library_constant(key).is_some() ||
+            word_in(UNSUPPORTED_LIBRARY_NAMES, key)
+        if !is_known {
+            let place = c.module_slot(.Variant)
+            let .Global { slot: flag } = c.module_slot(.Bool) else { continue }
+            c.add_symbol(name, true, .Var { var: Variable { ty: .Variant, place, flag } }, "VB2104", "declaration of variable", Span {})
+        }
+    }
+}
+
+/// Whether the statements outside of procedures are being compiled.
+fn Compiler.in_script_body(c: Compiler) -> bool {
+    c.is_script && c.class == NO_CLASS && c.sigs[c.proc_id.to_u64()].name == SCRIPT_MAIN
+}
+
+/// The variable as a procedure sees it: a script variable without `Dim` gets a local one
+/// next to it, for as long as the script has not given it a value.
+fn Compiler.shadowed(mut c: Compiler, name: str, v: Variable) -> Variable {
+    if v.flag == NO_FLAG || c.in_script_body() {
+        return v
+    }
+    let .Global { slot } = v.place else { return v }
+    let reg = c.new_slot(.Var)
+    c.locals.push(Variable { ty: .Variant, place: .Reg { reg } })
+    let both = Variable { ty: .Variant, place: .Shadow { slot, flag: v.flag, reg } }
+    c.vars.insert(ascii_lower(name), both)
+    both
+}
+
+/// Emits code for the script variable and for the local one, and picks at run time.
+fn Compiler.emit_either(mut c: Compiler, flag: u16, global: Instr, local: Instr) {
+    let is_there = c.temp(.Bool)
+    c.emit(.LoadGlobal { dst: is_there, slot: flag, ty: .Bool })
+    let to_local = c.emit_jump_if_false(is_there)
+    c.emit(global)
+    let done = c.emit_jump()
+    c.patch(to_local)
+    c.emit(local)
+    c.patch(done)
+}
+
+/// Notes that the script body has given a variable without `Dim` a value.
+fn Compiler.mark_created(mut c: Compiler, v: Variable) {
+    if v.flag != NO_FLAG && v.place is .Global { .. } {
+        let yes = c.temp(.Bool)
+        c.emit(.ConstBool { dst: yes, val: true })
+        c.emit(.StoreGlobal { slot: v.flag, src: yes, ty: .Bool })
+    }
+}
+
+/// Declares every variable of a procedure before its first statement, because VBScript
+/// does so wherever the `Dim` stands.
+fn Compiler.hoist_dims(mut c: Compiler, m: Module, body: [u32]) {
+    let ids: Vec<u32> = []
+    flatten(m, body, mut ids)
+    let arrays = redim_names(m, ids.view_of())
+    for id in ids {
+        if m.stmts[id.to_u64()].kind is .Dim { decls, .. } {
+            for d in decls {
+                if d.shape == .Scalar && arrays.contains(ascii_lower(d.name)) {
+                    c.declare(d.name, c.add_array(.Variant, NO_CLASS, false, 0i32, -1i32), "variable", d.span)
+                } else {
+                    c.declare_local(m, d, false)
+                }
+            }
+        }
+    }
+    c.dim_count = c.locals.len()
+}
+
+/// Order in which a procedure of a script releases its variables: the declared ones from
+/// the last to the first, then the others.
+fn script_cleanup(locals: [Variable], param_count: u64, dim_count: u64) -> Vec<CleanupSlot> {
+    let slots: Vec<CleanupSlot> = []
+    let order: Vec<u64> = []
+    let i = dim_count
+    while i > param_count {
+        i = i - 1
+        order.push(i)
+    }
+    for k in dim_count..locals.len {
+        order.push(k)
+    }
+    for k in order {
+        match locals[k].place {
+            .Reg { reg } => slots.push(.Var { reg }),
+            .Array { id, .. } => if id.scope == .Local {
+                slots.push(.Array { index: id.index })
+            },
+            _ => {},
+        }
+    }
+    slots
+}
+
+// ---- Values -------------------------------------------------------------
+
+/// Whether an expression is a literal. VBScript compares only those as the type that they
+/// are written in, and everything else as a Variant.
+fn is_typed_literal(m: Module, id: u32) -> bool {
+    match m.exprs[id.to_u64()].kind {
+        .IntLit { .. } | .DblLit { .. } | .StrLit { .. } => true,
+        .Paren { inner } => is_typed_literal(m, inner),
+        _ => false,
+    }
+}
+
+/// Reads a variable or an array element again, after later operands or arguments have
+/// run. VBScript looks at a plain variable only when it uses the value.
+fn Compiler.read_late(mut c: Compiler, m: Module, id: u32, v: Value, later: [u32]) -> Value {
+    if !c.is_script || !c.any_may_call(m, later) {
+        return v
+    }
+    let is_plain = match m.exprs[id.to_u64()].kind {
+        .Name { name } => c.find_variable(name).is_some(),
+        .Call { name, args } => c.indexed_variable(name) is .Some(found) && found.place is .Array { .. } && !c.any_may_call(m, args.view_of()),
+        _ => false,
+    }
+    if !is_plain {
+        return v
+    }
+    c.bind_expr(m, id, .None) ?? v
+}
+
+/// Makes numbers of the start, limit and step of a loop, and gives the start the type
+/// that the others have.
+fn Compiler.widen_start(mut c: Compiler, m: Module, start: (u32, Value), others: [(u32, Value)]) {
+    let zero = c.temp(.Var)
+    let whole = c.emit_whole(0i32, true, .None)
+    c.emit(.ToVar { dst: zero, src: whole.reg, ty: .Integer })
+    if !is_small_literal(m, start.0) {
+        c.emit(.BinaryVar { op: .Sub, dst: start.1.reg, lhs: start.1.reg, rhs: zero })
+    }
+    for other in others {
+        if is_small_literal(m, other.0) {
+            continue
+        }
+        let reg = other.1.reg
+        c.emit(.BinaryVar { op: .Sub, dst: reg, lhs: reg, rhs: zero })
+        // The difference is 0 in the wanted type.
+        let same = c.temp(.Var)
+        c.emit(.BinaryVar { op: .Sub, dst: same, lhs: reg, rhs: reg })
+        c.emit(.BinaryVar { op: .Add, dst: start.1.reg, lhs: start.1.reg, rhs: same })
+    }
+}
+
+priv fn is_small_literal(m: Module, id: u32) -> bool {
+    m.exprs[id.to_u64()].kind is .IntLit { is_integer: true, .. }
+}
+
+/// `WScript.Echo` joins its arguments with spaces and ends the line.
+fn Compiler.bind_wscript(mut c: Compiler, m: Module, name: str, args: [u32], span: Span) -> Option<Value> {
+    if !ascii_eq_ignore_case(name, "echo") {
+        c.unsupported("VB2905", "'WScript.$name' is not supported yet", span)
+        return .None
+    }
+    let values: Vec<Value> = []
+    for i in 0..args.len {
+        let .Some(v) = c.bind_expr(m, args[i], .None) else { return .None }
+        values.push(v)
+    }
+    for i in 0..args.len {
+        values[i] = c.read_late(m, args[i], values[i], args[i + 1..args.len])
+    }
+    let line = c.emit_str("", .None)
+    for i in 0..args.len {
+        let plain = c.plain(m, args[i], values[i], .Probe)
+        let boxed = c.convert(plain, .Variant, .None)
+        let text = c.temp(.Str)
+        c.emit(.EchoText { dst: text, src: boxed.reg })
+        if i > 0 {
+            let gap = c.emit_str(" ", .None)
+            c.emit(.ConcatStr { dst: line.reg, lhs: line.reg, rhs: gap.reg })
+        }
+        c.emit(.ConcatStr { dst: line.reg, lhs: line.reg, rhs: text })
+    }
+    c.emit(.PrintStr { src: line.reg })
+    let dst = c.temp(.Var)
+    c.emit(.ConstEmpty { dst })
+    .Some(Value { ty: .Variant, reg: dst })
+}
+
+/// Text that `WScript.Echo` shows. A Boolean is a number there.
+fn echo_text(v: VbaValue) -> Result<str, VbaRuntimeErr> {
+    match v {
+        .Null => .Ok("null"),
+        .Bool(b) => .Ok(if b { "-1" } else { "0" }),
+        .Obj(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        _ => vba_cstr(v),
+    }
+}
+
+/// Source that `Err` names for an error of the language.
+const SCRIPT_ERROR_SOURCE: str = "Microsoft VBScript runtime error"
+
+/// Text of VBScript for an error number, as `cscript.exe` gives it for every number up to
+/// 1058. From 1001 on they are the messages of its compiler.
+fn script_error_text(number: i32) -> str {
+    match number {
+        5i32 => "Invalid procedure call or argument",
+        6i32 => "Overflow",
+        7i32 => "Out of memory",
+        9i32 => "Subscript out of range",
+        10i32 => "This array is fixed or temporarily locked",
+        11i32 => "Division by zero",
+        13i32 => "Type mismatch",
+        14i32 => "Out of string space",
+        17i32 => "Can't perform requested operation",
+        28i32 => "Out of stack space",
+        35i32 => "Sub or Function not defined",
+        48i32 => "Error in loading DLL",
+        51i32 => "Internal error",
+        52i32 => "Bad file name or number",
+        53i32 => "File not found",
+        54i32 => "Bad file mode",
+        55i32 => "File already open",
+        57i32 => "Device I/O error",
+        58i32 => "File already exists",
+        61i32 => "Disk full",
+        62i32 => "Input past end of file",
+        67i32 => "Too many files",
+        68i32 => "Device unavailable",
+        70i32 => "Permission denied",
+        71i32 => "Disk not ready",
+        74i32 => "Can't rename with different drive",
+        75i32 => "Path/File access error",
+        76i32 => "Path not found",
+        91i32 => "Object variable not set",
+        92i32 => "For loop not initialized",
+        94i32 => "Invalid use of Null",
+        322i32 => "Can't create necessary temporary file",
+        424i32 => "Object required",
+        429i32 => "ActiveX component can't create object",
+        430i32 => "Class doesn't support Automation",
+        432i32 => "File name or class name not found during Automation operation",
+        438i32 => "Object doesn't support this property or method",
+        440i32 => "Automation error",
+        445i32 => "Object doesn't support this action",
+        446i32 => "Object doesn't support named arguments",
+        447i32 => "Object doesn't support current locale setting",
+        448i32 => "Named argument not found",
+        449i32 => "Argument not optional",
+        450i32 => "Wrong number of arguments or invalid property assignment",
+        451i32 => "Object not a collection",
+        453i32 => "Specified DLL function not found",
+        455i32 => "Code resource lock error",
+        457i32 => "This key is already associated with an element of this collection",
+        458i32 => "Variable uses an Automation type not supported in VBScript",
+        462i32 => "The remote server machine does not exist or is unavailable",
+        481i32 => "Invalid picture",
+        500i32 => "Variable is undefined",
+        501i32 => "Illegal assignment",
+        502i32 => "Object not safe for scripting",
+        503i32 => "Object not safe for initializing",
+        504i32 => "Object not safe for creating",
+        505i32 => "Invalid or unqualified reference",
+        506i32 => "Class not defined",
+        507i32 => "An exception occurred",
+        1001i32 => "Out of memory",
+        1002i32 => "Syntax error",
+        1003i32 => "Expected ':'",
+        1005i32 => "Expected '('",
+        1006i32 => "Expected ')'",
+        1007i32 => "Expected ']'",
+        1010i32 => "Expected identifier",
+        1011i32 => "Expected '='",
+        1012i32 => "Expected 'If'",
+        1013i32 => "Expected 'To'",
+        1014i32 => "Expected 'End'",
+        1015i32 => "Expected 'Function'",
+        1016i32 => "Expected 'Sub'",
+        1017i32 => "Expected 'Then'",
+        1018i32 => "Expected 'Wend'",
+        1019i32 => "Expected 'Loop'",
+        1020i32 => "Expected 'Next'",
+        1021i32 => "Expected 'Case'",
+        1022i32 => "Expected 'Select'",
+        1023i32 => "Expected expression",
+        1024i32 => "Expected statement",
+        1025i32 => "Expected end of statement",
+        1026i32 => "Expected integer constant",
+        1027i32 => "Expected 'While' or 'Until'",
+        1028i32 => "Expected 'While', 'Until' or end of statement",
+        1029i32 => "Expected 'With'",
+        1030i32 => "Identifier too long",
+        1031i32 => "Invalid number",
+        1032i32 => "Invalid character",
+        1033i32 => "Unterminated string constant",
+        1034i32 => "Unterminated comment",
+        1037i32 => "Invalid use of 'Me' keyword",
+        1038i32 => "'loop' without 'do'",
+        1039i32 => "Invalid 'exit' statement",
+        1040i32 => "Invalid 'for' loop control variable",
+        1041i32 => "Name redefined",
+        1042i32 => "Must be first statement on the line",
+        1043i32 => "Cannot assign to non-ByVal argument",
+        1044i32 => "Cannot use parentheses when calling a Sub",
+        1045i32 => "Expected literal constant",
+        1046i32 => "Expected 'In'",
+        1047i32 => "Expected 'Class'",
+        1048i32 => "Must be defined inside a Class",
+        1049i32 => "Expected Let or Set or Get in property declaration",
+        1050i32 => "Expected 'Property'",
+        1051i32 => "Number of arguments must be consistent across properties specification",
+        1052i32 => "Cannot have multiple default property/method in a Class",
+        1053i32 => "Class initialize or terminate do not have arguments",
+        1054i32 => "Property set or let must have at least one argument",
+        1055i32 => "Unexpected 'Next'",
+        1056i32 => "'Default' can be specified only on 'Property' or 'Function' or 'Sub'",
+        1057i32 => "'Default' specification must also specify 'Public'",
+        1058i32 => "'Default' specification can only be on Property Get",
+        _ => "Unknown runtime error",
+    }
+}

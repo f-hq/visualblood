@@ -118,5 +118,70 @@ class RunConformanceTests(unittest.TestCase):
         self.assertEqual(out, "")
 
 
+class RunScriptTests(unittest.TestCase):
+    """The replay of the VBScript cases, with a stub that prints the observed lines."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.reference = CORPUS / "observations" / f"{rc.SCRIPT_PROFILE}.json"
+        self.record = json.loads(self.reference.read_text(encoding="utf-8"))
+        self.outputs = {row["case"]: row["output"] for row in self.record["result"]["rows"]}
+
+    def run_scripts(self, body: str = "", record: dict | None = None) -> tuple[int, str, str]:
+        (self.tmp / "outputs.json").write_text(json.dumps(self.outputs), encoding="utf-8")
+        stub = self.tmp / "vb"
+        stub.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            f"outputs = json.loads(pathlib.Path({str(self.tmp / 'outputs.json')!r}).read_text())\n"
+            "case = 'vbscript.' + pathlib.Path(sys.argv[4]).parent.name\n"
+            "lines = outputs[case]\n"
+            f"{body}\n"
+            "sys.stdout.write(''.join(line + '\\n' for line in lines))\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        reference = self.tmp / "reference.json"
+        reference.write_text(json.dumps(record or self.record), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rc.main(["--profile", rc.SCRIPT_PROFILE, "--vb", str(stub), "--reference", str(reference)])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_equal_output_passes(self) -> None:
+        code, out, _ = self.run_scripts()
+        self.assertEqual(code, 0)
+        self.assertIn(f"{len(self.outputs)}/{len(self.outputs)} scripts match", out)
+
+    def test_one_changed_line_fails(self) -> None:
+        code, out, _ = self.run_scripts("if case == 'vbscript.arrays': lines[0] += ' '")
+        self.assertEqual(code, 1)
+        self.assertIn("DIFF     vbscript.arrays", out)
+
+    def test_a_failed_script_fails(self) -> None:
+        code, out, _ = self.run_scripts("if case == 'vbscript.arrays': sys.exit(70)")
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR    vbscript.arrays: exit 70", out)
+
+    def test_a_stale_or_incomplete_observation_is_refused(self) -> None:
+        stale = json.loads(json.dumps(self.record))
+        stale["source"]["canonical_sha256"] = "0" * 64
+        code, _, err = self.run_scripts(record=stale)
+        self.assertEqual(code, 2)
+        self.assertIn("stale observation", err)
+        short = json.loads(json.dumps(self.record))
+        gone = short["result"]["rows"].pop()["case"]
+        code, out, _ = self.run_scripts(record=short)
+        self.assertEqual(code, 1)
+        self.assertIn(f"MISSING  {gone}", out)
+
+    def test_the_observation_names_no_machine_or_path(self) -> None:
+        text = self.reference.read_text(encoding="utf-8").lower()
+        for private in ("c:\\\\", "users", "appdata", "/mnt/", "/home/"):
+            self.assertNotIn(private, text)
+
+
 if __name__ == "__main__":
     unittest.main()

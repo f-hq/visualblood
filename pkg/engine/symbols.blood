@@ -62,6 +62,7 @@ fn kind_of_value(v: VbaValue) -> VbaArrayElemKind {
         .Integer(_) => .Integer,
         .Long(_) => .Long,
         .Double(_) => .Double,
+        .LongLong(_) => .LongLong,
         .Str(_) => .Str,
         .Bool(_) => .Bool,
         _ => .Variant,
@@ -139,6 +140,10 @@ fn Compiler.class_named(mut c: Compiler, name: str, span: Span) -> Option<u16> {
     if ascii_eq_ignore_case(name, "collection") {
         return .Some(c.collection_class())
     }
+    if c.is_script {
+        c.raise(506i32)
+        return .None
+    }
     if word_in(HOST_CLASSES, ascii_lower(name)) {
         c.unsupported("VB2901", "type '$name' is not supported yet", span)
     } else {
@@ -183,6 +188,7 @@ fn Compiler.const_value(c: Compiler, m: Module, id: u32) -> Result<VbaValue, Con
     match m.exprs[id.to_u64()].kind {
         .IntLit { val, is_integer } => .Ok(if is_integer { .Integer(val.to_i16()) } else { .Long(val) }),
         .DblLit { val } => .Ok(.Double(val)),
+        .BigLit { val } => .Ok(.LongLong(val)),
         .StrLit { val } => .Ok(.Str(val.clone())),
         .BoolLit { val } => .Ok(.Bool(val)),
         .Paren { inner } => c.const_value(m, inner),
@@ -356,7 +362,7 @@ fn Compiler.module_symbol(c: Compiler, module: u32, name: str) -> Option<Symbol>
 // ---- Declarations -------------------------------------------------------
 
 /// Adds a member. Property procedures of one name join into one member.
-priv fn Compiler.add_symbol(mut c: Compiler, name: str, is_public: bool, kind: SymbolKind, code: str, what: str, span: Span) {
+fn Compiler.add_symbol(mut c: Compiler, name: str, is_public: bool, kind: SymbolKind, code: str, what: str, span: Span) {
     let key = ascii_lower(name)
     let module = c.module.to_u64()
     if c.scopes[module].names.lookup(key) is .Some(id) {
@@ -451,6 +457,8 @@ fn Compiler.module_slot(mut c: Compiler, ty: VbaArrayElemKind) -> Place {
     c.global_banks.set(bank_of(ty), Bank { next: bank.next + 1u32, ..bank })
     if ty == .Object {
         c.global_objects.push(bank.next.to_u16())
+    } else if ty == .LongLong {
+        c.global_long_longs.push(bank.next.to_u16())
     }
     .Global { slot: bank.next.to_u16() }
 }
@@ -486,7 +494,20 @@ priv fn Compiler.add_module_var(mut c: Compiler, m: Module, v: ModuleVar) {
         c.invalid("VB2131", "array '${d.name}' cannot be a public member of a class", d.span)
         return
     }
-    let .Some(place) = c.module_place(m, d) else { return }
+    let shape = d.shape
+    if c.is_script && c.class == NO_CLASS && shape == .Scalar {
+        // `ReDim x(3)` makes an array of `Dim x`.
+        for stmt in m.stmts {
+            if stmt.kind is .ReDim { items, .. } {
+                for item in items {
+                    if ascii_eq_ignore_case(item.name, d.name) {
+                        shape = .DynamicArray
+                    }
+                }
+            }
+        }
+    }
+    let .Some(place) = c.module_place(m, VarDecl { name: d.name.clone(), ty: d.ty.clone(), shape, span: d.span }) else { return }
     if v.with_events && place is .Field { field } {
         if class.to_u64() >= c.class_modules.len() || class == c.class || modules_events(c, class) == 0 {
             c.invalid("VB2136", "'${d.name}' needs another class with events", d.span)
@@ -619,6 +640,9 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
         }
         for proc in modules[i].procs {
             c.add_procedure(proc)
+        }
+        if c.is_script {
+            c.add_script_names(modules[i])
         }
     }
     c.publish()

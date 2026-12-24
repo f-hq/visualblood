@@ -2,34 +2,6 @@
 namespace engine
 
 @derive(Copy, Eq, Show)
-pub enum Dialect {
-    Vba71,
-}
-
-@derive(Copy, Eq, Show)
-pub enum TargetOs {
-    Windows,
-}
-
-@derive(Copy, Eq, Show)
-pub enum TargetWidth {
-    Bits64,
-    Bits32,
-}
-
-@derive(Eq, Show)
-pub struct Profile {
-    pub dialect: Dialect = .Vba71,
-    pub os: TargetOs = .Windows,
-    pub width: TargetWidth = .Bits64,
-    pub locale: str = "en-US",
-}
-
-pub fn Profile.default() -> Profile {
-    Profile { dialect: .Vba71, os: .Windows, width: .Bits64, locale: "en-US" }
-}
-
-@derive(Copy, Eq, Show)
 pub struct Limits {
     pub max_source_bytes: u64 = 1_048_576,
     pub max_parser_depth: u32 = 128u32,
@@ -222,6 +194,12 @@ priv fn compile_sources(
     profile: Profile,
     limits: Limits,
 ) -> Result<VerifiedProgram, Vec<Diagnostic>> {
+    if !profile.is_valid() {
+        return .Err([project_diag("VB2138", "${profile.dialect.name()} has no 64-bit version")])
+    }
+    if profile.is_script() && (labels.len != 1 || kinds[0] != .Standard) {
+        return .Err([project_diag("VB2139", "a VBScript program is one script")])
+    }
     let infos: Vec<ProjectModule> = []
     let parsed: Vec<Module> = []
     let diags: Vec<Diagnostic> = []
@@ -233,28 +211,37 @@ priv fn compile_sources(
         }
         left = left - sources[i].len
         let is_class = kinds[i] == .Class
-        let ParseOutput { module, diagnostics } = parse_module(i.to_u32(), labels[i], text, is_class, limits)
+        let ParseOutput { module, diagnostics, classes } = parse_module(i.to_u32(), labels[i], text, is_class, profile, limits)
         for d in move diagnostics {
             diags.push(move d)
         }
         let name = if module.vb_name.is_empty() { base_name(labels[i]) } else { module.vb_name.clone() }
-        infos.push(ProjectModule { label: labels[i].clone(), name: move name, is_class })
+        // The name of a script is no name in it.
+        infos.push(ProjectModule { label: labels[i].clone(), name: if profile.is_script() { "" } else { move name }, is_class })
         parsed.push(move module)
+        for class in move classes {
+            infos.push(ProjectModule { label: labels[i].clone(), name: class.name.clone(), is_class: true })
+            parsed.push(class.module.clone())
+        }
     }
     if diags.len() > 0 {
         return .Err(move diags)
     }
     if parsed.is_empty() {
-        return .Err([Diagnostic {
-            module_name: "project",
-            stage: .Bind,
-            kind: .InvalidSource,
-            code: "VB2133",
-            message: "the project has no modules",
-            span: Span {},
-        }])
+        return .Err([project_diag("VB2133", "the project has no modules")])
     }
     compile_modules(infos.view_of(), parsed.view_of(), roots, profile)
+}
+
+priv fn project_diag(code: str, message: str) -> Diagnostic {
+    Diagnostic {
+        module_name: "project",
+        stage: .Bind,
+        kind: .InvalidSource,
+        code: code.clone(),
+        message: message.clone(),
+        span: Span {},
+    }
 }
 
 /// File name of a path without its extension.

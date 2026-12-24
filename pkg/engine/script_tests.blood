@@ -1,0 +1,117 @@
+/// Tests for VBScript. What `cscript.exe` does is in `tests/conformance/vbscript`; these
+/// cover syntax that VBScript refuses, limits, and the order of diagnostics.
+namespace engine
+
+priv fn vbs() -> Profile {
+    Profile { dialect: .VbScript }
+}
+
+priv fn script(text: str) -> str {
+    run_as(vbs(), text)
+}
+
+test "VBA syntax is refused in a script" {
+    let cases: [(str, str)] = [
+        ("Dim x As Integer", "1:7"),
+        ("Dim x(1 To 3)", "1:9"),
+        ("Function F() As Long\nEnd Function", "1:14"),
+        ("Sub S(ByVal x As Long)\nEnd Sub", "1:15"),
+        ("Sub S(Optional x)\nEnd Sub", "1:7"),
+        ("x% = 1", "1:1"),
+        ("x = 5&", "1:5"),
+        ("x = 1.5!", "1:5"),
+        ("For i = 1 To 2\nNext i", "2:6"),
+        ("Select Case 1\nCase Is > 0\nEnd Select", "2:6"),
+        ("Select Case 1\nCase 1 To 2\nEnd Select", "2:8"),
+        ("GoTo 10", "1:1"),
+        ("On Error GoTo oops", "1:15"),
+        ("Resume Next", "1:1"),
+        ("Static x", "1:1"),
+        ("Let x = 1", "1:1"),
+        ("Debug.Print 1", "1:1"),
+        ("End", "1:1"),
+        ("10 x = 1", "1:1"),
+        ("#If 1 Then\n#End If", "1:1"),
+        ("Const A = 1 + 1", "1:7"),
+        ("x = TypeOf y Is Z", "1:5"),
+    ]
+    for case in cases {
+        assert script(case.0).starts_with("VB2011@${case.1}")
+    }
+    assert script("Exit Sub") == "VB2110@1:1"
+    assert script("x = 1\nOption Explicit") == "VB2001@2:1"
+    assert script("Dim a\nDim a") == "VB2104@2:5"
+    assert script("Class C\nx = 1\nEnd Class") == "VB2001@2:1"
+    assert script("Class C\nSub A()\nEnd Sub") == "VB2003@1:1"
+    assert script("Sub S(x, y)\nEnd Sub\nS(1, 2)") == "VB2001@3:4"
+}
+
+test "every statement form of a script runs" {
+    assert script("") == ""
+    assert script("sub a : wscript.echo 1 : end sub\na\na()\ncall a\ncall a()") == "1\n1\n1\n1\n"
+    assert script("If 1 Then WScript.Echo 1 End If\nIf 0 Then WScript.Echo 2 Else WScript.Echo 3 End If") == "1\n3\n"
+    assert script("x = 5 : WScript.Echo x : _\nWScript.Echo x + 1") == "5\n6\n"
+    assert script("name: WScript.Echo 1\nSub name\nWScript.Echo 0\nEnd Sub") == "0\n1\n"
+}
+
+test "code of a class sees the script, and the script sees no private member" {
+    let source = "Class C\nPrivate n\nPublic Function Up()\nn = n + stepSize\nUp = n\nEnd Function\nEnd Class\nstepSize = 3\nSet c1 = New C\nc1.Up\nWScript.Echo c1.Up\nOn Error Resume Next\nc1.n = 1\nWScript.Echo Err.Number"
+    assert script(source) == "6\n438\n"
+}
+
+test "a script variable without Dim exists once the script has set it" {
+    assert script("Sub A()\nx = 1\nEnd Sub\nA\nWScript.Echo TypeName(x)\nx = 2\nA\nWScript.Echo x\nSub B(y)\ny = 9\nEnd Sub\nB z\nWScript.Echo z") == "Empty\n1\n9\n"
+    assert script("Sub A()\nFor Each i In Nope2\nNext\nEnd Sub\nOn Error Resume Next\nA\nWScript.Echo Err.Number") == "451\n"
+}
+
+test "unknown names are errors of the running script" {
+    assert script("WScript.Echo 1\nFoo") == "VB4013@2:1"
+    assert script("Option Explicit\nx = 1") == "VB4500@2:1"
+    assert script("Option Explicit\nIf False Then x = 1\nWScript.Echo 2") == "2\n"
+    assert script("Set x = New Foo") == "VB4506@1:1"
+    // What VBScript has and this engine has not is still reported before the script runs.
+    assert script("x = Array(1, 2)") == "VB2920@1:5"
+    assert script("WScript.Sleep 5") == "VB2905@1:1"
+}
+
+test "a script is one module without entries" {
+    let main = ModuleSource { label: "a.vbs", kind: .Standard, bytes: std.bytes.of_str("x = 1") }
+    let other = ModuleSource { label: "b.vbs", kind: .Standard, bytes: std.bytes.of_str("x = 1") }
+    match compile_project([move main, move other], vbs(), Limits.default()) {
+        .Ok(_) => assert false,
+        .Err(diagnostics) => assert diagnostics[0].code == "VB2139",
+    }
+}
+
+test "objects that are left end with the script, under its limits" {
+    let class = "Class C\nPublic N\nPrivate Sub Class_Terminate()\nWScript.Echo N\nEnd Sub\nEnd Class\n"
+    assert script("${class}Set a = New C\na.N = 1\nSet b = New C\nb.N = 2\nSet a = b") == "1\n2\n"
+    assert script("Class C\nPrivate Sub Class_Terminate()\nSet x = New C\nEnd Sub\nEnd Class\nSet a = New C").starts_with("VB5002@")
+    assert script("Class C\nPrivate Sub Class_Terminate()\nx = 1 / 0\nEnd Sub\nEnd Class\nSet a = New C") == "VB4011@3:1"
+}
+
+test "property: random scripts run to a defined end" (seed: u64, mut t: std.Tape) {
+    let lines: [str] = [
+        "a = 1", "b = \"5\"", "a = a + b", "a = a & b", "WScript.Echo a, b", "If a = b Then c = 1 Else c = 2", "Dim d", "ReDim e(2)", "e(1) = a",
+        "For Each x In e\nc = c & x\nNext", "For i = 1 To \"3\"\nIf i = 2 Then Exit For\nNext", "On Error Resume Next", "On Error GoTo 0", "Err.Raise 7",
+        "Set o = New K", "o.V = a", "a = o.V", "a = o", "Set o = Nothing", "o.Bump a", "Work a", "Work o", "a = Work2(b)", "Set b = o", "Nope a", "a = Nope(1)",
+        "Do While c < 3\nc = c + 1\nLoop", "Select Case a\nCase 1, \"x\"\nb = 1\nCase Else\nb = 2\nEnd Select", "With o\n.V = 1\nEnd With", "a = -b ^ 2",
+        "a = TypeName(e) & VarType(o)", "WScript.Echo o", "late = late + 1", "Err.Clear",
+    ]
+    let source = "Class K\nPublic V\nPrivate Sub Class_Terminate()\nk0 = k0 + 1\nEnd Sub\nPublic Sub Bump(n)\nn = n + 1\nV = n\nEnd Sub\nPublic Default Property Get It()\nIt = V\nEnd Property\nEnd Class\nSub Work(p)\nDim q\nq = p\np = late\nlate = 1\nEnd Sub\nFunction Work2(ByVal p)\nWork2 = p + late\nEnd Function\n"
+    for b in t.bytes(24) {
+        source.push(lines[b.to_u64() % lines.len])
+        source.push("\n")
+    }
+    let limits = Limits { max_instructions: 3_000, max_storage_bytes: 100_000, ..Limits.default() }
+    let ended_as = match run_buffer("t.vbs", std.bytes.of_str(source).view_of(), .None, vbs(), limits) {
+        .Completed { .. } => "ok",
+        .Failed { diagnostics } => match diagnostics[0].kind {
+            .VbaError | .PolicyStop => "ok",
+            // Two `Dim d` or a `ReDim` of a name that is a variable elsewhere.
+            .InvalidSource | .UnsupportedFeature => "ok",
+            _ => "${diagnostics[0].format()} in\n$source",
+        },
+    }
+    assert ended_as == "ok"
+}

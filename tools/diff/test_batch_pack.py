@@ -132,6 +132,9 @@ EXPECTED_CASES = {
     "foreach.objects-and-nesting",
     "static.keeps-values",
     "static.objects-and-arrays",
+    "errors.raise-keeps-details",
+    "profile.conditional-compilation",
+    "profile.long-long",
 }
 
 

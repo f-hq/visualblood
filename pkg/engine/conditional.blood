@@ -1,0 +1,215 @@
+/// Conditional compilation: `#If`, `#ElseIf`, `#Else`, `#End If` and `#Const`.
+///
+/// This runs on the tokens before the parser reads the module. The lines of a branch
+/// that is not chosen may hold anything, so their lexical errors go away with them.
+namespace engine
+
+/// One open `#If`.
+@derive(Copy)
+priv struct CondBlock {
+    span: Span,
+    /// Whether the lines around the block are compiled.
+    is_outer_active: bool,
+    /// Whether a branch of the block has been chosen.
+    has_taken: bool,
+    is_active: bool,
+    saw_else: bool,
+}
+
+/// Keeps the lines that the profile compiles. `diags` are those of the lexer, and lose
+/// the ones in lines that are left out.
+fn Parser.select_branches(mut p: Parser, mut diags: Vec<Diagnostic>) {
+    let has_directive = false
+    for i in 0..p.toks.len() {
+        has_directive = has_directive || p.is_directive(i)
+    }
+    if !has_directive {
+        return
+    }
+    let kept: Vec<Token> = []
+    let blocks: Vec<CondBlock> = []
+    let constants: Map<str, VbaValue> = Map.new()
+    let left_out: Vec<Span> = []
+    p.pos = 0
+    while p.kind() != .Eof {
+        let is_active = blocks.is_empty() || blocks[blocks.len() - 1].is_active
+        if p.is_directive(p.pos) {
+            p.read_directive(mut blocks, mut constants, is_active)
+            p.skip_line()
+        } else {
+            // From the end of the last line, because a wrong character gives no token.
+            let from = if p.pos == 0 { 0 } else { p.toks[p.pos - 1].span.end }
+            while !p.at_line_end() {
+                if is_active {
+                    kept.push(p.toks[p.pos].clone())
+                }
+                p.advance()
+            }
+            if !is_active {
+                left_out.push(Span { start: from, end: p.span().start, ..Span {} })
+            }
+        }
+        if p.kind() == .Newline {
+            kept.push(p.toks[p.pos].clone())
+            p.advance()
+        }
+    }
+    kept.push(p.toks[p.pos].clone())
+    for block in blocks {
+        p.invalid("VB2010", "'#If' has no '#End If'", block.span)
+    }
+    let real: Vec<Diagnostic> = []
+    for d in diags {
+        let is_left_out = false
+        for s in left_out {
+            is_left_out = is_left_out || (d.span.start >= s.start && d.span.start < s.end)
+        }
+        if !is_left_out {
+            real.push(d.clone())
+        }
+    }
+    diags = move real
+    p.toks = move kept
+    p.pos = 0
+    p.module.exprs.clear()
+}
+
+/// Whether token `at` is a `#` that starts a line in front of a word.
+fn Parser.is_directive(p: Parser, at: u64) -> bool {
+    p.toks[at].kind == .TypeSuffix && p.toks[at].lexeme == "#" && (at == 0 || p.toks[at - 1].kind == .Newline) &&
+        p.toks[at + 1].kind == .Ident
+}
+
+/// Reads one directive line. What is left of the line is an error.
+fn Parser.read_directive(mut p: Parser, mut blocks: Vec<CondBlock>, mut constants: Map<str, VbaValue>, is_active: bool) {
+    let start = p.span()
+    p.advance()
+    let word = p.word_lower()
+    p.advance()
+    let last = blocks.len()
+    if word == "if" {
+        let holds = is_active && p.read_condition(constants)
+        blocks.push(CondBlock { span: start, is_outer_active: is_active, has_taken: holds, is_active: holds, saw_else: false })
+        if !is_active {
+            p.skip_line()
+        }
+    } else if word == "const" {
+        if !is_active {
+            p.skip_line()
+            return
+        }
+        let .Some(name) = p.parse_name("a constant name") else { return }
+        if !p.eat(.Eq) {
+            p.expected("'='")
+            return
+        }
+        let v = p.read_value(constants)
+        constants.insert(ascii_lower(name), move v)
+    } else if last > 0 && !blocks[last - 1].saw_else && (word == "elseif" || word == "else") {
+        let block = blocks[last - 1]
+        let may_take = block.is_outer_active && !block.has_taken
+        let holds = may_take && (word == "else" || p.read_condition(constants))
+        if !may_take {
+            p.skip_line()
+        }
+        blocks[last - 1] = CondBlock { is_active: holds, has_taken: block.has_taken || holds, saw_else: word == "else", ..block }
+    } else if last > 0 && word == "end" && p.eat_word("if") {
+        blocks.truncate(last - 1)
+    } else {
+        p.invalid("VB2010", "'#$word' does not belong here", start)
+        p.skip_line()
+        return
+    }
+    if !p.at_line_end() {
+        p.expected("end of line")
+    }
+}
+
+/// Reads `expr Then`.
+fn Parser.read_condition(mut p: Parser, constants: Map<str, VbaValue>) -> bool {
+    let span = p.span()
+    let v = p.read_value(constants)
+    if !p.eat_word("then") {
+        p.expected("'Then'")
+        p.skip_line()
+        return false
+    }
+    if vba_is_null(v) {
+        return false
+    }
+    match vba_cbool(v) {
+        .Ok(b) => b,
+        .Err(e) => {
+            p.invalid("VB2010", "the condition has no value: ${e.message}", span)
+            false
+        },
+    }
+}
+
+/// Parses and evaluates an expression. After an error the value is Empty.
+fn Parser.read_value(mut p: Parser, constants: Map<str, VbaValue>) -> VbaValue {
+    let span = p.span()
+    let .Some(id) = p.parse_expr() else {
+        p.skip_line()
+        return .Empty
+    }
+    match p.condition_value(constants, id) {
+        .Ok(v) => v,
+        .Err(e) => {
+            p.invalid("VB2010", "the expression has no value: ${e.message}", span)
+            .Empty
+        },
+    }
+}
+
+/// Value of a conditional expression. A name without a value is 0.
+fn Parser.condition_value(p: Parser, constants: Map<str, VbaValue>, id: u32) -> Result<VbaValue, VbaRuntimeErr> {
+    match p.module.exprs[id.to_u64()].kind {
+        .IntLit { val, is_integer } => .Ok(if is_integer { .Integer(val.to_i16()) } else { .Long(val) }),
+        .BigLit { val } => .Ok(.LongLong(val)),
+        .DblLit { val } => .Ok(.Double(val)),
+        .StrLit { val } => .Ok(.Str(val.clone())),
+        .BoolLit { val } => .Ok(.Bool(val)),
+        .NullLit => .Ok(.Null),
+        .EmptyLit => .Ok(.Empty),
+        .Paren { inner } => p.condition_value(constants, inner),
+        .Name { name } => {
+            let key = ascii_lower(name)
+            if constants.lookup(key) is .Some(v) {
+                return .Ok(v)
+            }
+            .Ok(p.profile.condition(key) ?? .Integer(0i16))
+        },
+        .Unary { op, operand } => {
+            let v = p.condition_value(constants, operand)?
+            if op == .Not { vba_bitwise_not(v) } else { vba_variant_sub(.Integer(0i16), v) }
+        },
+        .Binary { op, lhs, rhs } => {
+            let a = p.condition_value(constants, lhs)?
+            let b = p.condition_value(constants, rhs)?
+            if is_comparison(op) {
+                let mode: CompareMode = if a is .Str(_) || b is .Str(_) { .Text } else { .Numeric }
+                return vba_variant_compare(op, mode, a, b)
+            }
+            vba_variant_binary(op, a, b)
+        },
+        .Call { name, args } => {
+            let values: Vec<VbaValue> = []
+            for arg in args {
+                values.push(p.condition_value(constants, arg)?)
+            }
+            match find_library_name(ascii_lower(name)) {
+                .Some(.Convert { to }) => if values.len() == 1 { convert_elem_value(to, values[0]) } else { .Err(VbaRuntimeErr.numbered(450i32)) },
+                .Some(.Function { id: function, .. }) => {
+                    let arity = builtin_arity(function)
+                    if values.len() < arity.0 || values.len() > arity.1 {
+                        return .Err(VbaRuntimeErr.numbered(450i32))
+                    }
+                    call_builtin(function, values.view_of())
+                },
+                _ => .Err(VbaRuntimeErr.type_mismatch()),
+            }
+        },
+        _ => .Err(VbaRuntimeErr.type_mismatch()),
+    }
+}

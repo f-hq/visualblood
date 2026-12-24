@@ -313,7 +313,7 @@ fn Vm.enumerate_items(mut vm: Vm, object: u64) -> Result<ObjRef, Fault> {
 
 /// Error 92 for an array without storage.
 fn Vm.enumerate_array(mut vm: Vm, at: ArrayAt) -> Result<ObjRef, Fault> {
-    if !vm.array(at).allocated {
+    if !vm.array(at).allocated && !vm.is_script {
         return .Err(numbered_fault(92i32))
     }
     let made = vm.add_enumerator(Enumerator { source: .Array { at }, next: 0 })?
@@ -344,7 +344,7 @@ fn Vm.start_each(mut vm: Vm, prog: Program, linked: Linked, dst: u16, src: u16) 
     let b = vm.frames[vm.top].bases
     let is_again = std.mem.take(mut vm.frames[vm.top].is_redirected)
     let at = b.vars + (if is_again { dst } else { src }).to_u64()
-    let .Obj(r) = vm.vars[at] else { return .Err(numbered_fault(13i32)) }
+    let .Obj(r) = vm.vars[at] else { return .Err(numbered_fault(if vm.is_script { 451i32 } else { 13i32 })) }
     if r.is_nothing() {
         return .Err(numbered_fault(424i32))
     }
@@ -367,7 +367,10 @@ fn Vm.start_each(mut vm: Vm, prog: Program, linked: Linked, dst: u16, src: u16) 
 /// Runs `ForEachNext`. Gives whether there was an item.
 fn Vm.next_item(mut vm: Vm, dst: u16, items: u16, wants_object: bool) -> Result<bool, Fault> {
     let b = vm.frames[vm.top].bases
-    let .Obj(r) = vm.vars[b.vars + items.to_u64()] else { return .Err(numbered_fault(92i32)) }
+    let .Obj(r) = vm.vars[b.vars + items.to_u64()] else {
+        // A script leaves a loop that never started without another error.
+        return if vm.is_script { .Ok(false) } else { .Err(numbered_fault(92i32)) }
+    }
     if r.is_nothing() || vm.objects[r.index.to_u64()].kind != .Enumerator {
         return .Err(numbered_fault(92i32))
     }

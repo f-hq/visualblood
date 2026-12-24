@@ -125,6 +125,8 @@ pub enum VbaValue {
     ErrVal(i32),
     Bool(bool),
     Obj(ObjRef),
+    /// Whole number of 64 bits. Only 64-bit VBA has it.
+    LongLong(i64),
 }
 
 /// Returns the exact MS-VBAL VarType numeric tag for a runtime value.
@@ -139,6 +141,7 @@ pub fn vba_var_type(v: VbaValue) -> i32 {
         .ErrVal(_) => 10i32,
         .Bool(_) => 11i32,
         .Obj(_) => 9i32,
+        .LongLong(_) => 20i32,
     }
 }
 
@@ -249,6 +252,20 @@ priv fn is_valid_vba_decimal(s: str) -> bool {
 /// Non-numeric syntax yields Error 13 (Type mismatch); overflow to infinity yields Error 6.
 pub fn parse_vba_number_str(s: str) -> Result<f64, VbaRuntimeErr> {
     let trimmed = s.trim()
+    if trimmed.len() > 2 && trimmed.byte(0) == 0x26u8 {
+        // `&H10` and `&O17` work in text as they do in source.
+        let ok = ascii_lower_byte(trimmed.byte(1)) == 0x68u8 || ascii_lower_byte(trimmed.byte(1)) == 0x6Fu8
+        for i in 2..trimmed.len() {
+            let b = trimmed.byte(i)
+            ok = ok && (if ascii_lower_byte(trimmed.byte(1)) == 0x68u8 { is_hex_digit(b) } else { is_octal_digit(b) })
+        }
+        if ok {
+            return match decode_int_literal(trimmed) {
+                .Value { val, .. } => .Ok(val.to_f64()),
+                _ => .Err(VbaRuntimeErr.overflow()),
+            }
+        }
+    }
     if !is_valid_vba_decimal(trimmed) {
         return .Err(VbaRuntimeErr.type_mismatch())
     }
@@ -276,6 +293,7 @@ pub fn vba_cint(v: VbaValue) -> Result<i16, VbaRuntimeErr> {
         .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
         .Integer(n) => .Ok(n),
         .Long(n) => i64_to_i16_checked(n.to_i64()),
+        .LongLong(n) => i64_to_i16_checked(n),
         .Double(x) => {
             match bankers_round_f64(x) {
                 .Ok(r) => i64_to_i16_checked(r),
@@ -305,6 +323,7 @@ pub fn vba_clng(v: VbaValue) -> Result<i32, VbaRuntimeErr> {
         .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
         .Integer(n) => .Ok(n.to_i32()),
         .Long(n) => .Ok(n),
+        .LongLong(n) => i64_to_i32_checked(n),
         .Double(x) => {
             match bankers_round_f64(x) {
                 .Ok(r) => i64_to_i32_checked(r),
@@ -327,6 +346,33 @@ pub fn vba_clng(v: VbaValue) -> Result<i32, VbaRuntimeErr> {
     }
 }
 
+/// Converts a VBA value to LongLong (i64) using Banker's rounding and checked bounds.
+pub fn vba_clnglng(v: VbaValue) -> Result<i64, VbaRuntimeErr> {
+    match v {
+        .LongLong(n) => .Ok(n),
+        .Double(x) => bankers_round_f64(x),
+        .Str(s) => {
+            // Digits convert without a detour through a Double, which would round them.
+            let exact: Option<i64> = try {
+                .Some(std.num.parse_i64(s.trim())?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+            if exact is .Some(n) {
+                return .Ok(n)
+            }
+            match parse_vba_number_str(s) {
+                .Ok(x) => bankers_round_f64(x),
+                .Err(e) => .Err(e),
+            }
+        },
+        _ => match vba_clng(v) {
+            .Ok(n) => .Ok(n.to_i64()),
+            .Err(e) => .Err(e),
+        },
+    }
+}
+
 /// Converts a VBA value to Double (f64).
 pub fn vba_cdbl(v: VbaValue) -> Result<f64, VbaRuntimeErr> {
     match v {
@@ -334,6 +380,7 @@ pub fn vba_cdbl(v: VbaValue) -> Result<f64, VbaRuntimeErr> {
         .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
         .Integer(n) => .Ok(n.to_f64()),
         .Long(n) => .Ok(n.to_f64()),
+        .LongLong(n) => .Ok(n.to_f64()),
         .Double(x) => .Ok(x),
         .Bool(true) => .Ok(-1.0),
         .Bool(false) => .Ok(0.0),
@@ -350,6 +397,7 @@ pub fn vba_cbool(v: VbaValue) -> Result<bool, VbaRuntimeErr> {
         .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
         .Integer(n) => .Ok(n != 0i16),
         .Long(n) => .Ok(n != 0i32),
+        .LongLong(n) => .Ok(n != 0),
         .Double(x) => {
             if std.f64.is_nan(x) {
                 .Err(VbaRuntimeErr.overflow())
@@ -512,6 +560,7 @@ pub fn vba_cstr(v: VbaValue) -> Result<str, VbaRuntimeErr> {
         .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
         .Integer(n) => .Ok("$n"),
         .Long(n) => .Ok("$n"),
+        .LongLong(n) => .Ok("$n"),
         .Double(x) => .Ok(format_vba_f64(x)),
         .Str(s) => .Ok(s.clone()),
         .Bool(true) => .Ok("True"),

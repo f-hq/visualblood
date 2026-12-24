@@ -33,7 +33,7 @@ pub fn bank_of(ty: VbaArrayElemKind) -> RegKind {
         .Bool => .Bool,
         .Str => .Str,
         .Double => .Double,
-        .Variant | .Object => .Var,
+        .Variant | .Object | .LongLong => .Var,
     }
 }
 
@@ -44,7 +44,7 @@ pub fn return_kind_of(ty: VbaArrayElemKind) -> ReturnKind {
         .Bool => .Bool,
         .Str => .Str,
         .Double => .Double,
-        .Variant | .Object => .Var,
+        .Variant | .Object | .LongLong => .Var,
     }
 }
 
@@ -138,6 +138,9 @@ pub enum Instr {
     CmpDouble { op: BinaryOp, dst: u16, lhs: u16, rhs: u16 },
 
     ConstEmpty { dst: u16 },
+    ConstLongLong { dst: u16, val: i64 },
+    /// Whole-number arithmetic on Var registers that hold LongLong values.
+    BinaryLongLong { op: BinaryOp, dst: u16, lhs: u16, rhs: u16 },
     ConstNull { dst: u16 },
     /// Marks an argument that the caller left out.
     ConstMissing { dst: u16 },
@@ -233,6 +236,10 @@ pub enum Instr {
     /// Reads `Err.Source` or `Err.Description`.
     ErrText { dst: u16, is_source: bool },
     ErrClear,
+    /// Raises an error of the language.
+    RaiseError { number: i32 },
+    /// Text of a value as `WScript.Echo` shows it.
+    EchoText { dst: u16, src: u16 },
     ErrRaise { number: u16, source: u16, description: u16 },
     /// True converts to -1 and False to 0.
     BoolToLong { dst: u16, src: u16 },
@@ -261,6 +268,8 @@ pub enum Instr {
     /// `NextLong` for a counter that must fit a 16-bit Integer.
     NextInteger { counter: u16, limit: u16, step: i32, target: u32 },
     Call { proc_id: u32, arg_start: u32, arg_count: u16, has_dst: bool, dst: u16 },
+    /// Stops the program, because it called code outside of it.
+    DenyNative { name: u32 },
     PrintStr { src: u16 },
     PrintLong { src: u16 },
     PrintVar { src: u16 },
@@ -359,6 +368,8 @@ pub struct ProcCode {
     pub param_types: Vec<ParamType> = [],
     /// Var registers that start as Nothing instead of Empty.
     pub nothing_regs: Vec<u16> = [],
+    /// Var registers of type LongLong, which start as 0.
+    pub long_long_regs: Vec<u16> = [],
     /// Order in which variables release their objects. The rest follows.
     pub cleanup: Vec<CleanupSlot> = [],
 }
@@ -458,6 +469,8 @@ pub struct Program {
     pub globals: Option<ProcCode> = .None,
     /// Global names that the program asks its host for.
     pub host_roots: Vec<str> = [],
+    /// Runs by the rules of VBScript.
+    pub is_script: bool = false,
 }
 
 /// Name for a diagnostic of procedure `proc_id`.

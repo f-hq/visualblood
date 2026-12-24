@@ -111,6 +111,7 @@ enum Fault {
 
 struct Vm {
     limits: Limits,
+    is_script: bool,
     steps: u64,
     /// Bytes held by registers, text and arrays of all live frames.
     live_bytes: u64,
@@ -143,6 +144,7 @@ struct Vm {
     result: Option<VbaValue>,
     objects: Vec<Object>,
     free_objects: Vec<u32>,
+    made_objects: u64,
     /// Objects without references, handled from `next_dying` on.
     dying: Vec<u32>,
     next_dying: u64,
@@ -269,7 +271,7 @@ fn Bases.slot(b: Bases, ty: VbaArrayElemKind, reg: u16) -> u64 {
         .Bool => b.bools + r,
         .Str => b.strs + r,
         .Double => b.doubles + r,
-        .Variant | .Object => b.vars + r,
+        .Variant | .Object | .LongLong => b.vars + r,
     }
 }
 
@@ -280,7 +282,7 @@ fn Vm.read_slot(vm: Vm, ty: VbaArrayElemKind, at: u64) -> VbaValue {
         .Bool => .Bool(vm.bools[at]),
         .Str => .Str(vm.strs[at].clone()),
         .Double => .Double(vm.doubles[at]),
-        .Variant | .Object => vm.vars[at].clone(),
+        .Variant | .Object | .LongLong => vm.vars[at].clone(),
     }
 }
 
@@ -290,7 +292,7 @@ fn Vm.write_slot(mut vm: Vm, ty: VbaArrayElemKind, at: u64, v: VbaValue) -> Resu
         .Ok(x) => x,
         .Err(e) => return .Err(vba_fault(e)),
     }
-    if ty == .Variant || ty == .Object {
+    if bank_of(ty) == .Var {
         return vm.store_var(at, move converted)
     }
     match converted {
@@ -574,6 +576,9 @@ fn Vm.open_frame(
     }
     for reg in proc.nothing_regs {
         vm.vars[bases.vars + reg.to_u64()] = .Obj(NOTHING)
+    }
+    for reg in proc.long_long_regs {
+        vm.vars[bases.vars + reg.to_u64()] = .LongLong(0)
     }
     for _ in 0..proc.num_ref_regs.to_u64() {
         vm.refs.push(VarRef { loc: RefLocation.local(0xFFFF_FFFFu32, 0u32, 0u16), ty: .Long })
@@ -878,6 +883,20 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             return vm.store_str(b.strs + dst.to_u64(), text.clone())
         },
         .ConstEmpty { dst } => return vm.store_var(b.vars + dst.to_u64(), .Empty),
+        .ConstLongLong { dst, val } => return vm.store_var(b.vars + dst.to_u64(), .LongLong(val)),
+        .BinaryLongLong { op, dst, lhs, rhs } => {
+            let result: Result<i64, VbaRuntimeErr> = match (vm.vars[b.vars + lhs.to_u64()], vm.vars[b.vars + rhs.to_u64()]) {
+                (.LongLong(x), .LongLong(y)) => vba_long_long_binary(op, x, y),
+                _ => .Err(VbaRuntimeErr.type_mismatch()),
+            }
+            return match result {
+                .Ok(n) => vm.store_var(b.vars + dst.to_u64(), .LongLong(n)),
+                .Err(e) => .Err(vba_fault(e)),
+            }
+        },
+        .DenyNative { name } => {
+            return .Err(host_stop(.PolicyStop, "VB4001", "native code in '${prog.string_consts[name.to_u64()]}' is not available"))
+        },
         .ConstNull { dst } => return vm.store_var(b.vars + dst.to_u64(), .Null),
         .MoveVar { dst, src } => {
             let v = vm.vars[b.vars + src.to_u64()].clone()
@@ -1023,14 +1042,29 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             return vm.store_str(b.strs + dst.to_u64(), move text)
         },
         .ErrClear => vm.err.clear(),
+        .RaiseError { number } => return .Err(vba_fault(VbaRuntimeErr.numbered(number))),
+        .EchoText { dst, src } => {
+            return match echo_text(vm.vars[b.vars + src.to_u64()]) {
+                .Ok(text) => vm.store_str(b.strs + dst.to_u64(), text.clone()),
+                .Err(e) => .Err(vba_fault(e)),
+            }
+        },
         .ErrRaise { number, source, description } => {
             let n = vm.longs[b.longs + number.to_u64()]
             if n == 0i32 {
                 return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
             }
             let text = vm.strs[b.strs + description.to_u64()].clone()
-            let message = if text.is_empty() { vba_default_error_description(n) } else { move text }
-            vm.raised_source = vm.strs[b.strs + source.to_u64()].clone()
+            let from = vm.strs[b.strs + source.to_u64()].clone()
+            // As in Excel, what the call leaves out keeps the value that Err still has.
+            let message = if !text.is_empty() {
+                move text
+            } else if !vm.err.description.is_empty() {
+                vm.err.description.clone()
+            } else {
+                vba_default_error_description(n)
+            }
+            vm.raised_source = if from.is_empty() { vm.err.source.clone() } else { move from }
             return .Err(.Vba { err: VbaRuntimeErr { number: n, message: move message } })
         },
         .PrintStr { src } => {
@@ -1662,6 +1696,7 @@ fn Vm.store_args(mut vm: Vm, proc: ProcCode, move args: Vec<VbaValue>) -> Result
 priv fn new_vm(limits: Limits) -> Vm {
     Vm {
         limits,
+        is_script: false,
         steps: 0,
         live_bytes: 0,
         output: "",
@@ -1681,6 +1716,7 @@ priv fn new_vm(limits: Limits) -> Vm {
         result: .None,
         objects: [],
         free_objects: [],
+        made_objects: 0,
         dying: [],
         next_dying: 0,
         waiting: [],
@@ -1725,6 +1761,7 @@ pub fn run_with_args(
 /// Makes a VM whose module-level variables have their defaults.
 priv fn open_vm(vp: VerifiedProgram, limits: Limits) -> Result<Vm, Diagnostic> {
     let vm = new_vm(limits)
+    vm.is_script = vp.program.is_script
     let bottom = Bases { longs: 0, bools: 0, doubles: 0, strs: 0, vars: 0, refs: 0, arrays: 0 }
     let id = vp.program.procs.len().to_u32()
     match vm.open_frame(vp.linked.globals, 0u32, id, bottom, false, 0u16) {
@@ -1811,6 +1848,9 @@ fn Vm.advance(mut vm: Vm, vp: VerifiedProgram) -> Result<Progress, Diagnostic> {
         let is_settling = reply.is_none() && vm.resume_waiting()
         let has_error = reply.is_none() && !is_settling && vm.pending.len() > 0 && vm.pending[vm.pending.len() - 1].top == vm.top
         if reply.is_none() && !is_settling && !has_error {
+            if vm.top == 0 && vm.is_script && vm.end_next_object(prog, linked) {
+                continue
+            }
             if vm.top == 0 {
                 return .Ok(.Done { result: VmResult {
                     value: std.mem.take(mut vm.result),
@@ -1851,8 +1891,17 @@ fn Vm.advance(mut vm: Vm, vp: VerifiedProgram) -> Result<Progress, Diagnostic> {
             .Next => if vm.host_request.is_some() {
                 return .Ok(.Waiting)
             },
-            .Failed { fault: .Vba { err } } => {
+            .Failed { fault: .Vba { err: raised } } => {
+                let err = raised.clone()
                 let source = std.mem.take(mut vm.raised_source)
+                if vm.is_script {
+                    if err.message == vba_default_error_description(err.number) {
+                        err.message = script_error_text(err.number)
+                    }
+                    if source.is_empty() {
+                        source = SCRIPT_ERROR_SOURCE.clone()
+                    }
+                }
                 if !vm.is_handled() {
                     vm.abandon(prog, linked)
                     return .Err(uncaught_diag(prog.label_of(id), line, err))

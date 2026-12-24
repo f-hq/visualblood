@@ -509,7 +509,7 @@ priv fn check_instr(
             check_in_bank(mod_name, proc, line, .Double, lhs, mut diags)
             check_in_bank(mod_name, proc, line, .Double, rhs, mut diags)
         },
-        .ConstEmpty { dst } | .ConstNull { dst } | .ConstMissing { dst } => check_in_bank(mod_name, proc, line, .Var, dst, mut diags),
+        .ConstEmpty { dst } | .ConstNull { dst } | .ConstMissing { dst } | .ConstLongLong { dst, .. } => check_in_bank(mod_name, proc, line, .Var, dst, mut diags),
         .MoveVar { dst, src } | .NotVar { dst, src } | .PlainValue { dst, src, .. } | .ForEachStart { dst, src } => {
             check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
             check_in_bank(mod_name, proc, line, .Var, src, mut diags)
@@ -521,6 +521,18 @@ priv fn check_instr(
         .FromVar { dst, src, ty } => {
             check_in_bank(mod_name, proc, line, bank_of(ty), dst, mut diags)
             check_in_bank(mod_name, proc, line, .Var, src, mut diags)
+        },
+        .BinaryLongLong { op, dst, lhs, rhs } => {
+            let ok = !is_comparison(op) && op != .Is && op != .Concat && op != .Div && op != .Pow
+            check_op(mod_name, proc, line, op, ok, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, lhs, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, rhs, mut diags)
+        },
+        .DenyNative { name: library } => {
+            if library.to_u64() >= prog.string_consts.len() {
+                diags.push(verify_diag(mod_name, line, "VB3005", "procedure '$name': string constant id $library out of bounds"))
+            }
         },
         .BinaryVar { op, dst, lhs, rhs } => {
             check_op(mod_name, proc, line, op, !is_comparison(op) && op != .Is, mut diags)
@@ -611,7 +623,8 @@ priv fn check_instr(
             check_in_bank(mod_name, proc, line, .Var, src, mut diags)
             check_class(prog, proc, line, class, mut diags)
         },
-        .TypeNameOf { dst, src } => {
+        .RaiseError { .. } => {},
+        .TypeNameOf { dst, src } | .EchoText { dst, src } => {
             check_in_bank(mod_name, proc, line, .Str, dst, mut diags)
             check_in_bank(mod_name, proc, line, .Var, src, mut diags)
         },
@@ -832,6 +845,9 @@ priv fn check_proc_tables(prog: Program, proc: ProcCode, mut diags: Vec<Diagnost
         ok = ok && has_object && proc.class.to_u64() < prog.classes.len()
     }
     for reg in proc.nothing_regs {
+        ok = ok && reg < proc.num_var_regs
+    }
+    for reg in proc.long_long_regs {
         ok = ok && reg < proc.num_var_regs
     }
     for slot in proc.cleanup {

@@ -1,0 +1,178 @@
+/// Loads Visual Basic 6 projects for the CLI, and picks the profile of a program from
+/// the options and the file names.
+namespace cli
+
+priv const PROFILE_OPTIONS: [str; 3] = ["--dialect", "--target", "--locale"]
+
+/// Profile for the files, from options that may be missing. A `.vbs` file is VBScript
+/// and a `.vbp` file is VB6 without being told. The error is a message for the user.
+priv fn choose_profile(paths: [str], dialect: Option<str>, target: Option<str>, locale: Option<str>) -> Result<engine.Profile, str> {
+    let has_script = false
+    let has_project = false
+    for path in paths {
+        has_script = has_script || has_extension(path, ".vbs")
+        has_project = has_project || has_extension(path, ".vbp")
+    }
+    let chosen: engine.Dialect = if has_script {
+        .VbScript
+    } else if has_project {
+        .Vb6
+    } else {
+        .Vba71
+    }
+    if dialect is .Some(name) {
+        chosen = match name {
+            "vba71" => .Vba71,
+            "vba6" => .Vba6,
+            "vb6" => .Vb6,
+            "vbscript" => .VbScript,
+            _ => return .Err("--dialect must be vba71, vba6, vb6 or vbscript, got '$name'"),
+        }
+    }
+    if has_script && chosen != .VbScript {
+        return .Err("a .vbs file is VBScript, not ${chosen.name()}")
+    }
+    if has_project && chosen != .Vb6 {
+        return .Err("a .vbp file is a VB6 project, not ${chosen.name()}")
+    }
+    if (chosen == .VbScript || has_project) && paths.len > 1 {
+        return .Err(if has_project { "a .vbp file is a project of its own and takes no other files" } else { "VBScript takes one script file" })
+    }
+    let width: engine.Target = match target {
+        .None => chosen.default_target(),
+        .Some("win64") => .Win64,
+        .Some("win32") => .Win32,
+        .Some(name) => return .Err("--target must be win64 or win32, got '$name'"),
+    }
+    let place: engine.Locale = match locale {
+        .None | .Some("en-US") => .EnUs,
+        .Some("en-SG") => .EnSg,
+        .Some(name) => return .Err("--locale must be en-US or en-SG, got '$name'"),
+    }
+    let profile = engine.Profile { dialect: chosen, target: width, locale: place }
+    if profile.is_valid() { .Ok(move profile) } else { .Err("${chosen.name()} has no 64-bit version; use --target win32") }
+}
+
+priv fn describe_vbp_error(e: vbp.Error) -> Problem {
+    match e {
+        .TooLarge { limit } => over_limit("project exceeds limit of $limit bytes"),
+        .TooManyEntries { limit } => over_limit("project exceeds limit of $limit files"),
+        .NotAProject => invalid("not a Visual Basic 6 project"),
+        .BadEntry { line, key } => invalid("line $line: bad '${printable(key)}' entry"),
+        .UnsafePath { line, path } => invalid("line $line: '${printable(path)}' is not a path inside the project folder"),
+        .DuplicateModule { line, name } => invalid("line $line: duplicate module name '${printable(name)}'"),
+    }
+}
+
+priv fn read_project(path: str) -> Result<vbp.Project, u8> needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = read_file(path, vbp.MAX_PROJECT_BYTES)?
+    try {
+        .Ok(vbp.parse(vbp.decode_text(raw.view_of()))?)
+    } catch {
+        e => {
+            let problem = describe_vbp_error(e)
+            std.sys.Stdio.eprintln("vb: $path: ${problem.message}")
+            .Err(problem.exit_code)
+        },
+    }
+}
+
+/// Folder of a file with a `/` at its end, or empty.
+priv fn folder_of(path: str) -> str {
+    let end: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == 0x2Fu8 || path.byte(i) == 0x5Cu8 {
+            end = i + 1
+        }
+    }
+    path[0..end].clone()
+}
+
+/// Whether a file, or a folder on the way to it from the project, is a symbolic link. It
+/// could point out of the project.
+priv fn has_link(folder: str, path: str) -> bool needs { std.sys.Fs } {
+    let at = folder.clone()
+    for part in path.split("/") {
+        at.push(part)
+        let is_link = try {
+            let _ = std.sys.Fs.read_link(at)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if is_link {
+            return true
+        }
+        at.push("/")
+    }
+    false
+}
+
+/// A VB6 project that can run.
+priv struct Vb6Program {
+    modules: Vec<engine.ModuleSource>,
+    constants: Vec<engine.CondConst>,
+    /// Name of a startup object that is no `Sub Main`.
+    other_startup: Option<str>,
+}
+
+/// Reads a project and its modules, or returns the exit code after an error was printed.
+priv fn load_vb6(path: str) -> Result<Vb6Program, u8> needs { std.sys.Fs, std.sys.Stdio } {
+    let project = read_project(path)?
+    for note in project.notes {
+        match note {
+            .Form { path: file } | .Designer { path: file } => std.sys.Stdio.eprintln("vb: $path: warning: '${printable(file)}' is left out"),
+            _ => {},
+        }
+    }
+    let folder = folder_of(path)
+    let modules: Vec<engine.ModuleSource> = []
+    for m in project.modules {
+        let file = "$folder${m.path}"
+        if has_link(folder, m.path) {
+            std.sys.Stdio.eprintln("vb: $path: '${printable(m.path)}' is reached through a symbolic link, which is refused")
+            return .Err(EXIT_INVALID)
+        }
+        let raw = read_file(file, engine.Limits.default().max_source_bytes)?
+        modules.push(engine.ModuleSource {
+            label: move file,
+            kind: if m.kind == .Class { .Class } else { .Standard },
+            bytes: std.bytes.of_str(vbp.decode_text(raw.view_of())),
+        })
+    }
+    if modules.is_empty() {
+        std.sys.Stdio.eprintln("vb: $path: the project has no modules")
+        return .Err(EXIT_INVALID)
+    }
+    let constants: Vec<engine.CondConst> = []
+    for constant in project.constants {
+        constants.push(engine.CondConst { name: constant.name.clone(), value: constant.value })
+    }
+    let other_startup: Option<str> = if project.startup is .Other { name } { .Some(name.clone()) } else { .None }
+    .Ok(Vb6Program { modules: move modules, constants: move constants, other_startup })
+}
+
+/// Report of `vb inspect` for a project file. It opens none of the files it names.
+priv fn describe_vb6(project: vbp.Project, profile: engine.Profile) -> str {
+    let startup = match project.startup {
+        .Unset => "not set",
+        .SubMain => "Sub Main",
+        .Other { name } => printable(name),
+    }
+    let out = "project: ${printable(project.name)}\nprofile: ${profile.name()}\ntype: ${printable(project.kind)}\nstartup: $startup\nmodules: ${project.modules.len()}\n"
+    for m in project.modules {
+        out.push("module: ${if m.kind == .Class { "class" } else { "standard" }} ${printable(m.name)} ${printable(m.path)}\n")
+    }
+    for constant in project.constants {
+        out.push("constant: ${printable(constant.name)} = ${constant.value}\n")
+    }
+    for note in project.notes {
+        out.push(match note {
+            .Form { path } => "note: form not loaded: ${printable(path)}\n",
+            .Designer { path } => "note: designer not loaded: ${printable(path)}\n",
+            .Object { name } => "note: control not loaded: ${printable(name)}\n",
+            .Reference { name } => "note: reference not loaded: ${printable(name)}\n",
+        })
+    }
+    out
+}

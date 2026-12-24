@@ -28,6 +28,8 @@ struct Object {
     kind: ObjectKind,
     /// Changes when the slot is reused.
     generation: u32,
+    /// Ascends in the order in which objects are made.
+    serial: u64,
     refs: u32,
     is_alive: bool,
     /// Whether `Class_Terminate` still has to run. It never does for an object whose
@@ -52,6 +54,7 @@ fn Object.new(class: u16, kind: ObjectKind) -> Object {
         class,
         kind,
         generation: 0u32,
+        serial: 0,
         refs: 0u32,
         is_alive: true,
         needs_terminate: false,
@@ -108,7 +111,7 @@ fn Vm.release(mut vm: Vm, v: VbaValue) {
 /// for any other value.
 fn Vm.object_in(vm: Vm, at: u64) -> Result<u64, Fault> {
     if vm.vars[at] is .Obj(r) {
-        return if r.is_nothing() { .Err(vba_fault(VbaRuntimeErr.numbered(91i32))) } else { .Ok(r.index.to_u64()) }
+        return if r.is_nothing() { .Err(vba_fault(VbaRuntimeErr.numbered(if vm.is_script { 424i32 } else { 91i32 }))) } else { .Ok(r.index.to_u64()) }
     }
     .Err(vba_fault(VbaRuntimeErr.numbered(424i32)))
 }
@@ -135,6 +138,8 @@ fn Vm.check_object(vm: Vm, v: VbaValue, class: u16) -> Result<(), Fault> {
 
 /// Gives an object a slot. It has no reference yet.
 fn Vm.add_object(mut vm: Vm, move object: Object) -> ObjRef {
+    vm.made_objects = vm.made_objects + 1
+    object.serial = vm.made_objects
     if vm.free_objects.len() == 0 {
         vm.objects.push(move object)
         return ObjRef { index: (vm.objects.len() - 1).to_u32(), generation: 0u32 }
@@ -205,6 +210,30 @@ fn Vm.settle_next(mut vm: Vm, prog: Program, linked: Linked, run_code: bool) -> 
     }
     vm.free_object(index)
     .Ok(())
+}
+
+/// At the end of a script every object that is left ends, the oldest first, while the
+/// others are still there. Starts the next `Class_Terminate`, if there is one.
+fn Vm.end_next_object(mut vm: Vm, prog: Program, linked: Linked) -> bool {
+    let oldest: Option<u64> = .None
+    vm.charge_bytes(vm.objects.len() * 8)
+    for i in 0..vm.objects.len() {
+        let o = vm.objects[i]
+        if o.is_alive && o.needs_terminate && (oldest.is_none() || o.serial < vm.objects[oldest ?? i].serial) {
+            oldest = .Some(i)
+        }
+    }
+    let .Some(index) = oldest else { return false }
+    vm.objects[index].needs_terminate = false
+    vm.objects[index].is_ending = true
+    let .Some(proc_id) = prog.classes[vm.objects[index].class.to_u64()].terminate else { return true }
+    if vm.enter(prog, linked, proc_id, false, 0u16) is .Err(_) {
+        return false
+    }
+    vm.frames[vm.top].stops_errors = true
+    let me: VbaValue = .Obj(ObjRef { index: index.to_u32(), generation: vm.objects[index].generation })
+    let _ = vm.store_var(vm.frames[vm.top].bases.vars, move me)
+    true
 }
 
 /// Whether an object waits to end. Once a `Class_Terminate` has returned, the rest of
@@ -307,6 +336,7 @@ fn Vm.type_name(vm: Vm, prog: Program, v: VbaValue) -> str {
         .Integer(_) => "Integer",
         .Long(_) => "Long",
         .Double(_) => "Double",
+        .LongLong(_) => "LongLong",
         .Str(_) => "String",
         .ErrVal(_) => "Error",
         .Bool(_) => "Boolean",
@@ -419,8 +449,9 @@ fn Vm.exec_object(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Re
 }
 
 fn Vm.drop_vars(mut vm: Vm, from: u64, count: u64) -> Result<(), Fault> {
-    for i in from..from + count {
-        vm.store_var(i, .Empty)?
+    for i in 0..count {
+        // A script releases the temporaries of a statement from the last to the first.
+        vm.store_var(from + (if vm.is_script { count - 1 - i } else { i }), .Empty)?
     }
     .Ok(())
 }

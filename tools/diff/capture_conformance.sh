@@ -33,6 +33,8 @@ import hashlib, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 h = hashlib.sha256()
 for p in sorted(root.rglob("*")):
+    if p.relative_to(root).parts[0] == "vbscript":
+        continue
     if p.is_file() and p.name in ("manifest.toml",) or (p.is_file() and p.suffix.lower() in (".bas", ".cls")):
         rel = p.relative_to(root).as_posix()
         norm = p.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")

@@ -19,6 +19,8 @@ enum Owner {
     Module { module: u32 },
     /// The `VBA` library.
     Library,
+    /// `WScript` of a script.
+    Script,
     Object { class: u16 },
 }
 
@@ -99,7 +101,7 @@ priv fn Compiler.symbol_of(c: Compiler, m: Module, id: u32) -> Option<Symbol> {
         },
         .Member { object, name, .. } => match c.owner_of(m, whole(object)) {
             .Module { module } => c.module_symbol(module, name),
-            .Library => .None,
+            .Library | .Script => .None,
             .Object { class } => if class == NO_CLASS { .None } else { c.class_symbol(class, name) },
         },
         _ => .None,
@@ -198,6 +200,9 @@ priv fn Compiler.is_collection(c: Compiler, class: u16) -> bool {
 fn Compiler.owner_of(c: Compiler, m: Module, r: Receiver) -> Owner {
     if r is .Expr { id, is_bare: false } && m.exprs[id.to_u64()].kind is .Name { name } {
         if c.find_variable(name).is_none() {
+            if c.is_script && ascii_eq_ignore_case(name, "wscript") {
+                return .Script
+            }
             if c.find_module(name) is .Some(module) {
                 return .Module { module }
             }
@@ -262,7 +267,11 @@ fn Compiler.to_object(mut c: Compiler, v: Value, class: u16, span: Span) -> Opti
     if v.ty == .Variant {
         c.emit(.CheckObject { src: v.reg, class })
     } else if v.ty != .Object {
-        c.invalid("VB2126", "an object is needed here", span)
+        if c.is_script {
+            c.raise(424i32)
+        } else {
+            c.invalid("VB2126", "an object is needed here", span)
+        }
         return .None
     } else if class != NO_CLASS && v.class != class && !v.is_nothing {
         if v.class != NO_CLASS {
@@ -373,8 +382,9 @@ fn Compiler.bind_member_of(
         return c.bind_default_get(m, object, args, needs_value, want, span)
     }
     let class = match c.owner_of(m, owner) {
+        .Script => return c.bind_wscript(m, name, args, span),
         .Library => {
-            let .Some(target) = find_library_name(ascii_lower(name)) else {
+            let .Some(target) = c.library_name(ascii_lower(name)) else {
                 if find_library_constant(ascii_lower(name)) is .Some(v) {
                     return c.emit_const(v, want)
                 }
@@ -701,7 +711,7 @@ priv fn Compiler.bind_late_arg(mut c: Compiler, m: Module, id: u32) -> Option<u1
     let expr = m.exprs[id.to_u64()]
     match expr.kind {
         .Name { name } => {
-            if c.find_variable(name) is .Some(v) {
+            if c.use_variable(name) is .Some(v) {
                 if v.place is .Array { .. } {
                     c.unsupported("VB2903", "passing a whole array is not supported yet", expr.span)
                     return .None
@@ -760,7 +770,7 @@ fn Compiler.bind_assign_to(mut c: Compiler, m: Module, target: u32, value: u32, 
                         c.bind_property_put(m, symbol, name, .Own, args.view_of(), NewValue { id: value }, is_set, span)
                     }
                 },
-                .Library => c.invalid("VB2108", "cannot assign to '$name'", span),
+                .Library | .Script => c.invalid("VB2108", "cannot assign to '$name'", span),
                 .Object { class } => c.bind_member_put(m, target, class, value, is_set, span),
             }
         },
@@ -876,7 +886,11 @@ fn Compiler.bind_default_put(mut c: Compiler, m: Module, owner: Receiver, args: 
 
 priv fn Compiler.bind_set_name(mut c: Compiler, m: Module, name: str, value: u32, span: Span) {
     if c.named_const(ascii_lower(name)).is_some() {
-        c.invalid("VB2122", "cannot assign to constant '$name'", span)
+        if c.is_script {
+            c.raise(501i32)
+        } else {
+            c.invalid("VB2122", "cannot assign to constant '$name'", span)
+        }
         return
     }
     c.check_ambiguous(name, span)

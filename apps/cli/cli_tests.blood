@@ -210,3 +210,76 @@ test "several source files form one project" {
         expect_cli("Sub Main()\nEnd Sub\n", ["check", "m.bas", "Other.bas"], 3u8, "", "Other.bas:2:1: [bind/VB2102]")?
     }
 }
+
+test "profile options pick the dialect and are checked" {
+    let source = "Sub Main()\n#If Win64 Then\nDebug.Print 64\n#Else\nDebug.Print 32\n#End If\nEnd Sub\n"
+    let cases: [(str, str)] = [
+        ("--target win32", "32\n"),
+        ("--dialect vba6", "32\n"),
+        ("--dialect vba71 --target win64 --locale en-SG", "64\n"),
+    ]
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["run", "m.bas"]
+            for word in case.0.split(" ") {
+                args.push(word.clone())
+            }
+            expect_cli(source, args.view_of(), 0u8, case.1, "")?
+        }
+    }
+}
+
+test "wrong profile options are bad arguments" {
+    let cases: [(str, str)] = [
+        ("--dialect vb5 m.bas", "--dialect must be"),
+        ("--target win16 m.bas", "--target must be"),
+        ("--locale de-DE m.bas", "--locale must be"),
+        ("--dialect vba6 --target win64 m.bas", "vba6 has no 64-bit version"),
+        ("--dialect vba71 s.vbs", "a .vbs file is VBScript"),
+        ("--dialect vba6 a.vbp", "a .vbp file is a VB6 project"),
+        ("a.vbp m.bas", "takes no other files"),
+        ("--dialect vbscript a.vbs b.vbs", "one script file"),
+        ("--dialect vbscript a.cls", "one script file"),
+        ("--entry F s.vbs", "takes no --entry"),
+        ("--dialect", "needs a value"),
+    ]
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["run"]
+            for word in case.0.split(" ") {
+                args.push(word.clone())
+            }
+            expect_cli("", args.view_of(), 2u8, "", case.1)?
+        }
+    }
+}
+
+test "a script file runs as VBScript" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("s.vbs", "x = 2\nWScript.Echo x ^ 3, True\n")?
+        expect_cli("", ["run", "s.vbs"], 0u8, "8 -1\n", "")?
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli("WScript.Echo 1", ["run", "--dialect", "vbscript", "m.bas"], 0u8, "1\n", "")?
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli("Dim x As Long", ["check", "--dialect", "vbscript", "m.bas"], 3u8, "", "VB2011")?
+    }
+}
+
+test "a VB6 project loads its modules from its own folder" {
+    let cases: [(str, str, u8, str, str)] = [
+        ("Module=M; .\\M.bas\nStartup=\"Sub Main\"\nCondComp=\"N = 4\"\n", "run", 0u8, "four\n", ""),
+        ("Module=M; Gone.bas\n", "check", 3u8, "", "cannot read 'app/Gone.bas'"),
+        ("Module=M; ..\\m.bas\n", "check", 3u8, "", "not a path inside"),
+        ("", "check", 3u8, "", "no modules"),
+    ]
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            std.sys.Fs.create_dir("app")?
+            std.sys.write_text("app/a.vbp", "Type=Exe\n${case.0}")?
+            std.sys.write_text("app/M.bas", "Sub Main()\n#If N = 4 Then\nDebug.Print \"four\"\n#End If\nEnd Sub\n")?
+            expect_cli("", [case.1.clone(), "app/a.vbp"], case.2, case.3, case.4)?
+        }
+    }
+}

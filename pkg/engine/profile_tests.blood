@@ -1,0 +1,108 @@
+/// Tests for dialects and targets, conditional compilation, LongLong and Declare. The
+/// 64-bit rules come from Excel, see `tests/conformance/profile`.
+namespace engine
+
+/// Output of `Sub Main` under a profile, or `code@line:col` for every diagnostic.
+priv fn run_as(profile: Profile, text: str) -> str {
+    match run_buffer("t.bas", std.bytes.of_str(text).view_of(), .None, profile, Limits.default()) {
+        .Completed { output, .. } => output.clone(),
+        .Failed { diagnostics } => {
+            let parts: Vec<str> = []
+            for d in diagnostics {
+                parts.push("${d.code}@${d.span.line}:${d.span.col}")
+            }
+            std.text.join(parts, " ")
+        },
+    }
+}
+
+priv fn body_as(profile: Profile, body: str) -> str {
+    run_as(profile, "Sub Main()\n$body\nEnd Sub")
+}
+
+priv fn win32() -> Profile {
+    Profile { target: .Win32 }
+}
+
+priv fn vba6() -> Profile {
+    Profile { dialect: .Vba6, target: .Win32 }
+}
+
+test "a profile without a 64-bit version is refused" {
+    assert body_as(Profile { dialect: .Vba6 }, "") == "VB2138@1:1"
+    assert body_as(Profile { dialect: .Vb6 }, "") == "VB2138@1:1"
+    assert Profile.default().name() == "vba71-win64"
+    assert Profile { dialect: .VbScript, target: .Win32 }.name() == "vbscript-win32"
+}
+
+test "conditional blocks pick lines by profile" {
+    let source = "#If Win64 Then\nDebug.Print 64\n#ElseIf VBA7 Then\nDebug.Print 7\n#Else\nDebug.Print 6\n#End If"
+    assert body_as(Profile.default(), source) == "64\n"
+    assert body_as(win32(), source) == "7\n"
+    assert body_as(vba6(), source) == "6\n"
+    // Lines keep their numbers.
+    assert body_as(vba6(), "$source\nx = 1 / 0") == "VB4011@9:1"
+    let own = Profile { constants: [CondConst { name: "Level", value: 2i32 }], ..vba6() }
+    assert body_as(own, "#If LEVEL = 2 Then\nDebug.Print 1\n#End If") == "1\n"
+    assert body_as(own, "#Const Level = 3\n#If LEVEL = 2 Then\nDebug.Print 1\n#End If") == ""
+}
+
+test "conditional blocks can hold declarations, and anything when left out" {
+    let source = "#If False Then\n\"no end\n]]] ' x\n#If True Then\nPublic Sub\n#Else\n#End If\n#ElseIf 1 + 1 = 2 Then\nConst A = 5\n#Else\nConst A = 6\n#End If\nSub Main()\nDebug.Print A\nEnd Sub"
+    assert run_as(Profile.default(), source) == "5\n"
+}
+
+test "broken directives are reported" {
+    assert body_as(Profile.default(), "#If 1 Then") == "VB2010@2:1"
+    assert body_as(Profile.default(), "#End If") == "VB2010@2:1"
+    assert body_as(Profile.default(), "#Else") == "VB2010@2:1"
+    assert body_as(Profile.default(), "#If 1 Then\n#Else\n#Else\n#End If") == "VB2010@4:1"
+    assert body_as(Profile.default(), "#If 1\n#End If") == "VB2001@2:6"
+    assert body_as(Profile.default(), "#If \"x\" Then\n#End If") == "VB2010@2:5"
+    assert body_as(Profile.default(), "#If 1 / 0 Then\n#End If") == "VB2010@2:5"
+    assert body_as(Profile.default(), "#Nope") == "VB2010@2:1"
+    assert body_as(Profile.default(), "#If \"") == "VB1001@2:5"
+}
+
+test "LongLong keeps 64 bits" {
+    let body = "Dim a As LongLong\na = 9007199254740993^\nDebug.Print a\na = a * 2 - 1\nDebug.Print a\nDebug.Print a = 18014398509481985^\nDebug.Print a \\ -1\nDebug.Print a Mod 10\nDebug.Print a Xor a"
+    assert body_as(Profile.default(), body) == "9007199254740993\n18014398509481985\nTrue\n-18014398509481985\n5\n0\n"
+    assert body_as(Profile.default(), "Dim a As LongLong\na = &H8000000000000000^\nDebug.Print a\na = -a") == "VB4006@5:1"
+    assert body_as(Profile.default(), "Debug.Print 9223372036854775808^") == "VB2002@2:13"
+    assert body_as(Profile.default(), "Dim a As LongLong\nDebug.Print a \\ 0") == "VB4011@3:1"
+    assert body_as(Profile.default(), "Const BIG = 5000000000^ * 2\nDebug.Print TypeName(BIG) & BIG") == "LongLong10000000000\n"
+}
+
+test "LongLong variables start at 0 wherever they live" {
+    let source = "Dim g As LongLong\nFunction F() As LongPtr\nEnd Function\nSub Main()\nDim l As LongLong, a(2) As LongLong\nStatic s As LongLong\nDebug.Print g + l + a(1) + s + F()\nDebug.Print VarType(F())\nEnd Sub"
+    assert run_as(Profile.default(), source) == "0\n20\n"
+}
+
+test "a LongLong shrinks only by name" {
+    let decl = "Dim a As LongLong, n As Long, i As Integer, t(5) As Long, b As Boolean, s As String\na = 3\n"
+    for line in ["n = a", "i = a + 1", "n = t(a)", "s = Left(\"abc\", a)", "n = CLng(1) + a"] {
+        assert body_as(Profile.default(), "$decl$line") == "VB2142@4:1"
+    }
+    assert body_as(Profile.default(), "${decl}n = CLng(a)\ni = CInt(a)\nb = a\ns = a\nDebug.Print n & i & b & s") == "33True3\n"
+}
+
+test "Declare compiles and never runs" {
+    let safe = "Private Declare PtrSafe Sub Beep2 Lib \"example\" (ByVal n As Long, Optional x)\n"
+    assert run_as(Profile.default(), "${safe}Sub Main()\nEnd Sub") == "VB2914@1:67"
+    let good = "Declare PtrSafe Sub Beep2 Lib \"example\" Alias \"#5\" (ByVal n As Long, x As Any)\nDim after As Long\n"
+    assert run_as(Profile.default(), "${good}Sub Main()\nDebug.Print 1\nEnd Sub") == "1\n"
+    assert run_as(Profile.default(), "${good}Sub Main()\nOn Error Resume Next\nBeep2 1, \"a\"\nDebug.Print 2\nEnd Sub") == "VB4001@1:1"
+    assert run_as(Profile.default(), "Declare Sub A Lib \"x\" ()") == "VB2141@1:1"
+    assert run_as(vba6(), "Declare PtrSafe Sub A Lib \"x\" ()") == "VB2140@1:1"
+    assert run_as(win32(), "Declare Sub A \"x\" ()") == "VB2001@1:15"
+    assert run_as(win32(), "Declare Sub A Lib \"x\" ()\nSub Main()\nEnd Sub\nDeclare Sub B Lib \"x\" ()") == "VB2006@4:1"
+}
+
+test "Err.Raise keeps what Err still says" {
+    assert body_as(Profile.default(), "On Error Resume Next\nErr.Raise 5, \"a\", \"b\"\nErr.Raise 6\nDebug.Print Err.Number & Err.Source & Err.Description\nErr.Clear\nErr.Raise 6\nDebug.Print Err.Description") == "6ab\nOverflow\n"
+}
+
+test "text in hex and octal converts" {
+    assert body_as(Profile.default(), "Debug.Print CLng(\"&H10\") & \" \" & CInt(\"&HFFFF\") & \" \" & CLng(\"&O17\")") == "16 -1 15\n"
+    assert body_as(Profile.default(), "Debug.Print CLng(\"&HG\")") == "VB4013@2:1"
+}

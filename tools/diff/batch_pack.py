@@ -157,7 +157,8 @@ def discover_cases(conformance_dir: Path) -> list[CaseEntry]:
     if not conformance_dir.is_dir():
         raise ValueError(f"Conformance directory not found: {conformance_dir}")
 
-    manifest_paths = sorted(conformance_dir.rglob("manifest.toml"))
+    # The VBScript cases are no VBA modules. script_corpus.py reads them.
+    manifest_paths = sorted(p for p in conformance_dir.rglob("manifest.toml") if p.relative_to(conformance_dir).parts[0] != "vbscript")
     if not manifest_paths:
         raise ValueError(f"No manifest.toml files found under {conformance_dir}")
 

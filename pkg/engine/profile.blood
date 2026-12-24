@@ -1,0 +1,117 @@
+/// Which language and which machine a program is written for.
+///
+/// Every rule that differs between the dialects asks the profile. There is one lexer,
+/// one parser, one compiler and one VM.
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    /// VBA 7.1 of Office 2013 and later.
+    Vba71,
+    /// VBA 6 of Office 2000 to 2007.
+    Vba6,
+    /// Visual Basic 6 projects.
+    Vb6,
+    /// VBScript 5.8, as `cscript.exe` runs it.
+    VbScript,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Win64,
+    Win32,
+}
+
+/// Regional settings. Both write numbers alike, and the engine has no dates yet, so
+/// they only name the profile so far.
+@derive(Copy, Eq, Show)
+pub enum Locale {
+    EnUs,
+    EnSg,
+}
+
+/// A conditional compilation constant of the whole project, as VB6 projects have.
+@derive(Eq, Show)
+pub struct CondConst {
+    pub name: str,
+    pub value: i32,
+}
+
+@derive(Eq, Show)
+pub struct Profile {
+    pub dialect: Dialect = .Vba71,
+    pub target: Target = .Win64,
+    pub locale: Locale = .EnUs,
+    pub constants: Vec<CondConst> = [],
+}
+
+/// VBA 7.1 on 64-bit Windows.
+pub fn Profile.default() -> Profile {
+    Profile {}
+}
+
+pub fn Dialect.name(d: Dialect) -> str {
+    match d {
+        .Vba71 => "vba71",
+        .Vba6 => "vba6",
+        .Vb6 => "vb6",
+        .VbScript => "vbscript",
+    }
+}
+
+/// The target that a dialect has without a choice.
+pub fn Dialect.default_target(d: Dialect) -> Target {
+    if d.is_32_bit_only() { .Win32 } else { .Win64 }
+}
+
+/// VBA 6 and VB6 have no 64-bit version.
+pub fn Dialect.is_32_bit_only(d: Dialect) -> bool {
+    d == .Vba6 || d == .Vb6
+}
+
+/// Whether the dialect exists for the target.
+pub fn Profile.is_valid(p: Profile) -> bool {
+    !(p.dialect.is_32_bit_only() && p.target == .Win64)
+}
+
+/// Name such as `vba71-win64`.
+pub fn Profile.name(p: Profile) -> str {
+    "${p.dialect.name()}-${if p.target == .Win64 { "win64" } else { "win32" }}"
+}
+
+fn Profile.is_script(p: Profile) -> bool {
+    p.dialect == .VbScript
+}
+
+/// Whether the language has `LongPtr` and `PtrSafe`.
+fn Profile.has_vba7(p: Profile) -> bool {
+    p.dialect == .Vba71
+}
+
+/// Whether the language has `LongLong`, which only 64-bit VBA knows.
+fn Profile.has_long_long(p: Profile) -> bool {
+    p.dialect == .Vba71 && p.target == .Win64
+}
+
+/// Type that `LongPtr` stands for.
+fn Profile.pointer_type(p: Profile) -> VbaArrayElemKind {
+    if p.target == .Win64 { .LongLong } else { .Long }
+}
+
+/// Value of a constant that the compiler itself defines for `#If`. As in Excel it is 1,
+/// and not True.
+fn Profile.condition(p: Profile, key: str) -> Option<VbaValue> {
+    for constant in p.constants {
+        if ascii_eq_ignore_case(constant.name, key) {
+            return .Some(.Long(constant.value))
+        }
+    }
+    let is_true = match key {
+        "vba7" => p.has_vba7(),
+        "vba6" | "win32" => true,
+        "win64" => p.target == .Win64,
+        "win16" | "mac" => false,
+        _ => return .None,
+    }
+    .Some(.Integer(if is_true { 1i16 } else { 0i16 }))
+}

@@ -4,12 +4,14 @@ namespace cli
 
 pub const VERSION: str = "visualblood 0.1.0-dev"
 
-priv const USAGE: str = r#"usage: vb check [--module NAME] <file.bas|file.cls>... | <file.xlsm|file.docm>
-       vb run [--module NAME] [--entry NAME] [--max-instructions N] [--max-storage-bytes N]
-              [--arg TEXT | --arg-file FILE]... <file.bas|file.cls>... | <file.xlsm|file.docm>
-       vb inspect <file.xlsm|file.docm|vbaProject.bin>
+priv const USAGE: str = r#"usage: vb check [PROFILE] [--module NAME] <file.bas|file.cls>... | <file.xlsm|file.docm|app.vbp|script.vbs>
+       vb run [PROFILE] [--module NAME] [--entry NAME] [--max-instructions N] [--max-storage-bytes N]
+              [--arg TEXT | --arg-file FILE]... <file.bas|file.cls>... | <file.xlsm|file.docm|app.vbp|script.vbs>
+       vb inspect [PROFILE] <file.xlsm|file.docm|vbaProject.bin|app.vbp>
        vb --version
        vb --help
+
+PROFILE: --dialect vba71|vba6|vb6|vbscript  --target win64|win32  --locale en-US|en-SG
 "#
 
 /// One argument for the entry procedure, in command-line order.
@@ -29,6 +31,7 @@ priv struct FileArgs {
     max_instructions: Option<u64>,
     max_storage_bytes: Option<u64>,
     entry_args: Vec<EntryArg>,
+    profile: engine.Profile,
 }
 
 priv enum Command {
@@ -36,7 +39,7 @@ priv enum Command {
     Version,
     Check { args: FileArgs },
     Run { args: FileArgs },
-    Inspect { path: str },
+    Inspect { args: FileArgs },
     BadArgs { message: str },
 }
 
@@ -78,6 +81,9 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
         for option in allowed {
             known = known || option == arg
         }
+        for option in PROFILE_OPTIONS {
+            known = known || option == arg
+        }
         if !known {
             return .Err("unknown option '$arg'")
         }
@@ -85,7 +91,9 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
             return .Err("$arg given more than once")
         }
         if i + 1 >= args.len {
-            let what = if arg.starts_with("--max-") {
+            let what = if arg == "--dialect" || arg == "--target" || arg == "--locale" {
+                "a value"
+            } else if arg.starts_with("--max-") {
                 "a number"
             } else if arg == "--arg" {
                 "a text"
@@ -121,6 +129,13 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
     if module.is_some() && !has_office {
         return .Err("--module needs an .xlsm or .docm file")
     }
+    let profile = choose_profile(paths.view_of(), values.lookup("--dialect"), values.lookup("--target"), values.lookup("--locale"))?
+    if profile.dialect == .VbScript && (has_office || has_extension(paths[0], ".cls")) {
+        return .Err("VBScript takes one script file")
+    }
+    if profile.dialect == .VbScript && (values.contains("--entry") || !entry_args.is_empty()) {
+        return .Err("a script starts at its first statement and takes no --entry and no --arg")
+    }
     .Ok(FileArgs {
         paths: move paths,
         module: move module,
@@ -128,6 +143,7 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
         max_instructions,
         max_storage_bytes,
         entry_args: move entry_args,
+        profile: move profile,
     })
 }
 
@@ -159,7 +175,7 @@ priv fn parse_args(args: [str]) -> Command {
     }
     if first == "inspect" {
         return match parse_file_args(first, rest, []) {
-            .Ok(parsed) => .Inspect { path: parsed.paths[0].clone() },
+            .Ok(parsed) => .Inspect { args: move parsed },
             .Err(message) => .BadArgs { message: move message },
         }
     }
@@ -212,6 +228,32 @@ priv fn read_bounded(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.F
     while data.len() <= limit && std.sys.Fs.read_some(fd, mut data)? > 0 {}
     data.truncate(limit + 1)
     data
+}
+
+/// Compiles the program, or returns the exit code after an error was printed.
+priv fn load_program(args: FileArgs, limits: engine.Limits, starts: bool) -> Result<engine.VerifiedProgram, u8> needs { std.sys.Fs, std.sys.Stdio } {
+    let modules: Vec<engine.ModuleSource> = []
+    let profile = args.profile.clone()
+    if has_extension(args.paths[0], ".vbp") {
+        let Vb6Program { modules: found, constants, other_startup } = load_vb6(args.paths[0])?
+        if starts && args.entry.is_none() {
+            if other_startup is .Some(name) {
+                std.sys.Stdio.eprintln("vb: ${args.paths[0]}: the project starts with '${printable(name)}'; only Sub Main can start, or a procedure given with --entry")
+                return .Err(EXIT_UNSUPPORTED)
+            }
+        }
+        modules = move found
+        profile.constants = move constants
+    } else {
+        modules = load_modules(args)?
+    }
+    match engine.compile_project(modules.view_of(), profile, limits) {
+        .Ok(program) => .Ok(move program),
+        .Err(diagnostics) => {
+            print_diagnostics(diagnostics.view_of())
+            .Err(engine.exit_code_for_diagnostics(diagnostics.view_of()))
+        },
+    }
 }
 
 /// Reads the modules of the project, or returns the exit code after an error was printed.
@@ -290,7 +332,14 @@ priv fn load_entry_args(args: [EntryArg], limit: u64) -> Result<Vec<str>, u8> ne
     .Ok(move texts)
 }
 
-priv fn inspect_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn inspect_file(args: FileArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = args.paths[0]
+    if has_extension(path, ".vbp") {
+        return match read_project(path) {
+            .Ok(project) => write_stdout(describe_vb6(project, args.profile)),
+            .Err(code) => code,
+        }
+    }
     match read_file(path, ovba.Limits {}.max_input_bytes) {
         .Err(code) => code,
         .Ok(raw) => match open_project(raw.view_of(), has_extension(path, ".bin")) {
@@ -304,7 +353,6 @@ priv fn inspect_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let profile = engine.Profile.default()
     match parse_args(args) {
         .Help => write_stdout(USAGE),
         .Version => write_stdout("$VERSION\n"),
@@ -313,35 +361,19 @@ pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             std.sys.Stdio.eprintln(USAGE)
             2u8
         },
-        .Inspect { path } => inspect_file(path),
-        .Check { args: file } => {
-            let modules = match load_modules(file) {
-                .Ok(loaded) => move loaded,
-                .Err(code) => return code,
-            }
-            match engine.compile_project(modules.view_of(), profile, engine.Limits.default()) {
-                .Ok(_) => 0u8,
-                .Err(diagnostics) => {
-                    print_diagnostics(diagnostics.view_of())
-                    engine.exit_code_for_diagnostics(diagnostics.view_of())
-                },
-            }
+        .Inspect { args: file } => inspect_file(file),
+        .Check { args: file } => match load_program(file, engine.Limits.default(), false) {
+            .Ok(_) => 0u8,
+            .Err(code) => code,
         },
         .Run { args: file } => {
-            let modules = match load_modules(file) {
-                .Ok(loaded) => move loaded,
-                .Err(code) => return code,
-            }
             let defaults = engine.Limits.default()
             let max_instructions = file.max_instructions ?? defaults.max_instructions
             let max_storage_bytes = file.max_storage_bytes ?? defaults.max_storage_bytes
             let limits = engine.Limits { max_instructions, max_storage_bytes, ..defaults }
-            let program = match engine.compile_project(modules.view_of(), profile, limits) {
+            let program = match load_program(file, limits, true) {
                 .Ok(compiled) => move compiled,
-                .Err(diagnostics) => {
-                    print_diagnostics(diagnostics.view_of())
-                    return engine.exit_code_for_diagnostics(diagnostics.view_of())
-                },
+                .Err(code) => return code,
             }
             let texts = match load_entry_args(file.entry_args.view_of(), max_storage_bytes) {
                 .Ok(loaded) => move loaded,

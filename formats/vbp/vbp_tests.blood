@@ -1,0 +1,90 @@
+namespace vbp
+
+priv const SAMPLE: str = "Type=Exe\r\nReference=*\\G{00020430-0000-0000-C000-000000000046}#2.0#0#..\\..\\stdole2.tlb#OLE Automation\r\nObject={831FDD16-0C5C-11D2-A9FC-0000F8754DA1}#2.0#0; MSCOMCTL.OCX\r\nModule=Main; Main.bas\r\nModule=Maths; lib\\..\\lib\\Maths.bas\r\nClass=Item; lib\\Item.cls\r\nForm=ui\\Main.frm\r\nUserControl=Knob.ctl\r\nStartup=\"Sub Main\"\r\nName=\"Ledger\"\r\nCondComp=\"TRACE = 1 : LEVEL = -2\"\r\n\r\n[MS Transaction Server]\r\nAutoRefresh=1\r\n"
+
+test "a project lists its modules, constants and what is left out" {
+    let p = parse(SAMPLE)?
+    assert p.name == "Ledger"
+    assert p.kind == "Exe"
+    assert p.startup == .SubMain
+    assert p.modules == [
+        ModuleEntry { kind: .Standard, name: "Main", path: "Main.bas" },
+        ModuleEntry { kind: .Standard, name: "Maths", path: "lib/Maths.bas" },
+        ModuleEntry { kind: .Class, name: "Item", path: "lib/Item.cls" },
+    ]
+    assert p.constants == [Constant { name: "TRACE", value: 1i32 }, Constant { name: "LEVEL", value: -2i32 }]
+    assert p.notes == [
+        .Reference { name: "OLE Automation" },
+        .Object { name: "MSCOMCTL.OCX" },
+        .Form { path: "ui\\Main.frm" },
+        .Designer { path: "Knob.ctl" },
+    ]
+}
+
+test "paths stay inside the project folder" {
+    assert safe_path("a.bas") == .Some("a.bas")
+    assert safe_path(" lib\\.\\x\\..\\a.bas ") == .Some("lib/a.bas")
+    assert safe_path("My File.bas") == .Some("My File.bas")
+    for bad in [
+        "", "..", "..\\a.bas", "lib\\..\\..\\a.bas", "../a.bas", "\\a.bas", "/etc/passwd", "C:\\a.bas", "c:a.bas",
+        "\\\\server\\share\\a.bas", "lib\\", ".", "a.bas:stream", "a\u{1}.bas", "a?.bas", "lib/../../etc/x.bas",
+    ] {
+        assert safe_path(bad) == .None
+    }
+}
+
+priv fn error_of(text: str) -> str {
+    try {
+        let _ = parse(text)?
+        "ok"
+    } catch {
+        e => match e {
+            .BadEntry { line, key } => "bad $key@$line",
+            .UnsafePath { line, path } => "unsafe $path@$line",
+            .DuplicateModule { line, name } => "duplicate $name@$line",
+            .NotAProject => "no project",
+            .TooLarge { .. } => "too large",
+            .TooManyEntries { .. } => "too many",
+        },
+    }
+}
+
+test "damaged and hostile projects are refused" {
+    assert error_of("Type=Exe\nModule=A; ..\\..\\secret.bas") == "unsafe ..\\..\\secret.bas@2"
+    assert error_of("Module=A; C:\\a.bas") == "unsafe C:\\a.bas@1"
+    assert error_of("Class=A.cls") == "bad Class@1"
+    assert error_of("Module=; a.bas") == "bad Module@1"
+    assert error_of("Module=A; a.bas\nClass=a; b.cls") == "duplicate a@2"
+    assert error_of("Type=Exe\nCondComp=\"X\"") == "bad CondComp@2"
+    assert error_of("Type=Exe\nCondComp=\"X = 9999999999\"") == "bad CondComp@2"
+    assert error_of("Type=Exe\nCondComp=\"\"") == "ok"
+    assert error_of("hello") == "no project"
+    assert error_of("") == "no project"
+    assert error_of(std.text.repeat("x", 300_000)) == "too large"
+    assert error_of(std.text.repeat("Form=a.frm\n", 3_000)) == "too many"
+}
+
+test "a startup that is no Sub Main is kept by name" {
+    assert parse("Type=Exe\nStartup=\"Form1\"")?.startup == .Other { name: "Form1" }
+    assert parse("Type=Exe")?.startup == .Unset
+}
+
+test "old files are read in code page 1252" {
+    assert decode_text([0x43u8, 0x61u8, 0x66u8, 0xE9u8, 0x20u8, 0x80u8]) == "Café €"
+    assert decode_text(std.bytes.of_str("Café").view_of()) == "Café"
+    assert decode_text([0xEFu8, 0xBBu8, 0xBFu8, 0x41u8]) == "A"
+}
+
+test "property: no text makes the parser fail in another way" (seed: u64, mut t: std.Tape) {
+    let parts: [str] = ["Module=", "Class=", "Type=Exe", "A", "; ", "..\\", "x.bas", "\r\n", "CondComp=\"", "=", ":", "\"", "1", "Form=", "Name=", "C:", "\\"]
+    let text = ""
+    for b in t.bytes(40) {
+        text.push(parts[b.to_u64() % parts.len])
+    }
+    // A refusal is as good an answer as a project.
+    let modules = match try parse(text) {
+        .Ok(project) => project.modules.clone(),
+        .Err(_) => [],
+    }
+    assert modules.all { m => !m.path.contains("..") && !m.path.starts_with("/") && !m.path.contains(":") }
+}

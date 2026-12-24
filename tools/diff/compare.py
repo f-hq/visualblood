@@ -52,7 +52,9 @@ QUIRK_NOTES: dict[str, str] = {
     "long_product": "Widened operand avoids overflow",
 }
 
-OBSERVATION_REFERENCE_REQUIRED = ("host_product", "vba_engine_version", "process_arch", "locale")
+OBSERVATION_REFERENCE_REQUIRED = ("host_product", "process_arch", "locale")
+# VBA names its engine in one field and VBScript in the other.
+OBSERVATION_ENGINE_FIELDS = ("vba_engine_version", "script_engine_version")
 OBSERVATION_SOURCE_REQUIRED = ("canonical_sha256",)
 OBSERVATION_CAPTURE_REQUIRED = ("method", "captured_at_utc", "reviewed_origin")
 COMMON_REQUIRED = ("schema", "kind", "case", "profile", "outcome", "result")
@@ -132,6 +134,8 @@ def validate_reference_record(record: Any) -> list[str]:
             for key in OBSERVATION_REFERENCE_REQUIRED:
                 if not _is_nonempty_str(reference.get(key)):
                     errors.append(f"Observation missing required field: 'reference.{key}'.")
+            if not any(_is_nonempty_str(reference.get(key)) for key in OBSERVATION_ENGINE_FIELDS):
+                errors.append("Observation missing required field: 'reference.vba_engine_version' (or 'script_engine_version').")
 
         capture = record.get("capture")
         if not isinstance(capture, dict):

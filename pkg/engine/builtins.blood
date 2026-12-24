@@ -37,6 +37,7 @@ pub enum LibraryName {
     Convert { to: VbaArrayElemKind },
     Bound { upper: bool },
     TypeName,
+    IsArray,
     Function { id: Builtin, result: VbaArrayElemKind },
 }
 
@@ -64,6 +65,7 @@ pub fn builtin_result_type(id: Builtin, arg: VbaArrayElemKind, declared: VbaArra
         .Int | .Fix | .Abs => match arg {
             .Long => .Long,
             .Integer | .Bool => .Integer,
+            .LongLong => .LongLong,
             _ => .Double,
         },
         _ => declared,
@@ -87,6 +89,7 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
     match key {
         "cint" => .Some(.Convert { to: .Integer }),
         "clng" => .Some(.Convert { to: .Long }),
+        "clnglng" => .Some(.Convert { to: .LongLong }),
         "cdbl" => .Some(.Convert { to: .Double }),
         "cstr" => .Some(.Convert { to: .Str }),
         "cbool" => .Some(.Convert { to: .Bool }),
@@ -96,6 +99,7 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         "vartype" => function_name(.VarType, .Long),
         "isnull" => function_name(.IsNull, .Bool),
         "isempty" => function_name(.IsEmpty, .Bool),
+        "isarray" => .Some(.IsArray),
         "typename" => .Some(.TypeName),
         "isobject" => function_name(.IsObject, .Bool),
         "iserror" => function_name(.IsError, .Bool),
@@ -128,6 +132,16 @@ pub fn asks_type(id: Builtin) -> bool {
     id == .VarType || id == .IsEmpty || id == .IsNull || id == .IsError
 }
 
+/// Whether argument `i` of a function with `count` arguments is a Long.
+pub fn takes_long(id: Builtin, i: u64, count: u64) -> bool {
+    match id {
+        .Left | .Right | .Mid => i > 0,
+        .Space => true,
+        .InStr => count == 3 && i == 0,
+        _ => false,
+    }
+}
+
 /// Looks up a lowercased library constant.
 pub fn find_library_constant(key: str) -> Option<VbaValue> {
     match key {
@@ -136,6 +150,8 @@ pub fn find_library_constant(key: str) -> Option<VbaValue> {
         "vblf" => .Some(.Str(VB_LF.clone())),
         "vbtab" => .Some(.Str(VB_TAB.clone())),
         "vbnullstring" => .Some(.Str(VB_NULL_STRING.clone())),
+        "vbtrue" => .Some(.Long(-1i32)),
+        "vbfalse" => .Some(.Long(0i32)),
         "vbobjecterror" => .Some(.Long(-2147221504i32)),
         _ => .None,
     }
@@ -147,6 +163,7 @@ priv fn round_whole(v: VbaValue, toward_zero: bool) -> Result<VbaValue, VbaRunti
         .Null => return .Ok(.Null),
         .Integer(n) => return .Ok(.Integer(n)),
         .Long(n) => return .Ok(.Long(n)),
+        .LongLong(n) => return .Ok(.LongLong(n)),
         .Empty | .Bool(_) => return match vba_cint(v) {
             .Ok(n) => .Ok(.Integer(n)),
             .Err(e) => .Err(e),
