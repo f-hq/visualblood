@@ -193,6 +193,22 @@ The expected output was read line by line, and the numbers of the log report and
 
 `VB_REF_HOST=<ssh alias> tools/check_tasks.py --windows` runs the same tasks with `vb.exe` of the last commit on a Windows machine.
 
+## Native programs
+
+`make check-native` compares the programs that [`vb build`](ENGINE.md#native-programs) makes with Microsoft's results and with `vb run`. [check_native.py](../tools/native/check_native.py) has these sections, and takes their names as arguments:
+
+| Section | Check |
+|---|---|
+| `excel`, `scripts`, `probes` | All 138 Excel cases as one project in one executable, all 24 scripts in another, and the 12 probe rows |
+| `errors` | Overflow, `Err.Raise`, both limits, the call depth and a `Declare` call give the output, message and exit code of `vb run` |
+| `tasks` | The [whole tasks](#whole-tasks) and vbgrep. Each program runs in a folder with nothing but itself and its arguments, without environment variables, under the watchdog |
+| `refusals` | Bad source, a bad entry, bad options and a missing compiler give a clear message and leave no file |
+| `random` | Random programs ([random_programs.py](../tools/native/random_programs.py)) under random limits. Output, message, line and exit code must be those of `vb run` |
+| `repeat` | Two builds in two folders give the same source and the same executable, byte for byte |
+| `contents` | A build with symbols has none of the lexer, parser, compiler, verifier and interpreter loop |
+
+`--seed N --count M` picks other random programs. Many programs go into one executable for speed ([bundle.py](../tools/native/bundle.py)). [bench_native.py](../tools/native/bench_native.py) compares the speed of native programs with `vb run`.
+
 ## Reference hierarchy
 
 Use [MS-VBAL](https://learn.microsoft.com/en-us/openspecs/microsoft_general_purpose_programming_languages/ms-vbal) for portable language behavior.

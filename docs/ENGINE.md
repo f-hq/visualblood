@@ -43,6 +43,8 @@ An internal error ends the session. Return the best available source location an
 | `vb run file.bas --dialect vba71 --target win64 --locale en-US` | Select the profile, for `check`, `run` and `inspect` (implemented). See [the profiles](#dialects-and-targets) |
 | `vb run script.vbs` | Run a VBScript file (implemented). The name selects the dialect |
 | `vb run app.vbp` | Run the modules of a Visual Basic 6 project from `Sub Main` (implemented). `vb inspect app.vbp` lists the project and opens none of its files |
+| `vb build Ledger.vbp -o ledger` | Make a native program from the same files that `vb run` takes (implemented). It takes `--entry`, `--module`, the profile and the limits like `vb run`, and `--opt 0`, `2` or `3`. See [native programs](#native-programs) |
+| `vb build file.bas --emit-blood DIR` | Write the generated Blood source to a folder and build nothing, unless `-o` is there too (implemented). Without `DIR` the folder is `file-blood` |
 | `vb inspect document.docm` | List modules and extraction diagnostics without starting the VM |
 
 With `--entry`, stdout holds what the program printed and then the value a Function returned.
@@ -285,6 +287,35 @@ The compiler puts the arguments of a call in the order of the parameters and fil
 
 `Like` compares UTF-16 units, and bytes when both texts are ASCII ([pattern.blood](../pkg/engine/pattern.blood)). A list without an end raises Error 93 only when a unit has to match it. The steps of a match count against the instruction limit.
 `vbTextCompare` treats the 973 letter pairs of `UCase` as equal and nothing else, so `ß` is not `ss` ([text_compare.blood](../pkg/engine/text_compare.blood)). The search reads the text where it is and folds a letter only when it compares it.
+
+## Native programs
+
+`vb build` translates the verified program into Blood source, and the Blood compiler makes an executable from it. The result has no lexer, parser, compiler, verifier or interpreter loop, and it needs neither `vb` nor `blood` to run. It takes `--arg`, `--arg-file`, `--max-instructions` and `--max-storage-bytes`, and gives the output, messages and exit codes of `vb run`.
+
+| Part | What it does |
+|---|---|
+| [pkg/codegen](../pkg/codegen/codegen.blood) | Takes a `VerifiedProgram` and gives the source files as texts. It has no capabilities, and the same program always gives the same text |
+| [native.blood](../pkg/engine/native.blood) | What generated code calls for texts, Variants, arrays, objects and errors. It uses [the functions of the interpreter](../pkg/engine/instructions.blood), so each rule has one implementation |
+| [pkg/launch](../pkg/launch/launch.blood) | Arguments, mapped files, output and exit codes, for `vb run` and for native programs |
+| [build.blood](../apps/cli/build.blood) | Writes a temporary workspace, runs `blood build`, and puts the executable in its place in one step. After an error there is no output file |
+
+The generated package `vba_prog` declares `caps: []` like the engine. Only the small `app_main` around it reads arguments and files.
+
+Each procedure becomes a function. Longs, Integers, Booleans and Doubles are variables of that function, and calls between procedures are calls of Blood functions. The code shows the source line above each statement:
+
+```blood
+/// `Sum`
+fn vba_Sum(mut rt: engine.Native, n0: i32) -> i32 {
+```
+
+- A procedure on numbers alone needs no frame in the engine. A call of it only counts its depth and its storage. If it calls nothing either, it counts instructions in a variable.
+- Loops and branches come back from the jumps of the bytecode ([flow.blood](../pkg/codegen/flow.blood)). A jump out of several loops sets a variable that the loops around it look at.
+- A procedure with `On Error` or `Resume`, or with a `GoTo` into a loop, becomes a loop over numbered steps, because an error can go on at any statement.
+- A procedure of more than 250 instructions is cut into several functions that share a struct with its numbers. The Blood compiler refuses functions of more than about a thousand statements.
+- The budget holds as in the interpreter. Instructions that cannot fail count together, and a stop still names the line of the first instruction behind the limit.
+- Members that are found at run time, `Class_Terminate` and event handlers have a frame that the engine opened. The generated `settle` runs them between two instructions, in the order of the interpreter.
+
+`vb build` needs the Blood compiler on `PATH` and the source of the engine. It looks for `pkg/engine` above the program `vb` and above the current folder, or takes the folder in `VB_ENGINE_DIR`. Exit 1 stands for a build that failed for such a reason. An error in the program gives the message and the exit code of `vb run`.
 
 ## Aliasing and error handling
 

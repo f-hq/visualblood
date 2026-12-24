@@ -22,7 +22,8 @@ Keep Microsoft Office measurements separate from predictions.
   - **P13**: The profiles `vba71`, `vba6`, `vb6` and `vbscript` for `win64` and `win32` ([profile.blood](../pkg/engine/profile.blood)), with conditional compilation ([conditional.blood](../pkg/engine/conditional.blood)), LongLong and `Declare`. VBScript is in [script.blood](../pkg/engine/script.blood), and `.vbp` projects are in [formats/vbp](../formats/vbp/vbp.blood) and [vb6.blood](../apps/cli/vb6.blood). `run_conformance.py --profile all` replays Excel and VBScript.
 - **Toolchain & host verified:** `blood 0.0.21 (#584b0f4c, store vintage #84dcf744)` on `aarch64-unknown-linux-gnu` with Clang `23.1.8` / LLD `23.1.8`.
 - **CLI verified:** `vb check tests/examples/hello.bas` exits `0` with no output; `vb run tests/examples/hello.bas` prints `Hello, Visual Blood`; `vb run tests/examples/fibonacci.bas` prints `55`; `vb run --max-instructions 50000000 bench/cases/fib_recursive/fib_batch.bas` prints `676500` (default budget halts with exit `5`, `VB5002`).
-- **Tests:** 379 Blood tests pass with 0 lint findings: the language in [language_tests.blood](../pkg/engine/language_tests.blood), projects in [project_tests.blood](../pkg/engine/project_tests.blood), and collections, loops and events in [library_object_tests.blood](../pkg/engine/library_object_tests.blood). Runs of 118,800 random and mutated programs in all dialects through the optimized `vb` gave no crash and no internal defect. 37,200 random programs gave the same output before and after arrays became values, and 84,960 before and after the fast calls.
+- **Tests:** 402 Blood tests pass with 0 lint findings: the language in [language_tests.blood](../pkg/engine/language_tests.blood), projects in [project_tests.blood](../pkg/engine/project_tests.blood), and collections, loops and events in [library_object_tests.blood](../pkg/engine/library_object_tests.blood). Runs of 118,800 random and mutated programs in all dialects through the optimized `vb` gave no crash and no internal defect. 37,200 random programs gave the same output before and after arrays became values, and 84,960 before and after the fast calls.
+- **Native programs:** `vb build` makes an executable from every kind of source that `vb run` takes ([how it works](ENGINE.md#native-programs)). `make check-native` finds no difference to Excel on 138 cases, to `cscript.exe` on 24 scripts and to `vb run` on errors, limits, whole tasks and random programs. 4,000 runs of random programs, most of them under random limits, gave the output, message, line and exit code of `vb run`.
 - **Entry arguments:** `vb run --arg TEXT` and `--arg-file FILE` pass texts, in order, to the `ByVal` String or Variant parameters of the entry. The CLI maps or reads the file, so the engine still has no IO, and a large file is [never copied](ENGINE.md#lent-texts). `--max-storage-bytes N` raises the 32 MiB default.
 - **vbgrep:** [vbgrep.bas](../bench/cases/vbgrep/vbgrep.bas) counts the lines of a 50 MB log that hold a fixed text. [run_vbgrep_bench.py](../tools/bench/run_vbgrep_bench.py) compares it with Python, GNU grep and ripgrep. See the numbers below.
 - **WebAssembly:** `make check-wasm` builds and tests `visualblood.wasm`, and `make check-blood-ui` tests the desktop in Chrome, and in Firefox where it is installed ([browsers.mjs](../demo/web/browsers.mjs) drives both). Neither module has imports. The desktop at `/` is `vb98.wasm` alone: windows, icons, menus, wallpaper and games are drawn in Blood ([desk.blood](../apps/vb98/desk.blood), [chrome.blood](../apps/vb98/chrome.blood), [view.blood](../apps/vb98/view.blood), [paint.blood](../apps/vb98/paint.blood)). [shell.js](../demo/web/shell.js) copies each frame to the canvas and passes input on. [font.mjs](../demo/web/font.mjs) has the pixel fonts of the page: whole pixels and no smoothing at any screen resolution. Headings from 16 points on use a font of the system, cut to whole pixels. The HTML desktop is gone. `visualblood.wasm` stays as the module for other pages.
@@ -53,6 +54,8 @@ Keep Microsoft Office measurements separate from predictions.
 
 ### Known limitations
 
+- `vb build` needs the Blood compiler and the source of the engine, which no installer brings along yet. Only Linux was tested.
+- In a native program, a procedure of more than 250 instructions, or with `On Error`, runs as numbered steps. Its loops gain less speed than others.
 - The corpus covers one case of each edge. The neighbors of the last 7 fixes, such as `Null Imp 5` or a `For` loop with a failed `Step`, were read from one extra Excel capture that is not in the corpus. [language_tests.blood](../pkg/engine/language_tests.blood) holds its values.
 - Two results of that capture are not reproduced. With a Double counter, `For i = 1 To 1 / zero` under `On Error Resume Next` keeps running in Excel from 1 without a limit, while the engine uses the limit it had.
 - Excel releases several object variables of one procedure in the order of an internal hash of their names. The engine uses the order of their declarations. Only objects whose `Class_Terminate` has visible effects show the difference.
@@ -96,10 +99,12 @@ Run these from the repository root.
 git status --short --branch
 make check-rc1
 make check
+make check-native
 git diff --check
 target/vb check tests/examples/hello.bas
 target/vb run tests/examples/hello.bas
 target/vb run tests/examples/fibonacci.bas
+target/vb build tests/examples/fibonacci.bas -o target/fibonacci
 target/vb run --max-instructions 50000000 bench/cases/fib_recursive/fib_batch.bas
 target/vb run tests/probes/VbaProbes.bas --entry VbaProbes.ProbeReport
 python3 tools/diff/run_conformance.py
