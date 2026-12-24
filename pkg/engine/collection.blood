@@ -1,0 +1,407 @@
+/// The `Collection` object and the enumerators of `For Each`.
+///
+/// An enumerator knows the item that comes next, as in Excel: an item that is added
+/// behind the last one, or right behind the current one, is not visited, and removing
+/// the next item moves the enumerator on. It does not keep its collection alive.
+namespace engine
+
+struct CollectionItem {
+    /// Never used twice in one collection.
+    serial: u64,
+    /// Folded key, or empty when the item has none.
+    key: str,
+    has_key: bool,
+    value: VbaValue,
+}
+
+struct CollectionData {
+    items: Vec<CollectionItem>,
+    /// Folded key to serial.
+    keys: Map<str, u64>,
+    next_serial: u64,
+    /// Whether serials ascend, which lets a search for one halve its range.
+    is_sorted: bool,
+    /// Enumerators that may still run. Some have ended.
+    enumerators: Vec<ObjRef>,
+    bytes: u64,
+}
+
+fn CollectionData.new() -> CollectionData {
+    CollectionData { items: [], keys: Map.new(), next_serial: 1, is_sorted: true, enumerators: [], bytes: 0 }
+}
+
+/// Where an enumerator takes its items from.
+@derive(Copy)
+enum EnumSource {
+    Ended,
+    /// `next` is the serial of an item.
+    Items { collection: ObjRef },
+    /// `next` is an offset. The array stays locked until the enumerator ends.
+    Array { at: ArrayAt },
+}
+
+@derive(Copy)
+struct Enumerator {
+    source: EnumSource,
+    next: u64,
+}
+
+/// Storage charged for one item, without text.
+priv const ITEM_BYTES: u64 = 96
+
+/// Argument value for one that the caller left out: the error that VBA uses too.
+priv const MISSING: VbaValue = .ErrVal(448i32)
+
+// ---- Keys ---------------------------------------------------------------
+
+/// Folds a key. Excel compares keys as its text comparison does: without case, and
+/// with `ß` equal to `ss`. This covers Latin, Greek and Cyrillic letters.
+fn fold_key(key: str) -> str {
+    let is_ascii = true
+    for i in 0..key.len() {
+        is_ascii = is_ascii && key.byte(i) < 0x80u8
+    }
+    if is_ascii {
+        return ascii_lower(key)
+    }
+    let out: Vec<u8> = Vec.with_capacity(key.len())
+    let i: u64 = 0
+    while i < key.len() {
+        let a = key.byte(i)
+        if a < 0xC3u8 || a > 0xD1u8 || i + 1 >= key.len() {
+            out.push(ascii_lower_byte(a))
+            i = i + 1
+            continue
+        }
+        let c = ((a & 0x1Fu8).to_u32() << 6) | (key.byte(i + 1) & 0x3Fu8).to_u32()
+        i = i + 2
+        if c == 0xDFu32 {
+            out.push(0x73u8)
+            out.push(0x73u8)
+            continue
+        }
+        let low = lower_letter(c)
+        out.push((0xC0u32 | (low >> 6)).to_u8())
+        out.push((0x80u32 | (low & 0x3Fu32)).to_u8())
+    }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => key.clone() }
+}
+
+/// Lowercase form of a letter from U+00C0 to U+045F.
+priv fn lower_letter(c: u32) -> u32 {
+    if (c >= 0xC0u32 && c <= 0xDEu32 && c != 0xD7u32) || (c >= 0x391u32 && c <= 0x3A9u32) || (c >= 0x410u32 && c <= 0x42Fu32) {
+        return c + 32u32
+    }
+    if c >= 0x400u32 && c <= 0x40Fu32 {
+        return c + 80u32
+    }
+    // These pairs stand next to each other, the capital first.
+    let is_even_pair = (c >= 0x100u32 && c <= 0x137u32 && c != 0x130u32) || (c >= 0x14Au32 && c <= 0x177u32)
+    let is_odd_pair = (c >= 0x139u32 && c <= 0x148u32) || (c >= 0x179u32 && c <= 0x17Eu32)
+    if (is_even_pair && c % 2u32 == 0u32) || (is_odd_pair && c % 2u32 == 1u32) { c + 1u32 } else { c }
+}
+
+// ---- Items --------------------------------------------------------------
+
+/// Offset of the item with a serial, which must exist or have existed.
+fn Vm.offset_of(mut vm: Vm, object: u64, serial: u64) -> Option<u64> {
+    let items = vm.objects[object].items.items.view_of()
+    if !vm.objects[object].items.is_sorted {
+        for i in 0..items.len {
+            if items[i].serial == serial {
+                vm.steps = vm.steps + i / 32
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = items.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if items[mid].serial < serial {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < items.len && items[lo].serial == serial { .Some(lo) } else { .None }
+}
+
+/// Finds the item that an index or a key names: Error 9 for a position outside the
+/// collection, Error 5 for an unknown key, and Error 13 for any other value.
+fn Vm.find_item(mut vm: Vm, object: u64, index: VbaValue) -> Result<u64, Fault> {
+    if index is .Str(key) {
+        if vm.objects[object].items.keys.lookup(fold_key(key)) is .Some(serial) {
+            if vm.offset_of(object, serial) is .Some(at) {
+                return .Ok(at)
+            }
+        }
+        return .Err(numbered_fault(5i32))
+    }
+    if index is .Null | .Obj(_) | .ErrVal(_) {
+        return .Err(numbered_fault(13i32))
+    }
+    let n = match vba_clng(index) {
+        .Ok(x) => x,
+        .Err(_) => return .Err(numbered_fault(13i32)),
+    }
+    if n < 1i32 || n.to_u64() > vm.objects[object].items.items.len() {
+        return .Err(numbered_fault(9i32))
+    }
+    .Ok(n.to_u64() - 1)
+}
+
+/// `Add item, key, before, after`. A left-out argument is `MISSING`.
+priv fn Vm.add_item(mut vm: Vm, object: u64, args: [VbaValue]) -> Result<(), Fault> {
+    let has_before = args.len > 2 && args[2] != MISSING
+    let has_after = args.len > 3 && args[3] != MISSING
+    if has_before && has_after {
+        return .Err(numbered_fault(5i32))
+    }
+    let key = ""
+    let has_key = args.len > 1 && args[1] != MISSING
+    if has_key {
+        let .Str(text) = args[1] else { return .Err(numbered_fault(13i32)) }
+        key = fold_key(text)
+        if vm.objects[object].items.keys.contains(key) {
+            return .Err(numbered_fault(457i32))
+        }
+    }
+    let count = vm.objects[object].items.items.len()
+    let at = count
+    if has_before {
+        at = vm.find_item(object, args[2])?
+    } else if has_after {
+        at = vm.find_item(object, args[3])? + 1
+    }
+    let size = ITEM_BYTES + key.len() * 2 + value_text_bytes(args[0])
+    vm.reserve(size)?
+    vm.charge_bytes(size + (count - at) * 8)
+    vm.live_bytes = vm.live_bytes + size
+    vm.retain(args[0])
+    let serial = vm.objects[object].items.next_serial
+    vm.objects[object].items.next_serial = serial + 1
+    vm.objects[object].items.bytes = vm.objects[object].items.bytes + size
+    if has_key {
+        vm.objects[object].items.keys.insert(key.clone(), serial)
+    }
+    if at < count {
+        vm.objects[object].items.is_sorted = false
+    }
+    let item = CollectionItem { serial, key: move key, has_key, value: args[0].clone() }
+    if at == count {
+        vm.objects[object].items.items.push(move item)
+        return .Ok(())
+    }
+    try {
+        vm.objects[object].items.items.insert(at, move item)?
+        .Ok(())
+    } catch {
+        std.NotFound { .. } => .Err(numbered_fault(9i32)),
+    }
+}
+
+priv fn Vm.remove_item(mut vm: Vm, object: u64, index: VbaValue) -> Result<(), Fault> {
+    let at = vm.find_item(object, index)?
+    let count = vm.objects[object].items.items.len()
+    vm.charge_bytes((count - at) * 8)
+    let after = if at + 1 < count { vm.objects[object].items.items[at + 1].serial } else { 0 }
+    let gone = try {
+        vm.objects[object].items.items.remove(at)?
+    } catch {
+        std.NotFound { .. } => return .Err(numbered_fault(9i32)),
+    }
+    for r in vm.objects[object].items.enumerators.clone() {
+        let i = r.index.to_u64()
+        if vm.objects[i].is_alive && vm.objects[i].generation == r.generation && vm.objects[i].cursor.next == gone.serial {
+            vm.objects[i].cursor = Enumerator { next: after, ..vm.objects[i].cursor }
+        }
+    }
+    if gone.has_key {
+        let _ = vm.objects[object].items.keys.remove(gone.key)
+    }
+    if count == 1 {
+        vm.objects[object].items.is_sorted = true
+    }
+    let size = ITEM_BYTES + gone.key.len() * 2 + value_text_bytes(gone.value)
+    vm.objects[object].items.bytes = vm.objects[object].items.bytes - size
+    vm.live_bytes = vm.live_bytes - size
+    vm.release(gone.value)
+    .Ok(())
+}
+
+/// Runs a member of a collection. The arguments are references of the current frame.
+fn Vm.call_collection(mut vm: Vm, prog: Program, object: u64, name: u16, mode: MemberMode, args: [u16], dst: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let class = prog.classes[vm.objects[object].class.to_u64()]
+    let is_put = mode == .Let || mode == .Set
+    let target = if name == DEFAULT_NAME { class.default_member } else { find_member(class, name) }
+    let .Some(.Collection { op }) = target else { return .Err(numbered_fault(438i32)) }
+    if is_put {
+        let has_index = op == .Item && args.len > 1
+        return .Err(numbered_fault(if has_index { 451i32 } else { 438i32 }))
+    }
+    let values: Vec<VbaValue> = Vec.with_capacity(args.len)
+    for reg in args {
+        values.push(vm.load_ref(vm.refs[b.refs + reg.to_u64()])?)
+    }
+    let result: VbaValue = .Empty
+    match op {
+        .Add => {
+            if args.len == 0 || args.len > 4 || values[0] == MISSING {
+                return .Err(numbered_fault(450i32))
+            }
+            vm.add_item(object, values.view_of())?
+        },
+        .Count => {
+            if args.len > 0 {
+                return .Err(numbered_fault(451i32))
+            }
+            result = .Long(vm.objects[object].items.items.len().to_i32())
+        },
+        .Item => {
+            if args.len != 1 {
+                return .Err(numbered_fault(450i32))
+            }
+            let at = vm.find_item(object, values[0])?
+            result = vm.objects[object].items.items[at].value.clone()
+        },
+        .Remove => {
+            if args.len != 1 {
+                return .Err(numbered_fault(450i32))
+            }
+            vm.remove_item(object, values[0])?
+        },
+        .NewEnum => result = .Obj(vm.enumerate_items(object)?),
+    }
+    vm.store_var(b.vars + dst.to_u64(), move result)
+}
+
+/// Takes the items of a collection that ends, and releases them in their order.
+fn Vm.drop_items(mut vm: Vm, object: u64) {
+    let items = std.mem.take(mut vm.objects[object].items.items)
+    vm.live_bytes = vm.live_bytes - vm.objects[object].items.bytes
+    vm.objects[object].items = CollectionData.new()
+    for item in items {
+        vm.release(item.value)
+    }
+}
+
+// ---- Enumerators --------------------------------------------------------
+
+priv fn Vm.add_enumerator(mut vm: Vm, cursor: Enumerator) -> Result<ObjRef, Fault> {
+    vm.reserve(OBJECT_BYTES)?
+    vm.live_bytes = vm.live_bytes + OBJECT_BYTES
+    .Ok(vm.add_object(Object { cursor, ..Object.new(NO_CLASS, .Enumerator) }))
+}
+
+fn Vm.enumerate_items(mut vm: Vm, object: u64) -> Result<ObjRef, Fault> {
+    let collection = ObjRef { index: object.to_u32(), generation: vm.objects[object].generation }
+    let next = if vm.objects[object].items.items.is_empty() { 0 } else { vm.objects[object].items.items[0].serial }
+    let made = vm.add_enumerator(Enumerator { source: .Items { collection }, next })?
+    let running: Vec<ObjRef> = [made]
+    for r in vm.objects[object].items.enumerators {
+        let i = r.index.to_u64()
+        if vm.objects[i].is_alive && vm.objects[i].generation == r.generation {
+            running.push(r)
+        }
+    }
+    vm.objects[object].items.enumerators = move running
+    .Ok(made)
+}
+
+/// Error 92 for an array without storage.
+fn Vm.enumerate_array(mut vm: Vm, at: ArrayAt) -> Result<ObjRef, Fault> {
+    if !vm.array(at).allocated {
+        return .Err(numbered_fault(92i32))
+    }
+    let made = vm.add_enumerator(Enumerator { source: .Array { at }, next: 0 })?
+    match at {
+        .Bank { at: i } => vm.arrays[i].lock(),
+        .Field { object, at: i } => vm.objects[object].arrays[i].lock(),
+    }
+    .Ok(made)
+}
+
+/// Ends an enumerator. Its array is still there: an enumerator never leaves the frame
+/// that made it, and that frame holds the array or runs a method of its object.
+fn Vm.end_enumerator(mut vm: Vm, object: u64) {
+    if vm.objects[object].cursor.source is .Array { at } {
+        match at {
+            .Bank { at: i } => vm.arrays[i].unlock(),
+            .Field { object: owner, at: i } => if i < vm.objects[owner].arrays.len() {
+                vm.objects[owner].arrays[i].unlock()
+            },
+        }
+    }
+    vm.objects[object].cursor = Enumerator { source: .Ended, next: 0 }
+}
+
+/// Runs `ForEachStart`. Error 424 for Nothing, 13 for a value that is no object, and
+/// 438 for an object without an enumerator.
+fn Vm.start_each(mut vm: Vm, prog: Program, linked: Linked, dst: u16, src: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let is_again = std.mem.take(mut vm.frames[vm.top].is_redirected)
+    let at = b.vars + (if is_again { dst } else { src }).to_u64()
+    let .Obj(r) = vm.vars[at] else { return .Err(numbered_fault(13i32)) }
+    if r.is_nothing() {
+        return .Err(numbered_fault(424i32))
+    }
+    let object = r.index.to_u64()
+    match vm.objects[object].kind {
+        .Collection => {
+            let made = vm.enumerate_items(object)?
+            vm.store_var(b.vars + dst.to_u64(), .Obj(made))
+        },
+        .Enumerator => if is_again { .Ok(()) } else { vm.store_var(b.vars + dst.to_u64(), .Obj(r)) },
+        .Host => .Err(host_stop(.UnsupportedFeature, "VB4003", "'For Each' over a host object is not supported yet")),
+        .Instance => {
+            let target = prog.classes[vm.objects[object].class.to_u64()].enum_member
+            let .Some(getter) = getter_of(target) else { return .Err(numbered_fault(438i32)) }
+            vm.read_into(prog, linked, r, getter, dst)
+        },
+    }
+}
+
+/// Runs `ForEachNext`. Gives whether there was an item.
+fn Vm.next_item(mut vm: Vm, dst: u16, items: u16, wants_object: bool) -> Result<bool, Fault> {
+    let b = vm.frames[vm.top].bases
+    let .Obj(r) = vm.vars[b.vars + items.to_u64()] else { return .Err(numbered_fault(92i32)) }
+    if r.is_nothing() || vm.objects[r.index.to_u64()].kind != .Enumerator {
+        return .Err(numbered_fault(92i32))
+    }
+    let i = r.index.to_u64()
+    let cursor = vm.objects[i].cursor
+    let found: Option<VbaValue> = .None
+    match cursor.source {
+        .Ended => {},
+        .Array { at } => {
+            if cursor.next < vm.array(at).elements.len() {
+                found = .Some(vm.array(at).elements[cursor.next].clone())
+                vm.objects[i].cursor = Enumerator { next: cursor.next + 1, ..cursor }
+            }
+        },
+        .Items { collection } => {
+            let owner = collection.index.to_u64()
+            let is_there = vm.objects[owner].is_alive && vm.objects[owner].generation == collection.generation
+            if is_there && cursor.next != 0 {
+                if vm.offset_of(owner, cursor.next) is .Some(at) {
+                    let list = vm.objects[owner].items.items.view_of()
+                    found = .Some(list[at].value.clone())
+                    let next = if at + 1 < list.len { list[at + 1].serial } else { 0 }
+                    vm.objects[i].cursor = Enumerator { next, ..cursor }
+                }
+            }
+        },
+    }
+    let .Some(v) = found else {
+        vm.store_var(b.vars + dst.to_u64(), .Empty)?
+        return .Ok(false)
+    }
+    if wants_object && !(v is .Obj(_)) {
+        return .Err(numbered_fault(424i32))
+    }
+    vm.store_var(b.vars + dst.to_u64(), move v)?
+    .Ok(true)
+}

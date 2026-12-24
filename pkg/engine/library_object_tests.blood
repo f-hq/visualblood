@@ -1,0 +1,134 @@
+/// Tests for Static variables, Collection, For Each, default members and events. What
+/// Excel does is in `tests/conformance`; these cover compile errors, limits and leaks.
+namespace engine
+
+priv const BELL: str = "Public Event Rang(ByVal n As Long)\nPublic Event Asked(answer As Long)\nPublic Sub Ring(ByVal n As Long)\nRaiseEvent Rang(n)\nEnd Sub"
+
+test "Static storage belongs to one procedure of one session" {
+    let source = "Sub Main()\nDebug.Print A & A & B\nEnd Sub\nFunction A() As Long\nStatic n As Long\nn = n + 1\nA = n\nEnd Function\nFunction B() As Long\nStatic n As Long\nn = n + 10\nB = n\nEnd Function"
+    assert run_text(source) == "1210\n"
+    let .Ok(vp) = compile_all([("Main.bas", source)], Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(first) = Session.open(vp.clone(), Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(second) = Session.open(vp.clone(), Limits.default()) else {
+        assert false
+        return
+    }
+    assert first.call_entry("A", []) is .Completed { value: .Some(.Long(1i32)), .. }
+    assert first.call_entry("A", []) is .Completed { value: .Some(.Long(2i32)), .. }
+    assert second.call_entry("A", []) is .Completed { value: .Some(.Long(1i32)), .. }
+    assert run_body("Static a As Long\nDim a As Long") == "VB2104@4:5"
+    assert run_text("Option Explicit\nSub Main()\nA\nn = 1\nEnd Sub\nSub A()\nStatic n\nEnd Sub") == "VB2103@4:1"
+}
+
+test "Collection calls that the compiler refuses" {
+    let decl = "Dim c As New Collection, x\n"
+    assert run_body("${decl}c.Missing") == "VB2123@4:1"
+    assert run_body("${decl}c.Add") == "VB2105@4:1"
+    assert run_body("${decl}x = c.Count(1)") == "VB2106@4:5"
+    assert run_body("${decl}x = c.Add(1)") == "VB2107@4:5"
+    assert run_body("${decl}c.Count = 1") == "VB2129@4:1"
+    assert run_body("${decl}Set c(1) = c") == "VB2129@4:1"
+    assert run_body("${decl}c.Add 1, Nope:=2") == "VB2105@4:10"
+    assert run_body("${decl}c.Add 1, Item:=2") == "VB2105@4:10"
+    assert run_body("${decl}c.Add Key:=\"a\", 2") == "VB2105@4:17"
+    assert run_body("Dim c As Collection, n As Long\nSet c = n") == "VB2126@4:9"
+    assert run_text("Sub Main()\nFoo 1, , 2\nFoo a:=1, b:=2, c:=3\nEnd Sub\nSub Foo(a, b, c)\nEnd Sub") == "VB2907@2:8 VB2907@3:5 VB2907@3:11 VB2907@3:17"
+}
+
+test "a class module can take the name Collection" {
+    assert run_all([("Main.bas", "Sub Main()\nDim c As New Collection\nDim v As New VBA.Collection\nDebug.Print c.Mine\nEnd Sub"), ("Collection.cls", "Function Mine() As Long\nMine = 7\nEnd Function")]) == "7\n"
+}
+
+test "keys do not depend on case" {
+    let body = "Dim c As New Collection\nc.Add 1, \"straße\"\nc.Add 2, \"ÉCOLE\"\nc.Add 3, \"Жук\"\nc.Add 4, \"Łódź\"\nc.Add 5, \"日本\"\nDebug.Print c(\"STRASSE\") & c(\"école\") & c(\"жУК\") & c(\"łÓDŹ\") & c(\"日本\")"
+    assert run_body(body) == "12345\n"
+}
+
+test "items and enumerators count against the storage limit" {
+    let limits = Limits { max_storage_bytes: 20_000, ..Limits.default() }
+    let head = "Sub Main()\nDim c As New Collection, x, i As Long\n"
+    assert run_at("${head}Do\nc.Add 1\nLoop\nEnd Sub", limits) == "VB5004@4:1"
+    assert run_at("${head}For i = 1 To 5000\nc.Add i, \"key\" & i\nc.Remove 1\nNext\nDebug.Print c.Count\nEnd Sub", limits) == "0\n"
+    assert run_at("${head}c.Add 1\nFor i = 1 To 5000\nFor Each x In c\nExit For\nNext\nNext\nDebug.Print x\nEnd Sub", limits) == "1\n"
+}
+
+test "a call gives back all the storage it used" {
+    let source = "Public Sub Main()\nDim c As New Collection, d As Collection, x, o As Object, a(1 To 3) As Object, w As New W, t As New T, n As Long\nFor n = 1 To 20\nc.Add New T, \"k\" & n, , \"\"\nNext\nEnd Sub\nPublic Sub Work()\nDim c As New Collection, x, o As Object, a(1 To 3) As Object, w As New W, t As New T, n As Long\nFor n = 1 To 20\nc.Add New T, \"k\" & n\nc.Add \"text\" & n\nNext\nFor n = 1 To 5\nc.Remove 3\nNext\nFor Each x In c\nIf c.Count > 30 Then c.Remove 1\nNext\nFor Each x In a\nIf x Is Nothing Then Exit For\nNext\nSet w.Src = t\nt.Ring 3\nSet o = t\no = \"longer text\"\nx = o & o\nw.Take o\nEnd Sub\n"
+    let t = "Public Event Rang(ByVal n As Long)\nPublic V As Variant\nAttribute V.VB_VarUserMemId = 0\nPublic Sub Ring(ByVal n As Long)\nRaiseEvent Rang(n)\nEnd Sub"
+    let w = "Public WithEvents Src As T\nPrivate Sub Src_Rang(ByVal n As Long)\nIf n > 0 Then Src.Ring n - 1\nEnd Sub\nPublic Sub Take(ByVal s As String)\nEnd Sub"
+    let .Ok(vp) = compile_all([("Main.bas", source), ("T.cls", t), ("W.cls", w)], Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(s) = Session.open(move vp, Limits.default()) else {
+        assert false
+        return
+    }
+    let before = s.vm.live_bytes
+    for _ in 0..3u64 {
+        assert s.call_entry("Work", []) is .Completed { .. }
+        assert s.vm.live_bytes == before
+        // An error on the way out gives it back as well.
+        assert s.call_entry("Main", []) is .Failed { .. }
+        assert s.vm.live_bytes == before
+    }
+    assert s.close().live_objects == 0
+}
+
+test "loops over what cannot be looped over" {
+    assert run_body("Dim n As Long, c As New Collection\nFor Each n In c\nNext") == "VB2111@4:1"
+    assert run_body("Dim o As Object, a(3) As Long\nFor Each o In a\nNext") == "VB2111@4:1"
+    assert run_body("Dim x, n As Long\nFor Each x In n\nNext") == "VB2126@4:15"
+    assert run_body("Dim x, c As New Collection\nFor Each x In c\nFor Each x In c\nNext\nNext") == "VB2112@5:1"
+    assert run_body("For Each y In z\nNext") == "VB2103@3:1 VB2103@3:15"
+    assert run_text("Sub Main()\nFor Each x In y\nNext\nEnd Sub") == "VB4013@2:1"
+}
+
+test "For Each finds arrays of other modules and objects" {
+    let other = ("Other.bas", "Public Items(1 To 2) As Long")
+    let holder = ("H.cls", "Private a(1 To 3) As Long\nPublic Function Sum() As Long\nDim x\na(2) = 5\nFor Each x In a\nSum = Sum + x + 1\nNext\nEnd Function")
+    assert run_all([("Main.bas", "Sub Main()\nDim x, h As New H\nOther.Items(2) = 4\nFor Each x In Other.Items\nDebug.Print x\nNext\nFor Each x In Items\nDebug.Print x\nNext\nDebug.Print h.Sum\nEnd Sub"), other, holder]) == "0\n4\n0\n4\n8\n"
+}
+
+/// Compiles class `Ear` next to `Bell`.
+priv fn with_ear(body: str) -> str {
+    run_all([("Main.bas", "Sub Main()\nEnd Sub"), ("Bell.cls", BELL), ("Ear.cls", body.clone())])
+}
+
+test "event declarations that VBA refuses" {
+    assert with_ear("Private WithEvents b As Bell\nPrivate Sub b_Rang(ByVal n As Long)\nEnd Sub\nPrivate Sub b_Other()\nEnd Sub") == ""
+    assert with_ear("Private WithEvents b As Bell\nPrivate Sub b_Rang(n As Long)\nEnd Sub") == "VB2137@Ear.cls:1"
+    assert with_ear("Private WithEvents b As Bell\nPrivate Function b_Rang(ByVal n As Long)\nEnd Function") == "VB2137@Ear.cls:1"
+    assert with_ear("Private WithEvents b As Bell\nPrivate Sub b_Rang()\nEnd Sub") == "VB2137@Ear.cls:1"
+    assert with_ear("Private WithEvents b As Ear") == "VB2136@Ear.cls:1"
+    assert with_ear("Private WithEvents b As Collection") == "VB2136@Ear.cls:1"
+    assert with_ear("Private WithEvents b As Object") == "VB2009@Ear.cls:1"
+    assert with_ear("Private WithEvents b As New Bell") == "VB2009@Ear.cls:1"
+    assert with_ear("Private Sub A()\nRaiseEvent Rang(1)\nEnd Sub") == "VB2135@Ear.cls:2"
+    assert with_ear("Event A()\nEvent a()") == "VB2104@Ear.cls:2"
+    assert with_ear("Event A(n As Long)\nSub B()\nRaiseEvent A\nEnd Sub") == "VB2105@Ear.cls:3"
+}
+
+test "an endless chain of events stops at the call depth" {
+    let ear = "Public WithEvents B As Bell\nPrivate Sub B_Rang(ByVal n As Long)\nB.Ring n + 1\nEnd Sub"
+    let main = "Sub Main()\nDim b As New Bell, e As New Ear\nSet e.B = b\nOn Error Resume Next\nb.Ring 1\nDebug.Print \"never\"\nEnd Sub"
+    assert run_all([("Main.bas", main), ("Bell.cls", BELL), ("Ear.cls", ear)]).starts_with("VB5001@")
+}
+
+test "a default member that names itself runs into the instruction limit" {
+    let knot = "Public Me2 As Variant\nAttribute Me2.VB_VarUserMemId = 0"
+    let main = "Sub Main()\nDim k As New Knot\nSet k.Me2 = k\nOn Error Resume Next\nDebug.Print k + 1\nEnd Sub"
+    assert run_all([("Main.bas", main), ("Knot.cls", knot)]) == "VB5002@Main.bas:5"
+}
+
+test "an error in a default member belongs to the statement that reads it" {
+    let bad = "Public Property Get V() As Long\nAttribute V.VB_UserMemId = 0\nErr.Raise 1000\nEnd Property"
+    let main = "Sub Main()\nDim b As New Bad, o As Object, n As Long\nOn Error Resume Next\nn = 1\nn = b + 1\nDebug.Print n & Err.Number\nErr.Clear\nSet o = b\nn = o + 1\nDebug.Print n & Err.Number\nEnd Sub"
+    assert run_all([("Main.bas", main), ("Bad.cls", bad)]) == "11000\n11000\n"
+}

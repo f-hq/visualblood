@@ -15,7 +15,7 @@ priv const UNTYPED: ObjectType = ObjectType { ty: .Variant, class: NO_CLASS }
 
 /// What stands in front of a dot.
 @derive(Copy, Eq, Show)
-priv enum Owner {
+enum Owner {
     Module { module: u32 },
     /// The `VBA` library.
     Library,
@@ -28,6 +28,34 @@ struct CallArgs {
     start: u32,
     count: u16,
 }
+
+/// Object that a member belongs to. It is evaluated after the arguments, as in Excel.
+@derive(Copy)
+enum Receiver {
+    /// The object whose method runs, or none in a standard module.
+    Own,
+    /// With `is_bare`, a name or member without the arguments behind it.
+    Expr { id: u32, is_bare: bool },
+    Variable { v: Variable },
+    /// Already in a register.
+    Value { v: Value },
+}
+
+fn whole(id: u32) -> Receiver {
+    .Expr { id, is_bare: false }
+}
+
+/// Right side of an assignment.
+@derive(Copy)
+struct NewValue {
+    id: u32,
+    /// Set when it is already in a register.
+    bound: Option<Value> = .None,
+}
+
+/// Names outside the VBA language that reach the system. A program for a host can name
+/// them, and the host then decides.
+const OUTWARD_NAMES: str = " appactivate chdir chdrive createobject deletesetting environ execute executeglobal filecopy getobject kill mkdir rmdir savesetting sendkeys setattr shell "
 
 // ---- Types --------------------------------------------------------------
 
@@ -49,24 +77,83 @@ priv fn Compiler.object_type(c: Compiler, m: Module, id: u32) -> ObjectType {
             }
             UNTYPED
         },
-        .Name { name } => {
-            if c.find_variable(name) is .Some(v) {
-                return ObjectType { ty: v.ty, class: v.class }
-            }
-            c.symbol_type(c.find_symbol(ascii_lower(name)))
-        },
-        .Call { name, .. } => c.symbol_type(if c.vars.lookup(ascii_lower(name)) is .Some(v) {
-            .Some(Symbol { module: c.module, is_public: false, kind: .Var { var: v } })
-        } else {
-            c.find_symbol(ascii_lower(name))
-        }),
-        .Member { object, name, .. } => match c.owner_of(m, object) {
-            .Module { module } => c.symbol_type(c.module_symbol(module, name)),
-            .Library => UNTYPED,
-            .Object { class } => if class == NO_CLASS { UNTYPED } else { c.symbol_type(c.class_symbol(class, name)) },
+        .Name { .. } => c.bare_type(m, id),
+        .Call { args, .. } | .Member { args, .. } => {
+            if !args.is_empty() && c.is_indexable(m, id) { c.default_type(c.bare_type(m, id)) } else { c.bare_type(m, id) }
         },
         _ => UNTYPED,
     }
+}
+
+/// Symbol that a name or a member stands for.
+priv fn Compiler.symbol_of(c: Compiler, m: Module, id: u32) -> Option<Symbol> {
+    match m.exprs[id.to_u64()].kind {
+        .Name { name } => match c.find_variable(name) {
+            .Some(var) => .Some(Symbol { module: c.module, is_public: false, kind: .Var { var } }),
+            .None => c.find_symbol(ascii_lower(name)),
+        },
+        // `F(1)` calls F, where the name alone can be its result.
+        .Call { name, .. } => match c.indexed_variable(name) {
+            .Some(var) => .Some(Symbol { module: c.module, is_public: false, kind: .Var { var } }),
+            .None => c.find_symbol(ascii_lower(name)),
+        },
+        .Member { object, name, .. } => match c.owner_of(m, whole(object)) {
+            .Module { module } => c.module_symbol(module, name),
+            .Library => .None,
+            .Object { class } => if class == NO_CLASS { .None } else { c.class_symbol(class, name) },
+        },
+        _ => .None,
+    }
+}
+
+/// `object_type` of a name or a member without its arguments.
+priv fn Compiler.bare_type(c: Compiler, m: Module, id: u32) -> ObjectType {
+    c.symbol_type(c.symbol_of(m, id))
+}
+
+/// Whether arguments behind a name or a member go to the default member of what it is.
+priv fn Compiler.is_indexable(c: Compiler, m: Module, id: u32) -> bool {
+    match c.symbol_of(m, id) {
+        .Some(Symbol { kind: .Var { var }, .. }) => var.is_indexable(),
+        .Some(Symbol { kind: .Proc { proc_id }, .. }) => c.returns_indexable(proc_id),
+        .Some(Symbol { kind: .Property { get_proc: .Some(proc_id), .. }, .. }) => c.returns_indexable(proc_id),
+        _ => false,
+    }
+}
+
+/// Whether a function takes no arguments and can return an object.
+fn Compiler.returns_indexable(c: Compiler, proc_id: u32) -> bool {
+    let sig = c.sigs[proc_id.to_u64()]
+    sig.params.is_empty() && sig.is_function && bank_of(sig.result) == .Var
+}
+
+/// Type of the default member of an object.
+priv fn Compiler.default_type(c: Compiler, t: ObjectType) -> ObjectType {
+    if t.ty != .Object { UNTYPED } else { c.symbol_type(c.default_symbol(t.class)) }
+}
+
+priv fn Compiler.receiver_type(c: Compiler, m: Module, r: Receiver) -> ObjectType {
+    match r {
+        .Own => ObjectType { ty: .Object, class: c.class },
+        .Expr { id, is_bare } => if is_bare { c.bare_type(m, id) } else { c.object_type(m, id) },
+        .Variable { v } => ObjectType { ty: v.ty, class: v.class },
+        .Value { v } => ObjectType { ty: v.ty, class: v.class },
+    }
+}
+
+/// Evaluates a receiver other than `Own`.
+priv fn Compiler.bind_receiver(mut c: Compiler, m: Module, r: Receiver) -> Option<Value> {
+    match r {
+        .Own => .None,
+        .Expr { id, is_bare } => if is_bare { c.bind_bare(m, id) } else { c.bind_expr(m, id, .None) },
+        .Variable { v } => c.read_variable(v, "", .None, Span {}),
+        .Value { v } => .Some(v),
+    }
+}
+
+/// Expressions that a receiver still has to evaluate.
+priv fn receiver_exprs(r: Receiver) -> Vec<u32> {
+    if r is .Expr { id, .. } { [id] } else { [] }
 }
 
 priv fn Compiler.symbol_type(c: Compiler, symbol: Option<Symbol>) -> ObjectType {
@@ -82,14 +169,34 @@ priv fn Compiler.symbol_type(c: Compiler, symbol: Option<Symbol>) -> ObjectType 
 
 /// Public member of a class.
 priv fn Compiler.class_symbol(c: Compiler, class: u16, name: str) -> Option<Symbol> {
+    if class.to_u64() >= c.class_modules.len() {
+        return .None
+    }
     let module = c.class_modules[class.to_u64()]
     let .Some(id) = c.scopes[module.to_u64()].names.lookup(ascii_lower(name)) else { return .None }
     let symbol = c.symbols[id.to_u64()]
     if symbol.is_public { .Some(symbol) } else { .None }
 }
 
-priv fn Compiler.owner_of(c: Compiler, m: Module, object: u32) -> Owner {
-    if m.exprs[object.to_u64()].kind is .Name { name } {
+/// Default member of a class module.
+priv fn Compiler.default_symbol(c: Compiler, class: u16) -> Option<Symbol> {
+    if class.to_u64() >= c.class_modules.len() {
+        return .None
+    }
+    let scope = c.scopes[c.class_modules[class.to_u64()].to_u64()]
+    if scope.default_member.is_empty() {
+        return .None
+    }
+    let .Some(id) = scope.names.lookup(ascii_lower(scope.default_member)) else { return .None }
+    .Some(c.symbols[id.to_u64()])
+}
+
+priv fn Compiler.is_collection(c: Compiler, class: u16) -> bool {
+    class != NO_CLASS && c.classes[class.to_u64()].kind == .Collection
+}
+
+fn Compiler.owner_of(c: Compiler, m: Module, r: Receiver) -> Owner {
+    if r is .Expr { id, is_bare: false } && m.exprs[id.to_u64()].kind is .Name { name } {
         if c.find_variable(name).is_none() {
             if c.find_module(name) is .Some(module) {
                 return .Module { module }
@@ -99,7 +206,7 @@ priv fn Compiler.owner_of(c: Compiler, m: Module, object: u32) -> Owner {
             }
         }
     }
-    let t = c.object_type(m, object)
+    let t = c.receiver_type(m, r)
     .Object { class: if t.ty == .Object { t.class } else { NO_CLASS } }
 }
 
@@ -115,11 +222,37 @@ fn Compiler.may_be_object(c: Compiler, m: Module, id: u32, v: Value) -> bool {
     }
 }
 
-/// Raises the error of using an object as a plain value where that can happen.
-fn Compiler.check_plain(mut c: Compiler, m: Module, id: u32, v: Value) {
-    if c.may_be_object(m, id, v) {
-        c.emit(.CheckValue { src: v.reg })
+/// Gives the value of the default member where the expression can be an object. A
+/// variable itself keeps its object.
+fn Compiler.plain(mut c: Compiler, m: Module, id: u32, v: Value, how: PlainUse) -> Value {
+    if !c.may_be_object(m, id, v) {
+        return v
     }
+    let dst = if c.is_kept(v) { c.temp(.Var) } else { v.reg }
+    c.emit(.PlainValue { dst, src: v.reg, how })
+    Value { ty: .Variant, reg: dst }
+}
+
+// ---- Host ---------------------------------------------------------------
+
+/// Whether a name that the program does not declare belongs to the host.
+fn Compiler.is_host_root(c: Compiler, key: str) -> bool {
+    c.has_host && (word_in(OUTWARD_NAMES, key) || has_name(c.host_roots.view_of(), key))
+}
+
+fn Compiler.bind_host_root(mut c: Compiler, name: str) -> Value {
+    let index = c.used_roots.len()
+    for i in 0..c.used_roots.len() {
+        if ascii_eq_ignore_case(c.used_roots[i], name) {
+            index = i
+        }
+    }
+    if index == c.used_roots.len() {
+        c.used_roots.push(name.clone())
+    }
+    let dst = c.temp(.Var)
+    c.emit(.HostRoot { dst, name: index.to_u16() })
+    Value { ty: .Object, reg: dst }
 }
 
 // ---- Object expressions -------------------------------------------------
@@ -222,7 +355,24 @@ fn Compiler.bind_member(
 ) -> Option<Value> {
     let span = m.exprs[id.to_u64()].span
     let .Member { object, name, args } = m.exprs[id.to_u64()].kind else { return .None }
-    let class = match c.owner_of(m, object) {
+    c.bind_member_of(m, whole(object), name, args.view_of(), needs_value, want, span)
+}
+
+fn Compiler.bind_member_of(
+    mut c: Compiler,
+    m: Module,
+    owner: Receiver,
+    name: str,
+    args: [u32],
+    needs_value: bool,
+    want: Option<Value>,
+    span: Span,
+) -> Option<Value> {
+    if name.is_empty() {
+        let .Some(object) = c.bind_receiver(m, owner) else { return .None }
+        return c.bind_default_get(m, object, args, needs_value, want, span)
+    }
+    let class = match c.owner_of(m, owner) {
         .Library => {
             let .Some(target) = find_library_name(ascii_lower(name)) else {
                 if find_library_constant(ascii_lower(name)) is .Some(v) {
@@ -231,19 +381,22 @@ fn Compiler.bind_member(
                 c.report_unknown(name, true, span)
                 return .None
             }
-            return c.bind_library_call(m, target, name, args.view_of(), want, span)
+            return c.bind_library_call(m, target, name, args, want, span)
         },
         .Module { module } => {
             let .Some(symbol) = c.module_symbol(module, name) else {
                 c.invalid("VB2123", "module '${c.scopes[module.to_u64()].name}' has no public member '$name'", span)
                 return .None
             }
-            return c.bind_module_member(m, symbol, name, args.view_of(), needs_value, want, span)
+            return c.bind_module_member(m, symbol, name, args, needs_value, want, span)
         },
         .Object { class } => class,
     }
-    if class == NO_CLASS {
-        return c.bind_late(m, object, name, args.view_of(), if needs_value { .Get } else { .Call }, .None)
+    if class == NO_CLASS || c.is_collection(class) {
+        if class != NO_CLASS && !c.check_collection_call(class, name, args.len, needs_value, span) {
+            return .None
+        }
+        return c.bind_late(m, owner, name, args, if needs_value { .Get } else { .Call }, .None)
     }
     let .Some(symbol) = c.class_symbol(class, name) else {
         c.invalid("VB2123", "class '${c.classes[class.to_u64()].name}' has no public member '$name'", span)
@@ -251,16 +404,20 @@ fn Compiler.bind_member(
     }
     let proc_id = match symbol.kind {
         .Var { var } => {
-            if args.len() > 0 {
-                c.unsupported("VB2924", "default members are not supported yet", span)
-                return .None
+            if args.len > 0 {
+                if !var.is_indexable() {
+                    c.invalid("VB2109", "'$name' is a variable, not a function or array", span)
+                    return .None
+                }
+                let .Some(object) = c.bind_member_of(m, owner, name, [], true, .None, span) else { return .None }
+                return c.bind_default_get(m, object, args, needs_value, want, span)
             }
-            let .Some(owner) = c.bind_expr(m, object, .None) else { return .None }
+            let .Some(object) = c.bind_receiver(m, owner) else { return .None }
             let .Field { field } = var.place else { return .None }
             let dst = c.dest(bank_of(var.ty), want)
-            c.emit(.LoadField { dst, obj: owner.reg, class, field, ty: var.ty })
+            c.emit(.LoadField { dst, obj: object.reg, class, field, ty: var.ty })
             if var.is_new {
-                let _ = c.emit_auto_new_field(class, owner.reg, var, dst)
+                let _ = c.emit_auto_new_field(class, object.reg, var, dst)
             }
             return .Some(Value { ty: var.ty, reg: dst, class: var.class })
         },
@@ -271,7 +428,59 @@ fn Compiler.bind_member(
             return .None
         },
     }
-    c.bind_method(m, proc_id, name, .Some(object), args.view_of(), needs_value, want, span)
+    c.bind_method(m, proc_id, name, owner, args, needs_value, want, span)
+}
+
+/// Checks a member of a variable declared `As Collection`.
+priv fn Compiler.check_collection_call(mut c: Compiler, class: u16, name: str, count: u64, needs_value: bool, span: Span) -> bool {
+    let id = c.member_name(name)
+    let .Some(.Collection { op }) = find_member(c.classes[class.to_u64()], id) else {
+        c.invalid("VB2123", "class 'Collection' has no public member '$name'", span)
+        return false
+    }
+    let bounds: (u64, u64) = match op {
+        .Add => (1, 4),
+        .Item | .Remove => (1, 1),
+        .Count | .NewEnum => (0, 0),
+    }
+    if !c.check_arg_count(name, count, bounds.0, bounds.1, span) {
+        return false
+    }
+    if needs_value && (op == .Add || op == .Remove) {
+        c.invalid("VB2107", "Sub '$name' does not return a value", span)
+        return false
+    }
+    true
+}
+
+/// Reads the default member of an object that is in a register.
+fn Compiler.bind_default_get(
+    mut c: Compiler,
+    m: Module,
+    object: Value,
+    args: [u32],
+    needs_value: bool,
+    want: Option<Value>,
+    span: Span,
+) -> Option<Value> {
+    if object.kind() != .Var {
+        c.invalid("VB2126", "an object is needed in front of these arguments", span)
+        return .None
+    }
+    let held = c.hold(object, m, args)
+    let found: Option<u32> = if held.ty != .Object {
+        .None
+    } else {
+        match c.default_symbol(held.class) {
+            .Some(Symbol { kind: .Proc { proc_id }, .. }) => .Some(proc_id),
+            .Some(Symbol { kind: .Property { get_proc, .. }, .. }) => get_proc,
+            _ => .None,
+        }
+    }
+    if found is .Some(proc_id) && c.sigs[proc_id.to_u64()].params.len() == args.len {
+        return c.bind_method(m, proc_id, c.sigs[proc_id.to_u64()].name.clone(), .Value { v: held }, args, needs_value, want, span)
+    }
+    c.bind_late(m, .Value { v: held }, "", args, if needs_value { .Get } else { .Call }, .None)
 }
 
 /// `emit_auto_new` for a field of another object.
@@ -301,7 +510,7 @@ priv fn Compiler.bind_module_member(
     match symbol.kind {
         .Const { index } => c.emit_const(c.consts[index.to_u64()].value.clone(), want),
         .Var { var } => {
-            if var.place is .Array { .. } {
+            if var.place is .Array { .. } || (args.len > 0 && var.is_indexable()) {
                 return c.bind_element(m, var, name, args, want, span)
             }
             if args.len > 0 {
@@ -311,7 +520,7 @@ priv fn Compiler.bind_module_member(
             c.read_variable(var, name, want, span)
         },
         .Proc { proc_id } | .Property { get_proc: .Some(proc_id), .. } => {
-            c.bind_method(m, proc_id, name, .None, args, needs_value, want, span)
+            c.bind_method(m, proc_id, name, .Own, args, needs_value, want, span)
         },
         _ => {
             c.invalid("VB2129", "property '$name' cannot be read", span)
@@ -320,21 +529,25 @@ priv fn Compiler.bind_module_member(
     }
 }
 
-/// Calls a procedure whose id is known. `object` is the expression before the dot of a
-/// method. As in Excel it is evaluated after the arguments.
+/// Calls a procedure whose id is known. Arguments of one that takes none go to the
+/// default member of its result.
 priv fn Compiler.bind_method(
     mut c: Compiler,
     m: Module,
     proc_id: u32,
     name: str,
-    object: Option<u32>,
+    owner: Receiver,
     args: [u32],
     needs_value: bool,
     want: Option<Value>,
     span: Span,
 ) -> Option<Value> {
-    let wanted = c.sigs[proc_id.to_u64()].params.len()
-    if !c.check_arg_count(name, args.len, wanted, wanted, span) {
+    if args.len > 0 && c.returns_indexable(proc_id) {
+        let .Some(result) = c.bind_method(m, proc_id, name, owner, [], true, .None, span) else { return .None }
+        return c.bind_default_get(m, result, args, needs_value, want, span)
+    }
+    let params = c.sigs[proc_id.to_u64()].params.clone()
+    if !c.check_arg_count(name, args.len, params.len(), params.len(), span) {
         return .None
     }
     let is_function = c.sigs[proc_id.to_u64()].is_function
@@ -342,8 +555,8 @@ priv fn Compiler.bind_method(
         c.invalid("VB2107", "Sub '$name' does not return a value", span)
         return .None
     }
-    let .Some(regs) = c.bind_arg_regs(m, proc_id, args) else { return .None }
-    let .Some(packed) = c.pack_args(m, proc_id, object, regs.view_of()) else { return .None }
+    let .Some(regs) = c.bind_arg_regs(m, params.view_of(), args) else { return .None }
+    let .Some(packed) = c.pack_args(m, proc_id, owner, regs.view_of()) else { return .None }
     if !needs_value {
         c.emit(.Call { proc_id, arg_start: packed.start, arg_count: packed.count, has_dst: false, dst: 0u16 })
         // The caller of a statement ignores this value.
@@ -356,12 +569,11 @@ priv fn Compiler.bind_method(
     .Some(Value { ty, reg: dst, class })
 }
 
-/// Writes argument registers to the table, the object of a method first. Without
-/// `object` a method of the current class runs on `Me`.
-fn Compiler.pack_args(mut c: Compiler, m: Module, proc_id: u32, object: Option<u32>, regs: [u16]) -> Option<CallArgs> {
+/// Writes argument registers to the table, the object of a method first.
+fn Compiler.pack_args(mut c: Compiler, m: Module, proc_id: u32, owner: Receiver, regs: [u16]) -> Option<CallArgs> {
     let me: Option<u16> = .None
-    if object is .Some(id) {
-        let .Some(v) = c.bind_expr(m, id, .None) else { return .None }
+    if !(owner is .Own) {
+        let .Some(v) = c.bind_receiver(m, owner) else { return .None }
         c.emit(.RequireObject { src: v.reg })
         me = .Some(v.reg)
     } else if c.sigs[proc_id.to_u64()].class != NO_CLASS {
@@ -380,47 +592,63 @@ fn Compiler.pack_args(mut c: Compiler, m: Module, proc_id: u32, object: Option<u
 // ---- Late binding -------------------------------------------------------
 
 /// Binds an access that finds its member at run time. Arguments come first, then the
-/// new value, and the object last, as in Excel.
+/// new value, and the object last, as in Excel. An empty name is the default member.
 priv fn Compiler.bind_late(
     mut c: Compiler,
     m: Module,
-    object: u32,
+    object: Receiver,
     name: str,
     args: [u32],
     mode: MemberMode,
-    value: Option<u32>,
+    value: Option<NewValue>,
 ) -> Option<Value> {
     let regs: Vec<u16> = []
     let owner: Option<Value> = .None
+    let t = c.receiver_type(m, object)
+    let slots: Vec<Option<u32>> = []
+    if t.ty == .Object && c.is_collection(t.class) {
+        let .Some(ordered) = c.order_collection_args(m, name, args) else { return .None }
+        slots = move ordered
+    } else {
+        for arg in args {
+            slots.push(.Some(arg))
+        }
+    }
     if mode == .Set {
-        owner = c.bind_expr(m, object, .None)
+        owner = c.bind_receiver(m, object)
         if owner.is_none() {
             return .None
         }
     }
-    for arg in args {
-        let .Some(reg) = c.bind_late_arg(m, arg) else { return .None }
-        regs.push(reg)
+    for slot in slots {
+        if slot is .Some(arg) && !(m.exprs[arg.to_u64()].kind is .Missing) {
+            let .Some(reg) = c.bind_late_arg(m, arg) else { return .None }
+            regs.push(reg)
+        } else {
+            let dst = c.temp(.Var)
+            c.emit(.ConstMissing { dst })
+            regs.push(c.late_temp(Value { ty: .Variant, reg: dst }))
+        }
     }
-    if value is .Some(id) {
-        let .Some(v) = c.bind_expr(m, id, .None) else { return .None }
-        if mode == .Let {
-            c.check_plain(m, id, v)
-        } else if c.to_object(v, NO_CLASS, m.exprs[id.to_u64()].span).is_none() {
+    if value is .Some(new) {
+        let bound = if new.bound.is_some() { new.bound } else { c.bind_expr(m, new.id, .None) }
+        let .Some(v) = bound else { return .None }
+        if mode == .Set && c.to_object(v, NO_CLASS, m.exprs[new.id.to_u64()].span).is_none() {
             return .None
         }
         regs.push(c.late_temp(v))
     }
     if owner.is_none() {
-        owner = c.bind_expr(m, object, .None)
+        owner = c.bind_receiver(m, object)
     }
     let .Some(found) = owner else { return .None }
     if found.kind() != .Var {
-        c.invalid("VB2126", "an object is needed in front of '.$name'", m.exprs[object.to_u64()].span)
+        let span = if object is .Expr { id, .. } { m.exprs[id.to_u64()].span } else { Span { line: c.line, ..Span {} } }
+        c.invalid("VB2126", "an object is needed in front of '.$name'", span)
         return .None
     }
     if regs.len() > 255 {
-        c.unsupported("VB2907", "a call with more than 255 arguments is not supported", m.exprs[object.to_u64()].span)
+        c.unsupported("VB2907", "a call with more than 255 arguments is not supported", Span { line: c.line, ..Span {} })
         return .None
     }
     let start = c.call_arg_regs.len().to_u32()
@@ -428,9 +656,43 @@ priv fn Compiler.bind_late(
         c.call_arg_regs.push(reg)
     }
     let dst = c.temp(.Var)
-    let member = c.member_name(ascii_lower(name))
+    let member = if name.is_empty() { DEFAULT_NAME } else { c.member_name(name) }
     c.emit(.CallMember { obj: found.reg, name: member, mode, arg_count: regs.len().to_u8(), dst, arg_start: start })
     .Some(Value { ty: .Variant, reg: dst })
+}
+
+/// Puts the named arguments of a Collection member in their places. `.None` in a place
+/// is a left-out argument.
+priv fn Compiler.order_collection_args(mut c: Compiler, m: Module, name: str, args: [u32]) -> Option<Vec<Option<u32>>> {
+    let names: [str] = if ascii_eq_ignore_case(name, "add") { ["item", "key", "before", "after"] } else { ["index"] }
+    let slots: Vec<Option<u32>> = []
+    let has_names = false
+    for arg in args {
+        let .NamedArg { name: wanted, value } = m.exprs[arg.to_u64()].kind else {
+            if has_names {
+                c.invalid("VB2105", "an argument without a name cannot follow one with a name", m.exprs[arg.to_u64()].span)
+                return .None
+            }
+            slots.push(.Some(arg))
+            continue
+        }
+        has_names = true
+        let place = names.len
+        for i in 0..names.len {
+            if ascii_eq_ignore_case(names[i], wanted) {
+                place = i
+            }
+        }
+        if place == names.len || (place < slots.len() && slots[place].is_some()) {
+            c.invalid("VB2105", "'$name' has no free argument '$wanted'", m.exprs[arg.to_u64()].span)
+            return .None
+        }
+        for _ in slots.len()..place + 1 {
+            slots.push(.None)
+        }
+        slots[place] = .Some(value)
+    }
+    .Some(move slots)
 }
 
 /// Passes a variable itself, so that a ByRef parameter can change it, and any other
@@ -448,7 +710,7 @@ priv fn Compiler.bind_late_arg(mut c: Compiler, m: Module, id: u32) -> Option<u1
             }
         },
         .Call { name, args } => {
-            if c.indexed_variable(name) is .Some(v) {
+            if c.indexed_variable(name) is .Some(v) && v.place is .Array { .. } {
                 return c.ref_element(m, v, name, args.view_of(), expr.span)
             }
         },
@@ -470,56 +732,146 @@ priv fn Compiler.late_temp(mut c: Compiler, v: Value) -> u16 {
 
 // ---- Assignment ---------------------------------------------------------
 
-/// Binds an assignment to a member, or a `Set` to any target.
+/// Binds an assignment to a member, or to any other target that is no plain name.
 fn Compiler.bind_assign_to(mut c: Compiler, m: Module, target: u32, value: u32, is_set: bool, span: Span) {
     match m.exprs[target.to_u64()].kind {
         .Name { name } => c.bind_set_name(m, name, value, span),
         .Call { name, args } => {
+            let key = ascii_lower(name)
             if c.indexed_variable(name) is .Some(v) {
-                c.bind_set_element(m, v, name, args.view_of(), value, span)
-            } else {
-                c.bind_property_put(m, c.find_symbol(ascii_lower(name)), name, .None, args.view_of(), value, is_set, span)
+                c.bind_put_variable(m, v, name, args.view_of(), value, is_set, span)
+            } else if c.find_symbol(key).is_none() && c.is_host_root(key) {
+                c.bind_default_put(m, .Value { v: c.bind_host_root(name) }, args.view_of(), NewValue { id: value }, is_set, span)
+            } else if !c.bind_result_put(m, target, args.view_of(), value, is_set, span) {
+                c.bind_property_put(m, c.find_symbol(key), name, .Own, args.view_of(), NewValue { id: value }, is_set, span)
             }
         },
-        .Member { object, name, args } => match c.owner_of(m, object) {
-            .Module { module } => {
-                let symbol = c.module_symbol(module, name)
-                if symbol is .Some(Symbol { kind: .Var { var }, .. }) {
-                    if var.place is .Array { .. } && args.len() > 0 {
-                        if is_set {
-                            c.bind_set_element(m, var, name, args.view_of(), value, span)
-                        } else {
-                            c.bind_let_element(m, var, name, args.view_of(), value, span)
-                        }
-                    } else if is_set {
-                        c.bind_set_variable(m, var, value, span)
-                    } else {
-                        c.bind_let_variable(m, var, value, span)
+        .Member { object, name, args } => {
+            if name.is_empty() {
+                c.bind_default_put(m, whole(object), args.view_of(), NewValue { id: value }, is_set, span)
+                return
+            }
+            match c.owner_of(m, whole(object)) {
+                .Module { module } => {
+                    let symbol = c.module_symbol(module, name)
+                    if symbol is .Some(Symbol { kind: .Var { var }, .. }) {
+                        c.bind_put_variable(m, var, name, args.view_of(), value, is_set, span)
+                    } else if !c.bind_result_put(m, target, args.view_of(), value, is_set, span) {
+                        c.bind_property_put(m, symbol, name, .Own, args.view_of(), NewValue { id: value }, is_set, span)
                     }
-                    return
-                }
-                c.bind_property_put(m, symbol, name, .None, args.view_of(), value, is_set, span)
-            },
-            .Library => c.invalid("VB2108", "cannot assign to '$name'", span),
-            .Object { class } => {
-                if class == NO_CLASS {
-                    let _ = c.bind_late(m, object, name, args.view_of(), if is_set { .Set } else { .Let }, .Some(value))
-                    return
-                }
-                let symbol = c.class_symbol(class, name)
-                if symbol is .Some(Symbol { kind: .Var { var }, .. }) {
-                    if args.len() > 0 {
-                        c.unsupported("VB2924", "default members are not supported yet", span)
-                        return
-                    }
-                    c.bind_field_put(m, object, class, var, value, is_set, span)
-                    return
-                }
-                c.bind_property_put(m, symbol, name, .Some(object), args.view_of(), value, is_set, span)
-            },
+                },
+                .Library => c.invalid("VB2108", "cannot assign to '$name'", span),
+                .Object { class } => c.bind_member_put(m, target, class, value, is_set, span),
+            }
         },
         _ => c.invalid("VB2108", "cannot assign to this expression", span),
     }
+}
+
+/// Assignment to `object.name(args)`.
+priv fn Compiler.bind_member_put(mut c: Compiler, m: Module, target: u32, class: u16, value: u32, is_set: bool, span: Span) {
+    let .Member { object, name, args } = m.exprs[target.to_u64()].kind else { return }
+    let new = NewValue { id: value }
+    if class == NO_CLASS {
+        let _ = c.bind_late(m, whole(object), name, args.view_of(), if is_set { .Set } else { .Let }, .Some(new))
+        return
+    }
+    if c.is_collection(class) {
+        if ascii_eq_ignore_case(name, "item") {
+            c.bind_default_put(m, whole(object), args.view_of(), new, is_set, span)
+        } else {
+            c.invalid("VB2129", "'$name' of a Collection cannot be assigned", span)
+        }
+        return
+    }
+    let symbol = c.class_symbol(class, name)
+    if symbol is .Some(Symbol { kind: .Var { var }, .. }) {
+        if args.is_empty() {
+            c.bind_field_put(m, whole(object), class, var, new, is_set, span)
+        } else if var.is_indexable() {
+            c.bind_default_put(m, .Expr { id: target, is_bare: true }, args.view_of(), new, is_set, span)
+        } else {
+            c.invalid("VB2109", "'$name' is a variable, not a function or array", span)
+        }
+        return
+    }
+    if !c.bind_result_put(m, target, args.view_of(), value, is_set, span) {
+        c.bind_property_put(m, symbol, name, whole(object), args.view_of(), new, is_set, span)
+    }
+}
+
+/// Assignment to `name(args)` or `module.name(args)` where the name is a variable.
+priv fn Compiler.bind_put_variable(mut c: Compiler, m: Module, v: Variable, name: str, args: [u32], value: u32, is_set: bool, span: Span) {
+    if args.len > 0 && v.is_indexable() {
+        c.bind_default_put(m, .Variable { v }, args, NewValue { id: value }, is_set, span)
+    } else if args.len > 0 && is_set {
+        c.bind_set_element(m, v, name, args, value, span)
+    } else if args.len > 0 {
+        c.bind_let_element(m, v, name, args, value, span)
+    } else if is_set {
+        c.bind_set_variable(m, v, value, span)
+    } else {
+        c.bind_let_variable(m, v, value, span)
+    }
+}
+
+/// An assignment to a call that returns an object goes to the default member of that
+/// object, as `cells(1) = 5` does. `false` means that the target is no such call.
+priv fn Compiler.bind_result_put(mut c: Compiler, m: Module, target: u32, args: [u32], value: u32, is_set: bool, span: Span) -> bool {
+    let proc_id = match c.symbol_of(m, target) {
+        .Some(Symbol { kind: .Proc { proc_id }, .. }) => proc_id,
+        .Some(Symbol { kind: .Property { get_proc: .Some(proc_id), let_proc, set_proc }, .. }) => {
+            if (if is_set { set_proc } else { let_proc }).is_some() {
+                return false
+            }
+            proc_id
+        },
+        _ => return false,
+    }
+    let sig = c.sigs[proc_id.to_u64()]
+    if !sig.is_function || sig.result != .Object {
+        return false
+    }
+    let new = NewValue { id: value }
+    if args.len > 0 && sig.params.is_empty() {
+        c.bind_default_put(m, .Expr { id: target, is_bare: true }, args, new, is_set, span)
+        return true
+    }
+    if is_set {
+        return false
+    }
+    c.bind_default_put(m, whole(target), [], new, false, span)
+    true
+}
+
+/// Assignment to the default member of an object.
+fn Compiler.bind_default_put(mut c: Compiler, m: Module, owner: Receiver, args: [u32], new: NewValue, is_set: bool, span: Span) {
+    let t = c.receiver_type(m, owner)
+    if t.ty == .Object && c.is_collection(t.class) && args.len > 0 {
+        // An item cannot be replaced, but an object in it can have a default member.
+        if is_set {
+            c.invalid("VB2129", "an item of a Collection cannot be assigned", span)
+        } else if c.bind_late(m, owner, "", args, .Get, .None) is .Some(item) {
+            c.bind_default_put(m, .Value { v: item }, [], new, false, span)
+        }
+        return
+    }
+    if t.ty == .Object && c.default_symbol(t.class) is .Some(symbol) {
+        match symbol.kind {
+            .Var { var } => if args.len == 0 {
+                c.bind_field_put(m, owner, t.class, var, new, is_set, span)
+                return
+            },
+            .Property { let_proc, set_proc, .. } => if (if is_set { set_proc } else { let_proc }) is .Some(proc_id) {
+                if c.sigs[proc_id.to_u64()].params.len() == args.len + 1 {
+                    c.bind_property_put(m, .Some(symbol), "default member", owner, args, new, is_set, span)
+                    return
+                }
+            },
+            _ => {},
+        }
+    }
+    let _ = c.bind_late(m, owner, "", args, if is_set { .Set } else { .Let }, .Some(new))
 }
 
 priv fn Compiler.bind_set_name(mut c: Compiler, m: Module, name: str, value: u32, span: Span) {
@@ -529,7 +881,7 @@ priv fn Compiler.bind_set_name(mut c: Compiler, m: Module, name: str, value: u32
     }
     c.check_ambiguous(name, span)
     if c.find_variable(name).is_none() && c.is_procedure(ascii_lower(name)) {
-        c.bind_property_put(m, c.find_symbol(ascii_lower(name)), name, .None, [], value, true, span)
+        c.bind_property_put(m, c.find_symbol(ascii_lower(name)), name, .Own, [], NewValue { id: value }, true, span)
         return
     }
     let .Some(v) = c.find_or_declare(name) else {
@@ -566,10 +918,10 @@ priv fn Compiler.bind_set_element(mut c: Compiler, m: Module, v: Variable, name:
 priv fn Compiler.bind_field_put(
     mut c: Compiler,
     m: Module,
-    object: u32,
+    object: Receiver,
     class: u16,
     v: Variable,
-    value: u32,
+    new: NewValue,
     is_set: bool,
     span: Span,
 ) {
@@ -579,24 +931,31 @@ priv fn Compiler.bind_field_put(
             c.invalid("VB2126", "'Set' needs an object variable", span)
             return
         }
-        let .Some(owner) = c.bind_expr(m, object, .None) else { return }
-        let held = c.hold(owner, m, [value])
-        let .Some(found) = c.bind_object(m, value, v.class) else { return }
+        let .Some(owner) = c.bind_receiver(m, object) else { return }
+        let held = c.hold(owner, m, [new.id])
+        let .Some(found) = c.bind_object(m, new.id, v.class) else { return }
         c.emit(.StoreField { obj: held.reg, class, field, src: found.reg, ty: v.ty })
         return
     }
-    let .Some(raw) = c.bind_expr(m, value, .None) else { return }
-    c.check_plain(m, value, raw)
-    let held = c.hold(raw, m, [object])
-    let .Some(owner) = c.bind_expr(m, object, .None) else { return }
+    let bound = if new.bound.is_some() { new.bound } else { c.bind_expr(m, new.id, .None) }
+    let .Some(raw) = bound else { return }
+    let later = receiver_exprs(object)
     if v.ty == .Object {
-        // An assignment without `Set` to an object goes to its default member. No class
-        // has one here, so this always raises Error 91 or 438.
+        // The value goes to the default member of the object in the field.
+        let held = c.hold(raw, m, later.view_of())
+        let .Some(owner) = c.bind_receiver(m, object) else { return }
         let dst = c.temp(.Var)
         c.emit(.LoadField { dst, obj: owner.reg, class, field, ty: .Object })
-        c.emit(.CheckValue { src: dst })
+        if v.is_new {
+            let _ = c.emit_auto_new_field(class, owner.reg, v, dst)
+        }
+        let inner = Value { ty: .Object, reg: dst, class: v.class }
+        c.bind_default_put(m, .Value { v: inner }, [], NewValue { bound: .Some(held), ..new }, false, span)
         return
     }
+    let simple = c.plain(m, new.id, raw, if v.ty == .Variant { .Assign } else { .Operand })
+    let held = c.hold(simple, m, later.view_of())
+    let .Some(owner) = c.bind_receiver(m, object) else { return }
     let converted = c.convert(held, v.ty, .None)
     c.emit(.StoreField { obj: owner.reg, class, field, src: converted.reg, ty: v.ty })
 }
@@ -607,9 +966,9 @@ fn Compiler.bind_property_put(
     m: Module,
     symbol: Option<Symbol>,
     name: str,
-    object: Option<u32>,
+    owner: Receiver,
     args: [u32],
-    value: u32,
+    new: NewValue,
     is_set: bool,
     span: Span,
 ) {
@@ -627,7 +986,7 @@ fn Compiler.bind_property_put(
             return
         },
         .None => {
-            if object is .Some(_) {
+            if !(owner is .Own) {
                 c.invalid("VB2123", "the class has no public member '$name'", span)
             } else {
                 c.report_unknown(name, true, span)
@@ -640,33 +999,38 @@ fn Compiler.bind_property_put(
         return
     }
     let param = c.sigs[proc_id.to_u64()].params[count]
-    // The new value is evaluated first for Let. It is always passed as a copy.
-    let raw: Option<Value> = if is_set {
-        c.bind_object(m, value, param.class)
+    // The new value is evaluated first for Let. It is always passed as a copy. An object
+    // goes to a Variant or object parameter as it is.
+    let raw: Option<Value> = if new.bound.is_some() {
+        new.bound
+    } else if is_set {
+        c.bind_object(m, new.id, param.class)
     } else {
-        c.bind_expr(m, value, .None)
+        c.bind_expr(m, new.id, .None)
     }
     let .Some(new_value) = raw else { return }
-    if !is_set {
-        c.check_plain(m, value, new_value)
+    let converted = if param.ty == .Object {
+        let .Some(object) = c.to_object(new_value, param.class, m.exprs[new.id.to_u64()].span) else { return }
+        object
+    } else if param.ty == .Variant {
+        c.convert(new_value, .Variant, .None)
+    } else {
+        c.convert(c.plain(m, new.id, new_value, .Operand), param.ty, .None)
     }
-    let converted = if param.ty == .Object { new_value } else { c.convert(new_value, param.ty, .None) }
-    let later: Vec<u32> = []
+    let later: Vec<u32> = receiver_exprs(owner)
     for arg in args {
         later.push(arg)
     }
-    if object is .Some(id) {
-        later.push(id)
-    }
     let held = c.hold(converted, m, later.view_of())
-    let .Some(regs) = c.bind_arg_regs(m, proc_id, args) else { return }
+    let params = c.sigs[proc_id.to_u64()].params.clone()
+    let .Some(regs) = c.bind_arg_regs(m, params.view_of(), args) else { return }
     if param.by_ref {
         let copy = if c.is_kept(held) { c.copy_to_temp(held) } else { held }
         regs.push(c.ref_to(copy))
     } else {
         regs.push(held.reg)
     }
-    let .Some(packed) = c.pack_args(m, proc_id, object, regs.view_of()) else { return }
+    let .Some(packed) = c.pack_args(m, proc_id, owner, regs.view_of()) else { return }
     c.emit(.Call { proc_id, arg_start: packed.start, arg_count: packed.count, has_dst: false, dst: 0u16 })
 }
 

@@ -30,6 +30,9 @@ struct ModuleScope {
     class: u16,
     /// Lowercased name to index into `Compiler.symbols`.
     names: Map<str, u32>,
+    events: Vec<EventSig>,
+    /// Name of the default member, or empty.
+    default_member: str,
 }
 
 @derive(Copy, Eq, Show)
@@ -133,6 +136,9 @@ fn Compiler.class_named(mut c: Compiler, name: str, span: Span) -> Option<u16> {
             return .Some(class)
         }
     }
+    if ascii_eq_ignore_case(name, "collection") {
+        return .Some(c.collection_class())
+    }
     if word_in(HOST_CLASSES, ascii_lower(name)) {
         c.unsupported("VB2901", "type '$name' is not supported yet", span)
     } else {
@@ -141,8 +147,34 @@ fn Compiler.class_named(mut c: Compiler, name: str, span: Span) -> Option<u16> {
     .None
 }
 
-/// Classes of VBA, Excel and Word that programs often name.
-priv const HOST_CLASSES: str = " application bookmark chart collection dictionary document errobject filesystemobject font paragraph range selection shape table textstream workbook workbooks worksheet worksheets "
+/// Index of the built-in `Collection`, which joins the classes when a program names it.
+fn Compiler.collection_class(mut c: Compiler) -> u16 {
+    for i in 0..c.classes.len() {
+        if c.classes[i].kind == .Collection {
+            return i.to_u16()
+        }
+    }
+    let members: Vec<ClassMember> = []
+    for entry in COLLECTION_MEMBERS {
+        members.push(ClassMember { name: c.member_name(entry.0), target: .Collection { op: entry.1 } })
+    }
+    c.classes.push(ClassInfo {
+        name: "Collection",
+        fields: [],
+        arrays: [],
+        members: move members,
+        initialize: .None,
+        terminate: .None,
+        kind: .Collection,
+        default_member: .Some(.Collection { op: .Item }),
+    })
+    (c.classes.len() - 1).to_u16()
+}
+
+priv const COLLECTION_MEMBERS: [(str, CollectionOp); 5] = [("add", .Add), ("count", .Count), ("item", .Item), ("remove", .Remove), ("_newenum", .NewEnum)]
+
+/// Classes of Excel and Word that programs often name.
+priv const HOST_CLASSES: str = " application bookmark chart dictionary document errobject filesystemobject font paragraph range selection shape table textstream workbook workbooks worksheet worksheets "
 
 // ---- Constants ----------------------------------------------------------
 
@@ -407,60 +439,134 @@ priv fn Compiler.constant_bound(c: Compiler, m: Module, id: u32) -> Option<i32> 
     }
 }
 
-/// Gives a module-level variable its storage: a register or array of the module-level
-/// frame, or a field of the class.
+/// Storage for a module-level scalar: a register of the module-level frame, or a field of
+/// the current class.
+fn Compiler.module_slot(mut c: Compiler, ty: VbaArrayElemKind) -> Place {
+    if c.class != NO_CLASS {
+        let field = c.classes[c.class.to_u64()].fields.len().to_u16()
+        c.classes[c.class.to_u64()].fields.push(ty)
+        return .Field { field }
+    }
+    let bank = c.global_banks.get(bank_of(ty))
+    c.global_banks.set(bank_of(ty), Bank { next: bank.next + 1u32, ..bank })
+    if ty == .Object {
+        c.global_objects.push(bank.next.to_u16())
+    }
+    .Global { slot: bank.next.to_u16() }
+}
+
+/// Storage for a module-level or `Static` variable, or `.None` after a report.
+fn Compiler.module_place(mut c: Compiler, m: Module, d: VarDecl) -> Option<Place> {
+    let ty = d.ty.kind
+    let decl = ArrayDecl { ty, is_fixed: false, lower: 0i32, upper: -1i32 }
+    match d.shape {
+        .Scalar => return .Some(c.module_slot(ty)),
+        .DynamicArray => {},
+        .FixedArray { lower, upper } => {
+            let .Some(bounds) = c.array_bounds(m, d, lower, upper) else { return .None }
+            decl = ArrayDecl { ty, is_fixed: true, lower: bounds.0, upper: bounds.1 }
+        },
+    }
+    let scope: ArrayScope = if c.class != NO_CLASS { .Field } else { .Global }
+    let index: u64 = 0
+    if c.class != NO_CLASS {
+        index = c.classes[c.class.to_u64()].arrays.len()
+        c.classes[c.class.to_u64()].arrays.push(decl)
+    } else {
+        index = c.global_arrays.len()
+        c.global_arrays.push(decl)
+    }
+    .Some(.Array { id: ArrayId { scope, index: index.to_u16() }, is_fixed: decl.is_fixed })
+}
+
 priv fn Compiler.add_module_var(mut c: Compiler, m: Module, v: ModuleVar) {
     let d = v.decl
     let .Some(class) = c.class_named(d.ty.class_name, d.span) else { return }
-    let ty = d.ty.kind
-    let in_class = c.class != NO_CLASS
-    let place: Place = match d.shape {
-        .Scalar => {
-            if in_class {
-                let field = c.classes[c.class.to_u64()].fields.len().to_u16()
-                c.classes[c.class.to_u64()].fields.push(ty)
-                .Field { field }
-            } else {
-                let bank = c.global_banks.get(bank_of(ty))
-                c.global_banks.set(bank_of(ty), Bank { next: bank.next + 1u32, ..bank })
-                if ty == .Object {
-                    c.global_objects.push(bank.next.to_u16())
-                }
-                .Global { slot: bank.next.to_u16() }
-            }
-        },
-        .DynamicArray | .FixedArray { .. } => {
-            let decl = ArrayDecl { ty, is_fixed: false, lower: 0i32, upper: -1i32 }
-            if d.shape is .FixedArray { lower, upper } {
-                let .Some(bounds) = c.array_bounds(m, d, lower, upper) else { return }
-                decl = ArrayDecl { ty, is_fixed: true, lower: bounds.0, upper: bounds.1 }
-            }
-            if in_class && v.is_public {
-                c.invalid("VB2131", "array '${d.name}' cannot be a public member of a class", d.span)
-                return
-            }
-            let scope: ArrayScope = if in_class { .Field } else { .Global }
-            let index: u64 = 0
-            if in_class {
-                index = c.classes[c.class.to_u64()].arrays.len()
-                c.classes[c.class.to_u64()].arrays.push(decl)
-            } else {
-                index = c.global_arrays.len()
-                c.global_arrays.push(decl)
-            }
-            .Array { id: ArrayId { scope, index: index.to_u16() }, is_fixed: decl.is_fixed }
-        },
+    if d.shape != .Scalar && c.class != NO_CLASS && v.is_public {
+        c.invalid("VB2131", "array '${d.name}' cannot be a public member of a class", d.span)
+        return
     }
-    let variable = Variable { ty, place, class, is_new: d.ty.is_new }
+    let .Some(place) = c.module_place(m, d) else { return }
+    if v.with_events && place is .Field { field } {
+        if class.to_u64() >= c.class_modules.len() || class == c.class || modules_events(c, class) == 0 {
+            c.invalid("VB2136", "'${d.name}' needs another class with events", d.span)
+        } else {
+            c.classes[c.class.to_u64()].event_fields.push(field)
+        }
+    }
+    let variable = Variable { ty: d.ty.kind, place, class, is_new: d.ty.is_new }
     c.add_symbol(d.name, v.is_public, .Var { var: variable }, "VB2104", "declaration of variable", d.span)
 }
 
-priv fn Compiler.add_procedure(mut c: Compiler, proc: ProcDecl) {
+/// Number of events that a class module declares.
+priv fn modules_events(c: Compiler, class: u16) -> u64 {
+    c.scopes[c.class_modules[class.to_u64()].to_u64()].events.len()
+}
+
+/// Signature of declared parameters.
+priv fn Compiler.param_sigs(mut c: Compiler, decls: [ParamDecl]) -> Vec<ParamSig> {
     let params: Vec<ParamSig> = []
-    for param in proc.params {
+    for param in decls {
         let class = c.class_named(param.ty.class_name, param.span) ?? NO_CLASS
         params.push(ParamSig { ty: param.ty.kind, by_ref: param.by_ref, class })
     }
+    params
+}
+
+priv fn Compiler.add_events(mut c: Compiler, m: Module) {
+    for event in m.events {
+        for other in c.scopes[c.module.to_u64()].events {
+            if ascii_eq_ignore_case(other.name, event.name) {
+                c.invalid("VB2104", "duplicate declaration of event '${event.name}'", event.span)
+            }
+        }
+        let params = c.param_sigs(event.params.view_of())
+        let param_kinds: Vec<RegKind> = []
+        let param_types: Vec<ParamType> = []
+        for p in params {
+            param_kinds.push(if p.by_ref { .Ref } else { bank_of(p.ty) })
+            param_types.push(ParamType { ty: p.ty, class: p.class })
+        }
+        c.classes[c.class.to_u64()].events.push(EventInfo {
+            name: event.name.clone(),
+            param_kinds: move param_kinds,
+            param_types: move param_types,
+        })
+        c.scopes[c.module.to_u64()].events.push(EventSig { name: event.name.clone(), params: move params })
+    }
+}
+
+/// Finds the procedures `variable_Event` of the current class.
+priv fn Compiler.add_handlers(mut c: Compiler, m: Module) {
+    for v in m.vars {
+        let key = ascii_lower(v.decl.name)
+        let .Some(id) = c.scopes[c.module.to_u64()].names.lookup(key) else { continue }
+        let .Var { var: Variable { place: .Field { field }, class: source, .. } } = c.symbols[id.to_u64()].kind else { continue }
+        if !c.classes[c.class.to_u64()].event_fields.contains(field) {
+            continue
+        }
+        let from = c.class_modules[source.to_u64()].to_u64()
+        for event in 0..c.scopes[from].events.len() {
+            let name = "${key}_${ascii_lower(c.scopes[from].events[event].name)}"
+            let .Some(handler) = c.scopes[c.module.to_u64()].names.lookup(name) else { continue }
+            let is_match = false
+            if c.symbols[handler.to_u64()].kind is .Proc { proc_id } {
+                let sig = c.sigs[proc_id.to_u64()]
+                is_match = !sig.is_function && sig.params == c.scopes[from].events[event].params
+                if is_match {
+                    let entry = EventHandler { field, source, event: event.to_u16(), proc_id }
+                    c.classes[c.class.to_u64()].handlers.push(entry)
+                }
+            }
+            if !is_match {
+                c.invalid("VB2137", "'$name' does not have the parameters of its event", v.decl.span)
+            }
+        }
+    }
+}
+
+priv fn Compiler.add_procedure(mut c: Compiler, proc: ProcDecl) {
+    let params = c.param_sigs(proc.params.view_of())
     let result: VbaArrayElemKind = .Variant
     let result_class = NO_CLASS
     if proc.return_type is .Some(ty) {
@@ -504,6 +610,10 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
     }
     for i in 0..modules.len {
         c.select_module(i.to_u32())
+        c.add_events(modules[i])
+    }
+    for i in 0..modules.len {
+        c.select_module(i.to_u32())
         for v in modules[i].vars {
             c.add_module_var(modules[i], v)
         }
@@ -516,7 +626,8 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
         c.select_module(i.to_u32())
         c.check_properties(modules[i])
         if c.class != NO_CLASS {
-            c.finish_class()
+            c.finish_class(modules[i])
+            c.add_handlers(modules[i])
         }
     }
 }
@@ -535,19 +646,20 @@ priv fn Compiler.check_properties(mut c: Compiler, m: Module) {
     }
 }
 
-/// Id of a member name for late binding.
-fn Compiler.member_name(mut c: Compiler, key: str) -> u16 {
+/// Id of a member name for late binding. The table keeps the spelling that came first.
+fn Compiler.member_name(mut c: Compiler, name: str) -> u16 {
+    let key = ascii_lower(name)
     if c.member_ids.lookup(key) is .Some(id) {
         return id
     }
     let id = c.member_names.len().to_u16()
-    c.member_names.push(key.clone())
-    c.member_ids.insert(key.clone(), id)
+    c.member_names.push(name.clone())
+    c.member_ids.insert(move key, id)
     id
 }
 
 /// Fills the public member table of the current class and finds its event procedures.
-priv fn Compiler.finish_class(mut c: Compiler) {
+priv fn Compiler.finish_class(mut c: Compiler, m: Module) {
     let module = c.module.to_u64()
     let class = c.class.to_u64()
     let keys: Vec<str> = []
@@ -565,14 +677,16 @@ priv fn Compiler.finish_class(mut c: Compiler) {
                 c.classes[class].terminate = .Some(proc_id)
             }
         }
-        if !symbol.is_public {
+        let is_default = ascii_eq_ignore_case(key, m.default_member)
+        let is_enum = ascii_eq_ignore_case(key, m.enum_member)
+        if !symbol.is_public && !is_default && !is_enum {
             continue
         }
         let target: MemberTarget = match symbol.kind {
             .Proc { proc_id } => .Method { proc_id },
             .Property { get_proc, let_proc, set_proc } => .Property { get_proc, let_proc, set_proc },
             .Var { var } => match var.place {
-                .Field { field } => .Field { field, ty: var.ty, class: var.class },
+                .Field { field } => .Field { field, ty: var.ty, class: var.class, is_new: var.is_new },
                 _ => continue,
             },
             .Const { .. } => {
@@ -580,7 +694,15 @@ priv fn Compiler.finish_class(mut c: Compiler) {
                 continue
             },
         }
-        let name = c.member_name(key)
-        c.classes[class].members.push(ClassMember { name, target })
+        if is_default {
+            c.classes[class].default_member = .Some(target)
+        }
+        if is_enum {
+            c.classes[class].enum_member = .Some(target)
+        }
+        if symbol.is_public {
+            let name = c.member_name(key)
+            c.classes[class].members.push(ClassMember { name, target })
+        }
     }
 }

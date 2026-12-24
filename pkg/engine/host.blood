@@ -1,0 +1,212 @@
+/// The boundary between a program and the application that embeds it.
+///
+/// The VM never calls the application. It stops with a `HostRequest`, `HostSession` asks
+/// the bridge, and the VM goes on with the reply. So the VM needs no type of the
+/// application, and no request can enter a session that is running.
+namespace engine
+
+/// Names an object of the host. It is only good for the session and generation that it
+/// was made for.
+@derive(Copy, Eq, Show)
+pub struct HostHandle {
+    pub session_id: u64,
+    pub object_id: u32,
+    pub generation: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostCallKind {
+    /// A call statement.
+    Method,
+    /// Any use of a value. A host accepts it for a method that returns one too, because
+    /// the program text does not tell them apart.
+    PropertyGet,
+    PropertyLet,
+    PropertySet,
+}
+
+/// Value that crosses the boundary. An Integer crosses as a Long.
+@derive(Eq, Show)
+pub enum HostValue {
+    Empty,
+    Bool(bool),
+    Long(i32),
+    Double(f64),
+    Str(str),
+    Obj(HostHandle),
+    Nothing,
+}
+
+/// Why a host did not do what the program asked. Only `VbaError` reaches `On Error`;
+/// every other one ends the run.
+@derive(Eq, Show)
+pub enum HostError {
+    /// The host never allows this.
+    Denied { message: str },
+    /// The object is gone, or never belonged to this session.
+    StaleHandle,
+    UnknownRoot { name: str },
+    UnknownMember { name: str },
+    /// The host does not support a call of this kind or with these arguments.
+    InvalidArgs { message: str },
+    /// An error of the application itself, such as 4608 of Word.
+    VbaError { number: i32, message: str },
+}
+
+/// What an application implements to offer objects to VBA. Names come in the spelling
+/// of the program, and VBA does not tell upper from lower case.
+pub trait HostBridge {
+    /// Session that every handle of this host must carry.
+    fn host_session_id(b: Self) -> u64
+    /// Global names that a program may use, such as `ActiveDocument`.
+    fn host_roots(b: Self) -> Vec<str>
+    /// Object behind a global name.
+    fn resolve_root(mut b: Self, name: str) -> Result<HostHandle, HostError>
+    /// Runs a member. An empty name is the default member. The new value of a
+    /// `PropertyLet` or `PropertySet` is the last argument.
+    fn invoke(mut b: Self, receiver: HostHandle, member: str, call_kind: HostCallKind, args: [HostValue]) -> Result<HostValue, HostError>
+    /// The program holds this handle no longer.
+    fn release(mut b: Self, handle: HostHandle)
+}
+
+/// `Is` for two host objects.
+pub fn handles_same_object(a: HostHandle, b: HostHandle) -> bool {
+    a.session_id == b.session_id && a.object_id == b.object_id && a.generation == b.generation
+}
+
+/// What the VM waits for.
+enum HostRequest {
+    Root { name: str },
+    Invoke { receiver: HostHandle, member: str, call_kind: HostCallKind, args: Vec<HostValue> },
+}
+
+/// Codes of the stops at the boundary: denied, stale handle, and not supported.
+priv fn host_stop(kind: DiagKind, code: str, message: str) -> Fault {
+    .Stop { kind, code: code.clone(), message: message.clone() }
+}
+
+priv fn stale_stop() -> Fault {
+    host_stop(.PolicyStop, "VB4002", "the host object no longer exists, or belongs to another session")
+}
+
+priv fn host_fault(e: HostError) -> Fault {
+    match e {
+        .Denied { message } => host_stop(.PolicyStop, "VB4001", "the host denies this operation: $message"),
+        .UnknownRoot { name } => host_stop(.PolicyStop, "VB4001", "the host does not offer '$name'"),
+        .UnknownMember { name } => host_stop(.PolicyStop, "VB4001", "the host object does not offer '$name'"),
+        .StaleHandle => stale_stop(),
+        .InvalidArgs { message } => host_stop(.UnsupportedFeature, "VB4003", "the host does not support this call: $message"),
+        .VbaError { number, message } => .Vba { err: VbaRuntimeErr.new(number, message) },
+    }
+}
+
+/// Name of a request in a diagnostic.
+priv fn request_name(r: HostRequest) -> str {
+    match r {
+        .Root { name } => name.clone(),
+        .Invoke { member, .. } => member.clone(),
+    }
+}
+
+/// One number for a handle of this session.
+priv fn handle_key(h: HostHandle) -> u64 {
+    (h.object_id.to_u64() << 32) | h.generation.to_u64()
+}
+
+/// Leaves a request for the host. The reply goes to Var register `dst`.
+fn Vm.ask_host(mut vm: Vm, move request: HostRequest, dst: u16) -> Result<(), Fault> {
+    let max = vm.limits.max_host_requests
+    if vm.host_requests >= max {
+        return .Err(host_stop(.PolicyStop, "VB5006", "host request count exceeds limit of $max"))
+    }
+    vm.host_requests = vm.host_requests + 1
+    vm.host_dst = dst
+    vm.host_request = .Some(move request)
+    .Ok(())
+}
+
+/// Finishes the instruction that left the request.
+fn Vm.accept_reply(mut vm: Vm, reply: Result<HostValue, HostError>) -> Result<(), Fault> {
+    let at = vm.frames[vm.top].bases.vars + vm.host_dst.to_u64()
+    let v: VbaValue = match reply {
+        .Err(e) => return .Err(host_fault(e)),
+        .Ok(.Empty) => .Empty,
+        .Ok(.Bool(b)) => .Bool(b),
+        .Ok(.Long(n)) => .Long(n),
+        .Ok(.Double(x)) => .Double(x),
+        .Ok(.Str(s)) => .Str(s.clone()),
+        .Ok(.Nothing) => .Obj(NOTHING),
+        .Ok(.Obj(handle)) => .Obj(vm.host_object(handle)?),
+    }
+    vm.store_var(at, move v)
+}
+
+/// The object of a handle. One handle has one object, so `Is` compares objects.
+fn Vm.host_object(mut vm: Vm, handle: HostHandle) -> Result<ObjRef, Fault> {
+    if vm.host_ids.lookup(handle_key(handle)) is .Some(index) {
+        let i = index.to_u64()
+        if handles_same_object(vm.objects[i].handle, handle) {
+            return .Ok(ObjRef { index, generation: vm.objects[i].generation })
+        }
+    }
+    vm.reserve(OBJECT_BYTES)?
+    vm.live_bytes = vm.live_bytes + OBJECT_BYTES
+    let made = vm.add_object(Object { handle, ..Object.new(NO_CLASS, .Host) })
+    vm.host_ids.insert(handle_key(handle), made.index)
+    .Ok(made)
+}
+
+/// Asks for a member of the host object `object`. The arguments are references of the
+/// current frame, and the last one is the new value for Let and Set.
+fn Vm.call_host(mut vm: Vm, object: u64, member: str, mode: MemberMode, args: [u16], dst: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let values: Vec<HostValue> = Vec.with_capacity(args.len)
+    for reg in args {
+        let v = vm.load_ref(vm.refs[b.refs + reg.to_u64()])?
+        values.push(vm.host_value(v)?)
+    }
+    let call_kind: HostCallKind = match mode {
+        .Get => .PropertyGet,
+        .Call => .Method,
+        .Let => .PropertyLet,
+        .Set => .PropertySet,
+    }
+    let receiver = vm.objects[object].handle
+    vm.ask_host(.Invoke { receiver, member: member.clone(), call_kind, args: move values }, dst)
+}
+
+fn Vm.host_value(vm: Vm, v: VbaValue) -> Result<HostValue, Fault> {
+    match v {
+        .Empty => .Ok(.Empty),
+        .Bool(b) => .Ok(.Bool(b)),
+        .Integer(n) => .Ok(.Long(n.to_i32())),
+        .Long(n) => .Ok(.Long(n)),
+        .Double(x) => .Ok(.Double(x)),
+        .Str(s) => .Ok(.Str(s.clone())),
+        .Null => .Err(.Vba { err: VbaRuntimeErr.invalid_use_of_null() }),
+        .ErrVal(_) => .Err(host_stop(.UnsupportedFeature, "VB4003", "a left-out argument cannot go to a host object yet")),
+        .Obj(r) => {
+            if r.is_nothing() {
+                return .Ok(.Nothing)
+            }
+            let i = r.index.to_u64()
+            if vm.objects[i].kind != .Host {
+                return .Err(host_stop(.UnsupportedFeature, "VB4003", "an object of the program cannot go to the host yet"))
+            }
+            .Ok(.Obj(vm.objects[i].handle))
+        },
+    }
+}
+
+/// Takes every handle that the program still holds. No VBA code may run after this.
+fn Vm.drain_handles(mut vm: Vm) -> Vec<HostHandle> {
+    let left = std.mem.take(mut vm.freed_handles)
+    for i in 0..vm.objects.len() {
+        if vm.objects[i].is_alive && vm.objects[i].kind == .Host {
+            vm.objects[i].is_alive = false
+            left.push(vm.objects[i].handle)
+        }
+    }
+    vm.host_ids = Map.new()
+    left
+}

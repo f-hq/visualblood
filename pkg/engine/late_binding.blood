@@ -1,0 +1,352 @@
+/// Member access that finds its target when the program runs, and default members.
+///
+/// A member that runs VBA code opens a frame and returns. Where the instruction still
+/// has work to do with the result, it sets `is_redirected` and runs again.
+namespace engine
+
+priv fn numbered_fault(number: i32) -> Fault {
+    vba_fault(VbaRuntimeErr.numbered(number))
+}
+
+priv fn find_member(class: ClassInfo, name: u16) -> Option<MemberTarget> {
+    for member in class.members {
+        if member.name == name {
+            return .Some(member.target)
+        }
+    }
+    .None
+}
+
+/// How to read a member without arguments.
+@derive(Copy)
+priv enum Getter {
+    Field { field: u16, class: u16, is_new: bool },
+    Proc { proc_id: u32 },
+}
+
+priv fn getter_of(target: Option<MemberTarget>) -> Option<Getter> {
+    match target {
+        .Some(.Field { field, class, is_new, .. }) => .Some(.Field { field, class, is_new }),
+        .Some(.Method { proc_id }) | .Some(.Property { get_proc: .Some(proc_id), .. }) => .Some(.Proc { proc_id }),
+        _ => .None,
+    }
+}
+
+/// Reads a member of `r` into Var register `dst`, and lets the current instruction run
+/// again on the result. Error 449 for a member that needs arguments.
+fn Vm.read_into(mut vm: Vm, prog: Program, linked: Linked, r: ObjRef, getter: Getter, dst: u16) -> Result<(), Fault> {
+    if vm.fill_field(prog, linked, r, getter, false)? {
+        return .Ok(())
+    }
+    vm.start_read(prog, linked, r, getter, dst)?
+    let caller = if getter is .Proc { .. } { vm.top - 1 } else { vm.top }
+    vm.run_again(caller, true)
+    .Ok(())
+}
+
+/// Lets the current instruction of a frame run once more. With a call on top of that
+/// frame it does so when the call returns, so that an error in the call still belongs to
+/// this instruction.
+fn Vm.run_again(mut vm: Vm, frame: u64, is_redirected: bool) {
+    vm.frames[frame].is_redirected = is_redirected
+    if frame == vm.top {
+        vm.frames[frame].ip = vm.frames[frame].ip - 1u32
+    } else {
+        vm.frames[frame].is_repeating = true
+    }
+}
+
+/// Makes the object of an `As New` field that holds none, and starts its
+/// `Class_Initialize`. The current instruction then runs again. Gives whether it did.
+priv fn Vm.fill_field(mut vm: Vm, prog: Program, linked: Linked, r: ObjRef, getter: Getter, is_again: bool) -> Result<bool, Fault> {
+    let .Field { field, class, is_new: true } = getter else { return .Ok(false) }
+    let object = r.index.to_u64()
+    if vm.objects[object].fields[field.to_u64()] != .Obj(NOTHING) {
+        return .Ok(false)
+    }
+    let made = vm.new_object(prog, class)?
+    vm.store_field(object, field.to_u64(), .Object, .Obj(made))?
+    let caller = vm.top
+    if prog.classes[class.to_u64()].initialize is .Some(proc_id) {
+        vm.objects[made.index.to_u64()].needs_terminate = prog.classes[class.to_u64()].terminate.is_some()
+        vm.enter(prog, linked, proc_id, false, 0u16)?
+        vm.store_var(vm.frames[vm.top].bases.vars, .Obj(made))?
+    }
+    vm.run_again(caller, is_again)
+    .Ok(true)
+}
+
+priv fn Vm.start_read(mut vm: Vm, prog: Program, linked: Linked, r: ObjRef, getter: Getter, dst: u16) -> Result<(), Fault> {
+    let at = vm.frames[vm.top].bases.vars + dst.to_u64()
+    match getter {
+        .Field { field, .. } => {
+            let v = vm.objects[r.index.to_u64()].fields[field.to_u64()].clone()
+            vm.store_var(at, move v)
+        },
+        .Proc { proc_id } => {
+            let callee = prog.procs[proc_id.to_u64()]
+            if callee.param_kinds.len() != 1 || callee.return_kind == .Void {
+                return .Err(numbered_fault(449i32))
+            }
+            vm.enter(prog, linked, proc_id, true, dst)?
+            vm.frames[vm.top].is_late = true
+            vm.store_var(vm.frames[vm.top].bases.vars, .Obj(r))
+        },
+    }
+}
+
+/// Runs `PlainValue`.
+fn Vm.plain_value(mut vm: Vm, prog: Program, linked: Linked, dst: u16, src: u16, how: PlainUse) -> Result<(), Fault> {
+    let is_again = std.mem.take(mut vm.frames[vm.top].is_redirected)
+    let b = vm.frames[vm.top].bases
+    let from = b.vars + (if is_again { dst } else { src }).to_u64()
+    let to = b.vars + dst.to_u64()
+    let has_object = vm.vars[from] is .Obj(_)
+    if !has_object || (how == .Probe && !vm.has_default(prog, vm.vars[from])) {
+        if from == to {
+            return .Ok(())
+        }
+        let v = vm.vars[from].clone()
+        return vm.store_var(to, move v)
+    }
+    let object = vm.object_in(from)?
+    let r = ObjRef { index: object.to_u32(), generation: vm.objects[object].generation }
+    match vm.objects[object].kind {
+        .Collection => .Err(numbered_fault(450i32)),
+        .Enumerator => .Err(numbered_fault(438i32)),
+        .Host => vm.call_host(object, "", .Get, [], dst),
+        .Instance => {
+            let class = prog.classes[vm.objects[object].class.to_u64()]
+            let .Some(getter) = getter_of(class.default_member) else { return .Err(numbered_fault(438i32)) }
+            if vm.fill_field(prog, linked, r, getter, is_again)? {
+                return .Ok(())
+            }
+            if how == .Operand { vm.read_into(prog, linked, r, getter, dst) } else { vm.start_read(prog, linked, r, getter, dst) }
+        },
+    }
+}
+
+/// Whether `VarType` looks at the default member of a value instead of the value.
+priv fn Vm.has_default(vm: Vm, prog: Program, v: VbaValue) -> bool {
+    let .Obj(r) = v else { return false }
+    if r.is_nothing() || vm.objects[r.index.to_u64()].kind != .Instance {
+        return false
+    }
+    prog.classes[vm.objects[r.index.to_u64()].class.to_u64()].default_member.is_some()
+}
+
+/// Runs `CallMember`. The arguments are references of the current frame.
+///
+/// Arguments behind a member that takes none go to the default member of its result,
+/// as in `list.Items(1)`. `dst` then holds that object for the second round.
+fn Vm.call_member(
+    mut vm: Vm,
+    prog: Program,
+    linked: Linked,
+    obj: u16,
+    name: u16,
+    mode: MemberMode,
+    args: [u16],
+    dst: u16,
+) -> Result<(), Fault> {
+    let is_again = std.mem.take(mut vm.frames[vm.top].is_redirected)
+    let b = vm.frames[vm.top].bases
+    if !vm.frames[vm.top].has_spares {
+        vm.drop_spares(prog)
+    }
+    let obj_at = b.vars + (if is_again { dst } else { obj }).to_u64()
+    if is_again && !(vm.vars[obj_at] is .Obj(_)) {
+        return .Err(numbered_fault(if name == DEFAULT_NAME { 13i32 } else { 451i32 }))
+    }
+    if name == DEFAULT_NAME && !(vm.vars[obj_at] is .Obj(_)) && args.len > (if mode == .Let || mode == .Set { 1 } else { 0 }) {
+        // Arguments behind a plain value, which is no array.
+        return .Err(numbered_fault(13i32))
+    }
+    let wanted_name = if is_again { DEFAULT_NAME } else { name }
+    let object = vm.object_in(obj_at)?
+    let r = ObjRef { index: object.to_u32(), generation: vm.objects[object].generation }
+    match vm.objects[object].kind {
+        .Collection => return vm.call_collection(prog, object, wanted_name, mode, args, dst),
+        .Host => {
+            let member = if wanted_name == DEFAULT_NAME { "" } else { prog.member_names[name.to_u64()].clone() }
+            return vm.call_host(object, member, mode, args, dst)
+        },
+        .Enumerator => return .Err(numbered_fault(438i32)),
+        .Instance => {},
+    }
+    let class = prog.classes[vm.objects[object].class.to_u64()]
+    let found = if wanted_name == DEFAULT_NAME { class.default_member } else { find_member(class, wanted_name) }
+    let .Some(target) = found else { return .Err(numbered_fault(438i32)) }
+    if mode == .Get && !is_again {
+        vm.store_var(b.vars + dst.to_u64(), .Empty)?
+    }
+    let is_put = mode == .Let || mode == .Set
+    if mode != .Set && getter_of(.Some(target)) is .Some(getter) {
+        if vm.fill_field(prog, linked, r, getter, is_again)? {
+            return .Ok(())
+        }
+    }
+    let index_count = args.len - (if is_put { 1 } else { 0 })
+    if index_count > 0 && getter_of(.Some(target)) is .Some(getter) && vm.gives_object(prog, object, getter) {
+        return vm.read_into(prog, linked, r, getter, dst)
+    }
+    let proc_id = match target {
+        .Field { field, ty, class: wanted, is_new } => {
+            if index_count > 0 {
+                return .Err(numbered_fault(if wanted_name == DEFAULT_NAME { 13i32 } else { 451i32 }))
+            }
+            let slot = field.to_u64()
+            if !is_put {
+                let v = vm.objects[object].fields[slot].clone()
+                return if mode == .Get { vm.store_var(b.vars + dst.to_u64(), move v) } else { .Ok(()) }
+            }
+            if mode == .Let && ty == .Object {
+                // The new value goes to the default member of the object in the field.
+                return vm.read_into(prog, linked, r, .Field { field, class: wanted, is_new }, dst)
+            }
+            let value = vm.refs[b.refs + args[0].to_u64()]
+            let v = vm.load_ref(value)?
+            if mode == .Set {
+                if ty != .Object && ty != .Variant {
+                    return .Err(numbered_fault(451i32))
+                }
+                vm.check_object(v, wanted)?
+            } else if v is .Obj(_) {
+                return vm.plain_argument(prog, linked, args[0], v, is_again)
+            }
+            return vm.store_field(object, slot, ty, v)
+        },
+        .Method { proc_id: id } => if !is_put { id } else { return .Err(numbered_fault(438i32)) },
+        .Property { get_proc, let_proc, set_proc } => match mode {
+            .Get | .Call => get_proc ?? { return .Err(numbered_fault(438i32)) },
+            .Let => let_proc ?? { return .Err(numbered_fault(451i32)) },
+            .Set => set_proc ?? { return .Err(numbered_fault(451i32)) },
+        },
+        .Collection { .. } => return .Err(numbered_fault(438i32)),
+    }
+
+    let callee = prog.procs[proc_id.to_u64()]
+    let wanted = callee.param_kinds.len() - 1
+    if args.len > 0 && wanted == 0 && callee.return_kind != .Void && wanted_name != DEFAULT_NAME {
+        return .Err(numbered_fault(451i32))
+    }
+    if args.len != wanted {
+        return .Err(numbered_fault(if args.len < wanted { 449i32 } else if wanted_name == DEFAULT_NAME { 13i32 } else { 450i32 }))
+    }
+    for i in 0..args.len {
+        let param = callee.param_types[i + 1]
+        if callee.param_kinds[i + 1] != .Ref && param.ty != .Variant && param.ty != .Object {
+            let value = vm.refs[b.refs + args[i].to_u64()]
+            let v = vm.load_ref(value)?
+            if v is .Obj(_) {
+                return vm.plain_argument(prog, linked, args[i], v, is_again)
+            }
+        }
+    }
+    vm.frames[vm.top].has_spares = false
+    vm.enter(prog, linked, proc_id, mode == .Get, dst)?
+    vm.frames[vm.top].is_late = true
+    let to = vm.frames[vm.top].bases
+    vm.store_var(to.vars, .Obj(r))?
+    to = to.after_one(.Var)
+    for i in 0..args.len {
+        let from = vm.refs[b.refs + args[i].to_u64()]
+        let param = callee.param_types[i + 1]
+        if callee.param_kinds[i + 1] != .Ref {
+            let v = vm.load_ref(from)?
+            if param.ty == .Object {
+                vm.check_object(v, param.class)?
+            }
+            vm.write_slot(param.ty, to.slot(param.ty, 0u16), v)?
+            to = to.after_one(bank_of(param.ty))
+            continue
+        }
+        if param.ty == .Object {
+            let v = vm.load_ref(from)?
+            vm.check_object(v, param.class)?
+        } else if from.ty != param.ty && param.ty != .Variant {
+            if !from.is_temp {
+                return .Err(vba_fault(VbaRuntimeErr.type_mismatch()))
+            }
+            // The temporary is a Variant, and takes the value in the type of the parameter.
+            let raw = vm.load_ref(from)?
+            let converted = match convert_elem_value(param.ty, raw) {
+                .Ok(x) => x,
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+            vm.store_ref(from, converted)?
+        }
+        vm.refs[to.refs] = from
+        to.refs = to.refs + 1
+    }
+    .Ok(())
+}
+
+/// Whether a member without arguments can give the object that arguments then index.
+priv fn Vm.gives_object(vm: Vm, prog: Program, object: u64, getter: Getter) -> bool {
+    match getter {
+        .Field { field } => vm.objects[object].fields[field.to_u64()] is .Obj(_),
+        .Proc { proc_id } => {
+            prog.procs[proc_id.to_u64()].param_kinds.len() == 1 && prog.procs[proc_id.to_u64()].return_kind == .Var
+        },
+    }
+}
+
+/// Replaces an object argument by its default value and lets the current instruction run
+/// again. A variable keeps its object, and the value goes to a spare register instead.
+priv fn Vm.plain_argument(mut vm: Vm, prog: Program, linked: Linked, arg: u16, v: VbaValue, is_again: bool) -> Result<(), Fault> {
+    let .Obj(r) = v else { return .Ok(()) }
+    if r.is_nothing() {
+        return .Err(numbered_fault(91i32))
+    }
+    let object = r.index.to_u64()
+    if vm.objects[object].kind != .Instance {
+        return .Err(numbered_fault(if vm.objects[object].kind == .Collection { 450i32 } else { 438i32 }))
+    }
+    let target = prog.classes[vm.objects[object].class.to_u64()].default_member
+    let .Some(getter) = getter_of(target) else { return .Err(numbered_fault(438i32)) }
+    if vm.fill_field(prog, linked, r, getter, is_again)? {
+        return .Ok(())
+    }
+    let b = vm.frames[vm.top].bases
+    let at = b.refs + arg.to_u64()
+    if !vm.refs[at].is_temp {
+        let slot = vm.vars.len() - b.vars
+        if slot > 65_535 {
+            return .Err(host_stop(.PolicyStop, "VB0005", "procedure needs too many registers"))
+        }
+        vm.vars.push(.Empty)
+        let loc = RefLocation.local(vm.top.to_u32(), vm.frames[vm.top].generation, slot.to_u16())
+        vm.refs[at] = VarRef { loc, ty: .Variant, is_temp: true }
+        vm.frames[vm.top].has_spares = true
+    }
+    vm.start_read(prog, linked, r, getter, vm.refs[at].loc.slot)?
+    vm.run_again(if getter is .Proc { .. } { vm.top - 1 } else { vm.top }, is_again)
+    .Ok(())
+}
+
+/// Removes the spare registers of an earlier instruction.
+priv fn Vm.drop_spares(mut vm: Vm, prog: Program) {
+    let frame = vm.frames[vm.top].bases.vars
+    let end = frame + prog.procs[vm.frames[vm.top].proc_id.to_u64()].num_var_regs.to_u64()
+    if vm.vars.len() == end {
+        return
+    }
+    for i in end..vm.vars.len() {
+        vm.live_bytes = vm.live_bytes - value_text_bytes(vm.vars[i])
+        vm.release_slot(i)
+    }
+    vm.vars.truncate(end)
+}
+
+/// The same windows with the first register of one bank taken.
+fn Bases.after_one(b: Bases, kind: RegKind) -> Bases {
+    match kind {
+        .Long => Bases { longs: b.longs + 1, ..b },
+        .Bool => Bases { bools: b.bools + 1, ..b },
+        .Str => Bases { strs: b.strs + 1, ..b },
+        .Double => Bases { doubles: b.doubles + 1, ..b },
+        .Var => Bases { vars: b.vars + 1, ..b },
+        .Ref => Bases { refs: b.refs + 1, ..b },
+    }
+}

@@ -1,4 +1,4 @@
-/// In-memory mock Word document host implementing the P09 dispatch protocol.
+/// In-memory mock Word document host implementing the host protocol of the engine.
 /// Tracks text as UTF-16 code units with per-unit bold flags, preserves the
 /// final paragraph mark (CR, U+000D), enforces read-only and close/generation
 /// invalidation, and records every call in an audit log.
@@ -8,6 +8,7 @@ priv const DOC_OBJECT_ID: u32 = 1u32
 priv const WD_UNDEFINED_BOLD: i32 = 9999999i32
 priv const WD_ERR_VALUE_OUT_OF_RANGE: i32 = 4608i32
 priv const WD_ERR_COMMAND_NOT_AVAILABLE: i32 = 4605i32
+priv const VBA_TYPE_MISMATCH: i32 = 13i32
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 0x41u8 && b <= 0x5Au8 {
@@ -150,6 +151,20 @@ priv struct RangeRecord {
     generation: u32,
     start: u32,
     end: u32,
+    /// The program let go of it. It stays while a font of the program refers to it.
+    is_released: bool = false,
+}
+
+/// Audit log entry for every root resolution, member call and release.
+@derive(Eq, Show)
+pub struct CallRecord {
+    pub operation: str,
+    pub receiver: str,
+    pub member: str,
+    pub call_kind: engine.HostCallKind,
+    pub args_summary: str,
+    pub ok: bool,
+    pub outcome: str,
 }
 
 @derive(Copy)
@@ -166,19 +181,20 @@ priv enum ReceiverKind {
     Font { range_index: u64 },
 }
 
-priv fn format_val_summary(v: Val) -> str {
+priv fn format_val_summary(v: engine.HostValue) -> str {
     match v {
         .Empty => "Empty",
         .Bool(true) => "True",
         .Bool(false) => "False",
         .Long(n) => "$n",
+        .Double(x) => "$x",
         .Str(s) => "\"$s\"",
         .Obj(h) => "Obj#${h.object_id}g${h.generation}",
         .Nothing => "Nothing",
     }
 }
 
-priv fn format_args_summary(args: [Val]) -> str {
+priv fn format_args_summary(args: [engine.HostValue]) -> str {
     let out = ""
     for i in 0..args.len() {
         if i > 0 {
@@ -189,11 +205,11 @@ priv fn format_args_summary(args: [Val]) -> str {
     out
 }
 
-priv fn format_handle(h: Handle) -> str {
+priv fn format_handle(h: engine.HostHandle) -> str {
     "s${h.session_id}:#${h.object_id}g${h.generation}"
 }
 
-priv fn format_error_outcome(err: Error) -> str {
+priv fn format_error_outcome(err: engine.HostError) -> str {
     match err {
         .Denied { message } => "Denied: $message",
         .StaleHandle => "StaleHandle",
@@ -252,6 +268,17 @@ pub fn MockWordHost.with_text(session_id: u64, initial_text: str, read_only: boo
     }
 }
 
+/// Number of handles, besides the document, that a program still holds.
+pub fn MockWordHost.live_handles(h: MockWordHost) -> u64 {
+    let live = h.fonts.len()
+    for r in h.ranges {
+        if !r.is_released {
+            live += 1
+        }
+    }
+    live
+}
+
 /// Returns the full document story text (including the final paragraph mark `\r`).
 pub fn MockWordHost.document_text(h: MockWordHost) -> str {
     utf16_to_utf8(h.units)
@@ -272,7 +299,7 @@ priv fn record_call(
     operation: str,
     receiver: str,
     member: str,
-    call_kind: CallKind,
+    call_kind: engine.HostCallKind,
     args_summary: str,
     ok: bool,
     outcome: str,
@@ -288,8 +315,8 @@ priv fn record_call(
     })
 }
 
-priv fn doc_handle(h: MockWordHost) -> Handle {
-    Handle {
+priv fn doc_handle(h: MockWordHost) -> engine.HostHandle {
+    engine.HostHandle {
         session_id: h.session_id,
         object_id: DOC_OBJECT_ID,
         generation: h.doc_generation,
@@ -314,7 +341,7 @@ priv fn find_font_index(h: MockWordHost, object_id: u32) -> Option<u64> {
     .None
 }
 
-priv fn resolve_receiver(h: MockWordHost, receiver: Handle) -> Result<ReceiverKind, Error> {
+priv fn resolve_receiver(h: MockWordHost, receiver: engine.HostHandle) -> Result<ReceiverKind, engine.HostError> {
     if receiver.session_id != h.session_id || h.closed || receiver.generation != h.doc_generation {
         return .Err(.StaleHandle)
     }
@@ -323,7 +350,7 @@ priv fn resolve_receiver(h: MockWordHost, receiver: Handle) -> Result<ReceiverKi
     }
     match find_range_index(h, receiver.object_id) {
         .Some(idx) => {
-            if h.ranges[idx].generation != receiver.generation {
+            if h.ranges[idx].generation != receiver.generation || h.ranges[idx].is_released {
                 return .Err(.StaleHandle)
             }
             return .Ok(.Range { index: idx })
@@ -346,6 +373,21 @@ priv fn resolve_receiver(h: MockWordHost, receiver: Handle) -> Result<ReceiverKi
             }
         },
         .None => return .Err(.StaleHandle),
+    }
+}
+
+/// Converts an argument to a Long as VBA does, or raises Error 13.
+priv fn long_of(v: engine.HostValue) -> Result<i32, engine.HostError> {
+    let converted = match v {
+        .Long(n) => return .Ok(n),
+        .Bool(b) => engine.vba_clng(.Bool(b)),
+        .Double(x) => engine.vba_clng(.Double(x)),
+        .Str(s) => engine.vba_clng(.Str(s.clone())),
+        _ => return .Err(.VbaError { number: VBA_TYPE_MISMATCH, message: "Type mismatch" }),
+    }
+    match converted {
+        .Ok(n) => .Ok(n),
+        .Err(e) => .Err(.VbaError { number: e.number, message: e.message.clone() }),
     }
 }
 
@@ -402,34 +444,12 @@ priv fn replace_units_preserving_mark(
     (rep_start, rep_start + replacement.len().to_u32())
 }
 
-/// Resolves a global root name (only `ActiveDocument` is exposed).
-pub fn MockWordHost.resolve_root(mut h: MockWordHost, name: str) -> Result<Handle, Error> {
-    if ascii_eq_ci(name, "ActiveDocument") {
-        if h.closed {
-            let err: Error = .StaleHandle
-            record_call(mut h, "ResolveRoot", "<global>", name, .PropertyGet, "", false, format_error_outcome(err))
-            return .Err(err)
-        }
-        let dh = doc_handle(h)
-        record_call(mut h, "ResolveRoot", "<global>", name, .PropertyGet, "", true, format_handle(dh))
-        return .Ok(dh)
-    }
-    if ascii_eq_ci(name, "Shell") || ascii_eq_ci(name, "WScript") || ascii_eq_ci(name, "FileSystemObject") {
-        let err: Error = .Denied { message: "root not permitted: $name" }
-        record_call(mut h, "ResolveRoot", "<global>", name, .PropertyGet, "", false, format_error_outcome(err))
-        return .Err(err)
-    }
-    let err: Error = .UnknownRoot { name: name.clone() }
-    record_call(mut h, "ResolveRoot", "<global>", name, .PropertyGet, "", false, format_error_outcome(err))
-    .Err(err)
-}
-
 priv fn invoke_document(
     mut h: MockWordHost,
     member: str,
-    call_kind: CallKind,
-    args: [Val],
-) -> Result<Val, Error> {
+    call_kind: engine.HostCallKind,
+    args: [engine.HostValue],
+) -> Result<engine.HostValue, engine.HostError> {
     if ascii_eq_ci(member, "Range") {
         if !(call_kind is .Method) && !(call_kind is .PropertyGet) {
             return .Err(.InvalidArgs { message: "Range requires Method or PropertyGet" })
@@ -437,14 +457,8 @@ priv fn invoke_document(
         if args.len() != 2 {
             return .Err(.InvalidArgs { message: "Range expects exactly 2 arguments (start, end)" })
         }
-        let start_i32 = match args[0] {
-            .Long(n) => n,
-            _ => return .Err(.InvalidArgs { message: "Range start must be Long" }),
-        }
-        let end_i32 = match args[1] {
-            .Long(n) => n,
-            _ => return .Err(.InvalidArgs { message: "Range end must be Long" }),
-        }
+        let start_i32 = long_of(args[0])?
+        let end_i32 = long_of(args[1])?
         let doc_len = h.units.len().to_i64()
         if start_i32.to_i64() < 0 || end_i32.to_i64() < start_i32.to_i64() || end_i32.to_i64() > doc_len {
             return .Err(.VbaError {
@@ -460,7 +474,7 @@ priv fn invoke_document(
             start: start_i32.to_u32(),
             end: end_i32.to_u32(),
         })
-        return .Ok(.Obj(Handle {
+        return .Ok(.Obj(engine.HostHandle {
             session_id: h.session_id,
             object_id: oid,
             generation: h.doc_generation,
@@ -481,10 +495,11 @@ priv fn invoke_range(
     mut h: MockWordHost,
     range_index: u64,
     member: str,
-    call_kind: CallKind,
-    args: [Val],
-) -> Result<Val, Error> {
-    if ascii_eq_ci(member, "Text") {
+    call_kind: engine.HostCallKind,
+    args: [engine.HostValue],
+) -> Result<engine.HostValue, engine.HostError> {
+    // Text is the default member of a Range.
+    if ascii_eq_ci(member, "Text") || member.is_empty() {
         if call_kind is .PropertyGet {
             if args.len() != 0 {
                 return .Err(.InvalidArgs { message: "Range.Text get takes no arguments" })
@@ -505,7 +520,8 @@ priv fn invoke_range(
                 return .Err(.InvalidArgs { message: "Range.Text let expects 1 string argument" })
             }
             let new_text = match args[0] {
-                .Str(s) => s,
+                .Str(s) => s.clone(),
+                .Long(n) => "$n",
                 _ => return .Err(.InvalidArgs { message: "Range.Text expects String" }),
             }
             if h.read_only {
@@ -539,7 +555,7 @@ priv fn invoke_range(
             generation: h.doc_generation,
             range_id: rid,
         })
-        return .Ok(.Obj(Handle {
+        return .Ok(.Obj(engine.HostHandle {
             session_id: h.session_id,
             object_id: oid,
             generation: h.doc_generation,
@@ -552,9 +568,9 @@ priv fn invoke_font(
     mut h: MockWordHost,
     range_index: u64,
     member: str,
-    call_kind: CallKind,
-    args: [Val],
-) -> Result<Val, Error> {
+    call_kind: engine.HostCallKind,
+    args: [engine.HostValue],
+) -> Result<engine.HostValue, engine.HostError> {
     if ascii_eq_ci(member, "Bold") {
         let r_start = h.ranges[range_index].start.to_u64()
         let r_end = h.ranges[range_index].end.to_u64()
@@ -585,6 +601,8 @@ priv fn invoke_font(
             }
             let flag = match args[0] {
                 .Bool(b) => b,
+                // `Bold = 1` and `Bold = -1` are True, and 0 is False. Toggling is not supported.
+                .Long(n) if n >= -1i32 && n <= 1i32 => n != 0i32,
                 _ => return .Err(.InvalidArgs { message: "Font.Bold expects Boolean" }),
             }
             if h.read_only {
@@ -603,36 +621,96 @@ priv fn invoke_font(
     .Err(.Denied { message: "member not permitted on Font: $member" })
 }
 
-/// Dispatches a checked member call on a host handle and appends an audit record.
-pub fn MockWordHost.invoke(
-    mut h: MockWordHost,
-    receiver: Handle,
-    member: str,
-    call_kind: CallKind,
-    args: [Val],
-) -> Result<Val, Error> {
-    let recv_label = format_handle(receiver)
-    let args_label = format_args_summary(args)
-    let target = match resolve_receiver(h, receiver) {
-        .Ok(k) => k,
-        .Err(err) => {
-            record_call(mut h, "Invoke", recv_label, member, call_kind, args_label, false, format_error_outcome(err))
+impl engine.HostBridge for MockWordHost {
+    fn host_session_id(h: MockWordHost) -> u64 {
+        h.session_id
+    }
+
+    fn host_roots(_h: MockWordHost) -> Vec<str> {
+        ["ActiveDocument"]
+    }
+
+    /// Resolves a global root name (only `ActiveDocument` is exposed).
+    fn resolve_root(mut h: MockWordHost, name: str) -> Result<engine.HostHandle, engine.HostError> {
+        if ascii_eq_ci(name, "ActiveDocument") {
+            if h.closed {
+                let err: engine.HostError = .StaleHandle
+                record_call(mut h, "ResolveRoot", "<global>", name, .PropertyGet, "", false, format_error_outcome(err))
+                return .Err(err)
+            }
+            let dh = doc_handle(h)
+            record_call(mut h, "ResolveRoot", "<global>", name, .PropertyGet, "", true, format_handle(dh))
+            return .Ok(dh)
+        }
+        if ascii_eq_ci(name, "Shell") || ascii_eq_ci(name, "WScript") || ascii_eq_ci(name, "FileSystemObject") {
+            let err: engine.HostError = .Denied { message: "root not permitted: $name" }
+            record_call(mut h, "ResolveRoot", "<global>", name, .PropertyGet, "", false, format_error_outcome(err))
             return .Err(err)
-        },
+        }
+        let err: engine.HostError = .UnknownRoot { name: name.clone() }
+        record_call(mut h, "ResolveRoot", "<global>", name, .PropertyGet, "", false, format_error_outcome(err))
+        .Err(err)
     }
-    let result = match target {
-        .Document => invoke_document(mut h, member, call_kind, args),
-        .Range { index } => invoke_range(mut h, index, member, call_kind, args),
-        .Font { range_index } => invoke_font(mut h, range_index, member, call_kind, args),
+
+    /// Dispatches a checked member call on a host handle and appends an audit record.
+    fn invoke(
+        mut h: MockWordHost,
+        receiver: engine.HostHandle,
+        member: str,
+        call_kind: engine.HostCallKind,
+        args: [engine.HostValue],
+    ) -> Result<engine.HostValue, engine.HostError> {
+        let recv_label = format_handle(receiver)
+        let args_label = format_args_summary(args)
+        let target = match resolve_receiver(h, receiver) {
+            .Ok(k) => k,
+            .Err(err) => {
+                record_call(mut h, "Invoke", recv_label, member, call_kind, args_label, false, format_error_outcome(err))
+                return .Err(err)
+            },
+        }
+        let result = match target {
+            .Document => invoke_document(mut h, member, call_kind, args),
+            .Range { index } => invoke_range(mut h, index, member, call_kind, args),
+            .Font { range_index } => invoke_font(mut h, range_index, member, call_kind, args),
+        }
+        match result {
+            .Ok(val) => {
+                record_call(mut h, "Invoke", recv_label, member, call_kind, args_label, true, format_val_summary(val))
+                .Ok(val)
+            },
+            .Err(err) => {
+                record_call(mut h, "Invoke", recv_label, member, call_kind, args_label, false, format_error_outcome(err))
+                .Err(err)
+            },
+        }
     }
-    match result {
-        .Ok(val) => {
-            record_call(mut h, "Invoke", recv_label, member, call_kind, args_label, true, format_val_summary(val))
-            .Ok(val)
-        },
-        .Err(err) => {
-            record_call(mut h, "Invoke", recv_label, member, call_kind, args_label, false, format_error_outcome(err))
-            .Err(err)
-        },
+
+    /// Forgets a range or a font. A document handle has nothing to forget.
+    fn release(mut h: MockWordHost, handle: engine.HostHandle) {
+        record_call(mut h, "Release", format_handle(handle), "", .Method, "", true, "")
+        for i in 0..h.ranges.len() {
+            if h.ranges[i].object_id == handle.object_id {
+                h.ranges[i] = RangeRecord { is_released: true, ..h.ranges[i] }
+            }
+        }
+        let fonts: Vec<FontRecord> = []
+        for f in h.fonts {
+            if f.object_id != handle.object_id {
+                fonts.push(f)
+            }
+        }
+        let ranges: Vec<RangeRecord> = []
+        for r in h.ranges {
+            let is_used = !r.is_released
+            for f in fonts {
+                is_used = is_used || f.range_id == r.object_id
+            }
+            if is_used {
+                ranges.push(r)
+            }
+        }
+        h.fonts = move fonts
+        h.ranges = move ranges
     }
 }

@@ -105,10 +105,9 @@ test "exported class headers and unknown types" {
     let header = "VERSION 1.0 CLASS\r\nBEGIN\r\n  MultiUse = -1  'True\r\nEND\r\nAttribute VB_Name = \"D\"\r\nAttribute VB_PredeclaredId = False\r\nPublic X As Long\r\n"
     assert run_all([("Main.bas", "Sub Main()\nDim d As New D\nd.X = 4\nDebug.Print d.X & TypeName(d)\nEnd Sub"), ("whatever.cls", header)]) == "4D\n"
     assert run_text("Sub Main()\nDim d As Missing\nEnd Sub") == "VB2124@2:5"
-    assert run_text("Sub Main()\nDim d As Collection\nEnd Sub") == "VB2901@2:5"
+    assert run_text("Sub Main()\nDim d As Dictionary\nEnd Sub") == "VB2901@2:5"
     assert run_text("Sub Main()\nDim d As Excel.Range\nEnd Sub") == "VB2901@2:10"
     assert run_all([("Main.bas", "Sub Main()\nEnd Sub"), ("D.cls", "Attribute VB_PredeclaredId = True")]) == "VB2924@D.cls:1"
-    assert run_all([("Main.bas", "Sub Main()\nEnd Sub"), ("D.cls", "Property Get X()\nAttribute X.VB_UserMemId = 0\nEnd Property")]) == "VB2924@D.cls:2"
 }
 
 test "member errors that the compiler finds" {
@@ -124,7 +123,7 @@ test "member errors that the compiler finds" {
     assert with_class("Debug.Print .N") == "VB2127@Main.bas:2"
     assert with_class("Dim n As Long\nDebug.Print n Is Nothing") == "VB2126@Main.bas:3"
     assert with_class("Dim c As C\nWith c\n.N = 1") == "VB2003@Main.bas:3"
-    assert with_class("Dim c As C\nDebug.Print c(1)") == "VB2924@Main.bas:3"
+    assert with_class("Dim c As New C\nDebug.Print c(1)") == "VB4438@Main.bas:3"
     assert run_all([("Main.bas", "Sub Main()\nEnd Sub"), ("D.cls", "Public A(3) As Long")]) == "VB2131@D.cls:1"
     assert run_all([("Main.bas", "Sub Main()\nEnd Sub"), ("D.cls", "Sub Class_Initialize(n As Long)\nEnd Sub")]) == "VB2132@D.cls:1"
     assert run_all([("Main.bas", "Sub Main()\nEnd Sub"), ("D.cls", "Property Get A(x As Long)\nEnd Property\nProperty Let A(v)\nEnd Property")]) == "VB2130@D.cls:3"
@@ -333,17 +332,22 @@ test "property: random object programs run to a defined end" (seed: u64, mut t: 
         "With New D\n.Bump n\nEnd With", "If a Is b Then Set b = Nothing", "Do While Make(n).N > 3\nn = n + 1\nLoop", "Set b = Make(n)",
         "Make 3", "For i = 1 To 2\nSet a = Make(i)\nNext", "v = TypeName(o)", "Swap a, b", "Set lazy = Nothing", "n = lazy.N", "Set v = lazy.Next1",
         "If TypeOf o Is D Then n = 1", "Select Case Make(2).N\nCase 2\nn = 4\nEnd Select", "ReDim more(1 To 2)", "Set more(1) = Make(1)",
-        "ReDim Preserve more(1 To 1)", "o.N = o.Twice(o.N)", "Set o.Next1 = a", "GoTo L1", "Exit Sub",
+        "ReDim Preserve more(1 To 1)", "col.Add a", "col.Add n, \"k\" & n", "col.Remove 1", "Set v = col(1)", "v = col(1)", "col.Add New D, , 1",
+        "For Each v In col\nn = n + 1\nIf n > 9 Then col.Remove 1\nNext", "For Each o In col\ncol.Add o, , , 1\nExit For\nNext", "Set col = Nothing",
+        "For Each v In list\nSet v = Nothing\nNext", "For Each v In more\nReDim more(1 To 3)\nNext", "For Each v In o\nGoTo L1\nNext", "Set v = col",
+        "n = o + 1", "o = n", "v = v & \"x\"", "o(1) = 2", "n = v(1)", "n = col.Count", "Set ear.Src = o", "Set ear.Src = bell", "Set bell = New D", "bell.Ring n",
+        "Set ear = New E", "Set ear.Src = Nothing", "Remember a", "n = Remember(o)", "Set gc = Nothing", "o.N = o.Twice(o.N)", "Set o.Next1 = a", "GoTo L1", "Exit Sub",
     ]
-    let main = "Dim g As Long\nDim gc As C\nFunction Make(ByVal n As Long) As C\nSet Make = New C\nMake.N = n\nEnd Function\nSub Swap(x As C, y As C)\nDim z As C\nSet z = x\nSet x = y\nSet y = z\nEnd Sub\nSub Main()\nDim a As C, b As C, o As Object, v, n As Long, i As Long, list(1 To 2) As C, more() As C, lazy As New C\n"
-    let d = "Public N As Long\nPublic Next1 As D\nSub Bump(n As Long)\nn = n + 1\nEnd Sub\nPrivate Sub Class_Initialize()\nIf N = 0 Then N = 1\nEnd Sub\nPrivate Sub Class_Terminate()\nErr.Clear\nEnd Sub\nFunction Twice(ByVal n As Long) As Long\nTwice = n * 2\nEnd Function"
-    for b in t.bytes(24) {
+    let main = "Dim g As Long\nDim gc As C\nFunction Make(ByVal n As Long) As C\nSet Make = New C\nMake.N = n\nEnd Function\nSub Swap(x As C, y As C)\nDim z As C\nSet z = x\nSet x = y\nSet y = z\nEnd Sub\nFunction Remember(x As Variant) As Long\nStatic kept, times As Long\ntimes = times + 1\nIf IsObject(x) Then Set kept = x Else kept = x\nRemember = times\nEnd Function\nSub Main()\nDim a As C, b As C, o As Object, v, n As Long, i As Long, list(1 To 2) As C, more() As C, lazy As New C\nDim col As New Collection, ear As New E, bell As New D\n"
+    let e = "Public WithEvents Src As D\nPublic Hits As Long\nPrivate Sub Src_Rang(n As Long)\nHits = Hits + 1\nn = n + Hits\nIf n = 3 Then Set Src = Nothing\nIf n = 4 Then Src.Ring n\nIf n = 5 Then Set Src = New D\nEnd Sub"
+    let d = "Public Event Rang(n As Long)\nPublic N As Long\nAttribute N.VB_VarUserMemId = 0\nPublic Next1 As D\nSub Ring(k As Long)\nRaiseEvent Rang(k)\nEnd Sub\nSub Bump(n As Long)\nn = n + 1\nEnd Sub\nPrivate Sub Class_Initialize()\nIf N = 0 Then N = 1\nEnd Sub\nPrivate Sub Class_Terminate()\nErr.Clear\nEnd Sub\nFunction Twice(ByVal n As Long) As Long\nTwice = n * 2\nEnd Function"
+    for b in t.bytes(32) {
         main.push(lines[b.to_u64() % lines.len])
         main.push("\n")
     }
     main.push("L1:\nEnd Sub\n")
     let limits = Limits { max_instructions: 3_000, max_storage_bytes: 100_000, ..Limits.default() }
-    let modules = [("Main.bas", main.clone()), ("C.cls", CLASS_C), ("D.cls", d)]
+    let modules = [("Main.bas", main.clone()), ("C.cls", CLASS_C), ("D.cls", d), ("E.cls", e)]
     let ended_as = match compile_all(modules, limits) {
         .Err(diagnostics) => "${diagnostics[0].format()} in\n$main",
         .Ok(vp) => match run_main(vp, limits) {

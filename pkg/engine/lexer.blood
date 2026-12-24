@@ -151,6 +151,18 @@ priv fn is_ident_type_suffix(b: u8) -> bool {
     is_numeric_type_suffix(b) || b == 0x24u8
 }
 
+/// End of a name in brackets that starts at `pos`, or `pos` when there is none.
+priv fn bracketed_name_end(text: str, pos: u64, n: u64) -> u64 {
+    if pos >= n || text.byte(pos) != 0x5Bu8 {
+        return pos
+    }
+    let end = pos + 1
+    while end < n && is_ident_continue(text.byte(end)) {
+        end = end + 1
+    }
+    if end > pos + 1 && end < n && text.byte(end) == 0x5Du8 { end + 1 } else { pos }
+}
+
 priv fn push_diag(
     mut diags: Vec<Diagnostic>,
     mut cursor: LineCursor,
@@ -394,7 +406,8 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
                     let after = pos + 1
                     after >= n || !(is_ident_continue(sf.text.byte(after)) || sf.text.byte(after) == 0x22u8)
                 } else {
-                    true
+                    // `items!key` is a member access.
+                    sb != 0x21u8 || pos + 1 >= n || !is_ident_continue(sf.text.byte(pos + 1))
                 }
                 if attach {
                     pos = pos + 1
@@ -535,6 +548,13 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
             }
             push_token(mut tokens, mut cursor, sf, .Dot, ".", start, start + 1, lead)
             pos = start + 1
+            let close = bracketed_name_end(sf.text, pos, n)
+            if close > pos {
+                // `.[_NewEnum]`: brackets allow a name that starts with an underscore.
+                let inner = sf.text[pos + 1..close - 1].clone()
+                push_token(mut tokens, mut cursor, sf, .Ident, move inner, pos, close, false)
+                pos = close
+            }
             saw_space = false
             at_stmt_start = false
             continue

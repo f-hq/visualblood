@@ -509,8 +509,8 @@ priv fn check_instr(
             check_in_bank(mod_name, proc, line, .Double, lhs, mut diags)
             check_in_bank(mod_name, proc, line, .Double, rhs, mut diags)
         },
-        .ConstEmpty { dst } | .ConstNull { dst } => check_in_bank(mod_name, proc, line, .Var, dst, mut diags),
-        .MoveVar { dst, src } | .NotVar { dst, src } => {
+        .ConstEmpty { dst } | .ConstNull { dst } | .ConstMissing { dst } => check_in_bank(mod_name, proc, line, .Var, dst, mut diags),
+        .MoveVar { dst, src } | .NotVar { dst, src } | .PlainValue { dst, src, .. } | .ForEachStart { dst, src } => {
             check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
             check_in_bank(mod_name, proc, line, .Var, src, mut diags)
         },
@@ -584,7 +584,7 @@ priv fn check_instr(
             check_in_bank(mod_name, proc, line, bank_of(ty), src, mut diags)
         },
         .ConstNothing { dst } => check_in_bank(mod_name, proc, line, .Var, dst, mut diags),
-        .ObjectReady { src } | .RequireObject { src } | .CheckValue { src } => {
+        .ObjectReady { src } | .RequireObject { src } => {
             check_in_bank(mod_name, proc, line, .Var, src, mut diags)
         },
         .NewObject { dst, class } => {
@@ -620,7 +620,8 @@ priv fn check_instr(
             check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
             let start = arg_start.to_u64()
             let end = start + arg_count.to_u64()
-            if member.to_u64() >= prog.member_names.len() || end > proc.call_arg_regs.len() {
+            let is_named = member == DEFAULT_NAME || member.to_u64() < prog.member_names.len()
+            if !is_named || end > proc.call_arg_regs.len() {
                 diags.push(verify_diag(
                     mod_name,
                     line,
@@ -631,6 +632,25 @@ priv fn check_instr(
             }
             for i in start..end {
                 check_in_bank(mod_name, proc, line, .Ref, proc.call_arg_regs[i], mut diags)
+            }
+        },
+        .ForEachArray { dst, array } => {
+            check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
+            check_array(prog, proc, line, array, .None, mut diags)
+        },
+        .ForEachNext { dst, items, target, .. } => {
+            check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, items, mut diags)
+            check_jump_target(mod_name, name, line, target, code_len, mut diags)
+        },
+        .RaiseEvent { event, cursor, arg_count, arg_start } => {
+            check_in_bank(mod_name, proc, line, .Long, cursor, mut diags)
+            check_raise(prog, proc, line, event, arg_start.to_u64(), arg_count.to_u64(), mut diags)
+        },
+        .HostRoot { dst, name: root } => {
+            check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
+            if root.to_u64() >= prog.host_roots.len() {
+                diags.push(verify_diag(mod_name, line, "VB3021", "procedure '$name': host root $root out of bounds"))
             }
         },
         .DropVars { first, count } => {
@@ -688,6 +708,64 @@ priv fn check_instr(
             check_in_bank(mod_name, proc, line, .Str, description, mut diags)
         },
         .PrintVar { src } => check_in_bank(mod_name, proc, line, .Var, src, mut diags),
+    }
+}
+
+/// Checks that the arguments of an event match its parameters.
+priv fn check_raise(prog: Program, proc: ProcCode, line: u32, event: u16, start: u64, count: u64, mut diags: Vec<Diagnostic>) {
+    let class = proc.class.to_u64()
+    let ok = class < prog.classes.len() && event.to_u64() < prog.classes[class].events.len() &&
+        prog.classes[class].events[event.to_u64()].param_kinds.len() == count && start + count <= proc.call_arg_regs.len()
+    if !ok {
+        diags.push(verify_diag(prog.module_name, line, "VB3022", "procedure '${proc.name}': bad event $event or arguments"))
+        return
+    }
+    for i in 0..count {
+        let kind = prog.classes[class].events[event.to_u64()].param_kinds[i]
+        check_in_bank(prog.module_name, proc, line, kind, proc.call_arg_regs[start + i], mut diags)
+    }
+}
+
+/// Whether a handler is a method of `class` that takes the object and the parameters of
+/// its event.
+priv fn is_handler(prog: Program, class: u16, h: EventHandler) -> bool {
+    let id = h.proc_id.to_u64()
+    let source = h.source.to_u64()
+    if !is_method(prog, h.proc_id, class, .None) || source >= prog.classes.len() || h.event.to_u64() >= prog.classes[source].events.len() {
+        return false
+    }
+    let event = prog.classes[source].events[h.event.to_u64()]
+    if prog.procs[id].param_kinds.len() != event.param_kinds.len() + 1 || prog.procs[id].param_types.len() != event.param_kinds.len() + 1 {
+        return false
+    }
+    for i in 0..event.param_kinds.len() {
+        if prog.procs[id].param_kinds[i + 1] != event.param_kinds[i] || prog.procs[id].param_types[i + 1] != event.param_types[i] {
+            return false
+        }
+    }
+    prog.procs[id].return_kind == .Void
+}
+
+/// Checks what the default or enumerator member of a class, or a named one, refers to.
+priv fn is_target(prog: Program, id: u16, class: ClassInfo, target: MemberTarget) -> bool {
+    match target {
+        .Field { field, ty, .. } => field.to_u64() < class.fields.len() && class.fields[field.to_u64()] == ty,
+        .Method { proc_id } => is_method(prog, proc_id, id, .None),
+        .Property { get_proc, let_proc, set_proc } => {
+            let ok = true
+            for part in [get_proc, let_proc, set_proc] {
+                if part is .Some(proc_id) {
+                    ok = ok && is_method(prog, proc_id, id, .None)
+                }
+            }
+            for part in [let_proc, set_proc] {
+                if part is .Some(proc_id) {
+                    ok = ok && prog.procs[proc_id.to_u64()].param_kinds.len() >= 2
+                }
+            }
+            ok
+        },
+        .Collection { .. } => class.kind == .Collection,
     }
 }
 
@@ -786,24 +864,18 @@ priv fn check_classes(prog: Program, mut diags: Vec<Diagnostic>) {
         }
         for member in class.members {
             ok = ok && member.name.to_u64() < prog.member_names.len()
-            match member.target {
-                .Field { field, ty, .. } => {
-                    ok = ok && field.to_u64() < class.fields.len() && class.fields[field.to_u64()] == ty
-                },
-                .Method { proc_id } => ok = ok && is_method(prog, proc_id, id, .None),
-                .Property { get_proc, let_proc, set_proc } => {
-                    for part in [get_proc, let_proc, set_proc] {
-                        if part is .Some(proc_id) {
-                            ok = ok && is_method(prog, proc_id, id, .None)
-                        }
-                    }
-                    for part in [let_proc, set_proc] {
-                        if part is .Some(proc_id) {
-                            ok = ok && prog.procs[proc_id.to_u64()].param_kinds.len() >= 2
-                        }
-                    }
-                },
+            ok = ok && is_target(prog, id, class, member.target)
+        }
+        for special in [class.default_member, class.enum_member] {
+            if special is .Some(target) {
+                ok = ok && is_target(prog, id, class, target)
             }
+        }
+        for h in class.handlers {
+            ok = ok && is_handler(prog, id, h)
+        }
+        for field in class.event_fields {
+            ok = ok && field.to_u64() < class.fields.len() && class.fields[field.to_u64()] == .Object
         }
         if !ok {
             diags.push(verify_diag(prog.module_name, 1u32, "VB3017", "class '${class.name}' has a bad member table"))

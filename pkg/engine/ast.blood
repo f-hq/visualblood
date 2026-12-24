@@ -69,7 +69,12 @@ pub enum ExprKind {
     /// A call or an array element. Only the binder can tell them apart.
     Call { name: str, args: Vec<u32> },
     /// `object.name` with optional arguments. A module name can stand in for the object.
+    /// An empty name is the default member, as in `object(args)` and `object!key`.
     Member { object: u32, name: str, args: Vec<u32> },
+    /// A left-out argument, as in `Add x, , 1`.
+    Missing,
+    /// `name:=value` in an argument list.
+    NamedArg { name: str, value: u32 },
 }
 
 @derive(Eq, Show)
@@ -187,7 +192,8 @@ pub struct CaseArm {
 
 @derive(Eq, Show)
 pub enum StmtKind {
-    Dim { decls: Vec<VarDecl> },
+    /// `Static` variables keep their values between calls.
+    Dim { decls: Vec<VarDecl>, is_static: bool },
     Const { decls: Vec<ConstDecl> },
     ReDim { preserve: bool, items: Vec<RedimItem> },
     Assign { name: str, value: u32 },
@@ -200,6 +206,7 @@ pub enum StmtKind {
     DebugPrint { value: Option<u32> },
     If { arms: Vec<IfArm>, else_body: Vec<u32> },
     For { var_name: str, from: u32, to: u32, step: Option<u32>, body: Vec<u32>, end_line: u32 },
+    ForEach { var_name: str, source: u32, body: Vec<u32>, end_line: u32 },
     Do { head: Option<LoopCond>, tail: Option<LoopCond>, body: Vec<u32>, end_line: u32 },
     Select { selector: u32, arms: Vec<CaseArm>, else_body: Vec<u32> },
     Exit { target: ExitTarget },
@@ -207,6 +214,7 @@ pub enum StmtKind {
     GoTo { label: str },
     OnError { action: OnErrorAction },
     Resume { target: ResumeTarget },
+    RaiseEvent { name: str, args: Vec<u32> },
     ErrClear,
     ErrRaise { number: u32, source: Option<u32>, description: Option<u32> },
     Call { name: str, args: Vec<u32> },
@@ -236,6 +244,8 @@ pub struct ProcDecl {
     /// Present when `is_function` is set.
     pub return_type: Option<TypeRef>,
     pub body: Vec<u32>,
+    /// Whether every local variable is `Static`.
+    pub is_static: bool,
     /// Whether control can enter a block other than at its top, through a label,
     /// `GoTo`, `On Error` or `Resume`.
     pub has_jumps: bool,
@@ -248,6 +258,16 @@ pub struct ProcDecl {
 pub struct ModuleVar {
     pub decl: VarDecl,
     pub is_public: bool,
+    /// Declared `WithEvents`: procedures named `variable_Event` run for its events.
+    pub with_events: bool,
+}
+
+/// `Event name(params)` of a class.
+@derive(Eq, Show)
+pub struct EventDecl {
+    pub name: str,
+    pub params: Vec<ParamDecl>,
+    pub span: Span,
 }
 
 @derive(Eq, Show)
@@ -267,6 +287,11 @@ pub struct Module {
     pub uses_objects: bool,
     pub consts: Vec<ModuleConst>,
     pub vars: Vec<ModuleVar>,
+    pub events: Vec<EventDecl>,
+    /// Member that stands for the whole object, or empty: `VB_UserMemId = 0`.
+    pub default_member: str,
+    /// Member that gives `For Each` its items, or empty: `VB_UserMemId = -4`.
+    pub enum_member: str,
     pub exprs: Vec<Expr>,
     pub stmts: Vec<Stmt>,
     pub procs: Vec<ProcDecl>,

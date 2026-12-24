@@ -116,6 +116,22 @@ EXPECTED_CASES = {
     "classes.evaluation-order",
     "classes.fields-and-references",
     "classes.method-outlives-variable",
+    "collection.add-item-remove",
+    "collection.errors",
+    "collection.holds-objects",
+    "collection.nested-and-default",
+    "defaults.members-with-arguments",
+    "defaults.value-of-an-object",
+    "events.lifetime-and-errors",
+    "events.listeners-change-inside",
+    "events.order-and-arguments",
+    "foreach.arrays",
+    "foreach.collection-changes",
+    "foreach.custom-enumerator",
+    "foreach.errors",
+    "foreach.objects-and-nesting",
+    "static.keeps-values",
+    "static.objects-and-arrays",
 }
 
 

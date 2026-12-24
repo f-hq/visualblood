@@ -51,6 +51,11 @@ struct Variable {
     is_new: bool = false,
 }
 
+/// Whether arguments behind the variable go to the default member of its object.
+fn Variable.is_indexable(v: Variable) -> bool {
+    !(v.place is .Array { .. }) && (v.ty == .Object || v.ty == .Variant)
+}
+
 /// Register allocator for one bank. Registers below `base` belong to variables
 /// and running loops; the rest are temporaries of the current statement.
 @derive(Copy, Eq, Show)
@@ -106,7 +111,7 @@ fn Banks.set(mut b: Banks, kind: RegKind, bank: Bank) {
 
 priv const ALL_KINDS: [RegKind; 6] = [.Long, .Bool, .Str, .Double, .Var, .Ref]
 
-@derive(Copy)
+@derive(Copy, Eq, Show)
 struct ParamSig {
     ty: VbaArrayElemKind,
     by_ref: bool,
@@ -131,6 +136,12 @@ struct LoopScope {
     exits: Vec<u32>,
 }
 
+/// Parameters of an event.
+struct EventSig {
+    name: str,
+    params: Vec<ParamSig>,
+}
+
 /// A jump whose label may still be ahead.
 struct LabelUse {
     at: u32,
@@ -150,8 +161,14 @@ struct Compiler {
     ambiguous: Set<str>,
     consts: Vec<ConstSlot>,
     classes: Vec<ClassInfo>,
-    /// Module of each class.
+    /// Module of each class module. The classes of the library come after them.
     class_modules: Vec<u32>,
+    /// Names that the host offers.
+    host_roots: Vec<str>,
+    /// Those that the program names, and outward names.
+    used_roots: Vec<str>,
+    /// Whether the program runs in an application.
+    has_host: bool,
     member_names: Vec<str>,
     member_ids: Map<str, u16>,
     global_banks: Banks,
@@ -169,6 +186,8 @@ struct Compiler {
     class: u16,
     proc_id: u32,
     has_jumps: bool,
+    /// Whether every variable of the procedure is `Static`.
+    is_static: bool,
     result: Option<Variable>,
     vars: Map<str, Variable>,
     local_consts: Map<str, VbaValue>,
@@ -474,7 +493,7 @@ fn Compiler.bind_into(mut c: Compiler, m: Module, id: u32, dst: Value) {
         .None
     }
     let .Some(v) = c.bind_expr(m, id, hint) else { return }
-    c.move_into(v, dst)
+    c.move_into(c.plain(m, id, v, if dst.ty == .Variant { .Assign } else { .Operand }), dst)
 }
 
 fn Compiler.move_into(mut c: Compiler, v: Value, dst: Value) {
@@ -487,7 +506,10 @@ fn Compiler.bind_as(mut c: Compiler, m: Module, id: u32, ty: VbaArrayElemKind) -
         return c.bind_object(m, id, NO_CLASS)
     }
     let .Some(v) = c.bind_expr(m, id, .None) else { return .None }
-    .Some(c.convert(v, ty, .None))
+    if ty == .Variant {
+        return .Some(c.convert(v, ty, .None))
+    }
+    .Some(c.convert(c.plain(m, id, v, .Operand), ty, .None))
 }
 
 // ---- Variables ----------------------------------------------------------
@@ -527,7 +549,8 @@ fn Compiler.find_or_declare(mut c: Compiler, name: str) -> Option<Variable> {
     if c.option_explicit || c.find_symbol(key).is_some() || word_in(UNSUPPORTED_LIBRARY_NAMES, key) {
         return .None
     }
-    let v = Variable { ty: .Variant, place: .Reg { reg: c.new_slot(.Var) } }
+    let place: Place = if c.is_static { c.module_slot(.Variant) } else { .Reg { reg: c.new_slot(.Var) } }
+    let v = Variable { ty: .Variant, place }
     c.vars.insert(move key, v)
     c.locals.push(v)
     .Some(v)
@@ -601,6 +624,7 @@ fn Compiler.may_call(c: Compiler, m: Module, id: u32) -> bool {
             (c.indexed_variable(name).is_none() && c.is_procedure(ascii_lower(name))) || c.any_may_call(m, args.view_of())
         },
         .Member { .. } | .New { .. } => true,
+        .NamedArg { value, .. } => c.may_call(m, value),
         _ => false,
     }
 }
@@ -673,8 +697,15 @@ fn Compiler.bind_expr(mut c: Compiler, m: Module, id: u32, want: Option<Value>) 
         .Member { .. } => c.bind_member(m, id, true, want),
         .Paren { inner } => {
             let .Some(v) = c.bind_expr(m, inner, want) else { return .None }
-            c.check_plain(m, inner, v)
-            .Some(v)
+            .Some(c.plain(m, inner, v, .Assign))
+        },
+        .Missing => {
+            c.unsupported("VB2907", "a left-out argument is only supported for a Collection", expr.span)
+            .None
+        },
+        .NamedArg { .. } => {
+            c.unsupported("VB2907", "named arguments are only supported for a Collection", expr.span)
+            .None
         },
         .Name { name } => c.bind_name(m, name, want, expr.span),
         .Call { name, args } => c.bind_call_expr(m, name, args.view_of(), want, expr.span),
@@ -684,7 +715,8 @@ fn Compiler.bind_expr(mut c: Compiler, m: Module, id: u32, want: Option<Value>) 
                 return c.bind_is(m, lhs, rhs, want)
             }
             if c.literal_operand(m, lhs) is .Some(k) && (op == .Add || op == .Mul) {
-                let .Some(b) = c.bind_expr(m, rhs, .None) else { return .None }
+                let .Some(bound) = c.bind_expr(m, rhs, .None) else { return .None }
+                let b = c.plain(m, rhs, bound, .Operand)
                 if c.apply_literal(op, b, k, want) is .Some(v) {
                     return .Some(v)
                 }
@@ -696,14 +728,17 @@ fn Compiler.bind_expr(mut c: Compiler, m: Module, id: u32, want: Option<Value>) 
                 let _ = c.bind_expr(m, rhs, .None)
                 return .None
             }
-            if c.literal_operand(m, rhs) is .Some(k) {
+            if c.literal_operand(m, rhs) is .Some(k) && !c.may_be_object(m, lhs, a) {
                 if c.apply_literal(op, a, k, want) is .Some(v) {
                     return .Some(v)
                 }
             }
             let held = c.hold(a, m, [rhs])
             let .Some(b) = c.bind_expr(m, rhs, .None) else { return .None }
-            .Some(c.apply_binary(op, held, b, want))
+            // Default members are read after both operands, the left one first.
+            let left = c.plain(m, lhs, held, .Operand)
+            let right = c.plain(m, rhs, b, .Operand)
+            .Some(c.apply_binary(op, left, right, want))
         },
     }
 }
@@ -759,6 +794,9 @@ fn Compiler.bind_name(mut c: Compiler, m: Module, name: str, want: Option<Value>
     if key == "err" {
         return .Some(c.bind_err_field(.Number, want))
     }
+    if c.is_host_root(key) {
+        return .Some(c.bind_host_root(name))
+    }
     if find_library_name(key).is_some() {
         c.invalid("VB2105", "'$name' needs arguments", span)
         return .None
@@ -792,6 +830,16 @@ fn Compiler.bind_call_expr(
     c.bind_function_call(m, name, args, want, span)
 }
 
+/// Binds the name or the member of an expression without its arguments.
+fn Compiler.bind_bare(mut c: Compiler, m: Module, id: u32) -> Option<Value> {
+    let span = m.exprs[id.to_u64()].span
+    match m.exprs[id.to_u64()].kind {
+        .Call { name, .. } => c.bind_name(m, name, .None, span),
+        .Member { object, name, .. } => c.bind_member_of(m, whole(object), name, [], true, .None, span),
+        _ => c.bind_expr(m, id, .None),
+    }
+}
+
 fn Compiler.bind_element(
     mut c: Compiler,
     m: Module,
@@ -801,6 +849,10 @@ fn Compiler.bind_element(
     want: Option<Value>,
     span: Span,
 ) -> Option<Value> {
+    if v.is_indexable() {
+        let .Some(owner) = c.read_variable(v, name, .None, span) else { return .None }
+        return c.bind_default_get(m, owner, args, true, want, span)
+    }
     let .Some(array) = c.array_of(v, name, span) else { return .None }
     let .Some(index) = c.bind_index(m, args, span) else { return .None }
     let dst = c.dest(bank_of(v.ty), want)
@@ -813,12 +865,8 @@ fn Compiler.array_of(mut c: Compiler, v: Variable, name: str, span: Span) -> Opt
     if v.place is .Array { id, .. } {
         return .Some(id)
     }
-    if v.ty == .Object {
-        c.unsupported("VB2924", "default members are not supported yet", span)
-        return .None
-    }
     if v.ty == .Variant {
-        c.unsupported("VB2903", "indexing the Variant '$name' is not supported yet", span)
+        c.unsupported("VB2903", "an array inside the Variant '$name' is not supported yet", span)
     } else {
         c.invalid("VB2109", "'$name' is a variable, not a function or array", span)
     }
@@ -848,8 +896,7 @@ fn Compiler.bind_library_call(
                 return .None
             }
             let .Some(v) = c.bind_expr(m, args[0], .None) else { return .None }
-            c.check_plain(m, args[0], v)
-            .Some(c.convert(v, to, want))
+            .Some(c.convert(c.plain(m, args[0], v, if to == .Variant { .Assign } else { .Operand }), to, want))
         },
         .TypeName => {
             if !c.check_arg_count(name, args.len, 1, 1, span) {
@@ -888,7 +935,12 @@ fn Compiler.bind_library_call(
             let values: Vec<Value> = []
             let any_variant = false
             for i in 0..args.len {
-                let .Some(v) = c.bind_expr(m, args[i], .None) else { return .None }
+                let .Some(bound) = c.bind_expr(m, args[i], .None) else { return .None }
+                let v = if id == .IsObject {
+                    bound
+                } else {
+                    c.plain(m, args[i], bound, if asks_type(id) { .Probe } else { .Operand })
+                }
                 any_variant = any_variant || v.ty == .Variant || v.ty == .Object
                 values.push(c.hold(v, m, args[i + 1..args.len]))
             }
@@ -939,7 +991,7 @@ fn Compiler.bind_unary(mut c: Compiler, m: Module, op: UnaryOp, operand: u32, wa
         }
     }
     let .Some(bound) = c.bind_expr(m, operand, .None) else { return .None }
-    let raw = plain_operand(bound)
+    let raw = plain_operand(c.plain(m, operand, bound, .Operand))
     if op == .Not {
         return .Some(c.apply_not(raw, want))
     }
@@ -1250,6 +1302,13 @@ fn Compiler.bind_function_call(
     want: Option<Value>,
     span: Span,
 ) -> Option<Value> {
+    if args.len > 0 && c.find_proc(ascii_lower(name)) is .Some(id) && c.returns_indexable(id) {
+        let .Some(owner) = c.bind_function_call(m, name, [], .None, span) else { return .None }
+        return c.bind_default_get(m, owner, args, true, want, span)
+    }
+    if c.find_symbol(ascii_lower(name)).is_none() && c.is_host_root(ascii_lower(name)) {
+        return c.bind_default_get(m, c.bind_host_root(name), args, true, want, span)
+    }
     let .Some(callee) = c.bind_callee(m, name, args, span) else { return .None }
     if !c.sigs[callee.to_u64()].is_function {
         c.invalid("VB2107", "Sub '$name' does not return a value", span)
@@ -1286,18 +1345,19 @@ fn Compiler.bind_callee(mut c: Compiler, m: Module, name: str, args: [u32], span
 
 /// Evaluates arguments left to right and writes them to the argument table.
 fn Compiler.bind_args(mut c: Compiler, m: Module, callee: u32, args: [u32]) -> Option<CallArgs> {
-    let .Some(regs) = c.bind_arg_regs(m, callee, args) else { return .None }
+    let params = c.sigs[callee.to_u64()].params.clone()
+    let .Some(regs) = c.bind_arg_regs(m, params.view_of(), args) else { return .None }
     // Nested calls have already added their own slices, so this one is contiguous.
-    c.pack_args(m, callee, .None, regs.view_of())
+    c.pack_args(m, callee, .Own, regs.view_of())
 }
 
 /// Evaluates arguments left to right into registers. A Property Let or Set has one more
 /// parameter than `args`.
-fn Compiler.bind_arg_regs(mut c: Compiler, m: Module, callee: u32, args: [u32]) -> Option<Vec<u16>> {
+fn Compiler.bind_arg_regs(mut c: Compiler, m: Module, params: [ParamSig], args: [u32]) -> Option<Vec<u16>> {
     let regs: Vec<u16> = Vec.with_capacity(args.len + 1)
     let failed = false
     for i in 0..args.len {
-        let param = c.sigs[callee.to_u64()].params[i]
+        let param = params[i]
         if param.by_ref {
             match c.bind_ref_arg(m, args[i], param) {
                 .Some(reg) => regs.push(reg),
@@ -1370,7 +1430,7 @@ fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, param: ParamSig) -
             }
         },
         .Call { name, args } => {
-            if c.indexed_variable(name) is .Some(v) {
+            if c.indexed_variable(name) is .Some(v) && v.place is .Array { .. } {
                 if c.needs_object_copy(v, param) {
                     return c.ref_object_copy(m, id, param)
                 }
@@ -1431,9 +1491,9 @@ fn Compiler.bind_block(mut c: Compiler, m: Module, body: [u32]) {
 fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
     let span = stmt.span
     match stmt.kind {
-        .Dim { decls } => {
+        .Dim { decls, is_static } => {
             for d in decls {
-                c.declare_local(m, d)
+                c.declare_local(m, d, is_static || c.is_static)
             }
         },
         .Const { decls } => {
@@ -1464,6 +1524,10 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
         .For { var_name, from, to, step, body, end_line } => {
             c.bind_for(m, var_name, from, to, step, body.view_of(), end_line, span)
         },
+        .ForEach { var_name, source, body, end_line } => {
+            c.bind_for_each(m, var_name, source, body.view_of(), end_line, span)
+        },
+        .RaiseEvent { name, args } => c.bind_raise_event(m, name, args.view_of(), span),
         .Do { head, tail, body, end_line } => c.bind_do(m, head, tail, body.view_of(), end_line),
         .Select { selector, arms, else_body } => {
             c.bind_select(m, selector, arms.view_of(), else_body.view_of())
@@ -1532,9 +1596,16 @@ fn Compiler.add_array(mut c: Compiler, ty: VbaArrayElemKind, class: u16, is_fixe
     Variable { ty, place: .Array { id: ArrayId.local(index.to_u16()), is_fixed }, class }
 }
 
-fn Compiler.declare_local(mut c: Compiler, m: Module, d: VarDecl) {
+/// A `Static` variable is a module-level variable that only its procedure can name. In a
+/// class each object has its own.
+fn Compiler.declare_local(mut c: Compiler, m: Module, d: VarDecl, is_static: bool) {
     let .Some(class) = c.class_named(d.ty.class_name, d.span) else { return }
     let ty = d.ty.kind
+    if is_static {
+        let .Some(place) = c.module_place(m, d) else { return }
+        c.declare(d.name, Variable { ty, place, class, is_new: d.ty.is_new }, "variable", d.span)
+        return
+    }
     let v = match d.shape {
         .Scalar => {
             let reg = c.new_slot(bank_of(ty))
@@ -1596,7 +1667,7 @@ fn Compiler.bind_assign(mut c: Compiler, m: Module, name: str, value: u32, span:
         return
     }
     if c.find_variable(name).is_none() && c.find_symbol(key) is .Some(symbol) {
-        c.bind_property_put(m, .Some(symbol), name, .None, [], value, false, span)
+        c.bind_property_put(m, .Some(symbol), name, .Own, [], NewValue { id: value }, false, span)
         return
     }
     let .Some(dst) = c.find_or_declare(name) else {
@@ -1617,16 +1688,12 @@ fn Compiler.bind_let_variable(mut c: Compiler, m: Module, dst: Variable, value: 
         c.bind_into(m, value, Value { ty: dst.ty, reg })
         return
     }
-    let .Some(v) = c.bind_expr(m, value, .None) else { return }
-    c.check_plain(m, value, v)
     if dst.ty == .Object {
-        // Without default members this raises Error 91 or 438 in every case.
-        if c.read_variable(dst, "", .None, span) is .Some(held) {
-            c.emit(.CheckValue { src: held.reg })
-        }
+        c.bind_default_put(m, .Variable { v: dst }, [], NewValue { id: value }, false, span)
         return
     }
-    c.write_variable(dst, v)
+    let .Some(v) = c.bind_expr(m, value, .None) else { return }
+    c.write_variable(dst, c.plain(m, value, v, if dst.ty == .Variant { .Assign } else { .Operand }))
 }
 
 fn Compiler.bind_elem_assign(mut c: Compiler, m: Module, name: str, index: u32, value: u32, span: Span) {
@@ -1636,7 +1703,11 @@ fn Compiler.bind_elem_assign(mut c: Compiler, m: Module, name: str, index: u32, 
         return
     }
     if c.find_symbol(ascii_lower(name)) is .Some(symbol) {
-        c.bind_property_put(m, .Some(symbol), name, .None, [index], value, false, span)
+        c.bind_property_put(m, .Some(symbol), name, .Own, [index], NewValue { id: value }, false, span)
+        return
+    }
+    if c.is_host_root(ascii_lower(name)) {
+        c.bind_default_put(m, .Value { v: c.bind_host_root(name) }, [index], NewValue { id: value }, false, span)
         return
     }
     c.report_unknown(name, true, span)
@@ -1644,19 +1715,24 @@ fn Compiler.bind_elem_assign(mut c: Compiler, m: Module, name: str, index: u32, 
 
 /// Assignment without `Set` to an array element.
 fn Compiler.bind_let_element(mut c: Compiler, m: Module, v: Variable, name: str, args: [u32], value: u32, span: Span) {
-    let .Some(array) = c.array_of(v, name, span) else { return }
-    let .Some(bound) = c.bind_expr(m, value, .None) else { return }
-    c.check_plain(m, value, bound)
-    let raw = if v.ty == .Object { bound } else { c.convert(bound, v.ty, .None) }
-    let src = c.hold(raw, m, args)
-    let .Some(at) = c.bind_index(m, args, span) else { return }
-    if v.ty == .Object {
-        // Without default members this raises Error 91 or 438 in every case.
-        let dst = c.temp(.Var)
-        c.emit(.LoadElem { dst, array, index: at.reg, ty: .Object })
-        c.emit(.CheckValue { src: dst })
+    if v.is_indexable() {
+        c.bind_default_put(m, .Variable { v }, args, NewValue { id: value }, false, span)
         return
     }
+    let .Some(array) = c.array_of(v, name, span) else { return }
+    let .Some(bound) = c.bind_expr(m, value, .None) else { return }
+    if v.ty == .Object {
+        let held = c.hold(bound, m, args)
+        let .Some(at) = c.bind_index(m, args, span) else { return }
+        let dst = c.temp(.Var)
+        c.emit(.LoadElem { dst, array, index: at.reg, ty: .Object })
+        let owner = Value { ty: .Object, reg: dst, class: v.class }
+        c.bind_default_put(m, .Value { v: owner }, [], NewValue { id: value, bound: .Some(held) }, false, span)
+        return
+    }
+    let simple = c.plain(m, value, bound, if v.ty == .Variant { .Assign } else { .Operand })
+    let src = c.hold(c.convert(simple, v.ty, .None), m, args)
+    let .Some(at) = c.bind_index(m, args, span) else { return }
     c.emit(.StoreElem { array, index: at.reg, src: src.reg, ty: v.ty })
 }
 
@@ -1686,10 +1762,7 @@ fn Compiler.bind_print(mut c: Compiler, m: Module, value: Option<u32>) {
     let .Some(v) = c.bind_expr(m, id, .None) else { return }
     match v.ty {
         .Integer | .Long => c.emit(.PrintLong { src: v.reg }),
-        .Variant | .Object => {
-            c.check_plain(m, id, v)
-            c.emit(.PrintVar { src: v.reg })
-        },
+        .Variant | .Object => c.emit(.PrintVar { src: c.plain(m, id, v, .Operand).reg }),
         _ => {
             let text = c.convert(v, .Str, .None)
             c.emit(.PrintStr { src: text.reg })
@@ -1699,6 +1772,13 @@ fn Compiler.bind_print(mut c: Compiler, m: Module, value: Option<u32>) {
 
 fn Compiler.bind_call_stmt(mut c: Compiler, m: Module, name: str, args: [u32], span: Span) {
     let key = ascii_lower(name)
+    if c.indexed_variable(name).is_none() && !c.is_procedure(key) && c.is_host_root(key) {
+        let owner = c.bind_host_root(name)
+        if args.len > 0 {
+            let _ = c.bind_default_get(m, owner, args, false, .None, span)
+        }
+        return
+    }
     if c.indexed_variable(name).is_some() {
         c.invalid("VB2109", "'$name' is a variable, not a procedure", span)
         return
@@ -1780,7 +1860,7 @@ fn Compiler.emit_jump_unless(mut c: Compiler, m: Module, id: u32) -> u32 {
         }
     }
     let cond = match c.bind_expr(m, id, .None) {
-        .Some(v) => c.truth(v, .None).reg,
+        .Some(v) => c.truth(c.plain(m, id, v, .Operand), .None).reg,
         .None => 0u16,
     }
     c.drop_vars()
@@ -1799,8 +1879,10 @@ fn Compiler.emit_compare_jump(mut c: Compiler, m: Module, op: BinaryOp, lhs: u32
             return c.emit_at(jump)
         }
     }
-    let a = c.hold(raw, m, [rhs])
-    let .Some(b) = c.bind_expr(m, rhs, .None) else { return c.emit_jump_if_false(0u16) }
+    let held = c.hold(raw, m, [rhs])
+    let .Some(right) = c.bind_expr(m, rhs, .None) else { return c.emit_jump_if_false(0u16) }
+    let a = c.plain(m, lhs, held, .Operand)
+    let b = c.plain(m, rhs, right, .Operand)
     if is_whole(a.ty) && is_whole(b.ty) {
         c.drop_vars()
         return c.emit_at(register_jump(op, a.reg, b.reg))
@@ -2057,6 +2139,139 @@ fn Compiler.close_loop(mut c: Compiler) {
     c.mark_stmt()
 }
 
+/// Type and place of a `For Each` variable: a Variant, or an object for a collection.
+fn Compiler.bind_each_variable(mut c: Compiler, name: str, in_array: bool, span: Span) -> Option<Variable> {
+    for scope in c.loops {
+        if ascii_eq_ignore_case(scope.var_name, name) {
+            c.invalid("VB2112", "For variable '$name' is already in use by an outer loop", span)
+            return .None
+        }
+    }
+    let .Some(v) = c.find_or_declare(name) else {
+        c.report_unknown(name, false, span)
+        return .None
+    }
+    if v.place is .Array { .. } || !(v.ty == .Variant || (v.ty == .Object && !in_array)) {
+        let wanted = if in_array { "a Variant for an array" } else { "a Variant or an object" }
+        c.invalid("VB2111", "For Each variable '$name' must be $wanted", span)
+        return .None
+    }
+    .Some(v)
+}
+
+/// The array of an expression that is only a name.
+fn Compiler.named_array(c: Compiler, m: Module, id: u32) -> Option<ArrayId> {
+    match m.exprs[id.to_u64()].kind {
+        .Name { name } => if c.find_variable(name) is .Some(Variable { place: .Array { id: array, .. }, .. }) { .Some(array) } else { .None },
+        .Member { object, name, args } => {
+            if args.is_empty() && c.owner_of(m, whole(object)) is .Module { module } {
+                if c.module_symbol(module, name) is .Some(Symbol { kind: .Var { var: Variable { place: .Array { id: array, .. }, .. } }, .. }) {
+                    return .Some(array)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// The enumerator stays in a register of its own until the loop ends. A jump out of the
+/// loop leaves it there, so an array stays locked until the procedure ends, as in Excel.
+/// The object of a variable is not kept alive, and the loop ends when it goes. Any other
+/// object is.
+fn Compiler.bind_for_each(mut c: Compiler, m: Module, var_name: str, source: u32, body: [u32], end_line: u32, span: Span) {
+    let array = c.named_array(m, source)
+    let variable = c.bind_each_variable(var_name, array.is_some(), span)
+    c.use_fresh_registers()
+    let items = c.temp(.Var)
+    let held = c.temp(.Var)
+    c.keep_temps()
+    c.emit(.ConstEmpty { dst: items })
+    if array is .Some(id) {
+        c.emit(.ForEachArray { dst: items, array: id })
+    } else if c.bind_expr(m, source, .None) is .Some(v) {
+        if v.ty != .Variant && v.ty != .Object {
+            c.invalid("VB2126", "For Each needs an array or an object", m.exprs[source.to_u64()].span)
+        } else {
+            let from = v.reg
+            if !(m.exprs[source.to_u64()].kind is .Name { .. }) {
+                c.emit(.MoveVar { dst: held, src: from })
+                from = held
+            }
+            c.emit(.ForEachStart { dst: items, src: from })
+        }
+    }
+    let exits: Vec<u32> = [c.emit_next_item(variable, items)]
+    c.drop_vars()
+    c.release_temps()
+    let top = c.here()
+    c.loops.push(LoopScope { var_name: if var_name.is_empty() { "?" } else { var_name.clone() }, exits: [] })
+    c.bind_block(m, body)
+    c.line = end_line
+    c.mark_stmt()
+    exits.push(c.emit_next_item(variable, items))
+    c.drop_vars()
+    c.release_temps()
+    c.emit(.Jump { target: top })
+    // Behind the last item the variable is empty. `Exit For` keeps its value.
+    c.patch_all(exits.view_of())
+    if variable is .Some(v) {
+        c.clear_variable(v)
+    }
+    c.drop_vars()
+    c.release_temps()
+    c.close_loop()
+    c.emit(.DropVars { first: items, count: 2u16 })
+}
+
+/// Loads the next item into the loop variable. Gives the jump that is taken when there
+/// is none.
+fn Compiler.emit_next_item(mut c: Compiler, variable: Option<Variable>, items: u16) -> u32 {
+    let dst = c.temp(.Var)
+    let wants_object = variable is .Some(Variable { ty: .Object, .. })
+    let at = c.emit_at(.ForEachNext { dst, items, wants_object, target: 0u32 })
+    let .Some(v) = variable else { return at }
+    if v.class != NO_CLASS {
+        // An object of another class leaves Nothing in the variable.
+        c.clear_variable(v)
+        c.emit(.CheckObject { src: dst, class: v.class })
+    }
+    c.store_place(v, Value { ty: v.ty, reg: dst, class: v.class })
+    at
+}
+
+fn Compiler.clear_variable(mut c: Compiler, v: Variable) {
+    let none = c.temp(.Var)
+    c.emit(if v.ty == .Object { .ConstNothing { dst: none } } else { .ConstEmpty { dst: none } })
+    c.store_place(v, Value { ty: v.ty, reg: none, class: v.class })
+}
+
+/// `RaiseEvent` for an event of the current class.
+fn Compiler.bind_raise_event(mut c: Compiler, m: Module, name: str, args: [u32], span: Span) {
+    let events = c.scopes[c.module.to_u64()].events.view_of()
+    let found: Option<u64> = .None
+    for i in 0..events.len {
+        if ascii_eq_ignore_case(events[i].name, name) {
+            found = .Some(i)
+        }
+    }
+    let .Some(event) = found else {
+        c.invalid("VB2135", "event '$name' is not declared in this module", span)
+        return
+    }
+    let params = events[event].params.clone()
+    if !c.check_arg_count(name, args.len, params.len(), params.len(), span) {
+        return
+    }
+    let .Some(regs) = c.bind_arg_regs(m, params.view_of(), args) else { return }
+    let cursor = c.emit_whole(0i32, false, .None).reg
+    let arg_start = c.call_arg_regs.len().to_u32()
+    for reg in regs {
+        c.call_arg_regs.push(reg)
+    }
+    c.emit(.RaiseEvent { event: event.to_u16(), cursor, arg_count: regs.len().to_u16(), arg_start })
+}
+
 fn Compiler.bind_do(
     mut c: Compiler,
     m: Module,
@@ -2101,7 +2316,9 @@ fn Compiler.bind_select(mut c: Compiler, m: Module, selector: u32, arms: [CaseAr
     let first = c.banks.get(.Var).next
     // After a failed selector the cases are still bound for their own errors.
     let subject = c.bind_expr(m, selector, .None)
-    if subject is .Some(v) {
+    if subject is .Some(raw) {
+        let v = c.plain(m, selector, raw, .Operand)
+        subject = .Some(v)
         if c.is_kept(v) {
             // Later statements may change the variable, but not the selector.
             subject = .Some(c.copy_to_temp(v))
@@ -2155,15 +2372,17 @@ fn Compiler.bind_case_test(mut c: Compiler, m: Module, subject: Option<Value>, c
     match case_test {
         .Compare { op, rhs } => {
             c.line = m.exprs[rhs.to_u64()].span.line
-            let .Some(b) = c.bind_expr(m, rhs, .None) else { return .None }
+            let .Some(raw) = c.bind_expr(m, rhs, .None) else { return .None }
+            let b = c.plain(m, rhs, raw, .Operand)
             let .Some(a) = subject else { return .None }
             .Some(c.compare(op, a, b, .None))
         },
         .Range { low, high } => {
             c.line = m.exprs[low.to_u64()].span.line
             let .Some(first) = c.bind_expr(m, low, .None) else { return .None }
-            let lo = c.hold(first, m, [high])
-            let .Some(hi) = c.bind_expr(m, high, .None) else { return .None }
+            let lo = c.hold(c.plain(m, low, first, .Operand), m, [high])
+            let .Some(last) = c.bind_expr(m, high, .None) else { return .None }
+            let hi = c.plain(m, high, last, .Operand)
             let .Some(a) = subject else { return .None }
             let above = c.compare(.Ge, a, lo, .None)
             let below = c.compare(.Le, a, hi, .None)
@@ -2179,6 +2398,7 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
     let sig_class = c.sigs[proc_id.to_u64()].result_class
     c.proc_id = proc_id
     c.has_jumps = proc.has_jumps
+    c.is_static = proc.is_static
     c.result = .None
     c.vars = Map.new()
     c.local_consts = Map.new()
@@ -2268,7 +2488,9 @@ priv fn cleanup_order(locals: [Variable], param_count: u64) -> Vec<CleanupSlot> 
             .Reg { reg } => if v.ty == .Variant {
                 slots.push(.Var { reg })
             },
-            .Array { id, .. } => slots.push(.Array { index: id.index }),
+            .Array { id, .. } => if id.scope == .Local {
+                slots.push(.Array { index: id.index })
+            },
             _ => {},
         }
     }
@@ -2303,6 +2525,9 @@ priv fn new_compiler() -> Compiler {
         consts: [],
         classes: [],
         class_modules: [],
+        host_roots: [],
+        used_roots: [],
+        has_host: false,
         member_names: [],
         member_ids: Map.new(),
         global_banks: Banks.new(),
@@ -2316,6 +2541,7 @@ priv fn new_compiler() -> Compiler {
         class: NO_CLASS,
         proc_id: 0u32,
         has_jumps: false,
+        is_static: false,
         result: .None,
         vars: Map.new(),
         local_consts: Map.new(),
@@ -2339,8 +2565,14 @@ priv fn new_compiler() -> Compiler {
 
 /// Binds modules that parsed without diagnostics and returns verified code. `infos` and
 /// `modules` have the same order.
-pub fn compile_modules(infos: [ProjectModule], modules: [Module], _profile: Profile) -> Result<VerifiedProgram, Vec<Diagnostic>> {
+/// `roots` are the global names of a host, or empty.
+pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], _profile: Profile) -> Result<VerifiedProgram, Vec<Diagnostic>> {
     let c = new_compiler()
+    for name in roots {
+        c.host_roots.push(name.clone())
+    }
+    c.has_host = roots.len > 0
+    c.has_objects = c.has_host
     for i in 0..modules.len {
         let info = infos[i]
         let class = NO_CLASS
@@ -2363,6 +2595,8 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], _profile: Prof
             option_base: modules[i].option_base,
             class,
             names: Map.new(),
+            events: [],
+            default_member: modules[i].default_member.clone(),
         })
         c.has_objects = c.has_objects || modules[i].uses_objects
         c.select_module(i.to_u32())
@@ -2418,7 +2652,7 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], _profile: Prof
         arrays: std.mem.take(mut c.global_arrays),
         nothing_regs: std.mem.take(mut c.global_objects),
     }
-    let Compiler { diags, string_consts, classes, member_names, .. } = move c
+    let Compiler { diags, string_consts, classes, member_names, used_roots, .. } = move c
     if diags.len() > 0 {
         return .Err(move diags)
     }
@@ -2431,5 +2665,6 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], _profile: Prof
         classes: move classes,
         member_names: move member_names,
         globals: .Some(move globals),
+        host_roots: move used_roots,
     })
 }

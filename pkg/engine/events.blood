@@ -1,0 +1,90 @@
+/// Events of class modules.
+///
+/// A source keeps a list of its listeners in the order in which they were set. While an
+/// event runs the list may change: a listener that leaves is not called any more, and
+/// one that joins has its turn at the end, as in Excel. A handler runs in a frame of its
+/// own, so events that raise events stop at the limit on call depth.
+namespace engine
+
+/// A `WithEvents` field that holds the source.
+@derive(Copy)
+struct Listener {
+    /// Ascends in the order of the assignments.
+    serial: u32,
+    object: u32,
+    field: u16,
+}
+
+/// Follows a `WithEvents` field from its old object to the new one.
+fn Vm.move_listener(mut vm: Vm, object: u64, field: u64, old: VbaValue, new: VbaValue) {
+    if old is .Obj(r) && !r.is_nothing() {
+        let source = r.index.to_u64()
+        let kept: Vec<Listener> = []
+        for l in vm.objects[source].listeners {
+            if l.object.to_u64() != object || l.field.to_u64() != field {
+                kept.push(l)
+            }
+        }
+        vm.charge_bytes(kept.len() * 8)
+        vm.objects[source].listeners = move kept
+    }
+    if new is .Obj(r) && !r.is_nothing() {
+        vm.last_serial = vm.last_serial + 1u32
+        vm.objects[r.index.to_u64()].listeners.push(Listener {
+            serial: vm.last_serial,
+            object: object.to_u32(),
+            field: field.to_u16(),
+        })
+    }
+}
+
+/// Runs `RaiseEvent`: starts the handler of the next listener, or does nothing when all
+/// have run. An error cannot leave a handler: Excel stops there.
+fn Vm.raise_event(mut vm: Vm, prog: Program, linked: Linked, event: u16, cursor: u16, args: [u16]) -> Result<(), Fault> {
+    let from = vm.frames[vm.top].bases
+    let source = vm.object_in(from.vars)?
+    let class = vm.objects[source].class
+    let at = from.longs + cursor.to_u64()
+    let listeners = vm.objects[source].listeners.view_of()
+    let next: Option<(Listener, u32)> = .None
+    let i = first_after(listeners, vm.longs[at])
+    let start = i
+    while i < listeners.len && next.is_none() {
+        let l = listeners[i]
+        let object = l.object.to_u64()
+        if vm.objects[object].refs > 0u32 && !vm.objects[object].is_ending {
+            for h in prog.classes[vm.objects[object].class.to_u64()].handlers {
+                if h.field == l.field && h.source == class && h.event == event {
+                    next = .Some((l, h.proc_id))
+                }
+            }
+        }
+        i = i + 1
+    }
+    vm.charge_bytes((i - start) * 8)
+    let .Some(found) = next else { return .Ok(()) }
+    vm.longs[at] = found.0.serial.to_i32()
+    let listener = found.0.object
+    let me: VbaValue = .Obj(ObjRef { index: listener, generation: vm.objects[listener.to_u64()].generation })
+    vm.enter(prog, linked, found.1, false, 0u16)?
+    vm.frames[vm.top].stops_errors = true
+    vm.run_again(vm.top - 1, false)
+    let to = vm.frames[vm.top].bases
+    vm.store_var(to.vars, move me)?
+    vm.pass_args(prog.procs[found.1.to_u64()], 1, from, to.after_one(.Var), args)
+}
+
+/// Place of the first listener that joined after `serial`.
+priv fn first_after(listeners: [Listener], serial: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = listeners.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if listeners[mid].serial.to_i32() <= serial {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}

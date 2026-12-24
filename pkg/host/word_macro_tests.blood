@@ -1,0 +1,334 @@
+/// Word macros from source to document: the engine compiles and runs them, and
+/// `MockWordHost` holds the document.
+namespace host
+
+/// The macro of docs/HOSTS.md, word for word.
+priv const WORD_MACRO: str = "Option Explicit\n\nPublic Sub Main()\n    Dim part As Object\n    Set part = ActiveDocument.Range(0, 5)\n    part.Text = \"Done\"\n    Set part = ActiveDocument.Range(0, 4)\n    part.Font.Bold = True\nEnd Sub\n"
+
+/// A program that does not compile or open, which fails the test.
+priv struct NotReady {
+    why: str,
+}
+
+/// Outcome of one run, with the document as it was left.
+priv struct Ran {
+    /// Output, or `code@line` with the kind of the diagnostic.
+    said: str,
+    doc: MockWordHost,
+    released: u64,
+}
+
+priv fn outcome_text(outcome: engine.RunOutcome) -> str {
+    match outcome {
+        .Completed { output, .. } => output.clone(),
+        .Failed { diagnostics } => "${diagnostics[0].kind} ${diagnostics[0].code}@${diagnostics[0].span.line}",
+    }
+}
+
+priv fn try_compile(source: str) -> Result<engine.VerifiedProgram, Vec<engine.Diagnostic>> {
+    let main = engine.ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(source) }
+    engine.compile_project_for_host([move main], ["ActiveDocument"], engine.Profile.default(), engine.Limits.default())
+}
+
+priv fn compile_word(source: str) -> engine.VerifiedProgram fails { NotReady } {
+    match try_compile(source) {
+        .Ok(program) => move program,
+        .Err(diagnostics) => fail NotReady { why: diagnostics[0].format() },
+    }
+}
+
+priv fn open_word(source: str, move doc: MockWordHost, limits: engine.Limits) -> engine.HostSession<MockWordHost> fails { NotReady } {
+    let program = compile_word(source)?
+    match engine.Session.open_with_host(move program, limits, move doc) {
+        .Ok(session) => move session,
+        .Err(diag) => fail NotReady { why: diag.format() },
+    }
+}
+
+priv fn run_limited(source: str, move doc: MockWordHost, limits: engine.Limits) -> Ran fails { NotReady } {
+    let session = open_word(source, move doc, limits)?
+    let said = outcome_text(session.call_entry("Main", []))
+    let (report, left) = session.close()
+    Ran { said: move said, doc: move left, released: report.released_handles }
+}
+
+priv fn run_word(source: str, move doc: MockWordHost) -> Ran fails { NotReady } {
+    run_limited(source, move doc, engine.Limits.default())?
+}
+
+/// Runs the body of `Sub Main`, which starts on line 2.
+priv fn run_body(body: str, move doc: MockWordHost) -> Ran fails { NotReady } {
+    run_word("Sub Main()\n$body\nEnd Sub", move doc)?
+}
+
+priv fn bold_mask(doc: MockWordHost) -> str {
+    let out = ""
+    for i in 0..doc.unit_len().to_u64() {
+        out.push(if doc.is_bold_at(i) { "b" } else { "-" })
+    }
+    out
+}
+
+test "the macro of docs/HOSTS.md writes Done and makes it bold" {
+    let r = run_word(WORD_MACRO, MockWordHost.new(7))?
+    assert r.said == ""
+    assert r.doc.document_text() == "Done\r"
+    assert bold_mask(r.doc) == "bbbb-"
+    let calls = ""
+    for call in r.doc.call_log {
+        if call.operation != "Release" {
+            assert call.ok
+            calls.push("${call.member}(${call.args_summary}) ")
+        }
+    }
+    assert calls == "ActiveDocument() Range(0, 5) Text(\"Done\") ActiveDocument() Range(0, 4) Font() Bold(True) "
+    // Every handle went back during the run, so closing had nothing left to do.
+    assert r.released == 0
+    assert r.doc.live_handles() == 0
+}
+
+test "one compiled macro runs on several documents" {
+    let program = compile_word(WORD_MACRO)?
+    for text in ["draft\r", "words and more\r", "exact"] {
+        let session = match engine.Session.open_with_host(program.clone(), engine.Limits.default(), MockWordHost.with_text(3, text, false)) {
+            .Ok(s) => move s,
+            .Err(_) => fail NotReady { why: "open" },
+        }
+        assert outcome_text(session.call_entry("Main", [])) == ""
+        assert session.host.document_text().starts_with("Done")
+        assert session.host.is_bold_at(3)
+    }
+}
+
+test "text can be inserted, and positions count UTF-16 units" {
+    let r = run_body("ActiveDocument.Range(2, 2).Text = \"--\"\nDebug.Print ActiveDocument.Range(0, 7).Text", MockWordHost.new(1))?
+    assert r.said == "dr--aft\n"
+    assert r.doc.document_text() == "dr--aft\r"
+
+    // The face takes two units, so what follows it starts at 3.
+    let astral = run_body("Dim r As Object\nSet r = ActiveDocument.Range(1, 3)\nDebug.Print r.Text = \"😀\"\nActiveDocument.Range(3, 4).Font.Bold = True\nr.Text = \"z\"\nDebug.Print r.Text & ActiveDocument.Range(0, 3).Text", MockWordHost.with_text(1, "a😀b", false))?
+    assert astral.said == "True\nzazb\n"
+    assert astral.doc.document_text() == "azb\r"
+    assert bold_mask(astral.doc) == "--b-"
+}
+
+test "a separate paragraph stays as it was" {
+    let r = run_word(WORD_MACRO, MockWordHost.with_text(1, "draft\rsecond\r", false))?
+    assert r.doc.document_text() == "Done\rsecond\r"
+    assert bold_mask(r.doc) == "bbbb--------"
+    let second = run_body("ActiveDocument.Range(6, 12).Text = \"2nd\"", MockWordHost.with_text(1, "draft\rsecond\r", false))?
+    assert second.doc.document_text() == "draft\r2nd\r"
+}
+
+test "an error of Word can be handled by the macro" {
+    let handled = run_body("On Error GoTo Failed\nActiveDocument.Range(0, 99).Text = \"x\"\nExit Sub\nFailed:\nDebug.Print Err.Number & Err.Description", MockWordHost.new(1))?
+    assert handled.said == "4608Value out of range\n"
+    let next = run_body("On Error Resume Next\nActiveDocument.Range(3, 1).Text = \"x\"\nDebug.Print Err.Number\nErr.Clear\nActiveDocument.Range(0, 1).Text = \"D\"\nDebug.Print Err.Number", MockWordHost.new(1))?
+    assert next.said == "4608\n0\n"
+    assert next.doc.document_text() == "Draft\r"
+    // Without a handler the run ends with the error, and the handles go back.
+    let r = run_body("Dim r As Object\nSet r = ActiveDocument.Range(0, 1)\nr.Text = \"D\"\nActiveDocument.Range(-1, 1).Text = \"x\"", MockWordHost.new(1))?
+    assert r.said == "DiagKind.VbaError VB4999@5"
+    assert r.doc.document_text() == "Draft\r"
+    assert r.released == 0
+    assert r.doc.live_handles() == 0
+}
+
+test "a read-only document refuses changes with Error 4605" {
+    let r = run_body("Dim r As Object\nSet r = ActiveDocument.Range(0, 5)\nOn Error Resume Next\nr.Text = \"x\"\nDebug.Print Err.Number\nErr.Clear\nr.Font.Bold = True\nDebug.Print Err.Number & r.Text", MockWordHost.with_text(1, "draft", true))?
+    assert r.said == "4605\n4605draft\n"
+    assert r.doc.document_text() == "draft\r"
+    assert bold_mask(r.doc) == "------"
+}
+
+test "a closed document stops the macro, whatever it handles" {
+    let r = run_body("Dim r As Object\nSet r = ActiveDocument.Range(0, 5)\nActiveDocument.Close\nOn Error Resume Next\nr.Text = \"late\"\nDebug.Print \"still here\"", MockWordHost.new(1))?
+    assert r.said == "DiagKind.PolicyStop VB4002@6"
+    assert r.doc.document_text() == "draft\r"
+    assert run_body("ActiveDocument.Close\nOn Error Resume Next\nDebug.Print ActiveDocument Is Nothing", MockWordHost.new(1))?.said == "DiagKind.PolicyStop VB4002@4"
+}
+
+test "denied operations stop the macro inside On Error Resume Next" {
+    for call in [
+        "Shell \"cmd.exe\"",
+        "x = Shell(\"cmd.exe\", 1)",
+        "Set x = CreateObject(\"WScript.Shell\")",
+        "ActiveDocument.SaveAs \"x.docx\"",
+        "ActiveDocument.Execute \"x\"",
+        "x = ActiveDocument.Path",
+        "ActiveDocument.Range(0, 1).Delete",
+        "ActiveDocument.Range(0, 1).Font.Size = 9",
+        "Execute \"x\"",
+        "Kill \"x\"",
+    ] {
+        let r = run_body("Dim x\nOn Error Resume Next\n$call\nDebug.Print \"still here\"\nActiveDocument.Range(0, 1).Text = \"X\"", MockWordHost.new(1))?
+        assert r.said == "DiagKind.PolicyStop VB4001@4"
+        assert r.doc.document_text() == "draft\r"
+        assert r.doc.live_handles() == 0
+    }
+}
+
+test "names that no host offers are compile errors" {
+    let codes = ""
+    for source in ["Option Explicit\nSub Main()\nx = ActiveWorkbook.Name\nEnd Sub", "Sub Main()\nNoSuchCall 1\nEnd Sub"] {
+        match try_compile(source) {
+            .Ok(_) => codes.push("ok "),
+            .Err(diagnostics) => codes.push("${diagnostics[0].code} "),
+        }
+    }
+    assert codes == "VB2103 VB2102 "
+}
+
+test "a program without its host does not run" {
+    let program = compile_word(WORD_MACRO)?
+    let session = match engine.Session.open(move program, engine.Limits.default()) {
+        .Ok(s) => move s,
+        .Err(_) => fail NotReady { why: "open" },
+    }
+    assert outcome_text(session.call_entry("Main", [])) == "DiagKind.PolicyStop VB4001@5"
+}
+
+test "requests to the host have a limit of their own" {
+    let limits = engine.Limits { max_host_requests: 7, ..engine.Limits.default() }
+    assert run_limited(WORD_MACRO, MockWordHost.new(1), limits)?.said == ""
+    let short = run_limited(WORD_MACRO, MockWordHost.new(1), engine.Limits { max_host_requests: 6, ..limits })?
+    assert short.said == "DiagKind.PolicyStop VB5006@8"
+    assert short.doc.document_text() == "Done\r"
+    assert short.doc.live_handles() == 0
+
+    let endless = "Dim i As Long\nOn Error Resume Next\nDo\ni = i + Len(ActiveDocument.Range(0, 1).Text)\nLoop"
+    let r = run_body(endless, MockWordHost.new(1))?
+    assert r.said == "DiagKind.PolicyStop VB5006@5"
+    assert r.doc.live_handles() == 0
+
+    // Each call starts with the whole budget.
+    let session = open_word(WORD_MACRO, MockWordHost.new(1), limits)?
+    for _ in 0..3u64 {
+        assert outcome_text(session.call_entry("Main", [])) == ""
+    }
+}
+
+test "the instruction limit releases what the macro holds" {
+    let r = run_body("Dim a(1 To 3) As Object\nDim i As Long\nFor i = 1 To 3\nSet a(i) = ActiveDocument.Range(0, i)\nNext\nDo\nLoop", MockWordHost.new(1))?
+    assert r.said.starts_with("DiagKind.PolicyStop VB5002@")
+    assert r.doc.live_handles() == 0
+}
+
+test "Is compares the objects of the host" {
+    let r = run_body("Dim a As Object, b As Object, d As Object\nSet a = ActiveDocument.Range(0, 1)\nSet b = a\nSet d = ActiveDocument\nDebug.Print a Is b\nDebug.Print a Is ActiveDocument.Range(0, 1)\nDebug.Print d Is ActiveDocument\nDebug.Print TypeName(d) & (a Is Nothing)", MockWordHost.new(1))?
+    assert r.said == "True\nFalse\nTrue\nObjectFalse\n"
+}
+
+test "handles last as long as the variables that hold them" {
+    let source = "Private kept As Object\nPublic Sub Main()\nDim gone As Object\nSet kept = ActiveDocument.Range(0, 5)\nSet gone = ActiveDocument.Range(0, 1)\nEnd Sub\nPublic Sub Later()\nkept.Text = \"Kept\"\nEnd Sub\nPublic Sub Drop()\nSet kept = Nothing\nEnd Sub"
+    let session = open_word(source, MockWordHost.new(1), engine.Limits.default())?
+    assert outcome_text(session.call_entry("Main", [])) == ""
+    assert session.host.live_handles() == 1
+    assert outcome_text(session.call_entry("Later", [])) == ""
+    assert session.host.document_text() == "Kept\r"
+    assert outcome_text(session.call_entry("Drop", [])) == ""
+    assert session.host.live_handles() == 0
+    assert outcome_text(session.call_entry("Main", [])) == ""
+    let (report, doc) = session.close()
+    assert report == engine.CleanupReport { live_objects: 0, released_handles: 1 }
+    assert doc.live_handles() == 0
+}
+
+test "after a stop the session refuses more calls" {
+    let session = open_word("Sub Main()\nActiveDocument.SaveAs\nEnd Sub", MockWordHost.new(1), engine.Limits.default())?
+    assert outcome_text(session.call_entry("Main", [])) == "DiagKind.PolicyStop VB4001@2"
+    assert outcome_text(session.call_entry("Main", [])) == "DiagKind.PolicyStop VB5005@1"
+}
+
+test "arguments convert, and the text of a range is its value" {
+    let r = run_body("Dim n As Integer, r As Object\nn = 3\nSet r = ActiveDocument.Range(\"1\", n + 0.5)\nDebug.Print r & \"|\" & Len(r) & (r = \"raf\")\nr = \"RAF\"\nr.Font.Bold = 1\nWith ActiveDocument\nDebug.Print .Range(0, 5).Text & .Range(0, 2).Font.Bold\nEnd With\nOn Error Resume Next\nSet r = ActiveDocument.Range(\"x\", 2)\nDebug.Print Err.Number", MockWordHost.new(1))?
+    assert r.said == "raf|3True\ndRAFt9999999\n13\n"
+    assert run_body("ActiveDocument.Range 0", MockWordHost.new(1))?.said == "DiagKind.UnsupportedFeature VB4003@2"
+}
+
+test "collections and events work with host objects" {
+    let source = "Sub Main()\nDim parts As New Collection, part\nparts.Add ActiveDocument.Range(0, 1), \"head\"\nparts.Add ActiveDocument.Range(4, 5)\nFor Each part In parts\npart.Font.Bold = True\nNext\nparts(\"head\").Text = \"D\"\nEnd Sub"
+    let r = run_word(source, MockWordHost.new(1))?
+    assert r.said == ""
+    assert r.doc.document_text() == "Draft\r"
+    assert bold_mask(r.doc) == "b---b-"
+    assert r.doc.live_handles() == 0
+}
+
+/// A host that hands out a handle of another session.
+priv struct ForgingHost {
+    calls: u64,
+    roots: Vec<str>,
+}
+
+impl engine.HostBridge for ForgingHost {
+    fn host_session_id(_h: ForgingHost) -> u64 {
+        1
+    }
+
+    fn host_roots(h: ForgingHost) -> Vec<str> {
+        h.roots.clone()
+    }
+
+    fn resolve_root(mut h: ForgingHost, _name: str) -> Result<engine.HostHandle, engine.HostError> {
+        h.calls += 1
+        .Ok(engine.HostHandle { session_id: 2, object_id: 1u32, generation: 1u32 })
+    }
+
+    fn invoke(
+        mut h: ForgingHost,
+        _receiver: engine.HostHandle,
+        _member: str,
+        _call_kind: engine.HostCallKind,
+        _args: [engine.HostValue],
+    ) -> Result<engine.HostValue, engine.HostError> {
+        h.calls += 1
+        .Ok(.Empty)
+    }
+
+    fn release(mut h: ForgingHost, _handle: engine.HostHandle) {
+        h.calls += 100
+    }
+}
+
+test "a handle of another session is refused, and so is a host without the names" {
+    let main = engine.ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str("Sub Main()\nOn Error Resume Next\nThing.Go\nEnd Sub") }
+    let sources = [move main]
+    let program = match engine.compile_project_for_host(sources, ["Thing"], engine.Profile.default(), engine.Limits.default()) {
+        .Ok(p) => move p,
+        .Err(_) => fail NotReady { why: "compile" },
+    }
+    match engine.Session.open_with_host(program.clone(), engine.Limits.default(), MockWordHost.new(1)) {
+        .Ok(_) => assert false,
+        .Err(diag) => assert diag.code == "VB2134",
+    }
+    let session = match engine.Session.open_with_host(move program, engine.Limits.default(), ForgingHost { calls: 0, roots: ["Thing"] }) {
+        .Ok(s) => move s,
+        .Err(_) => fail NotReady { why: "open" },
+    }
+    assert outcome_text(session.call_entry("Main", [])) == "DiagKind.PolicyStop VB4002@3"
+    assert session.host.calls == 1
+}
+
+test "property: whatever ends a macro, its handles go back" (seed: u64, mut t: std.Tape) {
+    let lines: [str] = [
+        "Set r = ActiveDocument.Range(0, 3)", "Set f = r.Font", "r.Text = \"ab\"", "f.Bold = True", "Set r = Nothing", "parts.Add r",
+        "parts.Remove 1", "For Each x In parts\nx.Font.Bold = 0\nNext", "Set kept = f", "x = r", "x = r & r.Text", "Set doc = ActiveDocument",
+        "Set r = doc.Range(1, 1)", "On Error Resume Next", "On Error GoTo 0", "Set r = doc.Range(5, 99)", "doc.Close", "r.Delete",
+        "Set x = Part(2)", "If r Is x Then Set x = Nothing", "Err.Raise 9", "Do While r.Text <> \"\"\nLoop", "With r.Font\n.Bold = 1\nEnd With",
+    ]
+    let source = "Private kept As Object\nFunction Part(ByVal n As Long) As Object\nSet Part = ActiveDocument.Range(0, n)\nEnd Function\nSub Main()\nDim r As Object, f As Object, doc As Object, x, parts As New Collection\n"
+    for b in t.bytes(16) {
+        source.push(lines[b.to_u64() % lines.len])
+        source.push("\n")
+    }
+    source.push("End Sub")
+    let limits = engine.Limits { max_instructions: 5_000, max_host_requests: 60, ..engine.Limits.default() }
+    let session = open_word(source, MockWordHost.new(seed), limits)?
+    for _ in 0..3u64 {
+        let said = outcome_text(session.call_entry("Main", []))
+        assert !said.contains("InternalDefect")
+    }
+    let (_, doc) = session.close()
+    assert doc.live_handles() == 0
+}

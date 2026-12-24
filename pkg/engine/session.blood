@@ -13,6 +13,8 @@ pub struct Session {
 @derive(Copy, Eq, Show)
 pub struct CleanupReport {
     pub live_objects: u64,
+    /// Host objects that the program still held.
+    pub released_handles: u64 = 0,
 }
 
 /// Starts a session with module-level variables at their defaults. The limits hold for
@@ -30,18 +32,44 @@ pub fn Session.open(move program: VerifiedProgram, limits: Limits) -> Result<Ses
 /// After a VBA error the session goes on with the state the error left. After a policy
 /// stop or a defect every later call fails.
 pub fn Session.call_entry(mut s: Session, entry: str, move args: Vec<VbaValue>) -> RunOutcome {
+    match s.prepare(entry, move args) {
+        .Ok(ready) => s.finish(s.vm.invoke(s.program, ready.proc_id, ready.args.clone())),
+        .Err(outcome) => outcome.clone(),
+    }
+}
+
+/// An entry with its converted arguments.
+priv struct ReadyCall {
+    proc_id: u32,
+    args: Vec<VbaValue>,
+}
+
+priv fn Session.prepare(s: Session, entry: str, move args: Vec<VbaValue>) -> Result<ReadyCall, RunOutcome> {
     if s.has_ended {
-        return project_failure(s.program.program, .PolicyStop, .Run, "VB5005", "the session has ended after an earlier stop")
+        return .Err(project_failure(s.program.program, .PolicyStop, .Run, "VB5005", "the session has ended after an earlier stop"))
     }
     let proc_id = match s.program.resolve_entry(entry) {
         .Ok(id) => id,
-        .Err(message) => return project_failure(s.program.program, .InvalidSource, .Bind, "VB2100", message),
+        .Err(message) => return .Err(project_failure(s.program.program, .InvalidSource, .Bind, "VB2100", message)),
     }
-    let converted = match s.program.convert_args(proc_id, move args) {
-        .Ok(values) => move values,
-        .Err(message) => return project_failure(s.program.program, .InvalidSource, .Bind, "VB2100", message),
+    match s.program.convert_args(proc_id, move args) {
+        .Ok(values) => .Ok(ReadyCall { proc_id, args: move values }),
+        .Err(message) => .Err(project_failure(s.program.program, .InvalidSource, .Bind, "VB2100", message)),
     }
-    match s.vm.invoke(s.program, proc_id, move converted) {
+}
+
+/// Starts a call that `Vm.advance` runs. The error is what the caller gets instead.
+fn Session.begin(mut s: Session, entry: str, move args: Vec<VbaValue>) -> Result<(), RunOutcome> {
+    let ready = s.prepare(entry, move args)?
+    match s.vm.start(s.program, ready.proc_id, ready.args.clone()) {
+        .Ok(_) => .Ok(()),
+        .Err(diag) => .Err(s.finish(.Err(move diag))),
+    }
+}
+
+/// Turns the end of a call into its outcome.
+fn Session.finish(mut s: Session, move ended: Result<VmResult, Diagnostic>) -> RunOutcome {
+    match ended {
         .Ok(result) => .Completed { output: result.output.clone(), value: result.value.clone() },
         .Err(diag) => {
             s.has_ended = diag.kind != .VbaError

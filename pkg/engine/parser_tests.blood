@@ -55,6 +55,8 @@ priv fn show_expr(m: Module, id: u32) -> str {
             }
             "${show_expr(m, object)}.$name{${std.text.join(parts, ", ")}}"
         },
+        .Missing => "",
+        .NamedArg { name, value } => "$name:=${show_expr(m, value)}",
         .Paren { inner } => "[${show_expr(m, inner)}]",
         .Unary { op, operand } => "(${op_name("$op")} ${show_expr(m, operand)})",
         .Binary { op, lhs, rhs } => "(${show_expr(m, lhs)} ${op_name("$op")} ${show_expr(m, rhs)})",
@@ -197,24 +199,46 @@ test "well-formed unsupported source has its own codes" {
         ("Dim x& ", "VB2902@2:5"),
         ("x = a Like b", "VB2904@2:7"),
         ("x = 1.5!", "VB2901@2:5"),
-        ("a!b = 1", "VB2902@2:1"),
-        ("a(1, 2) = 2", "VB2903@2:1"),
+        ("a! = 1", "VB2902@2:1"),
         ("Err.Number = 1", "VB2905@2:1"),
         ("x = AddressOf y", "VB2906@2:5"),
-        ("Foo 1, , 2", "VB2907@2:8"),
-        ("Foo a:=1", "VB2907@2:5"),
         ("On x GoTo 1, 2", "VB2911@2:1"),
         ("End", "VB2911@2:1"),
-        ("For Each a In b\nFor i = 1 To 2\nNext\nNext", "VB2911@2:1"),
+        ("Erase a", "VB2911@2:1"),
         ("Debug.Print 1; 2", "VB2912@2:14"),
         ("#If VBA7 Then", "VB2910@2:1"),
     ]
     for case in cases {
         assert parse_codes(in_sub(case.0)) == case.1
     }
-    assert parse_codes("Declare Sub x Lib \"y\" ()\nPublic WithEvents y As Z\nEvent E()") == "VB2915@1:1 VB2915@2:1 VB2915@3:1"
+    assert parse_codes("Declare Sub x Lib \"y\" ()\nImplements Z") == "VB2915@1:1 VB2915@2:1"
     assert parse_codes("Private Type T\na As Long\nEnd Type\nSub A(b() As Long)\nEnd Sub") == "VB2915@1:1 VB2903@4:7"
     assert parse_codes("Option Compare Text") == "VB2913@1:1"
+}
+
+test "default members, left-out and named arguments parse" {
+    assert grouped("a(1)(2)") == "a{1}.{2}"
+    assert grouped("a.b(1)(2).c") == "a.b{1}.{2}.c{}"
+    assert grouped("a!b!c & x") == "(a.{'b'}.{'c'} Concat x)"
+    assert grouped("a.[_NewEnum]") == "a._NewEnum{}"
+    assert grouped("F(1, , k:=2 + 3)") == "F{1, , k:=(2 Add 3)}"
+    assert parse_codes(in_sub("a(1)(2) = 3\na!b = 4\na.b(1)!c = 5\nSet a(1)(2) = b\na.b (1), 2\na.b 1, , 2\nCall a.b(1, 2)")) == ""
+    assert parse_codes(in_sub("a.b 1,")) == "VB2001@2:7"
+    assert parse_codes(in_sub("x = F(1,)")) == "VB2001@2:9"
+    assert parse_codes(in_sub("x = [A1]")) == "VB1003@2:5 VB1003@2:8"
+}
+
+test "For Each, Static and events parse" {
+    let m = parse_ok("Static Function F()\nDim a\nFor Each a In b.c\nFor Each d In a\nNext\nNext a\nStatic x As Long, y(1 To 2)\nEnd Function")
+    assert m.procs[0].is_static
+    assert m.stmts[m.stmts.len() - 1].kind is .Dim { is_static: true, .. }
+    assert parse_codes(in_sub("For Each a In b\nNext c")) == "VB2004@3:6"
+    assert parse_codes(in_sub("For Each a In b")) == "VB2003@2:1"
+    assert parse_codes(in_sub("For Each a = b\nNext")) == "VB2001@2:12"
+    assert parse_codes(in_sub("RaiseEvent")) == "VB2001@2:11"
+    assert parse_codes("Static x As Long") == "VB2001@1:8"
+    // Events belong to class modules.
+    assert parse_codes("Event E()\nPublic WithEvents y As Z") == "VB2009@1:1 VB2009@2:8"
 }
 
 test "loops, labels and handlers parse" {

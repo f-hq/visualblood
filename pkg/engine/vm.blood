@@ -53,8 +53,14 @@ struct Frame {
     errors: FrameErrorState,
     /// A late-bound call, whose result goes to a Var register.
     is_late: bool = false,
-    /// Runs `Class_Terminate`. No error may leave such a frame.
-    is_terminate: bool = false,
+    /// Runs `Class_Terminate` or a handler of an event. No error may leave such a frame.
+    stops_errors: bool = false,
+    /// The current instruction runs again, now on the object in its result register.
+    is_redirected: bool = false,
+    /// The current instruction runs again once the call above this frame returns.
+    is_repeating: bool = false,
+    /// The current instruction has added Var registers behind the declared ones.
+    has_spares: bool = false,
 }
 
 /// What `run_fast` needs to know about a procedure to open and close its frame.
@@ -143,6 +149,19 @@ struct Vm {
     /// Rest of the queue at each `Class_Terminate` that runs, innermost last.
     waiting: Vec<WaitingObjects>,
     pending: Vec<PendingError>,
+    /// Serial of the listener that joined last, over all sources.
+    last_serial: u32,
+
+    /// Requests to the host in this invocation.
+    host_requests: u64,
+    /// What the VM waits for, and the Var register for the reply.
+    host_request: Option<HostRequest>,
+    host_dst: u16,
+    host_reply: Option<Result<HostValue, HostError>>,
+    /// Object of each live handle.
+    host_ids: Map<u64, u32>,
+    /// Handles that the program let go of and the host does not know about yet.
+    freed_handles: Vec<HostHandle>,
 }
 
 // ---- Faults and storage accounting --------------------------------------
@@ -162,11 +181,11 @@ priv fn run_diag(module_name: str, line: u32, kind: DiagKind, code: str, message
     }
 }
 
-/// Reports an error that no handler caught. The code holds the VBA error number
-/// when it has at most three digits.
+/// Reports an error that no handler caught. The code holds the VBA error number from 5
+/// to 998. The codes below that belong to the host boundary.
 priv fn uncaught_diag(module_name: str, line: u32, err: VbaRuntimeErr) -> Diagnostic {
     let n = err.number
-    let code = if n < 1i32 || n > 998i32 {
+    let code = if n < 5i32 || n > 998i32 {
         "VB4999"
     } else if n < 10i32 {
         "VB400$n"
@@ -657,9 +676,16 @@ fn Vm.call(
     vm.enter(prog, linked, callee_id, has_dst, dst)?
     let to = vm.frames[vm.top].bases
     let args = prog.procs[caller_id.to_u64()].call_arg_regs.view_of()
-    for i in 0..arg_count {
-        let reg = args[arg_start + i].to_u64()
-        match callee.param_kinds[i] {
+    vm.pass_args(callee, 0, from, to, args[arg_start..arg_start + arg_count])
+}
+
+/// Copies arguments from registers of the frame at `from` to the parameters from number
+/// `first` on. `into` has the registers of that parameter.
+fn Vm.pass_args(mut vm: Vm, callee: ProcCode, first: u64, from: Bases, into: Bases, args: [u16]) -> Result<(), Fault> {
+    let to = into
+    for i in 0..args.len {
+        let reg = args[i].to_u64()
+        match callee.param_kinds[first + i] {
             .Long => {
                 vm.longs[to.longs] = vm.longs[from.longs + reg]
                 to.longs = to.longs + 1
@@ -698,6 +724,10 @@ fn Vm.leave(mut vm: Vm, prog: Program) {
         vm.err.clear()
     }
     vm.unwind(prog)
+    if vm.frames[vm.top].is_repeating {
+        vm.frames[vm.top].is_repeating = false
+        vm.frames[vm.top].ip = vm.frames[vm.top].ip - 1u32
+    }
 }
 
 fn Vm.unwind(mut vm: Vm, prog: Program) {
@@ -727,14 +757,14 @@ priv fn stmt_bounds(proc: ProcCode, pc: u32) -> (u32, u32) {
 }
 
 /// Whether an error in the current frame reaches a handler. An error cannot leave
-/// `Class_Terminate`: Excel stops there, whatever the callers handle.
+/// `Class_Terminate` or an event handler: Excel stops there, whatever the callers handle.
 fn Vm.is_handled(vm: Vm) -> bool {
     let i = vm.top
     while i > 0 {
         if vm.frames[i].errors.mode != .Disabled && !vm.frames[i].errors.in_handler {
             return true
         }
-        if vm.frames[i].is_terminate {
+        if vm.frames[i].stops_errors {
             return false
         }
         i = i - 1
@@ -764,6 +794,9 @@ fn Vm.pass_error(mut vm: Vm, prog: Program, linked: Linked, move p: PendingError
     }
     if dispatch_vba_error(mut vm.frames[vm.top].errors, mut vm.err, p.err, bounds.0 + entry, bounds.1 + entry) is .JumpTo(ip) {
         vm.frames[vm.top].ip = ip
+        vm.frames[vm.top].is_redirected = false
+        vm.frames[vm.top].is_repeating = false
+        vm.frames[vm.top].has_spares = false
         vm.err.source = p.source.clone()
     }
     .Ok(())
@@ -1652,6 +1685,13 @@ priv fn new_vm(limits: Limits) -> Vm {
         next_dying: 0,
         waiting: [],
         pending: [],
+        last_serial: 0u32,
+        host_requests: 0,
+        host_request: .None,
+        host_dst: 0u16,
+        host_reply: .None,
+        host_ids: Map.new(),
+        freed_handles: [],
     }
 }
 
@@ -1701,9 +1741,29 @@ fn Vm.stop_diag(vm: Vm, prog: Program, proc_id: u32, line: u32, fault: Fault) ->
     }
 }
 
+/// Where `Vm.advance` stopped.
+enum Progress {
+    Done { result: VmResult },
+    /// The VM left a `HostRequest` and goes on once it has `host_reply`.
+    Waiting,
+}
+
 /// Runs one procedure to its end. Module-level variables keep their values for the
 /// next call. After a policy stop or a defect the VM must not be used again.
 fn Vm.invoke(mut vm: Vm, vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaValue>) -> Result<VmResult, Diagnostic> {
+    vm.start(vp, proc_id, move args)?
+    match vm.advance(vp)? {
+        .Done { result } => .Ok(move result),
+        .Waiting => {
+            let name = if vm.host_request is .Some(request) { request_name(request) } else { "" }
+            let line = vm.line_of(vp.program, vp.linked, vm.frames[vm.top].ip - 1u32)
+            .Err(run_diag(vp.program.label_of(vm.frames[vm.top].proc_id), line, .PolicyStop, "VB4001", "no host offers '$name'"))
+        },
+    }
+}
+
+/// Opens the frame of a procedure that `advance` will run.
+fn Vm.start(mut vm: Vm, vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaValue>) -> Result<(), Diagnostic> {
     let prog = vp.program
     let linked = vp.linked
     let mod_name = prog.module_name
@@ -1727,6 +1787,7 @@ fn Vm.invoke(mut vm: Vm, vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaVa
         ))
     }
     vm.steps = 0
+    vm.host_requests = 0
     vm.output = ""
     vm.result = .None
     vm.err.clear()
@@ -1736,23 +1797,31 @@ fn Vm.invoke(mut vm: Vm, vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaVa
     if vm.store_args(entry_proc, move args) is .Err(fault) {
         return .Err(vm.stop_diag(prog, proc_id, 1u32, fault))
     }
+    .Ok(())
+}
 
+/// Runs until the procedure ends, or until it needs the host.
+fn Vm.advance(mut vm: Vm, vp: VerifiedProgram) -> Result<Progress, Diagnostic> {
+    let prog = vp.program
+    let linked = vp.linked
     loop {
-        // Objects end first, then an error moves on, and only then does code run.
-        let is_settling = vm.resume_waiting()
-        let has_error = !is_settling && vm.pending.len() > 0 && vm.pending[vm.pending.len() - 1].top == vm.top
-        if !is_settling && !has_error {
+        // A reply finishes its instruction. Then objects end, then an error moves on,
+        // and only then does code run.
+        let reply = std.mem.take(mut vm.host_reply)
+        let is_settling = reply.is_none() && vm.resume_waiting()
+        let has_error = reply.is_none() && !is_settling && vm.pending.len() > 0 && vm.pending[vm.pending.len() - 1].top == vm.top
+        if reply.is_none() && !is_settling && !has_error {
             if vm.top == 0 {
-                return .Ok(VmResult {
+                return .Ok(.Done { result: VmResult {
                     value: std.mem.take(mut vm.result),
                     output: std.mem.take(mut vm.output),
                     instructions_executed: vm.steps,
-                })
+                } })
             }
             vm.run_fast(prog, linked)
         }
         let id = vm.frames[vm.top].proc_id
-        let line = vm.line_of(prog, linked)
+        let line = vm.line_of(prog, linked, if reply.is_some() { vm.frames[vm.top].ip - 1u32 } else { vm.frames[vm.top].ip })
         if vm.steps >= vm.limits.max_instructions {
             return .Err(run_diag(
                 prog.label_of(id),
@@ -1764,7 +1833,9 @@ fn Vm.invoke(mut vm: Vm, vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaVa
         }
         vm.steps = vm.steps + 1
 
-        let outcome: Step = if is_settling {
+        let outcome: Step = if reply is .Some(answer) {
+            stepped(vm.accept_reply(answer))
+        } else if is_settling {
             stepped(vm.settle_next(prog, linked, true))
         } else if has_error {
             let last = vm.pending.len() - 1
@@ -1777,7 +1848,9 @@ fn Vm.invoke(mut vm: Vm, vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaVa
             vm.step(prog, linked, linked.code[pc])
         }
         match outcome {
-            .Next => {},
+            .Next => if vm.host_request.is_some() {
+                return .Ok(.Waiting)
+            },
             .Failed { fault: .Vba { err } } => {
                 let source = std.mem.take(mut vm.raised_source)
                 if !vm.is_handled() {
@@ -1791,12 +1864,12 @@ fn Vm.invoke(mut vm: Vm, vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaVa
     }
 }
 
-/// Source line of the next instruction.
-fn Vm.line_of(vm: Vm, prog: Program, linked: Linked) -> u32 {
+/// Source line of the instruction at `ip` in the current frame.
+fn Vm.line_of(vm: Vm, prog: Program, linked: Linked, ip: u32) -> u32 {
     let id = vm.frames[vm.top].proc_id.to_u64()
     if id >= prog.procs.len() {
         return 1u32
     }
-    let at = (vm.frames[vm.top].ip - linked.shapes[id].entry).to_u64()
+    let at = (ip - linked.shapes[id].entry).to_u64()
     prog.procs[id].stmt_lines[std.num.min(at, prog.procs[id].stmt_lines.len() - 1)]
 }

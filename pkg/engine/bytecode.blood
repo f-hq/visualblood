@@ -51,6 +51,9 @@ pub fn return_kind_of(ty: VbaArrayElemKind) -> ReturnKind {
 /// Class index that stands for no class in particular.
 pub const NO_CLASS: u16 = 0xFFFFu16
 
+/// Member name that stands for the default member of a class.
+pub const DEFAULT_NAME: u16 = 0xFFFFu16
+
 /// Which procedures share an array.
 @derive(Copy, Eq, Show)
 pub enum ArrayScope {
@@ -79,6 +82,17 @@ pub enum MemberMode {
     Call,
     Let,
     Set,
+}
+
+/// Where an object is used as a plain value, which reads its default member.
+@derive(Copy, Eq, Show)
+pub enum PlainUse {
+    /// An operand. A default that is an object again gives its own default.
+    Operand,
+    /// The source of an assignment to a Variant, which keeps such an object.
+    Assign,
+    /// `VarType` and the like, which accept an object without a default.
+    Probe,
 }
 
 /// Compact typed-register instruction.
@@ -125,6 +139,8 @@ pub enum Instr {
 
     ConstEmpty { dst: u16 },
     ConstNull { dst: u16 },
+    /// Marks an argument that the caller left out.
+    ConstMissing { dst: u16 },
     MoveVar { dst: u16, src: u16 },
     /// Wraps a register of declared type `ty` in a Variant.
     ToVar { dst: u16, src: u16, ty: VbaArrayElemKind },
@@ -179,8 +195,9 @@ pub enum Instr {
     /// Raises Error 424 for a value that is no object, and Error 13 for an object of
     /// another class. Nothing passes.
     CheckObject { src: u16, class: u16 },
-    /// Raises the error of using an object as a plain value. Other values pass.
-    CheckValue { src: u16 },
+    /// Copies a Variant and turns an object into the value of its default member. It
+    /// runs again after each call of such a member.
+    PlainValue { dst: u16, src: u16, how: PlainUse },
     IsSame { dst: u16, lhs: u16, rhs: u16 },
     IsNothing { dst: u16, src: u16 },
     /// `TypeOf src Is class`.
@@ -190,6 +207,18 @@ pub enum Instr {
     /// Ref registers listed in `call_arg_regs`; the last one is the new value for Let
     /// and Set. `dst` is a Var register, used for Get.
     CallMember { obj: u16, name: u16, mode: MemberMode, arg_count: u8, dst: u16, arg_start: u32 },
+    /// Puts an enumerator for the object in `src` into `dst`.
+    ForEachStart { dst: u16, src: u16 },
+    /// Puts an enumerator for an array into `dst`, which locks the array.
+    ForEachArray { dst: u16, array: ArrayId },
+    /// Loads the next item of enumerator `items`, or Empty and a jump behind the last
+    /// one. Raises Error 92 without an enumerator.
+    ForEachNext { dst: u16, items: u16, wants_object: bool, target: u32 },
+    /// Runs the next handler for an event of `Me` and then itself again, until every
+    /// listener has had its turn. `cursor` is a Long register that starts at 0.
+    RaiseEvent { event: u16, cursor: u16, arg_count: u16, arg_start: u32 },
+    /// Asks the host for the object behind a global name.
+    HostRoot { dst: u16, name: u16 },
     /// Empties Var registers, which releases the objects that they hold.
     DropVars { first: u16, count: u16 },
 
@@ -251,7 +280,7 @@ pub fn jump_target(instr: Instr) -> Option<u32> {
         .JumpUnlessEq { target, .. } | .JumpUnlessNe { target, .. } => .Some(target),
         .JumpUnlessLtImm { target, .. } | .JumpUnlessGtImm { target, .. } => .Some(target),
         .JumpUnlessEqImm { target, .. } | .JumpUnlessNeImm { target, .. } => .Some(target),
-        .NextLong { target, .. } | .NextInteger { target, .. } => .Some(target),
+        .NextLong { target, .. } | .NextInteger { target, .. } | .ForEachNext { target, .. } => .Some(target),
         .SetHandler { mode: .GoToLabel { target_ip } } => .Some(target_ip),
         _ => .None,
     }
@@ -273,6 +302,7 @@ pub fn with_jump_target(instr: Instr, target: u32) -> Instr {
         .JumpUnlessNeImm { lhs, imm, .. } => .JumpUnlessNeImm { lhs, imm, target },
         .NextLong { counter, limit, step, .. } => .NextLong { counter, limit, step, target },
         .NextInteger { counter, limit, step, .. } => .NextInteger { counter, limit, step, target },
+        .ForEachNext { dst, items, wants_object, .. } => .ForEachNext { dst, items, wants_object, target },
         .SetHandler { mode: .GoToLabel { .. } } => .SetHandler { mode: .GoToLabel { target_ip: target } },
         _ => instr,
     }
@@ -334,10 +364,21 @@ pub struct ProcCode {
 }
 
 @derive(Copy, Eq, Show)
+pub enum CollectionOp {
+    Add,
+    Count,
+    Item,
+    Remove,
+    NewEnum,
+}
+
+@derive(Copy, Eq, Show)
 pub enum MemberTarget {
-    Field { field: u16, ty: VbaArrayElemKind, class: u16 },
+    /// With `is_new` a read makes the object that is missing.
+    Field { field: u16, ty: VbaArrayElemKind, class: u16, is_new: bool = false },
     Method { proc_id: u32 },
     Property { get_proc: Option<u32>, let_proc: Option<u32>, set_proc: Option<u32> },
+    Collection { op: CollectionOp },
 }
 
 /// A public member of a class, for late binding.
@@ -348,6 +389,32 @@ pub struct ClassMember {
     pub target: MemberTarget,
 }
 
+/// `Event` of a class. Each handler takes these parameters.
+@derive(Eq, Show)
+pub struct EventInfo {
+    pub name: str,
+    pub param_kinds: Vec<RegKind>,
+    pub param_types: Vec<ParamType>,
+}
+
+/// Procedure that runs when the object in field `field` raises event `event`.
+@derive(Copy, Eq, Show)
+pub struct EventHandler {
+    pub field: u16,
+    /// Class of the object in the field.
+    pub source: u16,
+    pub event: u16,
+    pub proc_id: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClassKind {
+    /// A class module.
+    Module,
+    /// The `Collection` of the VBA library.
+    Collection,
+}
+
 @derive(Eq, Show)
 pub struct ClassInfo {
     pub name: str,
@@ -356,6 +423,14 @@ pub struct ClassInfo {
     pub members: Vec<ClassMember>,
     pub initialize: Option<u32>,
     pub terminate: Option<u32>,
+    pub kind: ClassKind = .Module,
+    pub default_member: Option<MemberTarget> = .None,
+    /// Member that returns the enumerator for `For Each`.
+    pub enum_member: Option<MemberTarget> = .None,
+    pub events: Vec<EventInfo> = [],
+    pub handlers: Vec<EventHandler> = [],
+    /// Fields declared `WithEvents`.
+    pub event_fields: Vec<u16> = [],
 }
 
 @derive(Eq, Show)
@@ -377,10 +452,12 @@ pub struct Program {
     pub entry_proc: Option<u32>,
     pub modules: Vec<ModuleInfo> = [],
     pub classes: Vec<ClassInfo> = [],
-    /// Lowercased names that late-bound calls use.
+    /// Names that late-bound calls use. No two differ only by case.
     pub member_names: Vec<str> = [],
     /// Registers and arrays of the module-level variables. It has no code to run.
     pub globals: Option<ProcCode> = .None,
+    /// Global names that the program asks its host for.
+    pub host_roots: Vec<str> = [],
 }
 
 /// Name for a diagnostic of procedure `proc_id`.
