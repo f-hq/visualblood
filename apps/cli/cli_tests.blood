@@ -180,6 +180,44 @@ test "an argument file may be as large as the storage limit" {
     }
 }
 
+/// Counts matches after it has changed its own copy of the text.
+priv const COPY: str = "Function Main(ByVal text As String, ByVal needle As String) As String\nDim first As Long, keep As String\nkeep = text\nfirst = InStr(text, needle)\ntext = \"new\" & needle\nMain = first & \" \" & InStr(keep, needle) & \" \" & InStr(text, needle) & \" \" & Len(keep)\nEnd Function\n"
+
+test "a large argument file works like a small one" {
+    let filler = std.text.repeat("0123456789abcde\n", 20_000)
+    let cases: [(str, u8, str, str)] = [
+        ("${filler}needle", 0u8, "320001 320001 4 320006\n", ""),
+        ("é${filler}needle", 0u8, "320002 320002 4 320007\n", ""),
+        (filler.clone(), 0u8, "0 0 4 320000\n", ""),
+    ]
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            std.sys.write_text("big.txt", case.0)?
+            expect_cli(COPY, ["run", "m.bas", "--arg-file", "big.txt", "--arg", "needle"], case.1, case.2, case.3)?
+        }
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("big.txt", filler)?
+        expect_cli(COPY, ["run", "m.bas", "--arg-file", "big.txt", "--arg", "e", "--max-storage-bytes", "319999"], 5u8, "", "exceeds the storage limit of 319999 bytes")?
+    }
+}
+
+test "text that is not UTF-8 is refused wherever it stands" {
+    let filler = std.bytes.of_str(std.text.repeat("needle 89abcde\n", 20_000))
+    for at in [0u64, 7, 150_000, 299_999] {
+        let bad = filler.clone()
+        bad[at] = 0xFFu8
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            std.sys.Fs.write("big.txt", bad)?
+            expect_cli(GREP, ["run", "m.bas", "--arg-file", "big.txt", "--arg", "needle"], 3u8, "", "'big.txt' is not valid UTF-8")?
+        }
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            std.sys.Fs.write("big.txt", bad)?
+            expect_cli(GREP, ["run", "m.bas", "--arg-file", "big.txt", "--arg-file", "none.txt"], 3u8, "", "'big.txt' is not valid UTF-8")?
+        }
+    }
+}
+
 test "unusable arguments run nothing" {
     let cases: [([str], u8, str)] = [
         (["run", "m.bas", "--arg-file", "none.txt"], 3u8, "cannot read 'none.txt'"),

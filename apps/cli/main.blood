@@ -222,6 +222,11 @@ priv fn read_bounded(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.F
         // The data is already read, so a failed close changes nothing.
         let _ = try std.sys.Fs.close(move fd)
     }
+    read_open(fd, limit)?
+}
+
+/// `read_bounded` for a file that is already open.
+priv fn read_open(fd: std.os.Fd, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
     // The size is only a hint: a device or a pipe has none, and a file can grow.
     let size = (try std.sys.Fs.size(fd)).unwrap_or(0)
     let data = std.bytes.Bytes.with_capacity(std.num.min(size, limit) + 1)
@@ -300,36 +305,83 @@ priv fn read_file(path: str, limit: u64) -> Result<Vec<u8>, u8> needs { std.sys.
     }
 }
 
-/// Reads the texts for the entry procedure. A file may be as large as the storage
-/// that the program has for its variables.
-priv fn load_entry_args(args: [EntryArg], limit: u64) -> Result<Vec<str>, u8> needs { std.sys.Fs, std.sys.Stdio } {
-    let texts: Vec<str> = []
-    for arg in args {
+/// Smallest file that is mapped. Below it, a read costs less than a map.
+priv const MIN_MAPPED_BYTES: u64 = 262_144
+
+/// Runs the entry procedure on the texts of the command line. A large file is mapped, so
+/// the program reads it where the system keeps it, without a copy. A file may be as large
+/// as the storage that the program has for its variables.
+priv fn run_on_args(program: engine.VerifiedProgram, args: FileArgs, limits: engine.Limits) -> Result<engine.RunOutcome, u8> needs { std.sys.Fs, std.sys.Stdio } {
+    let maps: Vec<std.ReadMap> = []
+    defer {
+        for map in move maps {
+            // The outcome holds copies, so a failed close changes nothing.
+            let _ = try std.ReadMap.close(move map)
+        }
+    }
+    for arg in args.entry_args {
         match arg {
-            .Text { text } => texts.push(text.clone()),
+            .Text { text } => maps.push(std.ReadMap.from_vec(std.bytes.of_str(text))),
             .File { path } => {
-                let text = try {
-                    let data = read_bounded(path, limit)?
-                    if data.len() > limit {
-                        std.sys.Stdio.eprintln("vb: '$path' exceeds the storage limit of $limit bytes; see --max-storage-bytes")
-                        return .Err(EXIT_LIMIT)
-                    }
-                    data.into_str()?
-                } catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("vb: cannot read '$path'")
-                        return .Err(EXIT_INVALID)
+                let problem = match try map_or_read(path, limits.max_storage_bytes) {
+                    .Ok(map) => {
+                        maps.push(move map)
+                        if std.ReadMap.len(maps[maps.len() - 1]) <= limits.max_storage_bytes {
+                            continue
+                        }
+                        maps.len() - 1
                     },
-                    std.Malformed { .. } => {
-                        std.sys.Stdio.eprintln("vb: '$path' is not valid UTF-8 text")
-                        return .Err(EXIT_INVALID)
-                    },
+                    .Err(_) => maps.len(),
                 }
-                texts.push(move text)
+                // The first bad file is the one to report, and nothing has checked the
+                // text of the earlier ones yet.
+                for i in 0..problem {
+                    if !std.bytes.is_valid_utf8(std.ReadMap.view_of(maps[i])) {
+                        return .Err(refuse_text(args.entry_args[i]))
+                    }
+                }
+                if problem == maps.len() {
+                    std.sys.Stdio.eprintln("vb: cannot read '$path'")
+                    return .Err(EXIT_INVALID)
+                }
+                std.sys.Stdio.eprintln("vb: '$path' exceeds the storage limit of ${limits.max_storage_bytes} bytes; see --max-storage-bytes")
+                return .Err(EXIT_LIMIT)
             },
         }
     }
-    .Ok(move texts)
+    let texts: Vec<[u8]> = []
+    for map in maps {
+        texts.push(std.ReadMap.view_of(map))
+    }
+    match engine.run_entry_lent(program, args.entry ?? "Main", texts.view_of(), limits) {
+        .Ok(outcome) => .Ok(move outcome),
+        .Err(index) => .Err(refuse_text(args.entry_args[index])),
+    }
+}
+
+/// Reports an argument that is not UTF-8, and gives the exit code.
+priv fn refuse_text(arg: EntryArg) -> u8 needs { std.sys.Stdio } {
+    let name = if arg is .File { path } { "'$path'" } else { "an argument" }
+    std.sys.Stdio.eprintln("vb: $name is not valid UTF-8 text")
+    EXIT_INVALID
+}
+
+/// Maps a large regular file, and reads at most one byte over the limit of anything else.
+/// It opens the file once, because a pipe gives its bytes only once.
+priv fn map_or_read(path: str, limit: u64) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer {
+        // The map stays, and other data is already read. A failed close changes nothing.
+        let _ = try std.sys.Fs.close(move fd)
+    }
+    let size = (try std.sys.Fs.size(fd)).unwrap_or(0)
+    if size >= MIN_MAPPED_BYTES && size <= limit {
+        // A system or a file that allows no map is read like a small one.
+        if move (try std.sys.Fs.mmap_ro_fd(fd)) is .Ok(map) {
+            return move map
+        }
+    }
+    std.ReadMap.from_bytes(read_open(fd, limit)?)
 }
 
 priv fn inspect_file(args: FileArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -375,14 +427,13 @@ pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 .Ok(compiled) => move compiled,
                 .Err(code) => return code,
             }
-            let texts = match load_entry_args(file.entry_args.view_of(), max_storage_bytes) {
-                .Ok(loaded) => move loaded,
-                .Err(code) => return code,
-            }
-            let outcome = if file.entry.is_none() && texts.is_empty() {
+            let outcome = if file.entry.is_none() && file.entry_args.is_empty() {
                 engine.run_main(program, limits)
             } else {
-                engine.run_entry(program, file.entry ?? "Main", move texts, limits)
+                match run_on_args(program, file, limits) {
+                    .Ok(ended) => move ended,
+                    .Err(code) => return code,
+                }
             }
             match outcome {
                 .Completed { output, value } => write_stdout(render_run(output, value)),

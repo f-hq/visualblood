@@ -1,0 +1,109 @@
+/// Text search that also learns whether the text is ASCII.
+///
+/// `InStr` counts UTF-16 units and the engine stores UTF-8, so a position needs the number
+/// of units before it. In ASCII text both counts are the same. One pass answers both
+/// questions, because a long text costs more to load from memory than to compare.
+namespace engine
+
+/// What one search found.
+@derive(Copy, Eq, Show)
+struct Scan {
+    /// Offset of the needle, or the length of the text when it is not there.
+    at: u64,
+    /// Whether every byte from the start of the search to `at` is ASCII.
+    is_ascii: bool,
+}
+
+/// Bytes that one step of the search compares.
+priv const STEP: u64 = 64
+
+/// Steps with a false hit before the search takes the slower way, which reads the rest
+/// twice. One more is free for every 1024 bytes.
+priv const MAX_MISSES: u64 = 16
+
+/// Finds the first `needle` in `text` at or after `from`. An empty needle is at `from`.
+fn scan_text(text: [u8], from: u64, needle: [u8]) -> Scan {
+    let n = text.len
+    if from >= n || needle.len > n - from {
+        return Scan { at: n, is_ascii: std.bytes.is_ascii(text[std.num.min(from, n)..n]) }
+    }
+    if needle.len == 0 {
+        return Scan { at: from, is_ascii: true }
+    }
+    // The two rarest bytes of the needle rarely stand at this distance without the rest.
+    let first: u64 = 0
+    let second: u64 = 0
+    if needle.len > 1 {
+        let (a, b) = std.bytes.find_pair_offsets(needle)
+        first = a
+        second = b
+    }
+    let starts = n - from - needle.len + 1
+    let is_ascii = std.bytes.is_ascii(text[from..from + first])
+    let done: u64 = 0
+    let misses: u64 = 0
+    loop {
+        let rest = starts - done
+        let base = from + done
+        let block = scan_blocks(text[base + first..base + first + rest], text[base + second..base + second + rest], needle[first], needle[second])
+        is_ascii = is_ascii && block.is_ascii
+        done = done + block.at
+        // `std.bytes.find` picks other bytes when these two are common in the text.
+        if starts - done < STEP || misses > MAX_MISSES + done / 1024 {
+            let at = std.bytes.find(text, from + done, n, needle)
+            return Scan { at, is_ascii: is_ascii && std.bytes.is_ascii(text[from + done..at]) }
+        }
+        // Somewhere in this step both bytes match. The search goes on behind it.
+        let to = from + done + STEP + needle.len - 1
+        let at = std.bytes.find(text, from + done, to, needle)
+        let end = if at < to { at } else { from + done + STEP }
+        is_ascii = is_ascii && std.bytes.is_ascii(text[from + done..end])
+        if at < to {
+            return Scan { at, is_ascii }
+        }
+        done = done + STEP
+        misses = misses + 1
+    }
+}
+
+/// Skips steps in which no place has byte `x` in `a` and byte `y` in `b`. Gives the offset
+/// of the first step that has one, or of the rest that is shorter than a step.
+/// `is_ascii` is about the skipped bytes of `a`.
+@overflow(wrap)
+priv fn scan_blocks(a: [u8], b: [u8], x: u8, y: u8) -> Scan {
+    let n = a.len
+    let at: u64 = 0
+    let seen = std.simd.u8x16.splat(0u8)
+    if b.len == n && n >= 64 {
+        let vx = std.simd.u8x16.splat(x)
+        let vy = std.simd.u8x16.splat(y)
+        let last: u64 = n - 64
+        while at <= last {
+            let a0 = std.simd.u8x16.load(a, at)
+            let a1 = std.simd.u8x16.load(a, at + 16)
+            let a2 = std.simd.u8x16.load(a, at + 32)
+            let a3 = std.simd.u8x16.load(a, at + 48)
+            let m0 = (a0 == vx) & (std.simd.u8x16.load(b, at) == vy)
+            let m1 = (a1 == vx) & (std.simd.u8x16.load(b, at + 16) == vy)
+            let m2 = (a2 == vx) & (std.simd.u8x16.load(b, at + 32) == vy)
+            let m3 = (a3 == vx) & (std.simd.u8x16.load(b, at + 48) == vy)
+            if ((m0 | m1) | (m2 | m3)).any() {
+                break
+            }
+            seen = seen | ((a0 | a1) | (a2 | a3))
+            at = at + 64
+        }
+    }
+    Scan { at, is_ascii: !(seen >= 128u8).any() }
+}
+
+/// UTF-16 units of the UTF-8 in `bytes`: one for each character, and a second one for each
+/// character of four bytes.
+@overflow(wrap)
+fn count_units(bytes: [u8]) -> u64 {
+    let units: u64 = 0
+    for b in bytes {
+        units = units + (if (b & 0xC0u8) != 0x80u8 { 1 } else { 0 }) + (if b >= 0xF0u8 { 1 } else { 0 })
+    }
+    units
+}

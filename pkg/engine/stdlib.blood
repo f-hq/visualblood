@@ -15,8 +15,8 @@ pub const VB_TAB: str = "\t"
 pub const VB_NULL_STRING: str = ""
 
 /// Returns the byte length of the UTF-8 scalar starting at `pos`, clamped to `n - pos`.
-fn utf8_scalar_bytes(s: str, pos: u64, n: u64) -> u64 {
-    let b = s.byte(pos)
+fn utf8_scalar_bytes(s: [u8], pos: u64, n: u64) -> u64 {
+    let b = s[pos]
     if b < 0x80u8 {
         return 1
     }
@@ -29,20 +29,9 @@ fn utf8_scalar_bytes(s: str, pos: u64, n: u64) -> u64 {
 }
 
 /// Counts UTF-16 code units in the byte range `[from, to)`, which starts and ends
-/// on scalar boundaries. A range without non-ASCII bytes needs no decoding.
-priv fn utf16_units(s: str, from: u64, to: u64) -> u64 {
-    let bytes: [u8] = s
-    if std.bytes.is_ascii(bytes[from..to]) {
-        return to - from
-    }
-    let pos = from
-    let units: u64 = 0
-    while pos < to {
-        let step = utf8_scalar_bytes(s, pos, to)
-        units = units + (if step == 4 { 2 } else { 1 })
-        pos = pos + step
-    }
-    units
+/// on scalar boundaries.
+priv fn utf16_units(s: [u8], from: u64, to: u64) -> u64 {
+    if std.bytes.is_ascii(s[from..to]) { to - from } else { count_units(s[from..to]) }
 }
 
 priv fn utf16_len(s: str) -> u64 {
@@ -214,42 +203,59 @@ pub fn vba_mid(s: str, start: i32, length: Option<i32>) -> Result<str, VbaRuntim
 pub struct TextMark {
     units: u64,
     bytes: u64,
+    /// The text up to this offset is known to be ASCII, where units and bytes are the same.
+    ascii_to: u64,
+    /// Whether a search met other characters.
+    is_wide: bool,
     /// Bytes read by the last search, for the instruction budget.
     pub scanned: u64,
 }
 
 pub fn TextMark.start() -> TextMark {
-    TextMark { units: 0, bytes: 0, scanned: 0 }
+    TextMark { units: 0, bytes: 0, ascii_to: 0, is_wide: false, scanned: 0 }
 }
 
 /// Moves to the first scalar boundary at or after `target` units, or to the end.
-priv fn TextMark.advance(mut mark: TextMark, s: str, target: u64) {
-    let n = s.len()
+priv fn TextMark.advance(mut mark: TextMark, s: [u8], target: u64) {
+    let known = std.num.min(target, mark.ascii_to)
+    if known > mark.bytes {
+        mark.units = known
+        mark.bytes = known
+    }
+    let n = s.len
     let ahead = std.num.min(target - mark.units, n - mark.bytes)
-    let bytes: [u8] = s
-    if std.bytes.is_ascii(bytes[mark.bytes..mark.bytes + ahead]) {
-        mark.units = mark.units + ahead
-        mark.bytes = mark.bytes + ahead
+    if std.bytes.is_ascii(s[mark.bytes..mark.bytes + ahead]) {
+        mark.move_to(mark.bytes + ahead, ahead)
     }
     while mark.bytes < n && mark.units < target {
         let step = utf8_scalar_bytes(s, mark.bytes, n)
         mark.units = mark.units + (if step == 4 { 2 } else { 1 })
         mark.bytes = mark.bytes + step
+        mark.is_wide = true
     }
+}
+
+/// Moves over `units` ASCII characters.
+priv fn TextMark.move_to(mut mark: TextMark, bytes: u64, units: u64) {
+    if mark.bytes <= mark.ascii_to {
+        mark.ascii_to = std.num.max(mark.ascii_to, bytes)
+    }
+    mark.units = mark.units + units
+    mark.bytes = bytes
 }
 
 /// `InStr` that starts from `mark`, a position in the same `haystack`, and leaves it
 /// where the search ended.
-pub fn vba_instr_from(start: i32, haystack: str, needle: str, mut mark: TextMark) -> Result<i32, VbaRuntimeErr> {
+pub fn vba_instr_from(start: i32, haystack: [u8], needle: [u8], mut mark: TextMark) -> Result<i32, VbaRuntimeErr> {
     mark.scanned = 0
     if start < 1i32 {
         return .Err(VbaRuntimeErr.invalid_procedure_call())
     }
-    let n = haystack.len()
+    let n = haystack.len
     if n == 0 {
         return .Ok(0i32)
     }
-    if needle.len() == 0 {
+    if needle.len == 0 {
         // Excel returns the start even when it lies past the end of the text.
         return .Ok(start)
     }
@@ -260,17 +266,28 @@ pub fn vba_instr_from(start: i32, haystack: str, needle: str, mut mark: TextMark
     }
     let from = mark.bytes
     mark.advance(haystack, target)
-    let found = try {
-        std.text.find_from(haystack, needle, mark.bytes)?
-    } catch {
-        std.NotFound { .. } => {
-            mark.scanned = n - from
-            return .Ok(0i32)
-        },
+    let is_known = mark.is_wide || mark.ascii_to == n
+    let found = if is_known {
+        Scan { at: std.bytes.find(haystack, mark.bytes, n, needle), is_ascii: !mark.is_wide }
+    } else {
+        scan_text(haystack, mark.bytes, needle)
     }
-    mark.units = mark.units + utf16_units(haystack, mark.bytes, found)
-    mark.bytes = found
-    mark.scanned = found + needle.len() - from
+    if found.at == n {
+        mark.scanned = n - from
+        if found.is_ascii && mark.bytes <= mark.ascii_to {
+            mark.ascii_to = n
+        }
+        mark.is_wide = mark.is_wide || !found.is_ascii
+        return .Ok(0i32)
+    }
+    if found.is_ascii {
+        mark.move_to(found.at, found.at - mark.bytes)
+    } else {
+        mark.is_wide = true
+        mark.units = mark.units + utf16_units(haystack, mark.bytes, found.at)
+        mark.bytes = found.at
+    }
+    mark.scanned = found.at + needle.len - from
     .Ok(mark.units.to_i32() + 1i32)
 }
 

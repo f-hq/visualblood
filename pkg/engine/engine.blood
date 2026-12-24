@@ -276,7 +276,7 @@ pub fn run_main(vp: VerifiedProgram, limits: Limits) -> RunOutcome {
     }
 }
 
-priv fn entry_failure(vp: VerifiedProgram, message: str) -> RunOutcome {
+fn entry_failure(vp: VerifiedProgram, message: str) -> RunOutcome {
     project_failure(vp.program, .InvalidSource, .Bind, "VB2100", message)
 }
 
@@ -287,18 +287,25 @@ priv fn run_proc(vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaValue>, li
     }
 }
 
+/// Finds an entry that can take `count` texts. The error is a message for the user.
+/// `convert_args` reports a wrong count.
+fn VerifiedProgram.resolve_text_entry(vp: VerifiedProgram, entry: str, count: u64) -> Result<u32, str> {
+    let id = vp.resolve_entry(entry)?
+    let proc = vp.program.procs[id.to_u64()]
+    for i in 0..proc.param_kinds.len() {
+        if count == proc.param_kinds.len() && proc.param_kinds[i] != .Str && proc.param_types[i].ty != .Variant {
+            return .Err("parameter ${i + 1} of entry '${proc.name}' must be ByVal, and a String or a Variant")
+        }
+    }
+    .Ok(id)
+}
+
 /// Runs a public procedure, named as `Proc` or `Module.Proc`, in fresh state with one
 /// text for each of its parameters. Those must be `ByVal` and a String or a Variant.
 pub fn run_entry(vp: VerifiedProgram, entry: str, move texts: Vec<str>, limits: Limits) -> RunOutcome {
-    let id = match vp.resolve_entry(entry) {
+    let id = match vp.resolve_text_entry(entry, texts.len()) {
         .Ok(found) => found,
         .Err(message) => return entry_failure(vp, message),
-    }
-    let proc = vp.program.procs[id.to_u64()]
-    for i in 0..proc.param_kinds.len() {
-        if texts.len() == proc.param_kinds.len() && proc.param_kinds[i] != .Str && proc.param_types[i].ty != .Variant {
-            return entry_failure(vp, "parameter ${i + 1} of entry '${proc.name}' must be ByVal, and a String or a Variant")
-        }
     }
     let args: Vec<VbaValue> = Vec.with_capacity(texts.len())
     for text in move texts {

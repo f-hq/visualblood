@@ -1,0 +1,152 @@
+/// Tests for lent texts and for the search that reads them. A program must behave as it
+/// does on its own copies.
+namespace engine
+
+/// Outcome of an entry on lent texts, or the index of a text that is not UTF-8.
+priv fn on_lent(source: str, texts: [[u8]], limits: Limits) -> str {
+    let raw = std.bytes.of_str(source)
+    let .Ok(vp) = compile_buffer("t.bas", raw.view_of(), Profile.default(), limits) else { return "does not compile" }
+    match run_entry_lent(vp, "F", texts, limits) {
+        .Ok(outcome) => shown(outcome),
+        .Err(index) => "invalid $index",
+    }
+}
+
+priv fn on_copies(source: str, texts: [str], limits: Limits) -> str {
+    let raw = std.bytes.of_str(source)
+    let .Ok(vp) = compile_buffer("t.bas", raw.view_of(), Profile.default(), limits) else { return "does not compile" }
+    shown(run_entry(vp, "F", texts.to_vec(), limits))
+}
+
+priv fn shown(outcome: RunOutcome) -> str {
+    match outcome {
+        .Completed { output, value } => "$output=${if value is .Some(v) { vba_display(v) } else { "" }}",
+        .Failed { diagnostics } => "${diagnostics[0].code} ${diagnostics[0].span.line} ${diagnostics[0].message}",
+    }
+}
+
+/// Module around the body of `F`, whose parameters are the texts `t` and `u`.
+priv fn module_with(body: str) -> str {
+    let helpers = "Private g As String\nFunction Echo(ByVal x As String) As String\nEcho = x\nEnd Function\nFunction Cut(ByVal x As String) As String\nx = \"cut\"\nCut = x\nEnd Function\nFunction Find(ByVal a As Long, ByVal x As String, ByVal b As Long, y As String) As Long\nFind = InStr(a * b, x, y)\nEnd Function\nSub Change(x As String)\nx = x & \"!\"\nEnd Sub\nSub Deep(ByVal n As Long, ByVal x As String)\nIf n > 0 Then Deep n - 1, x Else g = x\nEnd Sub\n"
+    "${helpers}Function F(ByVal t As String, ByVal u As String) As Variant\nDim s As String, n As Long, v As Variant, a(1 To 2) As String\n$body\nEnd Function\n"
+}
+
+priv const BODIES: [str; 25] = [
+    "F = InStr(t, u)",
+    "F = InStr(t, \"b\") & InStr(3, t, \"b\") & InStr(t, t) & InStr(u, t) & InStr(1, \"ab\", t)",
+    "F = t",
+    "F = t & u & t",
+    "s = t\nt = \"x\"\nF = s & t",
+    "s = t\ns = s & \"x\"\nF = s & t & Len(t)",
+    "t = t\nF = t",
+    "t = u\nu = \"q\"\nF = t & u",
+    "Change t\nF = t & u",
+    "s = t\nChange s\nF = s & t",
+    "F = Echo(t) & Cut(t) & t",
+    "F = Find(1, t, 2, u) & t",
+    "Deep 5, t\nF = g & t",
+    "g = t\nt = \"\"\nF = g",
+    "a(1) = t\na(2) = a(1) & u\nF = a(2)",
+    "v = t\nv = v & u\nF = v & TypeName(v)",
+    "F = (t = u) & (t < u) & (t = \"\") & (t >= t) & (\"b\" > t)",
+    "If t = u Then F = 1 Else F = 2",
+    "Select Case t\nCase u\nF = 1\nCase \"ab\"\nF = 2\nCase Else\nF = 3\nEnd Select",
+    "Debug.Print t\nDebug.Print InStr(t, \"b\")\nF = UCase(t) & Left(t, 1) & Mid(u, 2)",
+    "On Error Resume Next\nErr.Raise 1000, t, u\nF = Err.Source & Err.Description",
+    "On Error Resume Next\nn = InStr(0, t, u)\nF = Err.Number & t",
+    "n = InStr(0, t, u)",
+    "Err.Raise 5, , t",
+    "For n = 1 To 3\ns = s & \"-\"\nF = F & InStr(n, t, u)\nNext\nF = F & s",
+]
+
+test "a lent text behaves like a copy" {
+    for body in BODIES {
+        let source = module_with(body)
+        for t in ["", "ab", "aabab", "aéb😀b", "b"] {
+            for u in ["", "b", "ab", "😀"] {
+                let limits = Limits.default()
+                assert on_lent(source, [t, u], limits) == on_copies(source, [t.clone(), u.clone()], limits)
+            }
+        }
+    }
+}
+
+test "limits count a lent text like a copy" {
+    let text = std.text.repeat("abcdefgh", 100)
+    for body in BODIES {
+        let source = module_with(body)
+        for storage in [500u64, 1000, 2000, 3000, 4000, 6000] {
+            let limits = Limits { max_storage_bytes: storage, ..Limits.default() }
+            assert on_lent(source, [text, "gh"], limits) == on_copies(source, [text.clone(), "gh"], limits)
+        }
+        for steps in 1..60 {
+            let limits = Limits { max_instructions: steps, ..Limits.default() }
+            assert on_lent(source, [text, "gh"], limits) == on_copies(source, [text.clone(), "gh"], limits)
+        }
+    }
+}
+
+test "a text that is not UTF-8 gives no outcome" {
+    let source = module_with("F = InStr(t, u)")
+    let bad: [u8] = [0x61u8, 0x62u8, 0xFFu8, 0x62u8]
+    assert on_lent(source, [bad, "a"], Limits.default()) == "invalid 0"
+    assert on_lent(source, ["a", bad], Limits.default()) == "invalid 1"
+    assert on_lent(source, [bad, "a"], Limits { max_instructions: 2, ..Limits.default() }) == "invalid 0"
+    // The last bytes start a character that never ends.
+    let open: [u8] = [0x61u8, 0xE2u8, 0x82u8]
+    assert on_lent(module_with("Do While True\nn = InStr(t, \"b\")\nLoop"), [open, "a"], Limits.default()) == "invalid 0"
+}
+
+test "wrong parameters are reported as for copies" {
+    let limits = Limits.default()
+    for source in ["Function F(ByVal n As Long)\nEnd Function", "Function F(s As String)\nEnd Function", "Function F(ByVal s As Variant)\nF = s & VarType(s)\nEnd Function", "Sub G()\nEnd Sub"] {
+        assert on_lent(source, ["aé"], limits) == on_copies(source, ["aé"], limits)
+        assert on_lent(source, ["a", "b"], limits) == on_copies(source, ["a", "b"], limits)
+    }
+}
+
+/// Position of the needle found byte by byte, or the length of the text.
+priv fn plain_find(text: [u8], from: u64, needle: [u8]) -> u64 {
+    for at in from..text.len {
+        if at + needle.len <= text.len && std.bytes.eq(text[at..at + needle.len], needle) {
+            return at
+        }
+    }
+    text.len
+}
+
+test "the search finds what a plain loop finds, at every offset" {
+    let base = std.bytes.of_str(std.text.repeat("abcaab", 60))
+    for needle in ["z", "za", "az", "bzc", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+        for at in 0..200 {
+            let text = base.clone()
+            for i in 0..needle.len() {
+                text[at + i] = needle.byte(i)
+            }
+            for from in [0u64, 1, 63, 64, 65, 130] {
+                let found = scan_text(text, from, needle)
+                assert found == Scan { at: plain_find(text, from, needle), is_ascii: true }
+            }
+            // One other character somewhere before the needle, at it, or behind it.
+            text[100] = 0xC3u8
+            text[101] = 0xA9u8
+            for from in [0u64, 64, 101, 102, 130] {
+                let found = scan_text(text, from, needle)
+                assert found.at == plain_find(text, from, needle)
+                assert found.is_ascii == std.bytes.is_ascii(text[std.num.min(from, found.at)..found.at])
+            }
+        }
+    }
+}
+
+test "the search ends in texts where the rarest bytes are everywhere" {
+    let text = std.text.repeat("ab", 5000)
+    assert scan_text(text, 0, "abababac") == Scan { at: 10_000, is_ascii: true }
+    assert scan_text("${text}abababac", 0, "abababac") == Scan { at: 10_000, is_ascii: true }
+    assert scan_text("$text\u{E9}abababac", 3, "abababac") == Scan { at: 10_002, is_ascii: false }
+}
+
+test "UTF-16 units" {
+    assert count_units("aé€😀") == 5
+    assert count_units("") == 0
+}

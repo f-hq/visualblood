@@ -136,6 +136,8 @@ struct Vm {
     /// slot forgets it.
     found_in: Option<u64>,
     found_at: TextMark,
+    /// The slots that stand for a text of the caller, see `lent.blood`.
+    loans: Vec<Loan>,
     vars: Vec<VbaValue>,
     refs: Vec<VarRef>,
     arrays: Vec<VbaArray>,
@@ -226,6 +228,9 @@ fn Vm.store_str(mut vm: Vm, at: u64, move text: str) -> Result<(), Fault> {
     vm.reserve(size)?
     vm.charge_bytes(size)
     vm.live_bytes = vm.live_bytes + size - vm.strs[at].len()
+    if !vm.loans.is_empty() {
+        vm.end_loans(at, at + 1)
+    }
     if vm.found_in == .Some(at) {
         vm.found_in = .None
     }
@@ -610,6 +615,9 @@ fn Vm.close_frame(mut vm: Vm, proc: ProcCode) {
         vm.release_window(proc, b)
     }
     vm.live_bytes = vm.live_bytes - freed
+    if !vm.loans.is_empty() {
+        vm.end_loans(b.strs, vm.strs.len())
+    }
     vm.strs.truncate(b.strs)
     if vm.found_in is .Some(slot) && slot >= b.strs {
         vm.found_in = .None
@@ -848,6 +856,25 @@ fn Vm.builtin(mut vm: Vm, prog: Program, id: Builtin, dst: u16, arg_start: u64, 
     }
 }
 
+/// Stores the result of a comparison in an absolute Boolean slot and charges for it.
+fn Vm.finish_compare(mut vm: Vm, op: BinaryOp, at: u64, order: i32, read: u64) -> Result<(), Fault> {
+    vm.charge_bytes(read)
+    vm.bools[at] = order_satisfies(op, order)
+    .Ok(())
+}
+
+/// Stores the result of `InStr` in an absolute Long slot and charges for the search.
+fn Vm.finish_find(mut vm: Vm, at: u64, result: Result<i32, VbaRuntimeErr>, scanned: u64) -> Result<(), Fault> {
+    vm.charge_bytes(scanned)
+    match result {
+        .Ok(n) => {
+            vm.longs[at] = n
+            .Ok(())
+        },
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
 /// Executes any instruction that the main loop does not handle itself.
 fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<(), Fault> {
     let b = vm.frames[vm.top].bases
@@ -871,8 +898,8 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
         .CmpStr { op, dst, lhs, rhs } => {
             let l = b.strs + lhs.to_u64()
             let r = b.strs + rhs.to_u64()
-            vm.charge_bytes(std.num.min(vm.strs[l].len(), vm.strs[r].len()))
-            vm.bools[b.bools + dst.to_u64()] = order_satisfies(op, vba_compare_text(vm.strs[l], vm.strs[r]))
+            let read = std.num.min(vm.strs[l].len(), vm.strs[r].len())
+            return vm.finish_compare(op, b.bools + dst.to_u64(), vba_compare_text(vm.strs[l], vm.strs[r]), read)
         },
         .LongToStr { dst, src } => {
             let text = "${vm.longs[b.longs + src.to_u64()]}"
@@ -958,11 +985,7 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             let result = vba_instr_from(from, vm.strs[slot], vm.strs[b.strs + needle.to_u64()], mut mark)
             vm.found_in = .Some(slot)
             vm.found_at = mark
-            vm.charge_bytes(mark.scanned)
-            match result {
-                .Ok(n) => vm.longs[b.longs + dst.to_u64()] = n,
-                .Err(e) => return .Err(vba_fault(e)),
-            }
+            return vm.finish_find(b.longs + dst.to_u64(), result, mark.scanned)
         },
         .RefLocal { dst, src, ty, is_temp } => {
             let loc = RefLocation.local(vm.top.to_u32(), vm.frames[vm.top].generation, src)
@@ -1087,12 +1110,12 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
 // ---- Main loop ----------------------------------------------------------
 
 /// Outcome of one instruction in `step`.
-priv enum Step {
+enum Step {
     Next,
     Failed { fault: Fault },
 }
 
-priv fn stepped(move r: Result<(), Fault>) -> Step {
+fn stepped(move r: Result<(), Fault>) -> Step {
     match r {
         .Ok(_) => .Next,
         .Err(f) => .Failed { fault: move f },
@@ -1710,6 +1733,7 @@ priv fn new_vm(limits: Limits) -> Vm {
         strs: [],
         found_in: .None,
         found_at: TextMark.start(),
+        loans: [],
         vars: [],
         refs: [],
         arrays: [],
@@ -1759,7 +1783,7 @@ pub fn run_with_args(
 }
 
 /// Makes a VM whose module-level variables have their defaults.
-priv fn open_vm(vp: VerifiedProgram, limits: Limits) -> Result<Vm, Diagnostic> {
+fn open_vm(vp: VerifiedProgram, limits: Limits) -> Result<Vm, Diagnostic> {
     let vm = new_vm(limits)
     vm.is_script = vp.program.is_script
     let bottom = Bases { longs: 0, bools: 0, doubles: 0, strs: 0, vars: 0, refs: 0, arrays: 0 }
@@ -1789,7 +1813,13 @@ enum Progress {
 /// next call. After a policy stop or a defect the VM must not be used again.
 fn Vm.invoke(mut vm: Vm, vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaValue>) -> Result<VmResult, Diagnostic> {
     vm.start(vp, proc_id, move args)?
-    match vm.advance(vp)? {
+    let none: Vec<LentText> = []
+    vm.run_to_end(vp, mut none)
+}
+
+/// Runs what `start` opened to its end, for a program without a host.
+fn Vm.run_to_end(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>) -> Result<VmResult, Diagnostic> {
+    match vm.advance(vp, mut lent)? {
         .Done { result } => .Ok(move result),
         .Waiting => {
             let name = if vm.host_request is .Some(request) { request_name(request) } else { "" }
@@ -1837,8 +1867,9 @@ fn Vm.start(mut vm: Vm, vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaVal
     .Ok(())
 }
 
-/// Runs until the procedure ends, or until it needs the host.
-fn Vm.advance(mut vm: Vm, vp: VerifiedProgram) -> Result<Progress, Diagnostic> {
+/// Runs until the procedure ends, or until it needs the host. `lent` has the texts that
+/// slots may stand for.
+fn Vm.advance(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>) -> Result<Progress, Diagnostic> {
     let prog = vp.program
     let linked = vp.linked
     loop {
@@ -1885,7 +1916,7 @@ fn Vm.advance(mut vm: Vm, vp: VerifiedProgram) -> Result<Progress, Diagnostic> {
         } else {
             let pc = vm.frames[vm.top].ip.to_u64()
             vm.frames[vm.top].ip = vm.frames[vm.top].ip + 1u32
-            vm.step(prog, linked, linked.code[pc])
+            if vm.loans.is_empty() { vm.step(prog, linked, linked.code[pc]) } else { vm.step_lent(prog, linked, linked.code[pc], mut lent) }
         }
         match outcome {
             .Next => if vm.host_request.is_some() {

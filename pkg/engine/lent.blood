@@ -1,0 +1,263 @@
+/// Long texts that a caller lends to an entry procedure instead of copying them in.
+///
+/// A String slot of the VM can stand for a lent text. `ByVal` and assignment then share
+/// it, because VBA never changes a text in place: a write replaces the text of one slot.
+/// Storage and instructions count as if each slot had its own copy.
+///
+/// The bytes come unchecked. Searches read them as bytes, and `run_entry_lent` checks after
+/// the run whether they are UTF-8. If not, the caller gets no outcome at all, so nothing
+/// that the program did with such a text can be seen.
+namespace engine
+
+@derive(Copy)
+struct LentText {
+    bytes: [u8],
+    /// Where the last search ended that began in a slot with this text.
+    mark: TextMark,
+}
+
+/// A String slot that stands for a lent text. The slot itself holds "".
+@derive(Copy, Eq)
+struct Loan {
+    /// Absolute slot of the String bank.
+    slot: u64,
+    text: u64,
+    /// Bytes of the text.
+    size: u64,
+}
+
+/// Runs a public procedure like `run_entry`, on texts that stay where they are. The error
+/// is the index of the first text that is not UTF-8.
+pub fn run_entry_lent(vp: VerifiedProgram, entry: str, texts: [[u8]], limits: Limits) -> Result<RunOutcome, u64> {
+    let lent: Vec<LentText> = []
+    for bytes in texts {
+        lent.push(LentText { bytes, mark: TextMark.start() })
+    }
+    let outcome = run_on_texts(vp, entry, mut lent, limits)
+    for i in 0..lent.len() {
+        // The searches have already seen that the first part is ASCII.
+        if !std.bytes.is_valid_utf8(lent[i].bytes[lent[i].mark.ascii_to..lent[i].bytes.len]) {
+            return .Err(i)
+        }
+    }
+    .Ok(move outcome)
+}
+
+priv fn run_on_texts(vp: VerifiedProgram, entry: str, mut lent: Vec<LentText>, limits: Limits) -> RunOutcome {
+    let id = match vp.resolve_text_entry(entry, lent.len()) {
+        .Ok(found) => found,
+        .Err(message) => return entry_failure(vp, message),
+    }
+    let kinds = vp.program.procs[id.to_u64()].param_kinds.view_of()
+    let args: Vec<VbaValue> = Vec.with_capacity(lent.len())
+    for i in 0..lent.len() {
+        // A Variant owns its text. A String slot gets a loan below.
+        let is_lent = i < kinds.len && kinds[i] == .Str
+        args.push(.Str(if is_lent { "" } else { owned_text(lent[i].bytes) }))
+    }
+    let values = match vp.convert_args(id, move args) {
+        .Ok(converted) => move converted,
+        .Err(message) => return entry_failure(vp, message),
+    }
+    match run_lent(vp, id, move values, mut lent, limits) {
+        .Ok(result) => .Completed { output: result.output.clone(), value: result.value.clone() },
+        .Err(diag) => .Failed { diagnostics: [move diag] },
+    }
+}
+
+priv fn run_lent(
+    vp: VerifiedProgram,
+    id: u32,
+    move values: Vec<VbaValue>,
+    mut lent: Vec<LentText>,
+    limits: Limits,
+) -> Result<VmResult, Diagnostic> {
+    let vm = open_vm(vp, limits)?
+    vm.start(vp, id, move values)?
+    let slot = vm.frames[vm.top].bases.strs
+    let kinds = vp.program.procs[id.to_u64()].param_kinds.view_of()
+    for i in 0..kinds.len {
+        if kinds[i] == .Str {
+            if vm.lend(slot, i, lent[i].bytes.len) is .Err(fault) {
+                return .Err(vm.stop_diag(vp.program, id, 1u32, fault))
+            }
+            slot = slot + 1
+        }
+    }
+    vm.run_to_end(vp, mut lent)
+}
+
+/// A copy of lent bytes. What is not UTF-8 becomes U+FFFD, and the outcome of such a run
+/// is thrown away later.
+priv fn owned_text(bytes: [u8]) -> str {
+    // The check comes after the copy, so it holds even when another program changes a
+    // mapped file at the same time.
+    let copy = std.bytes.Bytes.with_capacity(bytes.len)
+    copy.push_bytes(bytes)
+    copy.into_str_lossy()
+}
+
+// ---- Loans --------------------------------------------------------------
+
+/// Makes a String slot stand for a lent text, at the price of a copy.
+fn Vm.lend(mut vm: Vm, slot: u64, text: u64, size: u64) -> Result<(), Fault> {
+    vm.reserve(size)?
+    vm.charge_bytes(size)
+    vm.store_str(slot, "")?
+    vm.live_bytes = vm.live_bytes + size
+    vm.loans.push(Loan { slot, text, size })
+    .Ok(())
+}
+
+priv fn Vm.loan_at(vm: Vm, slot: u64) -> Option<Loan> {
+    for loan in vm.loans {
+        if loan.slot == slot {
+            return .Some(loan)
+        }
+    }
+    .None
+}
+
+/// Forgets the loans of the slots in `[from, to)`, whose texts end with them.
+fn Vm.end_loans(mut vm: Vm, from: u64, to: u64) {
+    let i = vm.loans.len()
+    while i > 0 {
+        i = i - 1
+        let loan = vm.loans[i]
+        if loan.slot >= from && loan.slot < to {
+            vm.live_bytes = vm.live_bytes - loan.size
+            let last = vm.loans.len() - 1
+            vm.loans[i] = vm.loans[last]
+            vm.loans.truncate(last)
+        }
+    }
+}
+
+/// Gives a slot its own copy of the text it stands for.
+priv fn Vm.own_text(mut vm: Vm, slot: u64, lent: [LentText]) {
+    if vm.loan_at(slot) is .Some(loan) {
+        vm.end_loans(slot, slot + 1)
+        let text = owned_text(lent[loan.text].bytes)
+        vm.live_bytes = vm.live_bytes + text.len()
+        vm.strs[slot] = move text
+    }
+}
+
+/// Bytes of the text in a slot, wherever it is.
+priv fn Vm.text_bytes(vm: Vm, slot: u64, lent: [LentText]) -> [u8] {
+    if vm.loan_at(slot) is .Some(loan) {
+        return lent[loan.text].bytes
+    }
+    vm.strs[slot]
+}
+
+/// What an instruction reads from the String bank.
+@derive(Copy)
+priv enum TextReads {
+    Nothing,
+    Registers { first: u16, second: u16 },
+    /// Any slot, also of another frame.
+    Unknown,
+}
+
+priv fn reads_if_text(ty: VbaArrayElemKind, src: u16) -> TextReads {
+    if ty == .Str { .Registers { first: src, second: src } } else { .Nothing }
+}
+
+/// An instruction that is not listed here counts as `Unknown`, which is always right and
+/// may cost a copy. The module-level bank never holds a loan, because no entry has its
+/// parameters there and `StoreGlobal` copies.
+priv fn text_reads(instr: Instr) -> TextReads {
+    match instr {
+        .MoveStr { src, .. } | .PrintStr { src } | .ReturnStr { src } => .Registers { first: src, second: src },
+        .ConcatStr { lhs, rhs, .. } => .Registers { first: lhs, second: rhs },
+        .FindText { text, needle, .. } => .Registers { first: text, second: needle },
+        .ErrRaise { source, description, .. } => .Registers { first: source, second: description },
+        .ToVar { src, ty, .. } => reads_if_text(ty, src),
+        .StoreRef { src, ty, .. } => reads_if_text(ty, src),
+        .StoreElem { src, ty, .. } => reads_if_text(ty, src),
+        .StoreGlobal { src, ty, .. } => reads_if_text(ty, src),
+        .StoreField { src, ty, .. } => reads_if_text(ty, src),
+        .LoadGlobal { .. } | .LoadElem { .. } | .ConstStr { .. } | .LongToStr { .. } | .BoolToStr { .. } | .FromVar { .. }
+        | .TypeNameOf { .. } | .ErrText { .. } | .PrintLong { .. } | .PrintVar { .. } | .ReturnVoid | .ReturnLong { .. }
+        | .ReturnBool { .. } | .ReturnDouble { .. } | .ReturnVar { .. } | .ConstEmpty { .. } | .ConstNull { .. }
+        | .MoveVar { .. } | .BinaryVar { .. } | .CompareVar { .. } | .NotVar { .. } | .TruthVar { .. } | .CallBuiltin { .. }
+        | .RefLocal { .. } | .RefElem { .. } | .RefGlobal { .. } | .ArrayBound { .. } | .RedimArray { .. } | .ErrNumber { .. }
+        | .ErrClear | .SetHandler { .. } | .EndHandler | .ResumeRetry | .ResumeNext | .ResumeLabel { .. } | .AddLong { .. }
+        | .SubLong { .. } | .MulLong { .. } | .NegLong { .. } | .AddLongImm { .. } | .MulLongImm { .. } | .NextLong { .. }
+        | .NextInteger { .. } | .CheckInteger { .. } | .DivLong { .. } | .ModLong { .. } | .BinaryDouble { .. } => .Nothing,
+        _ => .Unknown,
+    }
+}
+
+/// `Vm.step` while some slots stand for lent texts. Searches, comparisons, assignments and
+/// calls use the text where it is. Everything else gets a copy first.
+fn Vm.step_lent(mut vm: Vm, prog: Program, linked: Linked, instr: Instr, mut lent: Vec<LentText>) -> Step {
+    let b = vm.frames[vm.top].bases
+    match instr {
+        .FindText { dst, start, text, needle } => {
+            if vm.loan_at(b.strs + text.to_u64()) is .Some(loan) {
+                let from = vm.longs[b.longs + start.to_u64()]
+                let mark = lent[loan.text].mark
+                let wanted = vm.text_bytes(b.strs + needle.to_u64(), lent)
+                let result = vba_instr_from(from, lent[loan.text].bytes, wanted, mut mark)
+                lent[loan.text].mark = mark
+                return stepped(vm.finish_find(b.longs + dst.to_u64(), result, mark.scanned))
+            }
+        },
+        .CmpStr { op, dst, lhs, rhs } => {
+            let x = vm.text_bytes(b.strs + lhs.to_u64(), lent)
+            let y = vm.text_bytes(b.strs + rhs.to_u64(), lent)
+            let read = std.num.min(x.len, y.len)
+            let order = vba_compare_text(x, y)
+            return stepped(vm.finish_compare(op, b.bools + dst.to_u64(), order, read))
+        },
+        .MoveStr { dst, src } => {
+            if vm.loan_at(b.strs + src.to_u64()) is .Some(loan) {
+                return stepped(vm.lend(b.strs + dst.to_u64(), loan.text, loan.size))
+            }
+        },
+        .Call { proc_id, arg_start, arg_count, .. } => {
+            let caller = vm.frames[vm.top].proc_id.to_u64()
+            let first = arg_start.to_u64()
+            let outcome = vm.step(prog, linked, instr)
+            if outcome is .Next {
+                // The parameters got the "" of the slots, and get the loans now.
+                let regs = prog.procs[caller].call_arg_regs.view_of()
+                let kinds = prog.procs[proc_id.to_u64()].param_kinds.view_of()
+                return stepped(vm.lend_params(kinds, regs[first..first + arg_count.to_u64()], b.strs))
+            }
+            return outcome
+        },
+        .LoadRef { src, .. } => if vm.refs[b.refs + src.to_u64()].ty != .Str {
+            return vm.step(prog, linked, instr)
+        },
+        _ => {},
+    }
+    match text_reads(instr) {
+        .Nothing => {},
+        .Registers { first, second } => {
+            vm.own_text(b.strs + first.to_u64(), lent)
+            vm.own_text(b.strs + second.to_u64(), lent)
+        },
+        .Unknown => while !vm.loans.is_empty() {
+            let slot = vm.loans[0].slot
+            vm.own_text(slot, lent)
+        },
+    }
+    vm.step(prog, linked, instr)
+}
+
+/// Lends to the String parameters of the current frame what the arguments stand for.
+priv fn Vm.lend_params(mut vm: Vm, kinds: [RegKind], regs: [u16], caller_strs: u64) -> Result<(), Fault> {
+    let slot = vm.frames[vm.top].bases.strs
+    for i in 0..regs.len {
+        if kinds[i] == .Str {
+            if vm.loan_at(caller_strs + regs[i].to_u64()) is .Some(loan) {
+                vm.lend(slot, loan.text, loan.size)?
+            }
+            slot = slot + 1
+        }
+    }
+    .Ok(())
+}
