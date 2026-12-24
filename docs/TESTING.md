@@ -41,6 +41,15 @@ python3 tools/diff/run_conformance.py --profile vbscript-win64-en-SG
 
 Each case is one ASCII script, and its printed lines are its result. `make check` compares them with the observation, next to the Excel cases. An edited script needs a new capture.
 
+## Capture the letters of UCase and LCase
+
+A module of the Excel corpus can hold the characters of code page 1252 only. [capture_letters.sh](../tools/reference/capture_letters.sh) covers the rest: it asks Excel and `cscript.exe` for every character up to U+FFFF, twice each, and stops if any of the four answers differs.
+[test_letters.py](../tools/diff/test_letters.py) compares the engine with the recorded [pairs.json](../tests/fixtures/letters/pairs.json), as a part of `make check`.
+
+```sh
+VB_REF_HOST=<ssh alias> tools/reference/capture_letters.sh
+```
+
 ## Profiles without a reference
 
 [test_profile_fixtures.py](../tools/diff/test_profile_fixtures.py) runs the fixtures of `tests/fixtures/` for `vba71-win32`, `vba6-win32` and `vb6-win32`. Their expectations come from Microsoft's documentation and not from a capture.
