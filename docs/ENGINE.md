@@ -246,6 +246,29 @@ Add tests for real division, integer division, Mod with negative operands, expon
 Keep language comparisons independent of identifier lookup. Record locale, calendar and comparison mode for text and date cases.
 Implement `Len`, `Left$`, `Mid$` and `Right$` against VBA string units. Keep any byte-oriented forms behind separate tests.
 
+### Arrays
+
+An array is a value: `VbaValue.Arr` with its elements, the bounds of each dimension and the type of the elements ([array.blood](../pkg/engine/array.blood)). A declared array is a variable that holds one from the start. A Variant, a field, an item of a Collection or an element of another array can hold one too. The first dimension varies fastest, in memory and in `For Each`.
+
+- An assignment copies the array. A `ByRef` parameter shares it, also when it is a Variant.
+- A declared array takes only an array with the same type of elements. In VBScript it takes no other value at all.
+- A `ValuePlace` names a variable and up to 3 offsets into arrays inside of it ([array_ops.blood](../pkg/engine/array_ops.blood)). A reference holds the same path, so `Bump v(1)(2)` changes the element where it is. Every use checks the path again, because the array can have changed.
+- `ReDim Preserve` changes only the last upper bound. All other changes raise Error 9 and keep the array. `ReDim` with bounds that hold no element also raises Error 9, and the old array is gone.
+- Elements that are numbers or Booleans of a declared array are read and written by the main loop itself.
+
+### Optional parameters
+
+The compiler puts the arguments of a call in the order of the parameters and fills the gaps ([compile_args.blood](../pkg/engine/compile_args.blood)): with the default of the parameter, else with the default value of its type. A Variant without a default gets the error "parameter not found" of COM, for which `IsMissing` looks. The value goes on through other Variant parameters. It reads as `Error 448`, but `CVErr(448)` is another value.
+
+### Random numbers
+
+`Rnd` keeps a state of 24 bits in the VM, so it goes on between the calls of a session. The next state is `(state * 1140671485 + 12820163) mod 2^24`, and the result is the state divided by 2^24. The first state is `&H50000`. `Rnd(0)` repeats the last value. `Rnd(n)` with a negative number takes its state from the bits of `n` as a Single. `Randomize n` mixes the upper 32 bits of `n` as a Double into the upper 16 bits of the state. Every value was compared with Excel ([math.blood](../pkg/engine/math.blood)).
+
+### Patterns and text comparison
+
+`Like` compares UTF-16 units, and bytes when both texts are ASCII ([pattern.blood](../pkg/engine/pattern.blood)). A list without an end raises Error 93 only when a unit has to match it. The steps of a match count against the instruction limit.
+`vbTextCompare` treats the 973 letter pairs of `UCase` as equal and nothing else, so `ß` is not `ss` ([text_compare.blood](../pkg/engine/text_compare.blood)). The search reads the text where it is and folds a letter only when it compares it.
+
 ## Aliasing and error handling
 
 A location identifies a living slot or array element by owner ID, generation and index. Never keep a borrowed Blood pointer across a reallocating operation.
@@ -291,7 +314,7 @@ Arguments behind a member without parameters go to the default member of its res
 - Keys do not depend on case, and `ß` equals `ss`. A number that is no whole number rounds before it selects an item.
 - `For Each` knows the next item, not the current one. An item that joins behind the last one is not visited, and removing the next item moves on to the one behind it.
 - The loop does not keep the collection of a variable alive. It ends when the variable lets go of it.
-- An array is locked while a loop runs over it, and `ReDim` raises Error 10. `Exit For` unlocks it. `GoTo` out of the loop does not, until the procedure ends.
+- An array is locked while a loop runs over it, also one in a Variant. `ReDim`, `Erase` and another value for the variable raise Error 10. A script ignores the other value without an error. The loop sees changes of elements. `Exit For` unlocks it. `GoTo` out of the loop does not, until the procedure ends.
 - Behind the last item the loop variable is Empty or Nothing.
 - `v = object` stores the default value, and keeps an object if that value is one. `object = v` calls Property Let, which gets an object as it is when its parameter is a Variant.
 
