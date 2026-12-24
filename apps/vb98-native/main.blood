@@ -1,0 +1,126 @@
+/// Opens a window for the desktop, gives it fonts, a clock and the picture of its wallpaper, and
+/// makes the VBA calls that it asks for.
+namespace vb98_native
+
+/// Families for a font of the desktop. The first one that the machine has is taken.
+priv const SANS: [str; 4] = ["Tahoma", "MS Sans Serif", "Liberation Sans", "Arial"]
+priv const CODE: [str; 4] = ["Lucida Console", "Menlo", "DejaVu Sans Mono", "Liberation Mono"]
+
+/// Weights as `ui` counts them.
+priv const REGULAR: u8 = 0u8
+priv const BOLD: u8 = 3u8
+
+/// What the wallpaper was painted for.
+@derive(Copy, Eq)
+priv struct Painted {
+    width: u64 = 0,
+    height: u64 = 0,
+    zoom: f32 = 0.0,
+}
+
+/// Minutes since midnight on the clock of the machine, or in UTC if it does not know its zone.
+priv fn minute_of_day() -> u32 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let here = std.time.local(now) ?? std.time.at_offset(now, 0i64)
+    (here.time.hour.to_u32() * 60u32) + here.time.minute.to_u32()
+}
+
+/// Makes every VBA call that waits, and tells the desktop how long each one took.
+priv fn work(mut s: vb98.Desktop) needs { std.sys.Clock } {
+    let took = 0u32
+    loop {
+        let start = std.sys.Clock.now()
+        if !s.work(took, start / 1_000_000) {
+            return
+        }
+        took = std.num.min((std.sys.Clock.now() - start) / 1000, 4_000_000_000).to_u32()
+    }
+}
+
+priv fn set_font(mut window: ui.Window, face: u8, families: [str], weight: u8) needs { ui.WindowHost } {
+    for family in families {
+        if window.font(face, family, weight) {
+            return
+        }
+    }
+}
+
+/// The wallpaper for a window of this size, as bytes of red, green, blue and opacity.
+priv fn wallpaper(p: Painted) -> Vec<u8> {
+    let pixels: Vec<u32> = Vec.filled(p.width * p.height, 0u32)
+    vb98.wallpaper(p.width, p.height, p.zoom, mut pixels)
+    let bytes = Vec.with_capacity<u8>(pixels.len() * 4)
+    for pixel in pixels {
+        bytes.push((pixel & 0xFFu32).to_u8())
+        bytes.push(((pixel >> 8u32) & 0xFFu32).to_u8())
+        bytes.push(((pixel >> 16u32) & 0xFFu32).to_u8())
+        bytes.push((pixel >> 24u32).to_u8())
+    }
+    bytes
+}
+
+/// Runs until the window closes. Returns 2 if this machine cannot open one.
+priv fn run() -> u8 needs { ui.WindowHost, std.sys.Clock } {
+    let runner = ui.app.Runner.open<ui.app.Main, vb98.Msg>()
+    defer runner.close()
+    let desktop = vb98.Desktop.new(false)
+    desktop.is_native = true
+    desktop.learn(1u32, minute_of_day())
+    let painted = Painted {}
+    let has_fonts = false
+    loop {
+        let goes_on = runner.next(
+            mut desktop,
+            |_s, mut sh| {
+                sh.window(ui.app.MAIN, "Visual Blood 98", 1280.0, 800.0)
+                sh.at("welcome", 0, .Open(.Dungeon))
+                sh.every("clock", std.time.millis(5000), .LookAtClock)
+            },
+            |_w, s, mut v| vb98.draw(s, mut v),
+            |mut s, move msg, mut cmds| {
+                s.learn(1u32, minute_of_day())
+                s.handle(move msg, mut cmds)
+                work(mut s)
+            },
+        )
+        // The runner would try again and again.
+        if runner.has_open_error(ui.app.MAIN) {
+            return 2u8
+        }
+        if !goes_on {
+            return 0u8
+        }
+        let .Some(info) = runner.window(ui.app.MAIN) else { continue }
+        let wanted = Painted {
+            width: std.f32.floor(info.w * info.scale + 0.5).to_u64(),
+            height: std.f32.floor(info.h * info.scale + 0.5).to_u64(),
+            zoom: info.scale,
+        }
+        if wanted == painted || wanted.width == 0 || wanted.height == 0 {
+            continue
+        }
+        painted = wanted
+        let picture = wallpaper(wanted)
+        let old = desktop.wallpaper
+        let made = old
+        let _ = runner.with_window(ui.app.MAIN, |mut window| {
+            if !has_fonts {
+                set_font(mut window, vb98.SANS, SANS, REGULAR)
+                set_font(mut window, vb98.SANS_BOLD, SANS, BOLD)
+                set_font(mut window, vb98.CODE_FACE, CODE, REGULAR)
+            }
+            made = window.replace_image(old, picture, wanted.width, wanted.height)
+        })
+        has_fonts = true
+        desktop.wallpaper = made
+        runner.invalidate(ui.app.MAIN)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let code = provide { ui.WindowHost } { run() }
+    if code != 0u8 {
+        std.sys.Stdio.eprintln("vb98: this machine cannot open a window. docs/COMPATIBILITY.md names what it needs.")
+    }
+    code
+}

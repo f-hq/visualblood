@@ -24,6 +24,7 @@ The Rust crate `visualblood` contains its own source and `libvisualblood.a`, so 
 
 Notes:
 
+- The native desktop, `vb98-native` or `vb98.exe`, has the parts of `vb98.wasm` and the Blood package `ui.app` 0.1.0, MIT, Copyright (c) 2026 Anomaly. Its symbols have not been examined.
 - The engine compares the keys of a `Collection` with Blood's Unicode tables. `visualblood.wasm` has no symbol of its own for them, because the compiler merged the function into another one.
 - `vb` and `libvisualblood` unpack Deflate data. Blood's notices for Zstandard and libdeflate are about packing it, and no symbol of that code is in our files.
 - Blood's notices also name musl and FDLIBM for a few functions, such as `erf`, `expm1` and `log10`. No symbol of those is in our files. `vb` and the libraries use `pow`, and `vb98.wasm` uses `sin` and `cos`, for which Blood names no other origin.
@@ -34,7 +35,7 @@ Notes:
 |---|---|---|
 | GNU C library | LGPL-2.1-or-later | Linked dynamically on Linux. It is not in our files, except for its small start files |
 | GCC start files (`crtbegin`, `crtend`) | GPL-3.0 with the GCC Runtime Library Exception | In `vb` and `libvisualblood.so` on Linux. The exception allows this |
-| Microsoft C runtime, `KERNEL32.dll`, `WS2_32.dll`, `dbghelp.dll` | Microsoft's terms for Windows and Visual Studio | Loaded by `vb.exe` on Windows. `VCRUNTIME140.dll` must be on the machine. What the linker put into `vb.exe` itself has not been examined |
+| Microsoft C runtime, `KERNEL32.dll`, `WS2_32.dll`, `dbghelp.dll` | Microsoft's terms for Windows and Visual Studio | Loaded by `vb.exe` on Windows. `vb98.exe` also loads the graphics and window files of Windows, such as `d3d12.dll` and `DWrite.dll`. `VCRUNTIME140.dll` must be on the machine. What the linker put into `vb.exe` itself has not been examined |
 
 The two WebAssembly modules import nothing.
 
@@ -49,15 +50,16 @@ No fonts, images or scripts are loaded from other sites.
 
 ## Pinned packages
 
-These come from [Blood's repository](https://github.com/anomalyco/blood), tag `v0.0.21`, commit `37743b769c9addf5c6ed0357caede6d6e8979992`. The hashes are in [package.lock](package.lock) and [apps/vb98/package.lock](apps/vb98/package.lock).
+These come from [Blood's repository](https://github.com/anomalyco/blood), tag `v0.0.21`, commit `37743b769c9addf5c6ed0357caede6d6e8979992`. The hashes are in [package.lock](package.lock), [apps/vb98/package.lock](apps/vb98/package.lock) and [apps/vb98-native/package.lock](apps/vb98-native/package.lock).
 
 | Package | Used by |
 |---|---|
 | `xml`, `zip` | [formats/ovba](formats/ovba/package.blood) |
 | `ui`, `ui.web`, and through them `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens` | [apps/vb98](apps/vb98/package.blood) |
+| `ui.app` | [apps/vb98-native](apps/vb98-native/package.blood) |
 
 The packages have no license file of their own. The MIT license is the one that the release archive of Blood 0.0.21 carries.
-`ui` also has files of the Wayland project (MIT) for its Linux windows. They are not in `vb98.wasm`.
+`ui` also has files of the Wayland project (MIT) for its Linux windows. They are not in `vb98.wasm` and `vb98.exe`. A `vb98-native` for Linux has them when it is built with the Wayland headers.
 
 ## Tools
 

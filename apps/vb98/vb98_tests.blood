@@ -8,6 +8,10 @@ struct Rig {
     header: Option<ui.web.FrameHeader> = .None,
 }
 
+/// Bits of an event for the keys held with it, as in ui_host_abi.h of Blood.
+const SHIFT: u32 = 2u32
+const CTRL: u32 = 8u32
+
 fn Rig.open(w: f32, h: f32) -> Rig {
     let rig = Rig { desktop: Desktop.new(true), surface: ui.web.Surface.open<Msg>(w, h, true) }
     rig.step(0u32, 0u32, 0i32, 0i32)
@@ -88,6 +92,13 @@ fn Rig.click_at(mut r: Rig, x: f32, y: f32, button: u32) {
     r.step(ui.engine.EV_MOVE, 0u32, px, py)
     r.step(ui.engine.EV_DOWN, button << 16, px, py)
     r.step(ui.engine.EV_UP, button << 16, px, py)
+}
+
+fn Rig.ctrl_click_at(mut r: Rig, x: f32, y: f32) {
+    let (px, py) = ((x * 16.0).to_i32(), (y * 16.0).to_i32())
+    r.step(ui.engine.EV_MOVE, 0u32, px, py)
+    r.step(ui.engine.EV_DOWN, CTRL, px, py)
+    r.step(ui.engine.EV_UP, CTRL, px, py)
 }
 
 /// Moves something with the left button held, in two steps.
@@ -505,6 +516,37 @@ test "the runaway macro halts at its budget" {
     assert r.desktop.runaway == "Halted after 1.25 ms"
 }
 
+test "a native window works without key releases and without a right button" {
+    let r = Rig.open(1280.0, 800.0)
+    r.desktop.is_native = true
+    r.launch(.Dungeon)
+    let start = r.desktop.dungeon.state.clone()
+    r.key(ui.engine.HOST_KEY_RIGHT)
+    r.wait(400)
+    let turned = r.desktop.dungeon.state.clone()
+    assert turned != start && r.desktop.held == 0u32
+    // It ends by itself.
+    r.wait(300)
+    assert r.desktop.dungeon.state == turned
+    r.press("Close")
+
+    // Ctrl and the left button are a right click, on the desk, on an icon and on a cell.
+    r.ctrl_click_at(700.0, 300.0)
+    assert r.has("Arrange Icons")
+    r.key(27i32)
+    let icon = r.icon("vbgrep 98")
+    r.ctrl_click_at(icon.x + 40.0, icon.y + 20.0)
+    assert r.has("Properties")
+    r.key(27i32)
+    r.launch(.Mines)
+    let cell = r.icon("Row 1, column 1: covered")
+    r.ctrl_click_at(cell.x + 8.0, cell.y + 8.0)
+    assert r.has("Row 1, column 1: flag")
+    // Shift and F10 open the menu too.
+    r.step(ui.engine.EV_KEY, SHIFT, ui.engine.HOST_KEY_F10, 0i32)
+    assert r.has("Arrange Icons")
+}
+
 test "the tray shows the time that the page told" {
     let r = Rig.open(1280.0, 800.0)
     assert r.desktop.facts.clock() == ""
@@ -537,7 +579,7 @@ test "a game that breaks its protocol says so" {
 
 test "the wallpaper has its drop of blood in the middle of its place" {
     let out: Vec<u32> = Vec.filled(1280 * 800, 0u32)
-    wallpaper(1280, 800, mut out)
+    wallpaper(1280, 800, 1.0, mut out)
     let blood: u64 = 0
     let bright: u64 = 0
     for pixel in out {

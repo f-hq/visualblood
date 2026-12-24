@@ -2,11 +2,11 @@
 
 ## TL;DR
 
-Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 110 test cases and 12 probes it gives the same results as Microsoft Excel, on 15 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
+Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 114 test cases and 12 probes it gives the same results as Microsoft Excel, on 18 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
 Those results cover 64-bit VBA 7.1 and VBScript only. For 32-bit VBA, VBA 6 and VB6 no Microsoft product was at hand, so their rules follow the documentation.
-A real macro often uses something that is missing. It then stops before it runs, with exit code 6 and the name of the feature. There are [exceptions](#names-that-give-no-clear-message), and two things can give wrong results without a message.
+A real macro often uses something that is missing. It then stops before it runs, with exit code 6 and the name of the feature. The engine knows [every name of the VBA library](#names-of-the-library), also those that it cannot run.
 
-This page describes the first release candidate, with the engine of revision `ed63e6d`. `make check-rc1` checks it, and runs the [commands](#commands) in a fresh clone.
+This page describes the first release candidate, with the engine of revision `351a66e`. `make check-rc1` checks it, and runs the [commands](#commands) in a fresh clone.
 
 ## Labels
 
@@ -21,8 +21,8 @@ A measured feature matches in the cases that were tried. Other uses of it can st
 
 | Reference | Version | Recorded results |
 |---|---|---|
-| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [110 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 probes](../tests/probes/observations/vba71-win64-excel-en-SG.json) |
-| Windows Script Host, 64 bits | VBScript 10.0.26100.8457 | [15 scripts](../tests/conformance/observations/vbscript-win64-en-SG.json) |
+| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [114 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 probes](../tests/probes/observations/vba71-win64-excel-en-SG.json), [letters](../tests/fixtures/letters/pairs.json) |
+| Windows Script Host, 64 bits | VBScript 10.0.26100.8457 | [18 scripts](../tests/conformance/observations/vbscript-win64-en-SG.json) |
 | Microsoft Word, 64 bits | 16.0.20729.20116 | [35 scenarios](../tests/host/observations/word-win64-en-SG.json) |
 
 All of them ran on one Windows 11 machine with the locale en-SG. The [test guide](TESTING.md) describes how a result is recorded.
@@ -36,12 +36,12 @@ One engine runs all dialects. `--dialect` and `--target` select the profile. The
 | Numbers: arithmetic, overflow, rounding, `Mod`, `\`, `^` | Measured, 17 cases | Prediction only | Prediction only | Prediction only | Measured |
 | Variant values, `Empty`, `Null`, comparison | Measured, 12 | Prediction only | Prediction only | Prediction only | Measured |
 | `Not`, `And`, `Or`, `Xor` | Measured, 7 | Prediction only | Prediction only | Prediction only | Measured |
-| Strings: `&`, `+`, `Mid`, `Left`, `Trim`, `InStr`, `UCase` | Measured, 10 | Prediction only | Prediction only | Prediction only | Measured |
+| Strings: `&`, `+`, `Mid`, `Left`, `Trim`, `InStr`, `UCase` | Measured, 11 | Prediction only | Prediction only | Prediction only | Measured |
 | `ByRef`, `ByVal`, arguments in extra parentheses | Measured, 4 | Prediction only | Prediction only | Prediction only | Measured |
 | Arrays with one dimension, `ReDim Preserve` | Measured, 4 | Prediction only | Prediction only | Prediction only | Measured |
 | `If`, `For`, `Do`, `Select Case`, `Exit` | Measured, 8 | Prediction only | Prediction only | Prediction only | Measured |
 | `On Error`, `Err` | Measured, 12 | Prediction only | Prediction only | Prediction only | Measured |
-| `Const` | Measured, 2 | Prediction only | Prediction only | Prediction only | Measured |
+| `Const`, and the constants of the library | Measured, 5 | Prediction only | Prediction only | Prediction only | Measured |
 | Classes, `New`, `Set`, `Property`, `Class_Terminate` | Measured, 14 | Prediction only | Prediction only | Prediction only | Measured |
 | Default members | Measured, 2 | Prediction only | Prediction only | Prediction only | Measured |
 | `For Each` | Measured, 5 | Prediction only | Prediction only | Prediction only | Measured, arrays only |
@@ -71,17 +71,20 @@ For `vba71` win32, `vba6` and `vb6`, ten [fixtures](../tests/fixtures/profiles/e
 ## Library functions
 
 These work in all dialects: `Abs`, `CBool`, `CDbl`, `CInt`, `CLng`, `CStr`, `CVar`, `CVErr`, `Fix`, `InStr` with up to three arguments, `Int`, `IsArray`, `IsEmpty`, `IsError`, `IsNull`, `IsObject`, `LBound`, `LCase`, `Left`, `Len`, `LTrim`, `Mid`, `Replace`, `Right`, `RTrim`, `Sgn`, `Space`, `Sqr`, `Str`, `Trim`, `TypeName`, `UBound`, `UCase` and `VarType`.
-`CLngLng` works in 64-bit VBA and `CLngPtr` in VBA 7. The constants are `vbCr`, `vbLf`, `vbCrLf`, `vbNewLine`, `vbTab`, `vbNullString` and `vbObjectError`.
+`CLngLng` works in 64-bit VBA and `CLngPtr` in VBA 7. VBScript itself has no `CVar`, `CVErr`, `IsError` and `Str`, so a script that calls one gets Error 13, or Error 500 with `Option Explicit`, as in `cscript.exe`.
 
 All other library functions are unsupported. Macros often need these: `Array`, `Asc`, `Chr`, `DateAdd`, `Format`, `Hex`, `IIf`, `InStrRev`, `IsNumeric`, `Join`, `MsgBox`, `Now`, `Rnd`, `Round`, `Split`, `StrComp`, `Timer` and `Val`.
 
-**`UCase` and `LCase` change the letters A to Z only.** `UCase("é")` stays `é` without a message. The Microsoft functions know other alphabets too. No recorded case covers it.
+**Constants.** All 272 constants of the VBA library, such as `vbTextCompare` and `vbYes`, have the value and the `VarType` that Excel gives them. VBScript has its own set, and its values were recorded with `cscript.exe`.
 
-### Names that give no clear message
+**`UCase` and `LCase`** change the same 973 pairs of letters as Excel and `cscript.exe`. Every character from U+0000 to U+FFFF was [compared](../tools/diff/test_letters.py).
 
-- **Constants can give wrong results.** Without `Option Explicit`, an unknown name is a new empty variable, as in the Microsoft products. The engine does not know constants such as `vbTextCompare`, `vbYes`, `vbString` or `vbNullChar`, nor `FreeFile` and `Command` without arguments. In such a module they are empty, and **the program goes on with a wrong value**. With `Option Explicit` a VBA program is refused with `VB2103` before it runs.
-- **Some functions and file statements** get another message. `Choose`, `Switch`, `CallByName`, `Filter`, `LenB`, `MonthName`, `FileLen`, `Kill`, `MkDir` and others are refused in VBA with exit code 3 and "is not defined". In a script they, `Execute`, `Eval` and `RegExp` fail at run time, and `On Error Resume Next` can hide that.
-- **VBScript mode accepts too much.** `CVar`, `CVErr`, `IsError` and `Str` run in a script, although VBScript does not have them.
+### Names of the library
+
+- **A name that the engine cannot run is refused** before the program starts, with `VB2920` or `VB2911` and exit code 6. This covers the functions, statements, modules and enumerations of the VBA library, and it holds without `Option Explicit` too.
+- **A name that nobody knows** is a new empty variable without `Option Explicit`, as in the Microsoft products. A typing error therefore still gives an empty value there.
+- **A declaration in the program** hides the library name.
+- **`New RegExp` in a script** fails when the script gets there, with Error 506.
 
 ## Known differences
 
@@ -130,8 +133,7 @@ The packages of the engine, the host, the file readers, the C library and both W
 
 | Request | Result |
 |---|---|
-| `Open`, `Shell`, `CreateObject`, `GetObject`, `Environ`, `Dir` | Refused before the program runs, exit code 6 |
-| `Kill`, `MkDir`, `ChDir`, `SendKeys` | Refused before a VBA program runs, exit code 3. A script fails when it gets there |
+| `Open`, `Shell`, `CreateObject`, `GetObject`, `Environ`, `Dir`, `Kill`, `MkDir`, `ChDir`, `SendKeys` | Refused before a VBA program runs, exit code 6. A script does not have all of them, and a call of such a name fails there |
 | Calling a `Declare` function | The run stops with `VB4001`, exit code 5. `On Error` cannot catch it |
 | `Application`, `ActiveDocument` without a host | Error 424 when used, or refused under `Option Explicit` |
 | The same names in an application that offers a host | Passed to the application, which decides. A denied request ends the session with `VB4001` |
@@ -157,6 +159,7 @@ A memory limit covers the data of the program and not the whole process. A run o
 | Linux x86-64 (Ubuntu 26.04, GitHub) | `make check`, the Python tests, C and Rust, and WebAssembly at revision `28ace7b`. The later checks are untested there |
 | Windows 11 x86-64 | `vb.exe` at revision `6213509`: 107 of 107 Excel cases of that time, the 12 probes and the [speed comparison](PERFORMANCE.md#results-on-windows). C, Rust and the tests themselves are untested |
 | macOS, 32-bit systems, other Linux systems | Untested |
+| Windows 11 x86-64, native desktop | See [the desktop without a browser](#the-desktop-without-a-browser) |
 | Browsers | Google Chrome 159 on Linux, at a desktop and a phone size. Firefox and Safari are untested |
 
 Blood builds for processors of about the last ten years: Intel Haswell or AMD Zen and newer, or AWS Graviton2 and Raspberry Pi 5 and newer. `BLOOD_CPU=generic` is for older ones and is untested here.
@@ -310,6 +313,7 @@ The other builds and checks:
 | `make check-parity` | The same programs in all four builds |
 | `make check-word` | The Word scenarios |
 | `make check-blood-ui` | Builds `vb98.wasm`, tests the desktop, and uses it in Chrome |
+| `make check-vb98-native` | Checks and builds the desktop as a native program |
 | `make check-reproducible` | Two builds from nothing, compared bit for bit |
 | `make check-all` | All of the above |
 | `make check-rc1` | `make check-all`, the commands of this section, the licenses and the limits of access |
@@ -323,11 +327,31 @@ The other builds and checks:
 | C library, ABI version 2 | Yes | Yes | Yes | No | 64-bit VBA 7.1 |
 | Rust crate 0.2.0 | Yes | Yes | Yes | No | 64-bit VBA 7.1 |
 | WebAssembly module, interface 5 | Yes | Yes | Yes | No | 64-bit VBA 7.1 |
-| Desktop in Blood, `vb98.wasm` | Yes | No | For its games | No | 64-bit VBA 7.1 |
+| Desktop, `vb98.wasm` or [a native program](#the-desktop-without-a-browser) | Yes | No | For its games | No | 64-bit VBA 7.1 |
 
-The first four ran the same 117 programs: the 110 Excel cases, the probes and 6 programs that must fail. Exit code, output and error text were the same bytes in all of them.
+The first four ran the same 121 programs: the 114 Excel cases, the probes and 6 programs that must fail. Exit code, output and error text were the same bytes in all of them.
 A session keeps module-level variables from call to call. Its arguments go in as text, and a parameter must be `ByVal`.
 The limits have the same defaults everywhere. JavaScript can change the instruction limit only, `vb` that one and the memory, and C and Rust all five.
+
+## The desktop without a browser
+
+Visual Blood 98 is also a program with a window of its own. It has no HTML, no JavaScript and no browser: [apps/vb98-native](../apps/vb98-native/main.blood) opens the window through Blood's `ui.app`, and the desktop, the games and the engine are the same code as in `vb98.wasm`.
+
+```sh
+tools/build-vb98-native.sh
+target/vb98-native
+```
+
+| System | State |
+|---|---|
+| Windows 11 x86-64 | `vb98.exe` builds: one file of 2,938,368 bytes. Its Direct3D 12 code drew the desktop on an NVIDIA graphics card, without a window and with exit code 0. A real window is untested, because the SSH session of the test machine has no screen |
+| Linux arm64 | Builds. Without the window libraries it says so and ends with exit code 2, which is all that was tried here |
+| macOS | Untested |
+
+- **Windows** needs nothing but its own files and `VCRUNTIME140.dll`, which Microsoft's Visual C++ runtime installs. [The script](../tools/build-vb98-native.sh) builds on a Windows machine over SSH: `VB_REF_HOST=<ssh alias> tools/build-vb98-native.sh --windows`.
+- **Linux** needs `wgpu_native`, FreeType, HarfBuzz, Fontconfig, xkbcommon, and Wayland or XCB, with their headers when it is built.
+- **Mouse and keys on Windows.** Blood 0.0.21 does not report the right mouse button and the release of a key there. Ctrl and a click, or Shift and F10, open the menus of a right click. A held key walks on with each repeat of the keyboard, and only the last key that was pressed repeats.
+- **Access.** The program may read the clock and write to the terminal. The package `vb98` in it still has no capability.
 
 ## Reproducible builds
 
@@ -354,7 +378,6 @@ Each of these needs its own explicit approval by the owner:
 
 What a release has to carry is in [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md). These points are open, and the decision should take them into account:
 
-- Unknown constants can give wrong results without `Option Explicit`, and so can `UCase` and `LCase` for letters such as `é`.
 - Nothing confirms the profiles `vba71` win32, `vba6` and `vb6`.
 - Excel and Word were measured in one build and one locale.
 - The four builds have not been compared on x86-64, and the libraries have not run on Windows or macOS.

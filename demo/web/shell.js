@@ -6,7 +6,7 @@
 import { semantics } from "./blood/host.js";
 import { openWindow } from "./blood/window.js";
 import { decodeHalf, drawQuads2d } from "./blood/render.js";
-import { CLIP, EV, FACE, NO_CLIP, QUAD, QUAD_OVERLAY, STRIDE } from "./blood/abi.js";
+import { CLIP, EV, NO_CLIP, QUAD, QUAD_OVERLAY, STRIDE } from "./blood/abi.js";
 
 const $ = (id) => document.getElementById(id);
 const desk = $("desk"), canvas = $("picture");
@@ -88,6 +88,8 @@ function strokes(frame, data, clips, overlay, band, from) {
 
 const SANS = 'Tahoma, "MS Sans Serif", "Liberation Sans", Arial, sans-serif';
 const CODE = '"Lucida Console", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace';
+/** The numbers that the desktop has for its fonts, in chrome.blood. */
+const BOLD_FACE = 17, CODE_FACE = 18;
 const ALIGNS = ["left", "center", "right"];
 const fonts = new Map();
 
@@ -96,8 +98,7 @@ function fontOf({ face, size }) {
   const key = face * 4096 + size;
   let font = fonts.get(key);
   if (font === undefined) {
-    const isCode = face === FACE.mono || face === FACE.tabularMono;
-    const css = `${face === FACE.bold || face === FACE.semibold ? "bold " : ""}${size}px ${isCode ? CODE : SANS}`;
+    const css = `${face === BOLD_FACE ? "bold " : ""}${size}px ${face === CODE_FACE ? CODE : SANS}`;
     ctx.font = css;
     const { fontBoundingBoxAscent: up, fontBoundingBoxDescent: down } = ctx.measureText("x");
     font = { css, drop: (Math.round(up) - Math.round(down)) / 2 };
@@ -351,8 +352,8 @@ desk.addEventListener("pointerdown", (e) => {
   if (pointer !== null || !e.isPrimary || (e.button !== 0 && e.button !== 2) || e.target.tagName === "INPUT") return;
   e.preventDefault();
   pointer = e.pointerId;
-  // Blood counts the right button as 1, in the bits above the keys.
-  button = e.button === 2 ? 1 << 16 : 0;
+  // Blood counts the right button as 1, in the bits above the keys. A Mac also has Ctrl and a click.
+  button = e.button === 2 || e.ctrlKey ? 1 << 16 : 0;
   desk.setPointerCapture(pointer);
   if (e.pointerType === "touch") startRest(e);
   const frame = point(EV.down, e, button);

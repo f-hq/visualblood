@@ -59,7 +59,7 @@ priv fn icon_rect(s: Desktop, m: Metrics, i: u64) -> ui.Rect {
 
 /// White words with a hard black shadow, as they stand on any wallpaper.
 priv fn desk_words(mut v: ui.View<Msg>, words: str, y: f32, w: f32) {
-    let f = ui.Font.aligned(TEXT, ui.FACE_REGULAR, .Center)
+    let f = ui.Font.aligned(TEXT, SANS, .Center)
     write_at(mut v, words, 1.0, y + 1.0, w, f, INK)
     write_at(mut v, words, 0.0, y, w, f, PAPER)
 }
@@ -80,8 +80,8 @@ priv fn desk_icon(mut v: ui.View<Msg>, s: Desktop, m: Metrics, i: u64) {
                 } }
             }
             v.on_input { move e => match e.kind {
+                _ if is_right_click(e) => .Send(Msg.ShowMenu { x: e.rect.x + e.x, y: e.rect.y + e.y, icon: .Some(i) }),
                 .Down { button: .Left, clicks } if clicks == 2u32 && !m.narrow => .Send(Msg.OpenIcon(i)),
-                .Down { button: .Right, .. } => .Send(Msg.ShowMenu { x: e.rect.x + e.x, y: e.rect.y + e.y, icon: .Some(i) }),
                 _ => .Pass,
             } }
             let top: f32 = if m.narrow { 10.0 } else { 6.0 }
@@ -110,17 +110,18 @@ priv fn desk_icon(mut v: ui.View<Msg>, s: Desktop, m: Metrics, i: u64) {
 }
 
 /// The bare desk under everything. It has the wallpaper, which the page keeps as a picture.
-priv fn ground(mut v: ui.View<Msg>, m: Metrics) {
+priv fn ground(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
+    if !s.wallpaper.is_none() {
+        v.image("wallpaper", ui.Size { w: m.vw, h: m.vh }, s.wallpaper)
+        v.decorative()
+    }
     v.col("ground", ui.Box { h: .Fixed(m.vh - m.taskbar) }) { mut v =>
         let style = clear(mut v)
         v.rect("bare", ui.Box { w: .Fill, h: .Fill, style })
         v.on_click(.Deselect)
+        v.on_input { move e => if is_right_click(e) { .Send(Msg.ShowMenu { x: e.rect.x + e.x, y: e.rect.y + e.y, icon: .None }) } else { .Pass } }
         v.decorative()
     }
-    v.on_input { move e => match e.kind {
-        .Down { button: .Right, .. } => .Send(Msg.ShowMenu { x: e.rect.x + e.x, y: e.rect.y + e.y, icon: .None }),
-        _ => .Pass,
-    } }
 }
 
 // ---- Taskbar ----
@@ -148,11 +149,11 @@ priv fn taskbar(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
                 if !m.narrow {
                     well(mut v, "badge", .Fixed(146.0), 25.0) { mut v =>
                         icon(mut v, "drop", .Drop, 1.0)
-                        plain(mut v, "words", " 0 imports \u{B7} Pure Blood", .Fill)
+                        plain(mut v, "words", if s.is_native { " Native \u{B7} Pure Blood" } else { " 0 imports \u{B7} Pure Blood" }, .Fill)
                     }
                 }
                 well(mut v, "clock", .Fixed(66.0), 25.0) { mut v =>
-                    let style = font(mut v, TEXT, ui.FACE_REGULAR, .Center, INK)
+                    let style = font(mut v, TEXT, SANS, .Center, INK)
                     label(mut v, "time", s.facts.clock(), .Fill, 16.0, style)
                 }
             }
@@ -166,7 +167,7 @@ priv fn start_button(mut v: ui.View<Msg>, is_open: bool) {
             bg: .Some(rgb(FACE_COLOUR)),
             color: .Some(rgb(INK)),
             pad: ui.Insets { left: 27.0 },
-            font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Left),
+            font: ui.Font.aligned(13.0, SANS_BOLD, .Left),
             transition: .Snap,
         })
         let frame = open_edge(mut v, "press", .Fill, .Fill, if is_open { .Sunken } else { .Raised }, FACE_COLOUR, !is_open)
@@ -184,7 +185,7 @@ priv fn task_button(mut v: ui.View<Msg>, s: Desktop, a: App, i: u64, w: f32, is_
             bg: .Some(rgb(if down { DOWN_FACE } else { FACE_COLOUR })),
             color: .Some(if is_small { ui.Color.clear() } else { rgb(INK) }),
             pad: ui.Insets { left: 26.0 },
-            font: ui.Font.aligned(TEXT, if down { ui.FACE_BOLD } else { ui.FACE_REGULAR }, .Left),
+            font: ui.Font.aligned(TEXT, if down { SANS_BOLD } else { SANS }, .Left),
             transition: .Snap,
         })
         let frame = open_edge(mut v, "press", .Fill, .Fill, if down { .Sunken } else { .Raised }, FACE_COLOUR, !down)
@@ -234,7 +235,7 @@ priv fn groove(mut v: ui.View<Msg>, key: str) {
 /// words are grey.
 priv fn menu_item(mut v: ui.View<Msg>, key: str, words: str, h: f32, left: f32, picture: Option<Icon>, is_on: bool, is_bold: bool, msg: Option<Msg>) {
     v.stack(key, ui.Box { h: .Fixed(h) }) { mut v =>
-        let f = ui.Font.aligned(TEXT, if is_bold { ui.FACE_BOLD } else { ui.FACE_REGULAR }, .Left)
+        let f = ui.Font.aligned(TEXT, if is_bold { SANS_BOLD } else { SANS }, .Left)
         if msg is .Some(wanted) {
             let style = v.style(ui.Style {
                 bg: .Some(rgb(FACE_COLOUR)),
@@ -313,7 +314,7 @@ priv fn message_box(mut v: ui.View<Msg>, n: Notice, m: Metrics) {
             title_bar(mut v, n.title, .None, w - 6.0, m.title, true) { mut v => v.spacer("end", .Fixed(1.0), .Fixed(1.0)) }
             v.row("text", ui.Box { align: .Center, gap: 16.0, pad: ui.Insets { left: 16.0, top: 18.0, right: 16.0, bottom: 14.0 } }) { mut v =>
                 icon(mut v, "icon", n.icon, 2.0)
-                let style = font(mut v, TEXT, ui.FACE_REGULAR, .Left, INK)
+                let style = font(mut v, TEXT, SANS, .Left, INK)
                 v.text_box("words", n.text, .Fixed(w - 90.0), .Hug, style)
             }
             v.row("answer", ui.Box { justify: .Center, pad: ui.Insets { top: 4.0, bottom: 12.0 } }) { mut v => button(mut v, m, "ok", "OK", 80.0, .Dismiss) }
@@ -328,10 +329,10 @@ priv fn switched_off(mut v: ui.View<Msg>) {
     v.col("off", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 28.0, style: over }) { mut v =>
         v.key(.Enter, ui.Mods {}, .TurnOn)
         v.key(.Escape, ui.Mods {}, .TurnOn)
-        let big = font(mut v, 24.0, ui.FACE_MONO, .Center, 0xE0303Fu32)
+        let big = font(mut v, 24.0, CODE_FACE, .Center, 0xE0303Fu32)
         label(mut v, "one", "It is now safe to", .Fill, 32.0, big)
         label(mut v, "two", "turn off your macros.", .Fill, 32.0, big)
-        let style = v.style(ui.Style { bg: .Some(rgb(INK)), color: .Some(rgb(0x8D5A5Fu32)), hover_color: .Some(rgb(0xE0303Fu32)), font: ui.Font.aligned(14.0, ui.FACE_MONO, .Center), pad: ui.Insets.zero(), transition: .Snap })
+        let style = v.style(ui.Style { bg: .Some(rgb(INK)), color: .Some(rgb(0x8D5A5Fu32)), hover_color: .Some(rgb(0xE0303Fu32)), font: ui.Font.aligned(14.0, CODE_FACE, .Center), pad: ui.Insets.zero(), transition: .Snap })
         v.button_box("on", "Click to start again", .Fixed(240.0), .Fixed(30.0), style, .TurnOn)
     }
 }
@@ -345,17 +346,22 @@ pub const RELEASED: u32 = 0xE000u32
 /// The page sends this once, when the desktop is on the screen.
 pub const WELCOME_KEY: u32 = 0xE100u32
 
-priv fn game_keys(mut v: ui.View<Msg>) {
+/// A native window hears no release. Each repeat of a held key then walks on for a moment.
+priv fn direction(s: Desktop, bit: u32) -> Msg {
+    if s.is_native && bit != MAP { .Nudge(bit) } else { .Press(bit) }
+}
+
+priv fn game_keys(mut v: ui.View<Msg>, s: Desktop) {
     let none = ui.Mods {}
-    v.key(.Up, none, .Press(FORWARD))
-    v.key(.Down, none, .Press(BACK))
-    v.key(.Left, none, .Press(LEFT))
-    v.key(.Right, none, .Press(RIGHT))
+    v.key(.Up, none, direction(s, FORWARD))
+    v.key(.Down, none, direction(s, BACK))
+    v.key(.Left, none, direction(s, LEFT))
+    v.key(.Right, none, direction(s, RIGHT))
     let letters: [(u32, u32); 7] = [
         (0x77u32, FORWARD), (0x73u32, BACK), (0x61u32, LEFT), (0x64u32, RIGHT), (0x71u32, STEP_LEFT), (0x65u32, STEP_RIGHT), (0x6Du32, MAP),
     ]
     for l in letters {
-        v.key(.Char { ch: l.0 }, none, .Press(l.1))
+        v.key(.Char { ch: l.0 }, none, direction(s, l.1))
     }
     for bit in [FORWARD, BACK, LEFT, RIGHT, STEP_LEFT, STEP_RIGHT] {
         v.key(.Char { ch: RELEASED + bit }, none, .Release(bit))
@@ -367,11 +373,14 @@ pub fn draw(s: Desktop, mut v: ui.View<Msg>) {
     let m = metrics(size)
     v.key(.Char { ch: WELCOME_KEY }, ui.Mods {}, .Open(.Dungeon))
     v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        ground(mut v, m)
+        ground(mut v, s, m)
         for i in 0..ICONS {
             desk_icon(mut v, s, m, i)
         }
         let front = s.front()
+        // The key for the menu of a right click, as in Windows.
+        let at = if s.selected is .Some(i) { icon_rect(s, m, i) } else { ui.Rect.new(m.vw * 0.4, m.vh * 0.3, 0.0, 0.0) }
+        v.key(.F { n: 10u8 }, ui.Mods { shift: true }, .ShowMenu { x: at.x + at.w * 0.5, y: at.y + at.h * 0.5, icon: s.selected })
         if s.selected.is_some() {
             v.key(.Enter, ui.Mods {}, .OpenSelected)
         } else if front == .Some(.Pad) && takes_text(s, .Pad) {
@@ -380,7 +389,7 @@ pub fn draw(s: Desktop, mut v: ui.View<Msg>) {
             v.key(.Down, ui.Mods {}, .SelectLine(s.pad.line + 1))
         }
         if front == .Some(.Dungeon) || front == .Some(.Snake) {
-            game_keys(mut v)
+            game_keys(mut v, s)
         }
         // A phone shows the front window only.
         let first = if m.narrow && !s.stack.is_empty() { s.stack.len() - 1 } else { 0 }
@@ -495,7 +504,7 @@ priv fn program_items(mut v: ui.View<Msg>, s: Desktop, row: f32, x: f32, y: f32)
                         hover_bg: .Some(rgb(BLOOD)),
                         color: .Some(rgb(if is_shown { PAPER } else { INK })),
                         hover_color: .Some(rgb(PAPER)),
-                        font: ui.Font.aligned(TEXT, ui.FACE_REGULAR, .Left),
+                        font: ui.Font.aligned(TEXT, SANS, .Left),
                         pad: ui.Insets { left: 5.0 },
                         transition: .Snap,
                     })

@@ -1,11 +1,11 @@
-.PHONY: check check-all check-blood-ui check-c-abi check-parity check-python check-rc1 check-reproducible check-wasm check-word public-check public-stage
+.PHONY: check check-all check-blood-ui check-c-abi check-parity check-python check-rc1 check-reproducible check-vb98-native check-wasm check-word public-check public-stage
 check:
 	@sh tools/check-plan.sh
 	@sh tools/test-public-sync.sh
 	@sh tools/check-blood.sh
 
 # Everything. check-blood-ui also needs Google Chrome.
-check-all: check check-python check-c-abi check-wasm check-parity check-word check-reproducible check-blood-ui
+check-all: check check-python check-c-abi check-wasm check-parity check-word check-reproducible check-blood-ui check-vb98-native
 
 # The first release candidate, as committed: licenses, limits of access, documented commands, check-all.
 check-rc1:
@@ -33,6 +33,11 @@ check-wasm:
 
 check-blood-ui:
 	@sh tools/check-blood-ui.sh
+
+# The same desktop as a program of its own. It opens no window here.
+check-vb98-native:
+	@sh tools/build-vb98-native.sh --check
+	@sh tools/build-vb98-native.sh
 
 public-check:
 	@ruby tools/public-sync.rb check

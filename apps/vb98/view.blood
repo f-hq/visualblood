@@ -19,7 +19,7 @@ priv fn content_size(a: App, m: Metrics) -> ui.Size {
         .Grep => ui.Size { w: std.num.min(room_w, 786.0), h: 361.0 },
         .Runaway => ui.Size { w: 394.0, h: 151.0 },
         .Pad => ui.Size { w: std.num.min(room_w, 934.0), h: std.num.min(room_h, 612.0) },
-        .About => ui.Size { w: 394.0, h: 297.0 },
+        .About => ui.Size { w: 394.0, h: 321.0 },
     }
 }
 
@@ -136,7 +136,7 @@ priv fn dungeon(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
         if m.narrow {
             button(mut v, m, "map", "Map", 50.0, .Press(MAP))
         } else {
-            let style = font(mut v, TEXT, ui.FACE_REGULAR, .Left, 0x3C3234u32)
+            let style = font(mut v, TEXT, SANS, .Left, 0x3C3234u32)
             label(mut v, "keys", "Arrow keys or WASD walk. Q and E step aside. M hides the map.", .Fill, 16.0, style)
         }
     }
@@ -174,7 +174,7 @@ priv fn snake(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
     }
     let margin: f32 = if m.narrow { 20.0 } else { 26.0 }
     let cell: f32 = if m.narrow { (m.vw - 17.0 - margin) / 20.0 } else { 24.0 }
-    let letter = font(mut v, if m.narrow { 9.0 } else { 11.0 }, ui.FACE_REGULAR, .Center, INK)
+    let letter = font(mut v, if m.narrow { 9.0 } else { 11.0 }, SANS, .Center, INK)
     v.row("place", ui.Box { justify: .Center }) { mut v =>
         let frame = open_bevel(mut v, "well", .Hug, .Hug, .Sunken, FACE_COLOUR)
         v.col("sheet", ui.Box { w: .Hug, h: .Hug }) { mut v =>
@@ -211,8 +211,8 @@ priv fn snake(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
 }
 
 priv fn scores(mut v: ui.View<Msg>, p: Picture) {
-    let words = font(mut v, TEXT, ui.FACE_REGULAR, .Right, INK)
-    let number = font(mut v, TEXT, ui.FACE_BOLD, .Left, INK)
+    let words = font(mut v, TEXT, SANS, .Right, INK)
+    let number = font(mut v, TEXT, SANS_BOLD, .Left, INK)
     v.row("scores", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
         label(mut v, "score-name", "Score", .Fixed(34.0), 16.0, words)
         label(mut v, "score", p.value("SCORE"), .Fixed(22.0), 16.0, number)
@@ -261,7 +261,7 @@ priv fn mines(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
         "2" => "Cleared",
         "3" => "Lost. The face starts over",
         "1" => timing(s.mines),
-        _ => if m.narrow { "Turn Flags on to mark a cell" } else { "Right click marks a cell" },
+        _ => if m.narrow { "Turn Flags on to mark a cell" } else if s.is_native { "Ctrl and a click mark a cell" } else { "Right click marks a cell" },
     }
     status(mut v, ending, "", 0.0)
 }
@@ -285,6 +285,16 @@ priv fn counter(mut v: ui.View<Msg>, key: str, name: str, value: str) {
     v.describe(0u8, "$value $name")
 }
 
+/// A press of the right button, or of the left one with Ctrl, as a Mac knows it. The native windows
+/// of Blood 0.0.21 do not report the right button on Windows.
+priv fn is_right_click(e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Down { button: .Right, .. } => true,
+        .Down { button: .Left, .. } => e.mods.ctrl,
+        _ => false,
+    }
+}
+
 priv fn mine_button(mut v: ui.View<Msg>, x: u64, y: u64, what: u8, cell: f32) {
     let index = y * 9 + x
     v.stack_ix(x, ui.Box { w: .Fixed(cell), h: .Fixed(cell) }) { mut v =>
@@ -292,7 +302,7 @@ priv fn mine_button(mut v: ui.View<Msg>, x: u64, y: u64, what: u8, cell: f32) {
         v.decorative()
         if what >= 0x31u8 && what <= 0x38u8 {
             let n = (what - 0x30u8).to_u64()
-            let style = font(mut v, std.f32.floor(cell * 0.65), ui.FACE_BOLD, .Center, NUMBER_INKS[n])
+            let style = font(mut v, std.f32.floor(cell * 0.65), SANS_BOLD, .Center, NUMBER_INKS[n])
             v.col("number", ui.Box { h: .Fill, justify: .Center, pad: ui.Insets { left: 1.0, top: 2.0 } }) { mut v => label(mut v, "n", "$n", .Fill, cell * 0.8, style) }
             v.decorative()
         }
@@ -305,11 +315,8 @@ priv fn mine_button(mut v: ui.View<Msg>, x: u64, y: u64, what: u8, cell: f32) {
         }
         let style = clear(mut v)
         v.button_box("button", "Row ${y + 1}, column ${x + 1}: $seen", .Fill, .Fill, style, .Cell { index, flag: false })
+        v.on_input { move e => if is_right_click(e) { .Send(Msg.Cell { index, flag: true }) } else { .Pass } }
     }
-    v.on_input { move e => match e.kind {
-        .Down { button: .Right, .. } => .Send(Msg.Cell { index, flag: true }),
-        _ => .Pass,
-    } }
 }
 
 // ---- Probes ----
@@ -339,7 +346,7 @@ priv fn probes(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
         "$matched/$total MATCH"
     }
     v.row("answer", ui.Box { pad: ui.Insets { left: 6.0, top: 4.0, right: 6.0, bottom: 8.0 } }) { mut v =>
-        let style = font(mut v, 17.0, ui.FACE_BOLD, .Left, BLOOD_DEEP)
+        let style = font(mut v, 17.0, SANS_BOLD, .Left, BLOOD_DEEP)
         label(mut v, "verdict", verdict, .Fill, 24.0, style)
     }
     v.row("place", ui.Box { pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
@@ -378,7 +385,7 @@ priv const TABLE_LINE: u32 = 0xD8D0D1u32
 /// The raised names above a table.
 priv fn table_head(mut v: ui.View<Msg>, widths: [f32], names: [str]) {
     v.row("head", ui.Box { h: .Fixed(24.0) }) { mut v =>
-        let style = font(mut v, TEXT, ui.FACE_REGULAR, .Left, INK)
+        let style = font(mut v, TEXT, SANS, .Left, INK)
         let light = fill(mut v, PAPER)
         let shade = fill(mut v, SHADE)
         let face = fill(mut v, FACE_COLOUR)
@@ -397,10 +404,10 @@ priv fn table_row(mut v: ui.View<Msg>, widths: [f32], back: u32, cells: [str], m
     let line = fill(mut v, TABLE_LINE)
     let paper = fill(mut v, back)
     v.row("row", ui.Box { h: .Fixed(24.0) }) { mut v =>
-        let style = font(mut v, TEXT, ui.FACE_REGULAR, .Left, INK)
+        let style = font(mut v, TEXT, SANS, .Left, INK)
         for i in 0..cells.len {
             let own = match mark {
-                .Some(hex) if i + 1 == cells.len => font(mut v, TEXT, ui.FACE_BOLD, .Left, hex),
+                .Some(hex) if i + 1 == cells.len => font(mut v, TEXT, SANS_BOLD, .Left, hex),
                 _ => style,
             }
             v.col_ix(i, ui.Box { w: .Fixed(widths[i]), h: .Fill, pad: ui.Insets { right: 1.0, bottom: 1.0 }, style: line }) { mut v =>
@@ -419,12 +426,12 @@ priv fn needle_field(mut v: ui.View<Msg>, g: Search, m: Metrics, is_live: bool) 
         bg: .Some(rgb(PAPER)),
         color: .Some(rgb(INK)),
         caret_ink: .Some(rgb(BLOOD)),
-        font: ui.Font.aligned(13.0, ui.FACE_MONO, .Left),
+        font: ui.Font.aligned(13.0, CODE_FACE, .Left),
         pad: ui.Insets.xy(4.0, 0.0),
         transition: .Snap,
     })
     if is_live {
-        let spec = ui.FieldSpec { h: .Fill, font: .Some(ui.Font.aligned(13.0, ui.FACE_MONO, .Left)), style }
+        let spec = ui.FieldSpec { h: .Fill, font: .Some(ui.Font.aligned(13.0, CODE_FACE, .Left)), style }
         v.text_field("needle", "Find", g.field, spec) { move change => .Needle(move change) }
     } else {
         v.text_box("still", g.field.value, .Fill, .Fill, style)
@@ -434,7 +441,7 @@ priv fn needle_field(mut v: ui.View<Msg>, g: Search, m: Metrics, is_live: bool) 
 
 /// Writes a line of code or of a log with everything that equals `needle` marked in blood.
 priv fn marked_line(mut v: ui.View<Msg>, line: str, needle: str, size: f32) {
-    let f = ui.Font.aligned(size, ui.FACE_MONO, .Left)
+    let f = ui.Font.aligned(size, CODE_FACE, .Left)
     let letter = size * CODE_WIDTH
     let from: u64 = 0
     let spots: Vec<u64> = []
@@ -484,15 +491,15 @@ priv fn grep(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
     let is_done = g.searched != ""
     v.row("answer", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 6.0, top: 2.0, right: 3.0, bottom: 8.0 } }) { mut v =>
         v.col("words", ui.Box { gap: 4.0 }) { mut v =>
-            let big = font(mut v, if m.narrow { 13.0 } else { 20.0 }, ui.FACE_BOLD, .Left, BLOOD_DEEP)
+            let big = font(mut v, if m.narrow { 13.0 } else { 20.0 }, SANS_BOLD, .Left, BLOOD_DEEP)
             let count = if is_done { "${grouped(g.matches)} of ${grouped("$LOG_LINES")} lines contain \"${g.searched}\"" } else { "Writing a log." }
             label(mut v, "count", count, .Fill, 26.0, big)
             plain(mut v, "time", if is_done { "${milliseconds_text(g.search_us)} ms in VBA, with the copy of the log" } else { "" }, .Fill)
         }
         let frame = open_bevel(mut v, "speed", .Fixed(if m.narrow { 116.0 } else { 178.0 }), .Fixed(46.0), .Sunken, 0x100002u32)
         v.row("read", ui.Box { h: .Fill, align: .Center, gap: 5.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-            let digits = font(mut v, if m.narrow { 20.0 } else { 32.0 }, ui.FACE_BOLD, .Right, 0xFF2A3Fu32)
-            let unit = font(mut v, 11.0, ui.FACE_BOLD, .Left, 0xE8404Fu32)
+            let digits = font(mut v, if m.narrow { 20.0 } else { 32.0 }, SANS_BOLD, .Right, 0xFF2A3Fu32)
+            let unit = font(mut v, 11.0, SANS_BOLD, .Left, 0xE8404Fu32)
             label(mut v, "rate", if is_done { grouped("${g.speed()}") } else { "0" }, .Fill, 36.0, digits)
             label(mut v, "unit", "MiB/s", .Fixed(34.0), 16.0, unit)
         }
@@ -544,23 +551,29 @@ priv fn about(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
     v.row("advice", ui.Box { gap: 14.0, pad: ui.Insets { left: 12.0, top: 16.0, right: 12.0, bottom: 10.0 } }) { mut v =>
         icon(mut v, "drop", .Drop, 3.0)
         v.col("words", ui.Box {}) { mut v =>
-            let big = font(mut v, 20.0, ui.FACE_BOLD, .Left, BLOOD_DEEP)
+            let big = font(mut v, 20.0, SANS_BOLD, .Left, BLOOD_DEEP)
             label(mut v, "product", "Visual Blood 98", .Fill, 28.0, big)
-            plain(mut v, "one", "Windows, games and the Visual Basic engine are", .Fill)
-            plain(mut v, "two", "one WebAssembly module, written in Blood. It has", .Fill)
-            plain(mut v, "three", "no access to anything outside its own memory.", .Fill)
+            let lines: [str; 3] = if s.is_native {
+                ["Windows, games and the Visual Basic engine are", "one program, written in Blood. The games have no", "access to files, the network or other programs."]
+            } else {
+                ["Windows, games and the Visual Basic engine are", "one WebAssembly module, written in Blood. It has", "no access to anything outside its own memory."]
+            }
+            plain(mut v, "one", lines[0], .Fill)
+            plain(mut v, "two", lines[1], .Fill)
+            plain(mut v, "three", lines[2], .Fill)
         }
     }
     v.row("place", ui.Box { pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
         let frame = open_bevel(mut v, "well", .Fill, .Hug, .Sunken, PAPER)
         let w = (if m.narrow { m.vw - 6.0 } else { 394.0 }) - 10.0
-        let rows: [(str, str); 6] = [
-            ("Module", "vb98.wasm"),
-            ("Size", if s.facts.size > 0u32 { "${grouped("${s.facts.size}")} bytes" } else { "" }),
-            ("Packed with gzip", if s.facts.packed > 0u32 { "${grouped("${s.facts.packed}")} bytes" } else { "" }),
-            ("Host imports", "0"),
+        let rows: [(str, str); 7] = [
+            ("Program", if s.is_native { "vb98, a native window" } else { "vb98.wasm" }),
+            ("Size", if s.is_native { "One file" } else if s.facts.size > 0u32 { "${grouped("${s.facts.size}")} bytes" } else { "" }),
+            if s.is_native { ("HTML, JavaScript", "None") } else { ("Packed with gzip", if s.facts.packed > 0u32 { "${grouped("${s.facts.packed}")} bytes" } else { "" }) },
+            if s.is_native { ("Browser", "None") } else { ("Host imports", "0") },
             ("Compiler", "Blood 0.0.21"),
-            ("Excel comparison", "110 of 110 test programs match"),
+            ("Excel comparison", "114 of 114 test programs match"),
+            ("VBScript", "18 of 18 scripts match"),
         ]
         v.col("rows", ui.Box { h: .Hug }) { mut v =>
             for i in 0..rows.len {
@@ -570,8 +583,8 @@ priv fn about(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
         close_bevel(mut v, move frame)
     }
     v.col("note", ui.Box { pad: ui.Insets { left: 6.0, top: 9.0, right: 6.0, bottom: 5.0 } }) { mut v =>
-        plain(mut v, "one", "The page measured both sizes in this browser. Every game", .Fill)
-        plain(mut v, "two", "is a .bas file, compiled once when its window opens.", .Fill)
+        plain(mut v, "one", if s.is_native { "Every game is a .bas file, and" } else { "The page measured both sizes in this browser. Every game" }, .Fill)
+        plain(mut v, "two", if s.is_native { "compiled once when its window opens." } else { "is a .bas file, compiled once when its window opens." }, .Fill)
     }
 }
 
@@ -582,6 +595,7 @@ priv fn scratchpad(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
     let all = programs()
     let program = all[p.program]
     v.key(.Char { ch: RUN_KEY }, ui.Mods {}, .RunPad)
+    v.key(.F { n: 5u8 }, ui.Mods {}, .RunPad)
     toolbar(mut v) { mut v =>
         if !m.narrow {
             plain(mut v, "name", "Program", .Fixed(48.0))
@@ -678,7 +692,7 @@ priv fn run_button(mut v: ui.View<Msg>, m: Metrics, words: str) {
 priv fn combo(mut v: ui.View<Msg>, m: Metrics, file: str, w: f32) {
     v.stack("program", ui.Box { w: .Fixed(w), h: .Fixed(m.button) }) { mut v =>
         let frame = open_bevel(mut v, "well", .Fill, .Fill, .Sunken, PAPER)
-        let style = v.style(ui.Style { bg: .Some(rgb(PAPER)), color: .Some(rgb(INK)), pad: ui.Insets { left: 4.0 }, font: ui.Font.aligned(TEXT, ui.FACE_REGULAR, .Left), transition: .Snap })
+        let style = v.style(ui.Style { bg: .Some(rgb(PAPER)), color: .Some(rgb(INK)), pad: ui.Insets { left: 4.0 }, font: ui.Font.aligned(TEXT, SANS, .Left), transition: .Snap })
         v.button_box("open", file, .Fill, .Fill, style, .ToggleList)
         v.row("end", ui.Box { h: .Fill, justify: .End }) { mut v =>
             let side = m.button - 4.0
@@ -702,7 +716,7 @@ priv fn small_arrow(mut c: ui.canvas.Ctx, side: f32) {
 /// The dark name above a part of the scratchpad.
 priv fn section(mut v: ui.View<Msg>, name: str, w: f32) {
     let back = gradient(mut v, BLOOD_DEEP, 0x8F3640u32, false)
-    let style = font(mut v, TEXT, ui.FACE_BOLD, .Left, PAPER)
+    let style = font(mut v, TEXT, SANS_BOLD, .Left, PAPER)
     v.row("name", ui.Box { w: if w > 0.0 { .Fixed(w) } else { .Fill }, h: .Fixed(19.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: back }) { mut v => label(mut v, "words", name, .Fill, 16.0, style) }
 }
 
@@ -718,7 +732,7 @@ priv fn result_box(mut v: ui.View<Msg>, key: str, name: str, text: str, is_bad: 
                     if is_bad {
                         diagnostic(mut v, lines[i])
                     } else {
-                        let style = font(mut v, TEXT, ui.FACE_MONO, .Left, INK)
+                        let style = font(mut v, TEXT, CODE_FACE, .Left, INK)
                         label(mut v, "t", lines[i], .Fixed(std.num.max(lines[i].len().to_f32() * TEXT * CODE_WIDTH + 2.0, 10.0)), 17.0, style)
                     }
                 }
@@ -731,7 +745,7 @@ priv fn result_box(mut v: ui.View<Msg>, key: str, name: str, text: str, is_bad: 
 priv fn diagnostic(mut v: ui.View<Msg>, line: str) {
     let parts = line.split(":")
     let at = if parts.len() > 2 { number(parts[1]) } else { 0 }
-    let words = v.style(ui.Style { color: .Some(rgb(BLOOD)), font: ui.Font.aligned(TEXT, ui.FACE_REGULAR, .Left), pad: ui.Insets.xy(2.0, 1.0), transition: .Snap })
+    let words = v.style(ui.Style { color: .Some(rgb(BLOOD)), font: ui.Font.aligned(TEXT, SANS, .Left), pad: ui.Insets.xy(2.0, 1.0), transition: .Snap })
     v.stack("line", ui.Box { h: .Hug }) { mut v =>
         v.text_box("t", line, .Fill, .Hug, words)
         if at > 0 {
@@ -752,8 +766,8 @@ priv fn editor(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
     v.col("editor", ui.Box { h: .Fill }) { mut v =>
         let frame = open_bevel(mut v, "well", .Fill, .Fill, .Sunken, PAPER)
         v.scroll("lines", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
-            let quiet = font(mut v, 11.0, ui.FACE_MONO, .Right, 0xB0A4A5u32)
-            let current = font(mut v, 11.0, ui.FACE_MONO, .Right, BLOOD)
+            let quiet = font(mut v, 11.0, CODE_FACE, .Right, 0xB0A4A5u32)
+            let current = font(mut v, 11.0, CODE_FACE, .Right, BLOOD)
             for i in 0..p.lines.len() {
                 v.row_ix(i, ui.Box { h: .Fixed(line_h), align: .Center, gap: 6.0 }) { mut v =>
                     label(mut v, "number", "${i + 1}", .Fixed(28.0), 15.0, if i == p.line { current } else { quiet })
@@ -840,7 +854,7 @@ priv fn code_line(mut v: ui.View<Msg>, i: u64, line: str, h: f32) {
             let from: u64 = 0
             while from < bytes.len {
                 let (to, hex) = token(bytes, from)
-                let f = ui.Font.aligned(CODE, ui.FACE_MONO, .Left)
+                let f = ui.Font.aligned(CODE, CODE_FACE, .Left)
                 let shown = line[from..to]
                 if shown.trim() != "" {
                     let at = ui.Rect.new(4.0 + from.to_f32() * letter, 0.0, (to - from).to_f32() * letter + 8.0, h)
@@ -871,11 +885,11 @@ priv fn active_line(mut v: ui.View<Msg>, p: Scratchpad, h: f32) {
         bg: .Some(rgb(PAPER)),
         color: .Some(rgb(INK)),
         caret_ink: .Some(rgb(BLOOD)),
-        font: ui.Font.aligned(CODE, ui.FACE_MONO, .Left),
+        font: ui.Font.aligned(CODE, CODE_FACE, .Left),
         pad: ui.Insets.xy(4.0, 0.0),
         transition: .Snap,
     })
-    let spec = ui.FieldSpec { h: .Fixed(h), font: .Some(ui.Font.aligned(CODE, ui.FACE_MONO, .Left)), style }
+    let spec = ui.FieldSpec { h: .Fixed(h), font: .Some(ui.Font.aligned(CODE, CODE_FACE, .Left)), style }
     v.text_field("field", "Line ${p.line + 1}", p.field, spec) { move change => .Edit(move change) }
 }
 

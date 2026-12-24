@@ -56,7 +56,7 @@ def main() -> int:
         return 2
     problems = find_problems(
         (ROOT / PAGE).read_text(encoding="utf-8"),
-        [(ROOT / name).read_text(encoding="utf-8") for name in ("package.lock", "apps/vb98/package.lock")],
+        [(ROOT / name).read_text(encoding="utf-8") for name in ("package.lock", "apps/vb98/package.lock", "apps/vb98-native/package.lock")],
         (ROOT / "bindings/rust/Cargo.lock").read_text(encoding="utf-8"),
         Path(blood).resolve().parent,
     )
