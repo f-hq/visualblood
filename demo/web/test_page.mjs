@@ -423,9 +423,9 @@ async function mouse() {
   await page.reads("vbgrep 98 - server.log");
   await page.click("Close");
 
-  await page.drag(home, 560, 130);
+  await page.drag(home, 560, -130);
   const away = await page.icon("vbgrep 98");
-  assert.deepEqual([away.x - home.x, away.y - home.y], [560, 130], "the icon goes along");
+  assert.deepEqual([away.x - home.x, away.y - home.y], [560, -130], "the icon goes along");
   const bare = { x: 420, y: 560 };
   await page.press(bare, "right");
   await page.reads("Arrange Icons");

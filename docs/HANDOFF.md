@@ -88,7 +88,6 @@ Keep Microsoft Office measurements separate from predictions.
 - A runtime error that no handler catches discards output that the program printed before it.
 - Runtime diagnostics carry a line but always report column 1.
 - Expressions deeper than `max_parser_depth` stop with `VB0004`. This includes a flat chain of more than about 128 operators.
-- `Dim items(1 To 3) As New Item` compiles, but its elements stay `Nothing`, so using one raises Error 91. The documentation of VBA says that each element creates its object. No Excel capture covers it.
 - Not implemented: `Enum`, `Type`, `ParamArray`, `Option Compare Text`, and the Currency, Date, Byte and Decimal types. Each gives a `VB29xx` diagnostic and exit 6.
 
 ## Checks
