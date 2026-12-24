@@ -4,7 +4,7 @@
 
 Visual Blood runs a part of VBA 7.1. On 107 test cases and 12 probes it gives the same results as Microsoft Excel, byte for byte, in the `vb` program, the C library, the Rust crate and WebAssembly.
 A real macro often uses something outside that part. It then stops before it runs, with exit code 6 and the name of the missing feature. Two exceptions are [below](#names-that-give-no-clear-message).
-It has been compared with one Excel build. Word, 32-bit Office, other locales and Windows itself are untested.
+It has been compared with one Excel build, and for a small part of its documents with one Word build. 32-bit Office and other locales are untested.
 
 Revision `2a43868` of the engine was checked for this page on 24 December 2026.
 
@@ -114,7 +114,8 @@ A memory limit covers the data of the program and not the whole process. A run o
 | Password-protected projects | Refused |
 | Compiled code inside a file (p-code) | Ignored. What Office would run can differ from the source text |
 | Forms and controls | Missing |
-| Word objects | Tested here with a small document in memory. No capture in Word yet |
+| `ActiveDocument.Range`, `Range.Text` and `Font.Bold` of Word | Measured with a small document in memory: 34 of 35 scenarios are as [in Word](HOSTS.md#what-word-did). The other one differs on purpose |
+| Other Word objects | Missing |
 | Excel objects | Missing |
 | Office itself as the host | Missing |
 
@@ -137,7 +138,8 @@ The limits have the same defaults everywhere. Only the instruction limit can be 
 There are two demo desktops. One has an HTML page, and the other draws its whole window in Blood. Both were tried in Chrome only, at a desktop and a phone size.
 
 GitHub's Linux x86-64 machine also passes the Excel cases with `vb`, and the tests of the C library, the Rust crate and the WebAssembly module. That was at revision `28ace7b`, which had 91 cases. The comparison of all four builds has not run there yet.
-macOS, Windows, Firefox and Safari are untested.
+`vb.exe` builds on Windows 11 x86-64 and gives the results of Excel there: 107 of 107 cases and the 12 probe rows. The bindings have not run on Windows.
+macOS, Firefox and Safari are untested.
 
 ## Reproducible builds
 
@@ -155,7 +157,7 @@ Builds with another version of clang, or on another kind of processor, have not 
 
 ## Before a release
 
-- A capture in Word, and one in a second Excel build or locale.
-- The comparison of all builds on x86-64, and tests on Windows and macOS.
+- A capture in a second Excel or Word build, and in another locale.
+- The comparison of all builds on x86-64, the bindings on Windows, and tests on macOS.
 - A list of the licenses of everything that a binary contains.
 - The [plan](PLAN.md) has the full list of steps.

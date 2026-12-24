@@ -37,7 +37,7 @@ The humor is deadpan, verifiable, and built into the real tooling rather than bo
 
 ## Planned launch-video benchmark lineup
 
-No number is claimed until measured with raw receipts. Every benchmark keeps process startup, compilation, and warm execution in separate columns, and requires an exact parity match before computing any ratio.
+No number is claimed until measured with raw receipts. Only the results under Track 1 are measured on Windows. Every benchmark keeps process startup, compilation, and warm execution in separate columns, and requires an exact parity match before computing any ratio.
 
 ### Track 1: Primary apples-to-apples (same Windows host)
 
@@ -52,6 +52,19 @@ Reference: 64-bit desktop Microsoft Excel VBA 7.1 (`16.0.20729+`, `VBE7.DLL`) on
 | `string_utf16_churn` | P05 | String pool ownership, `&`, `Left$`, `Mid$`, `Right$`, `Len` | Exact UTF-16 byte digest and length |
 | `array_byref_error_loop` | P06 | Explicit lower-bound array indexing, `ByRef` updates, `On Error Resume Next` + `Err.Clear` | Exact final array hash + error counts |
 | `word_range_edits` | P10 | Host boundary dispatch, `ActiveDocument.Range`, `Font.Bold` (separate from pure compute) | Normalized UTF-16 text + per-char bold state |
+
+Results so far, from two sessions on one Windows laptop. [PERFORMANCE.md](PERFORMANCE.md#results-on-windows) has the method, the intervals and what the numbers do not show.
+
+| Workload | Excel VBA 7.1 | `vb.exe`, start and compile included | Excel / `vb.exe` |
+|---|---:|---:|---:|
+| `fib_recursive`, 300 rounds | 260 and 262 ms | 220 and 219 ms | 1.17 and 1.19 |
+| `long_loop_sum`, 4 batches | 645 and 648 ms | 480 and 463 ms | 1.32 and 1.40 |
+| `vbgrep`, 20 searches of 50 MB | 647 and 726 ms | 247 and 255 ms | 2.61 and 2.79 |
+| Cold start of `hello.bas` | 624 and 620 ms | 19.7 and 19.7 ms | 31.7 and 31.3 |
+| Peak memory of that start | 179 MiB | 5.1 MiB | |
+| Program file | 82,608,880 bytes, `EXCEL.EXE` alone | 1,359,360 bytes | |
+
+The other rows of the table above have not been timed on Windows.
 
 ### Track 2: Cross-engine & cross-language comparisons (clearly labeled)
 
