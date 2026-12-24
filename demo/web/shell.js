@@ -6,6 +6,7 @@
 import { semantics } from "./blood/host.js";
 import { openWindow } from "./blood/window.js";
 import { decodeHalf, drawQuads2d } from "./blood/render.js";
+import { Pen } from "./font.mjs";
 import { CLIP, EV, NO_CLIP, QUAD, QUAD_OVERLAY, STRIDE } from "./blood/abi.js";
 
 const $ = (id) => document.getElementById(id);
@@ -86,35 +87,33 @@ function strokes(frame, data, clips, overlay, band, from) {
 
 // ---- Words ----
 
-const SANS = 'Tahoma, "MS Sans Serif", "Liberation Sans", Arial, sans-serif';
-const CODE = '"Lucida Console", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace';
 /** The numbers that the desktop has for its fonts, in chrome.blood. */
 const BOLD_FACE = 17, CODE_FACE = 18;
-const ALIGNS = ["left", "center", "right"];
-const fonts = new Map();
+const pen = new Pen();
 
-/** The CSS font of a run, and how far its baseline is below the middle of a line, as CSS puts it. */
-function fontOf({ face, size }) {
-  const key = face * 4096 + size;
-  let font = fonts.get(key);
-  if (font === undefined) {
-    const css = `${face === BOLD_FACE ? "bold " : ""}${size}px ${face === CODE_FACE ? CODE : SANS}`;
-    ctx.font = css;
-    const { fontBoundingBoxAscent: up, fontBoundingBoxDescent: down } = ctx.measureText("x");
-    font = { css, drop: (Math.round(up) - Math.round(down)) / 2 };
-    fonts.set(key, font);
+const fontOf = ({ face, size }) => ({ size, isBold: face === BOLD_FACE, isCode: face === CODE_FACE });
+
+/** The numbers of a colour such as `rgba(1,2,3,0.5)`, with an opacity of 0 to 255. */
+const colours = new Map();
+function colourOf(css) {
+  let colour = colours.get(css);
+  if (colour === undefined) {
+    const [red, green, blue, alpha] = css.match(/[\d.e-]+/g).map(Number);
+    colour = [red, green, blue, Math.round(alpha * 255)];
+    if (colours.size > 4096) colours.clear();
+    colours.set(css, colour);
   }
-  return font;
+  return colour;
 }
 
 /** Breaks a text at its line ends, and between words where it is wider than `width`. */
-function wrapped(text, width) {
+function wrapped(text, font, width) {
   const lines = [];
   for (const part of text.split("\n")) {
     let line = "";
     for (const word of part.split(" ")) {
       const longer = line === "" ? word : `${line} ${word}`;
-      if (line !== "" && ctx.measureText(longer).width > width) {
+      if (line !== "" && pen.measure(longer, font) > width) {
         lines.push(line);
         line = word;
       } else {
@@ -126,34 +125,72 @@ function wrapped(text, width) {
   return lines;
 }
 
-/** Writes the words of one band. Every baseline is on a whole pixel, so that letters stay sharp. */
+/** How far the baseline is under the middle of a line: half of a capital letter. */
+const dropOf = ({ size, isCode }) => (isCode ? (size >= 20 ? 9 : 4) : size >= 16 ? Math.round(size * 0.36) : 4);
+
+/** Clips to a rectangle of the page. An empty one at the origin means that there is no clip. */
+function clipTo([x, y, w, h]) {
+  if (x === 0 && y === 0 && w === 0 && h === 0) return;
+  ctx.beginPath();
+  ctx.rect(Math.round(x * scale), Math.round(y * scale), Math.round(w * scale), Math.round(h * scale));
+  ctx.clip();
+}
+
+/** Writes the words of one band. */
 function words(runs, overlay, band) {
-  ctx.setTransform(scale, 0, 0, scale, 0, 0);
-  ctx.textBaseline = "alphabetic";
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   for (const run of runs) {
     if (run.overlay !== overlay || run.band !== band || !(run.w > 0 && run.h > 0)) continue;
-    const { css, drop } = fontOf(run);
-    const [x, y, w, h] = run.bounds;
+    const font = fontOf(run), colour = colourOf(run.ink);
     ctx.save();
-    // An empty clip at the origin means that there is none.
-    if (x !== 0 || y !== 0 || w !== 0 || h !== 0) {
-      ctx.beginPath();
-      ctx.rect(x, y, w, h);
-      ctx.clip();
-    }
-    ctx.font = css;
-    ctx.textAlign = ALIGNS[run.align];
-    ctx.fillStyle = run.ink;
-    const left = run.x + (run.align * run.w) / 2;
-    const middle = run.y + run.h / 2 + drop;
+    clipTo(run.bounds);
     // Blood gives a text of several lines as one run, in a box that has room for them.
-    const isTall = run.h > run.size * 2.2 && (run.text.includes("\n") || ctx.measureText(run.text).width > run.w);
-    const lines = isTall ? wrapped(run.text, run.w) : [run.text];
+    const isTall = run.h > run.size * 2.2 && (run.text.includes("\n") || pen.measure(run.text, font) > run.w);
+    const lines = isTall ? wrapped(run.text, font, run.w) : [run.text];
     const step = Math.min(Math.round(run.size * 1.4), run.h / lines.length);
     lines.forEach((line, i) => {
-      const y = middle + (i - (lines.length - 1) / 2) * step;
-      ctx.fillText(line, left, Math.round(y * scale) / scale, run.w);
+      const x = run.x + (run.align * (run.w - pen.measure(line, font))) / 2;
+      pen.write(ctx, line, font, colour, x, run.y + run.h / 2 + dropOf(font) + (i - (lines.length - 1) / 2) * step, scale);
     });
+    ctx.restore();
+  }
+}
+
+/** The font of a text field, for the page and in style.css. */
+const FIELD_FONT = { size: 13, isBold: false, isCode: true };
+
+/** Points between the edge of a field and its text, as in style.css. */
+const FIELD_PAD = 4;
+
+/** Scrolls a field so that its caret can be seen. The browser does not when the text is set again. */
+let shownCaret = "";
+function followCaret(field) {
+  if (field !== document.activeElement) return;
+  const at = field.selectionDirection === "backward" ? field.selectionStart : field.selectionEnd;
+  const now = `${at} ${field.value}`;
+  if (now === shownCaret) return;
+  shownCaret = now;
+  const x = pen.measure(field.value.slice(0, at), FIELD_FONT);
+  const room = field.clientWidth - 2 * FIELD_PAD - 2;
+  if (x < field.scrollLeft) field.scrollLeft = x;
+  else if (x > field.scrollLeft + room) field.scrollLeft = x - room;
+}
+
+/**
+ * Writes the text of the fields that somebody can type in. The browser keeps the caret and the
+ * selection, and its own letters are transparent, because it would smooth them.
+ */
+function fields() {
+  for (const field of $("access").getElementsByTagName("input")) {
+    const { x, y, width: w, height: h } = field.getBoundingClientRect();
+    if (w <= 0 || h <= 0) continue;
+    followCaret(field);
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    clipTo([x, y, w, h]);
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(Math.round(x * scale), Math.round(y * scale), Math.round(w * scale), Math.round(h * scale));
+    pen.write(ctx, field.value, FIELD_FONT, [0, 0, 0, 255], x + FIELD_PAD - field.scrollLeft, y + h / 2 + dropOf(FIELD_FONT), scale);
     ctx.restore();
   }
 }
@@ -218,6 +255,10 @@ function paint(frame) {
   }
 }
 
+// What the browser changes in a field by itself has to be written again.
+for (const change of ["input", "scroll", "compositionupdate"]) $("access").addEventListener(change, () => fields(), true);
+document.addEventListener("selectionchange", () => fields());
+
 /** An event of this module alone: make the next VBA call that waits, and draw nothing. */
 const EV_WORK = 98;
 
@@ -240,6 +281,8 @@ function step(kind, mods, a, b) {
 /** Sends one event, or only the time, and paints what the module answers. */
 function send(kind = 0, mods = 0, a = 0, b = 0) {
   if (!ui || ui.dead) return null;
+  // A window that moves to a sharper screen keeps its size, so no event tells.
+  if (sharpness() !== scale && width > 0) resize();
   cancelAnimationFrame(raf);
   clearTimeout(timer);
   let frame;
@@ -256,6 +299,7 @@ function send(kind = 0, mods = 0, a = 0, b = 0) {
     return null;
   }
   if (last !== frame) return last;
+  fields();
   if (frame.wakeup.kind === "now") {
     raf = requestAnimationFrame(() => send());
   } else if (frame.wakeup.kind === "at") {
@@ -275,8 +319,11 @@ function edit(id, op, anchor, caret, text, basis) {
   }
 }
 
+/** Pixels of the screen for a point. More than 3 would only cost time. */
+const sharpness = () => Math.min(devicePixelRatio || 1, 3);
+
 function resize() {
-  const w = desk.clientWidth, h = desk.clientHeight, s = Math.min(devicePixelRatio || 1, 3);
+  const w = desk.clientWidth, h = desk.clientHeight, s = sharpness();
   if (!w || !h || (w === width && h === height && s === scale)) return;
   const isNew = w !== width || h !== height;
   [width, height, scale] = [w, h, s];

@@ -67,21 +67,24 @@ function call(method, params = {}, sessionId = undefined) {
   return new Promise((done, failed) => waiting.set(id, { done, failed }));
 }
 
-// Everything that the page paints as text ends up here, so the test reads what a visitor reads. Each
-// frame starts with the wallpaper.
+// Everything that the page writes ends up here, so the test reads what a visitor reads. Each frame
+// starts with the wallpaper, which is as large as the canvas.
 const RECORDER = `{
-  const { drawImage, fillText } = CanvasRenderingContext2D.prototype;
+  const { drawImage } = CanvasRenderingContext2D.prototype;
   window.painted = [];
   window.paints = 0;
   CanvasRenderingContext2D.prototype.drawImage = function (...all) {
-    window.painted = [];
-    window.paints++;
+    if (all.length === 5 && all[3] === this.canvas.width) { window.painted = []; window.paints++; }
     return drawImage.apply(this, all);
   };
-  CanvasRenderingContext2D.prototype.fillText = function (text, ...rest) {
-    window.painted.push(text);
-    return fillText.call(this, text, ...rest);
-  };
+  CanvasRenderingContext2D.prototype.fillText = () => console.error("a smooth text on the page");
+  import("/font.mjs").then(({ Pen }) => {
+    const { write } = Pen.prototype;
+    Pen.prototype.write = function (ctx, text, ...rest) {
+      window.painted.push(text);
+      return write.call(this, ctx, text, ...rest);
+    };
+  });
 }`;
 
 class Page {
@@ -265,6 +268,19 @@ async function programs() {
   await page.open("12 Cursed Probes");
   await page.reads("12/12 MATCH");
   await page.shot("probes");
+  // The table has its own colours and nothing between them, so no letter on it is smooth.
+  await page.call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
+  await page.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 700, y: 40 });
+  await page.until(`document.getElementById("picture").width === 2560`, "a screen with small pixels");
+  const colours = await page.eval(`(() => {
+    const cells = document.getElementById("picture").getContext("2d").getImageData(${2 * 390}, ${2 * 250}, 700, 400).data;
+    const seen = new Set();
+    for (let i = 0; i < cells.length; i += 4) seen.add(cells.slice(i, i + 3).join());
+    return [...seen].sort();
+  })()`);
+  assert.deepEqual(colours, ["0,0,0", "11,107,39", "216,208,209", "255,255,255"], "only black, green, the lines and white");
+  await page.shot("probes-sharp");
+  await page.call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
 
   await page.open("vbgrep 98");
   await page.reads(`2,118 of 41,600 lines contain "ERROR"`);
@@ -299,6 +315,16 @@ async function programs() {
   await page.click("Run");
   await page.until(`painted.includes("42")`, "the typed line runs");
   await page.shot("scratchpad");
+  // A line that is longer than the window follows the caret to its end and back.
+  const long = `' ${"0123456789 ".repeat(20)}`;
+  await page.eval(`document.querySelector("#access input").focus()`);
+  await sleep(50);
+  await page.call("Input.insertText", { text: long });
+  const field = (what) => page.eval(`document.querySelector("#access input").${what}`);
+  await page.until(`document.querySelector("#access input").scrollLeft > 100`, "the end of a long line can be seen");
+  assert.equal(await field(`scrollWidth > 7 * ${long.length}`), true, "a letter is 7 points wide");
+  await page.eval(`document.querySelector("#access input").setSelectionRange(0, 0)`);
+  await page.until(`document.querySelector("#access input").scrollLeft === 0`, "the start of a long line can be seen");
   await page.click("hello.bas");
   await page.click("infinite_loop.bas");
   await page.click("Run");

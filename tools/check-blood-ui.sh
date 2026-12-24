@@ -36,5 +36,6 @@ echo "Raw bytes:       $(wc -c < "$OUT_WASM" | tr -d ' ')"
 echo "gzip -9 bytes:   $(gzip -9 -n -c "$OUT_WASM" | wc -c | tr -d ' ')"
 
 node --check demo/web/shell.js
+node --test demo/web/test_font.mjs
 node demo/web/test_page.mjs ${SHOTS:+"$SHOTS"}
 echo "Blood UI check: PASS"

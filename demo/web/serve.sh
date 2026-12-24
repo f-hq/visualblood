@@ -15,7 +15,7 @@ apps/vb98/build.sh
 # What an earlier build left must not be served.
 rm -f "$SITE"/*.* "$SITE"/blood/*.*
 mkdir -p "$SITE/blood"
-cp demo/web/index.html demo/web/style.css demo/web/shell.js target/vb98.wasm "$SITE/"
+cp demo/web/index.html demo/web/style.css demo/web/shell.js demo/web/font.mjs target/vb98.wasm "$SITE/"
 cp target/vb98-host/*.js "$SITE/blood/"
 cp demo/web/BLOOD-LICENSE.txt "$SITE/blood/LICENSE.txt"
 echo "Assembled target/web"
