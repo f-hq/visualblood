@@ -10,11 +10,8 @@ The preview has its own Git history and no remote. Publishing requires a separat
 All development belongs in `osolmaz/visualblood-private`. It holds the implementation plan, reference tests and release tooling.
 Keep machine details, raw captures and account information out of both histories.
 
-The original `osolmaz/visualblood` repository is private and already contains the development history.
-Keep it private. Deleting the planning files in a later commit would leave those files readable in its history.
-Do not push a preview there, change its visibility or use it as a parent for public commits.
-Before the first publication, agree on a fresh destination. To reuse the name, first move the old repository to a private archive name with the owner's approval and verify the archive remains private.
-Use a clean repository with no imported refs or prior workflow logs. Never force-push a replacement history or mirror development refs.
+The planned public repository destination is `f-hq/visualblood` (`https://github.com/f-hq/visualblood`), created fresh with no imported refs or prior workflow logs.
+The original `osolmaz/visualblood` repository is private and already contains early development history — keep it private and never push a preview there or change its visibility.
 
 ## Selection and review
 
