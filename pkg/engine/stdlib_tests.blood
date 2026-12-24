@@ -1,0 +1,259 @@
+namespace engine
+
+test "built-in VBA string constants match MS-VBAL values" {
+    assert VB_CRLF == "\r\n"
+    assert VB_CR == "\r"
+    assert VB_LF == "\n"
+    assert VB_TAB == "\t"
+    assert VB_NULL_STRING == ""
+    assert vba_len(VB_CRLF) == 2i32
+    assert vba_len(VB_NULL_STRING) == 0i32
+}
+
+test "vba_len, vba_left, vba_right, and vba_mid handle ASCII, empty, and astral UTF-16 pairs" {
+    assert vba_len("") == 0i32
+    assert vba_len("hello") == 5i32
+    assert vba_len("café") == 4i32
+    // Astral emoji U+1F600 counts as 2 UTF-16 code units in VBA
+    assert vba_len("😀") == 2i32
+    assert vba_len("a😀b") == 4i32
+
+    match vba_left("hello", 3i32) {
+        .Ok(s) => assert s == "hel",
+        .Err(_) => assert false,
+    }
+    match vba_left("a😀b", 3i32) {
+        .Ok(s) => assert s == "a😀",
+        .Err(_) => assert false,
+    }
+    match vba_left("😀", 1i32) {
+        .Ok(s) => {
+            assert s == "\u{FFFD}"
+            assert vba_len(s) == 1i32
+        },
+        .Err(_) => assert false,
+    }
+    match vba_left("hello", 0i32) {
+        .Ok(s) => assert s == "",
+        .Err(_) => assert false,
+    }
+    match vba_left("hello", 99i32) {
+        .Ok(s) => assert s == "hello",
+        .Err(_) => assert false,
+    }
+    match vba_left("hello", -1i32) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.number == 5i32,
+    }
+
+    match vba_right("hello", 2i32) {
+        .Ok(s) => assert s == "lo",
+        .Err(_) => assert false,
+    }
+    match vba_right("a😀b", 3i32) {
+        .Ok(s) => assert s == "😀b",
+        .Err(_) => assert false,
+    }
+    match vba_right("😀", 1i32) {
+        .Ok(s) => {
+            assert s == "\u{FFFD}"
+            assert vba_len(s) == 1i32
+        },
+        .Err(_) => assert false,
+    }
+    match vba_right("hello", -2i32) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.number == 5i32,
+    }
+
+    match vba_mid("a😀b", 2i32, .Some(2i32)) {
+        .Ok(s) => assert s == "😀",
+        .Err(_) => assert false,
+    }
+    match vba_mid("a😀b", 2i32, .None) {
+        .Ok(s) => assert s == "😀b",
+        .Err(_) => assert false,
+    }
+    match vba_mid("hello", 10i32, .Some(3i32)) {
+        .Ok(s) => assert s == "",
+        .Err(_) => assert false,
+    }
+    match vba_mid("hello", 2i32, .Some(0i32)) {
+        .Ok(s) => assert s == "",
+        .Err(_) => assert false,
+    }
+    match vba_mid("hello", 0i32, .Some(2i32)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.number == 5i32,
+    }
+    match vba_mid("hello", 1i32, .Some(-1i32)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.number == 5i32,
+    }
+    match vba_mid("hello", 10i32, .Some(-1i32)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.number == 5i32,
+    }
+}
+
+test "vba_instr supports empty needle, UTF-16 offsets, binary compare, and Error 5" {
+    match vba_instr(1i32, "hello world", "world") {
+        .Ok(n) => assert n == 7i32,
+        .Err(_) => assert false,
+    }
+    // Binary comparison is case-sensitive
+    match vba_instr(1i32, "Hello", "hello") {
+        .Ok(n) => assert n == 0i32,
+        .Err(_) => assert false,
+    }
+    // Astral emoji is 2 UTF-16 units, so "b" sits at 1-based position 4
+    match vba_instr(1i32, "a😀b", "b") {
+        .Ok(n) => assert n == 4i32,
+        .Err(_) => assert false,
+    }
+    match vba_instr(4i32, "a😀b", "b") {
+        .Ok(n) => assert n == 4i32,
+        .Err(_) => assert false,
+    }
+    // Empty needle returns start when start <= len, else 0
+    match vba_instr(3i32, "hello", "") {
+        .Ok(n) => assert n == 3i32,
+        .Err(_) => assert false,
+    }
+    match vba_instr(6i32, "hello", "") {
+        .Ok(n) => assert n == 0i32,
+        .Err(_) => assert false,
+    }
+    match vba_instr(1i32, "", "") {
+        .Ok(n) => assert n == 0i32,
+        .Err(_) => assert false,
+    }
+    match vba_instr(0i32, "hello", "h") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.number == 5i32,
+    }
+}
+
+test "vba_ucase, vba_lcase, trim variants, vba_space, and vba_replace" {
+    assert vba_ucase("Hello, café!") == "HELLO, CAFé!"
+    assert vba_lcase("HeLLo, CAFÉ!") == "hello, cafÉ!"
+
+    // VBA Trim strips ASCII space (0x20) only, preserving tabs and newlines
+    assert vba_ltrim("  \ta b  ") == "\ta b  "
+    assert vba_rtrim("  a b\n  ") == "  a b\n"
+    assert vba_trim("  \ta b\r\n  ") == "\ta b\r\n"
+    assert vba_trim("   ") == ""
+    assert vba_trim("") == ""
+
+    match vba_space(0i32) {
+        .Ok(s) => assert s == "",
+        .Err(_) => assert false,
+    }
+    match vba_space(4i32) {
+        .Ok(s) => assert s == "    ",
+        .Err(_) => assert false,
+    }
+    match vba_space(-1i32) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.number == 5i32,
+    }
+
+    assert vba_replace("foo bar foo", "foo", "baz") == "baz bar baz"
+    assert vba_replace("abc", "", "x") == "abc"
+    assert vba_replace("", "a", "b") == ""
+}
+
+test "vba_abs, vba_int, vba_fix, vba_sgn, and vba_sqr match MS-VBAL semantics" {
+    match vba_abs(.Empty) {
+        .Ok(v) => assert v == .Integer(0i16),
+        .Err(_) => assert false,
+    }
+    match vba_abs(.Null) {
+        .Ok(v) => assert v == .Null,
+        .Err(_) => assert false,
+    }
+    match vba_abs(.Integer(-42i16)) {
+        .Ok(v) => assert v == .Integer(42i16),
+        .Err(_) => assert false,
+    }
+    match vba_abs(.Integer(-32768i16)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.number == 6i32,
+    }
+    match vba_abs(.Long(-100000i32)) {
+        .Ok(v) => assert v == .Long(100000i32),
+        .Err(_) => assert false,
+    }
+    match vba_abs(.Long(-2147483648i32)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.number == 6i32,
+    }
+    match vba_abs(.Double(-3.25)) {
+        .Ok(v) => assert v == .Double(3.25),
+        .Err(_) => assert false,
+    }
+    match vba_abs(.Bool(true)) {
+        .Ok(v) => assert v == .Integer(1i16),
+        .Err(_) => assert false,
+    }
+    match vba_abs(.Str("-7.5")) {
+        .Ok(v) => assert v == .Double(7.5),
+        .Err(_) => assert false,
+    }
+
+    assert vba_int(2.5) == 2.0
+    assert vba_int(-2.5) == -3.0
+    assert vba_fix(2.5) == 2.0
+    assert vba_fix(-2.5) == -2.0
+    assert vba_int(0.0) == 0.0
+    assert vba_fix(0.0) == 0.0
+
+    assert vba_sgn(-5.25) == -1i16
+    assert vba_sgn(0.0) == 0i16
+    assert vba_sgn(-0.0) == 0i16
+    assert vba_sgn(99.0) == 1i16
+
+    match vba_sqr(9.0) {
+        .Ok(x) => assert x == 3.0,
+        .Err(_) => assert false,
+    }
+    match vba_sqr(0.0) {
+        .Ok(x) => assert x == 0.0,
+        .Err(_) => assert false,
+    }
+    match vba_sqr(-1.0) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.number == 5i32,
+    }
+}
+
+test "property: Left + Right reassembles ASCII strings and Int <= Fix for negatives" (seed: u64, mut t: std.Tape) {
+    let s = t.ascii(64)
+    let len = vba_len(s)
+    let k = t.int_span(0, len.to_i64()).to_i32()
+    let left_s = match vba_left(s, k) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            ""
+        },
+    }
+    let right_s = match vba_right(s, len - k) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            ""
+        },
+    }
+    let combined = left_s
+    combined.push(right_s)
+    assert combined == s
+
+    let whole = t.int_span(-10000, 0).to_f64()
+    let frac = t.uint_span(0, 999).to_f64() / 1000.0
+    let neg_x = whole - frac
+    assert vba_int(neg_x) <= vba_fix(neg_x)
+    assert vba_int(neg_x) <= neg_x
+    assert vba_fix(neg_x) >= neg_x
+    let _ = seed
+}

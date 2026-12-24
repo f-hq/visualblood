@@ -1,0 +1,375 @@
+/// Pure MS-VBAL string constants, UTF-16-aware string intrinsics, and math intrinsics.
+///
+/// Zero ambient IO (`caps: []`). All string lengths and indices follow VBA's UTF-16
+/// code-unit model: BMP scalars (U+0000..U+FFFF) count as 1 code unit, and astral
+/// scalars (U+10000..U+10FFFF, 4-byte UTF-8) count as 2 code units (a surrogate pair).
+/// Because Blood `str` values must remain valid UTF-8, a slice boundary that splits an
+/// astral surrogate pair emits U+FFFD (`\u{FFFD}`) for the orphaned code unit so
+/// UTF-16 length invariants are preserved.
+namespace engine
+
+pub const VB_CRLF: str = "\r\n"
+pub const VB_CR: str = "\r"
+pub const VB_LF: str = "\n"
+pub const VB_TAB: str = "\t"
+pub const VB_NULL_STRING: str = ""
+
+/// Returns the byte length of the UTF-8 scalar starting at `pos`, clamped to `n - pos`.
+priv fn utf8_scalar_bytes(s: str, pos: u64, n: u64) -> u64 {
+    let b = s.byte(pos)
+    if b < 0x80u8 {
+        return 1
+    }
+    let step = std.text.scalar_len(b)
+    if step > 0 && pos + step <= n {
+        step
+    } else {
+        1
+    }
+}
+
+/// Counts UTF-16 code units in `s[0..limit]`.
+priv fn utf16_units_up_to(s: str, limit: u64) -> u64 {
+    let n = s.len()
+    let end = if limit > n { n } else { limit }
+    let pos: u64 = 0
+    let units: u64 = 0
+    while pos < end {
+        let step = utf8_scalar_bytes(s, pos, end)
+        units = units + (if step == 4 { 2 } else { 1 })
+        pos = pos + step
+    }
+    units
+}
+
+priv fn utf16_len(s: str) -> u64 {
+    utf16_units_up_to(s, s.len())
+}
+
+/// Extracts the UTF-16 code-unit range `[unit_start, unit_end)` as a valid UTF-8 string.
+/// Fast-paths contiguous scalar slices without allocating an intermediate buffer.
+priv fn slice_utf16_range(s: str, unit_start: u64, unit_end: u64) -> str {
+    if unit_start >= unit_end {
+        return ""
+    }
+    let n = s.len()
+    let pos: u64 = 0
+    let cur_u: u64 = 0
+    let lead_split = false
+    let tail_split = false
+    let full_start: u64 = n
+    let full_end: u64 = 0
+    let has_full = false
+
+    while pos < n && cur_u < unit_end {
+        let step = utf8_scalar_bytes(s, pos, n)
+        let u_step: u64 = if step == 4 { 2 } else { 1 }
+        let u_next = cur_u + u_step
+        if u_next > unit_start {
+            if cur_u >= unit_start && u_next <= unit_end {
+                if !has_full {
+                    full_start = pos
+                    has_full = true
+                }
+                full_end = pos + step
+            } else if cur_u < unit_start {
+                lead_split = true
+            } else {
+                tail_split = true
+            }
+        }
+        pos = pos + step
+        cur_u = u_next
+    }
+
+    if !lead_split && !tail_split {
+        if !has_full {
+            return ""
+        }
+        return s[full_start..full_end].clone()
+    }
+    let out = ""
+    if lead_split {
+        out.push("\u{FFFD}")
+    }
+    if has_full {
+        out.push(s[full_start..full_end])
+    }
+    if tail_split {
+        out.push("\u{FFFD}")
+    }
+    out
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 0x61u8 && b <= 0x7Au8 {
+        b - 32u8
+    } else {
+        b
+    }
+}
+
+/// Returns a copy of `s` with ASCII lowercase letters (`a`-`z`) uppercased.
+/// Non-ASCII UTF-8 bytes are preserved verbatim.
+priv fn ascii_upper(s: str) -> str {
+    let n = s.len()
+    let has_lower = false
+    let scan: u64 = 0
+    while scan < n {
+        let b = s.byte(scan)
+        if b >= 0x61u8 && b <= 0x7Au8 {
+            has_lower = true
+            break
+        }
+        scan = scan + 1
+    }
+    if !has_lower {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(ascii_upper_byte(s.byte(i)))
+        i = i + 1
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+/// Returns the number of UTF-16 code units in `s` (`Len`).
+pub fn vba_len(s: str) -> i32 {
+    utf16_len(s).to_i32()
+}
+
+/// Returns the leftmost `count` UTF-16 code units of `s` (`Left`).
+/// Negative `count` raises Error 5 (Invalid procedure call or argument).
+pub fn vba_left(s: str, count: i32) -> Result<str, VbaRuntimeErr> {
+    if count < 0i32 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    if count == 0i32 {
+        return .Ok("")
+    }
+    .Ok(slice_utf16_range(s, 0, count.to_u64()))
+}
+
+/// Returns the rightmost `count` UTF-16 code units of `s` (`Right`).
+/// Negative `count` raises Error 5 (Invalid procedure call or argument).
+pub fn vba_right(s: str, count: i32) -> Result<str, VbaRuntimeErr> {
+    if count < 0i32 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    if count == 0i32 {
+        return .Ok("")
+    }
+    let total = utf16_len(s)
+    let c = count.to_u64()
+    let start = if c >= total { 0 } else { total - c }
+    .Ok(slice_utf16_range(s, start, total))
+}
+
+/// Extracts a substring using a 1-based UTF-16 `start` offset and optional `length` (`Mid`).
+/// `start < 1` or negative `length` raises Error 5; `start > Len(s)` returns `""`.
+pub fn vba_mid(s: str, start: i32, length: Option<i32>) -> Result<str, VbaRuntimeErr> {
+    if start < 1i32 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let opt_len: Option<u64> = match length {
+        .Some(len) => {
+            if len < 0i32 {
+                return .Err(VbaRuntimeErr.invalid_procedure_call())
+            }
+            .Some(len.to_u64())
+        },
+        .None => .None,
+    }
+    let total = utf16_len(s)
+    let u0 = (start - 1i32).to_u64()
+    if u0 >= total {
+        return .Ok("")
+    }
+    let u1 = match opt_len {
+        .Some(len) => {
+            if len == 0 {
+                return .Ok("")
+            }
+            let rem = total - u0
+            if len < rem { u0 + len } else { total }
+        },
+        .None => total,
+    }
+    .Ok(slice_utf16_range(s, u0, u1))
+}
+
+/// Binary substring search returning a 1-based UTF-16 offset (`InStr`).
+/// `start < 1` raises Error 5. An empty `needle` returns `start` if `start <= Len(haystack)`, else `0`.
+pub fn vba_instr(start: i32, haystack: str, needle: str) -> Result<i32, VbaRuntimeErr> {
+    if start < 1i32 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let h_len = haystack.len()
+    let total = utf16_len(haystack)
+    if needle.len() == 0 {
+        if start.to_u64() <= total {
+            return .Ok(start)
+        }
+        return .Ok(0i32)
+    }
+    let start_u0 = (start - 1i32).to_u64()
+    if start_u0 >= total {
+        return .Ok(0i32)
+    }
+    // Advance to the first scalar boundary at or after `start_u0`.
+    let pos: u64 = 0
+    let cur_u: u64 = 0
+    while pos < h_len && cur_u < start_u0 {
+        let step = utf8_scalar_bytes(haystack, pos, h_len)
+        cur_u = cur_u + (if step == 4 { 2 } else { 1 })
+        pos = pos + step
+    }
+    if pos >= h_len {
+        return .Ok(0i32)
+    }
+    let found_byte: Option<u64> = try {
+        .Some(std.text.find_from(haystack, needle, pos)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match found_byte {
+        .Some(b_idx) => .Ok(utf16_units_up_to(haystack, b_idx).to_i32() + 1i32),
+        .None => .Ok(0i32),
+    }
+}
+
+/// Converts ASCII letters in `s` to uppercase (`UCase`).
+pub fn vba_ucase(s: str) -> str {
+    ascii_upper(s)
+}
+
+/// Converts ASCII letters in `s` to lowercase (`LCase`).
+pub fn vba_lcase(s: str) -> str {
+    ascii_lower(s)
+}
+
+/// Trims leading ASCII space (`0x20`) characters only (`LTrim`).
+pub fn vba_ltrim(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n && s.byte(start) == 0x20u8 {
+        start = start + 1
+    }
+    s[start..n].clone()
+}
+
+/// Trims trailing ASCII space (`0x20`) characters only (`RTrim`).
+pub fn vba_rtrim(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 0x20u8 {
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+/// Trims leading and trailing ASCII space (`0x20`) characters only (`Trim`).
+pub fn vba_trim(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n && s.byte(start) == 0x20u8 {
+        start = start + 1
+    }
+    let end = n
+    while end > start && s.byte(end - 1) == 0x20u8 {
+        end = end - 1
+    }
+    s[start..end].clone()
+}
+
+/// Returns a string consisting of `count` ASCII space characters (`Space`).
+/// Negative `count` raises Error 5 (Invalid procedure call or argument).
+pub fn vba_space(count: i32) -> Result<str, VbaRuntimeErr> {
+    if count < 0i32 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    if count == 0i32 {
+        return .Ok("")
+    }
+    .Ok(std.text.repeat(" ", count.to_u64()))
+}
+
+/// Replaces all non-overlapping occurrences of `find` with `repl` (`Replace`).
+/// An empty `find` string returns `s` unchanged.
+pub fn vba_replace(s: str, find: str, repl: str) -> str {
+    if find.len() == 0 {
+        return s.clone()
+    }
+    std.text.replace(s, find, repl)
+}
+
+/// Computes the absolute value of a VBA Variant (`Abs`).
+/// Preserves Integer, Long, and Double subtypes; maps `Empty` to `Integer(0)` and
+/// `Null` to `Null`. `Integer(-32768)` and `Long(-2147483648)` raise Error 6 (Overflow).
+pub fn vba_abs(v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    match v {
+        .Empty => .Ok(.Integer(0i16)),
+        .Null => .Ok(.Null),
+        .Integer(n) => {
+            if n == -32768i16 {
+                .Err(VbaRuntimeErr.overflow())
+            } else if n < 0i16 {
+                .Ok(.Integer((-n.to_i64()).to_i16()))
+            } else {
+                .Ok(.Integer(n))
+            }
+        },
+        .Long(n) => {
+            if n == -2147483648i32 {
+                .Err(VbaRuntimeErr.overflow())
+            } else if n < 0i32 {
+                .Ok(.Long((-n.to_i64()).to_i32()))
+            } else {
+                .Ok(.Long(n))
+            }
+        },
+        .Double(x) => .Ok(.Double(std.f64.abs(x))),
+        .Bool(true) => .Ok(.Integer(1i16)),
+        .Bool(false) => .Ok(.Integer(0i16)),
+        .Str(s) => match parse_vba_number_str(s) {
+            .Ok(x) => .Ok(.Double(std.f64.abs(x))),
+            .Err(e) => .Err(e),
+        },
+        .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+    }
+}
+
+/// Returns the largest integer less than or equal to `x` (`Int`, floor toward -infinity).
+pub fn vba_int(x: f64) -> f64 {
+    std.f64.floor(x)
+}
+
+/// Truncates the fractional part of `x` toward zero (`Fix`).
+pub fn vba_fix(x: f64) -> f64 {
+    std.f64.trunc(x)
+}
+
+/// Returns `-1`, `0`, or `1` indicating the sign of `x` (`Sgn`).
+pub fn vba_sgn(x: f64) -> i16 {
+    if x > 0.0 {
+        1i16
+    } else if x < 0.0 {
+        -1i16
+    } else {
+        0i16
+    }
+}
+
+/// Returns the square root of `x` (`Sqr`). Negative `x` raises Error 5.
+pub fn vba_sqr(x: f64) -> Result<f64, VbaRuntimeErr> {
+    if x < 0.0 {
+        .Err(VbaRuntimeErr.invalid_procedure_call())
+    } else {
+        .Ok(std.f64.sqrt(x))
+    }
+}
