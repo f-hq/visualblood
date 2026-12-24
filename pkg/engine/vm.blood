@@ -4,6 +4,11 @@
 /// each bank. Instruction, call-depth, output and storage limits are checked as
 /// the program runs. A VBA error goes through the frame's error handler; a policy
 /// stop never does.
+///
+/// Two layers execute instructions. `run_fast` completes the common ones on
+/// numbers, Booleans, jumps and simple calls. Before anything else, which includes
+/// every error and every limit, it stops with the state as it was, and `step`
+/// executes that one instruction. So each error has one implementation, in `step`.
 namespace engine
 
 priv const LONG_MIN_I64: i64 = -2_147_483_648
@@ -38,6 +43,7 @@ priv struct Bases {
 
 priv struct Frame {
     proc_id: u32,
+    /// Next instruction, counted from the start of the linked code.
     ip: u32,
     /// Differs between frames that reuse the same depth.
     generation: u32,
@@ -45,6 +51,19 @@ priv struct Frame {
     dst: u16,
     bases: Bases,
     errors: FrameErrorState,
+}
+
+/// What `run_fast` needs to know about a procedure to open and close its frame.
+@derive(Copy)
+priv struct FrameShape {
+    /// First instruction of the procedure in the linked code.
+    entry: u32,
+    longs: u64,
+    bools: u64,
+    doubles: u64,
+    bytes: u64,
+    /// The frame has only number and Boolean registers, so closing it frees no text.
+    is_plain: bool,
 }
 
 /// Target of a ByRef parameter and the declared type of the storage it names.
@@ -71,13 +90,18 @@ priv struct Vm {
     err: ErrObject,
     /// `Err.Source` for the error being raised.
     raised_source: str,
-    cur: Frame,
-    /// Callers of `cur`, outermost first.
+    /// The current frame is `frames[top]`, its caller is below it, and slots above
+    /// it are spare. A call fills the next slot in place and a return only lowers
+    /// `top`, so neither copies a frame.
+    top: u64,
     frames: Vec<Frame>,
+    /// These three banks keep spare registers above the current window, so that a
+    /// call does not resize them. A window is cleared when it opens.
     longs: Vec<i32>,
     bools: Vec<bool>,
-    strs: Vec<str>,
     doubles: Vec<f64>,
+    /// These end where the current window ends.
+    strs: Vec<str>,
     vars: Vec<VbaValue>,
     refs: Vec<VarRef>,
     arrays: Vec<VbaArray>,
@@ -269,7 +293,7 @@ priv fn Vm.redim(mut vm: Vm, array: u64, lower: i32, upper: i32, preserve: bool)
 /// down the call stack, so its frame is always live.
 priv fn Vm.owner_bases(vm: Vm, r: VarRef) -> Result<Bases, Fault> {
     let owner = r.loc.owner_frame.to_u64()
-    if owner < vm.frames.len() && r.loc.matches_generation(vm.frames[owner].generation) {
+    if owner < vm.top && r.loc.matches_generation(vm.frames[owner].generation) {
         return .Ok(vm.frames[owner].bases)
     }
     .Err(.Stop { kind: .InternalDefect, code: "VB5903", message: "reference to a frame that has ended" })
@@ -306,40 +330,101 @@ priv fn frame_bytes(proc: ProcCode) -> u64 {
         + proc.num_ref_regs.to_u64() * 24
 }
 
-/// Opens the window of a new frame with every register at its default. The
-/// caller has already saved the previous frame.
-priv fn Vm.open_frame(mut vm: Vm, proc: ProcCode, proc_id: u32, has_dst: bool, dst: u16) -> Result<(), Fault> {
+priv fn frame_shape(proc: ProcCode, entry: u32) -> FrameShape {
+    FrameShape {
+        entry,
+        longs: proc.num_long_regs.to_u64(),
+        bools: proc.num_bool_regs.to_u64(),
+        doubles: proc.num_double_regs.to_u64(),
+        bytes: frame_bytes(proc),
+        is_plain: proc.num_str_regs == 0u16 && proc.num_var_regs == 0u16 && proc.num_ref_regs == 0u16 &&
+            proc.arrays.is_empty(),
+    }
+}
+
+/// A verified program with the code of all procedures in one array. A call or a
+/// return then only changes the instruction pointer.
+priv struct Linked {
+    code: Vec<Instr>,
+    shapes: Vec<FrameShape>,
+}
+
+priv fn link(prog: Program) -> Linked {
+    let code: Vec<Instr> = []
+    let shapes: Vec<FrameShape> = []
+    for proc in prog.procs {
+        let entry = code.len().to_u32()
+        shapes.push(frame_shape(proc, entry))
+        for instr in proc.code {
+            code.push(match jump_target(instr) {
+                .Some(target) => with_jump_target(instr, target + entry),
+                .None => instr,
+            })
+        }
+    }
+    Linked { code: move code, shapes: move shapes }
+}
+
+/// Clears `count` registers from `base`, and first grows the bank when it is short.
+priv fn clear_window<T: std.Copy>(mut bank: Vec<T>, base: u64, count: u64, zero: T) {
+    let end = base + count
+    if bank.len() < end {
+        let size = std.num.max(end, std.num.max(bank.len() * 2, 64))
+        while bank.len() < size {
+            bank.push(zero.clone())
+        }
+    }
+    for i in base..end {
+        bank[i] = zero
+    }
+}
+
+/// Where the windows of a frame above the current one start.
+priv fn Vm.next_bases(vm: Vm, cur_proc: ProcCode) -> Bases {
+    let b = vm.frames[vm.top].bases
+    Bases {
+        longs: b.longs + cur_proc.num_long_regs.to_u64(),
+        bools: b.bools + cur_proc.num_bool_regs.to_u64(),
+        doubles: b.doubles + cur_proc.num_double_regs.to_u64(),
+        strs: vm.strs.len(),
+        vars: vm.vars.len(),
+        refs: vm.refs.len(),
+        arrays: vm.arrays.len(),
+    }
+}
+
+/// Opens the window of `frames[top]` with every register at its default. The
+/// caller has already moved `top` there.
+priv fn Vm.open_frame(
+    mut vm: Vm,
+    proc: ProcCode,
+    entry: u32,
+    proc_id: u32,
+    bases: Bases,
+    has_dst: bool,
+    dst: u16,
+) -> Result<(), Fault> {
     let size = frame_bytes(proc)
     vm.reserve(size)?
     vm.live_bytes = vm.live_bytes + size
-    vm.cur = Frame {
+    let frame = Frame {
         proc_id,
-        ip: 0u32,
+        ip: entry,
         generation: (vm.steps & 0xFFFF_FFFF).to_u32(),
         has_dst,
         dst,
-        bases: Bases {
-            longs: vm.longs.len(),
-            bools: vm.bools.len(),
-            strs: vm.strs.len(),
-            doubles: vm.doubles.len(),
-            vars: vm.vars.len(),
-            refs: vm.refs.len(),
-            arrays: vm.arrays.len(),
-        },
+        bases,
         errors: FrameErrorState.new(),
     }
-    for _ in 0..proc.num_long_regs.to_u64() {
-        vm.longs.push(0i32)
+    while vm.frames.len() <= vm.top {
+        vm.frames.push(frame.clone())
     }
-    for _ in 0..proc.num_bool_regs.to_u64() {
-        vm.bools.push(false)
-    }
+    vm.frames[vm.top] = move frame
+    clear_window(mut vm.longs, bases.longs, proc.num_long_regs.to_u64(), 0i32)
+    clear_window(mut vm.bools, bases.bools, proc.num_bool_regs.to_u64(), false)
+    clear_window(mut vm.doubles, bases.doubles, proc.num_double_regs.to_u64(), 0.0)
     for _ in 0..proc.num_str_regs.to_u64() {
         vm.strs.push("")
-    }
-    for _ in 0..proc.num_double_regs.to_u64() {
-        vm.doubles.push(0.0)
     }
     for _ in 0..proc.num_var_regs.to_u64() {
         vm.vars.push(.Empty)
@@ -359,7 +444,7 @@ priv fn Vm.open_frame(mut vm: Vm, proc: ProcCode, proc_id: u32, has_dst: bool, d
 
 /// Closes the current frame's window and releases its storage.
 priv fn Vm.close_frame(mut vm: Vm, proc: ProcCode) {
-    let b = vm.cur.bases
+    let b = vm.frames[vm.top].bases
     let freed = frame_bytes(proc)
     for i in b.strs..vm.strs.len() {
         freed = freed + vm.strs[i].len()
@@ -371,10 +456,7 @@ priv fn Vm.close_frame(mut vm: Vm, proc: ProcCode) {
         freed = freed + array_bytes(vm.arrays[i])
     }
     vm.live_bytes = vm.live_bytes - freed
-    vm.longs.truncate(b.longs)
-    vm.bools.truncate(b.bools)
     vm.strs.truncate(b.strs)
-    vm.doubles.truncate(b.doubles)
     vm.vars.truncate(b.vars)
     vm.refs.truncate(b.refs)
     vm.arrays.truncate(b.arrays)
@@ -383,25 +465,27 @@ priv fn Vm.close_frame(mut vm: Vm, proc: ProcCode) {
 priv fn Vm.call(
     mut vm: Vm,
     prog: Program,
+    linked: Linked,
     callee_id: u32,
     arg_start: u64,
     arg_count: u64,
     has_dst: bool,
     dst: u16,
 ) -> Result<(), Fault> {
-    if vm.frames.len() + 2 > vm.limits.max_call_frames.to_u64() {
+    if vm.top + 2 > vm.limits.max_call_frames.to_u64() {
         return .Err(.Stop {
             kind: .PolicyStop,
             code: "VB5001",
             message: "call depth exceeds limit of ${vm.limits.max_call_frames} frames",
         })
     }
-    let from = vm.cur.bases
-    let caller_id = vm.cur.proc_id
+    let from = vm.frames[vm.top].bases
+    let caller_id = vm.frames[vm.top].proc_id
     let callee = prog.procs[callee_id.to_u64()]
-    vm.frames.push(vm.cur.clone())
-    vm.open_frame(callee, callee_id, has_dst, dst)?
-    let to = vm.cur.bases
+    let bases = vm.next_bases(prog.procs[caller_id.to_u64()])
+    vm.top = vm.top + 1
+    vm.open_frame(callee, linked.shapes[callee_id.to_u64()].entry, callee_id, bases, has_dst, dst)?
+    let to = bases
     let args = prog.procs[caller_id.to_u64()].call_arg_regs.view_of()
     for i in 0..arg_count {
         let reg = args[arg_start + i].to_u64()
@@ -439,7 +523,7 @@ priv fn Vm.call(
 
 /// Ends the current frame normally. Returns `false` when it was the outermost.
 priv fn Vm.leave(mut vm: Vm, prog: Program) -> bool {
-    if vm.cur.errors.in_handler {
+    if vm.frames[vm.top].errors.in_handler {
         // Leaving a procedure from inside its handler clears Err.
         vm.err.clear()
     }
@@ -447,19 +531,18 @@ priv fn Vm.leave(mut vm: Vm, prog: Program) -> bool {
 }
 
 priv fn Vm.unwind(mut vm: Vm, prog: Program) -> bool {
-    if vm.frames.is_empty() {
+    if vm.top == 0 {
         return false
     }
-    vm.close_frame(prog.procs[vm.cur.proc_id.to_u64()])
-    let last = vm.frames.len() - 1
-    vm.cur = vm.frames[last].clone()
-    vm.frames.truncate(last)
+    vm.close_frame(prog.procs[vm.frames[vm.top].proc_id.to_u64()])
+    vm.top = vm.top - 1
     true
 }
 
 // ---- Errors -------------------------------------------------------------
 
-/// Start of the statement that holds `pc`, and of the statement after it.
+/// Start of the statement that holds `pc`, and of the statement after it, counted
+/// from the start of the procedure.
 priv fn stmt_bounds(proc: ProcCode, pc: u32) -> (u32, u32) {
     let starts = proc.stmt_starts.view_of()
     let lo: u64 = 0
@@ -479,12 +562,14 @@ priv fn stmt_bounds(proc: ProcCode, pc: u32) -> (u32, u32) {
 
 /// Finds a handler for an error, leaving frames that have none. Returns `false`
 /// when no frame handles it.
-priv fn Vm.handle_error(mut vm: Vm, prog: Program, err: VbaRuntimeErr) -> bool {
+priv fn Vm.handle_error(mut vm: Vm, prog: Program, linked: Linked, err: VbaRuntimeErr) -> bool {
     loop {
-        let bounds = stmt_bounds(prog.procs[vm.cur.proc_id.to_u64()], vm.cur.ip - 1u32)
-        match dispatch_vba_error(mut vm.cur.errors, mut vm.err, err, bounds.0, bounds.1) {
+        let id = vm.frames[vm.top].proc_id.to_u64()
+        let entry = linked.shapes[id].entry
+        let bounds = stmt_bounds(prog.procs[id], vm.frames[vm.top].ip - 1u32 - entry)
+        match dispatch_vba_error(mut vm.frames[vm.top].errors, mut vm.err, err, bounds.0 + entry, bounds.1 + entry) {
             .JumpTo(ip) => {
-                vm.cur.ip = ip
+                vm.frames[vm.top].ip = ip
                 vm.err.source = std.mem.take(mut vm.raised_source)
                 return true
             },
@@ -500,7 +585,7 @@ priv fn Vm.handle_error(mut vm: Vm, prog: Program, err: VbaRuntimeErr) -> bool {
 priv fn Vm.resume_at(mut vm: Vm, move target: Result<u32, VbaRuntimeErr>) -> Result<(), Fault> {
     match target {
         .Ok(ip) => {
-            vm.cur.ip = ip
+            vm.frames[vm.top].ip = ip
             .Ok(())
         },
         .Err(e) => .Err(vba_fault(e)),
@@ -510,8 +595,8 @@ priv fn Vm.resume_at(mut vm: Vm, move target: Result<u32, VbaRuntimeErr>) -> Res
 // ---- Instructions outside the hot loop ----------------------------------
 
 priv fn Vm.builtin(mut vm: Vm, prog: Program, id: Builtin, dst: u16, arg_start: u64, arg_count: u64) -> Result<(), Fault> {
-    let base = vm.cur.bases.vars
-    let regs = prog.procs[vm.cur.proc_id.to_u64()].call_arg_regs.view_of()
+    let base = vm.frames[vm.top].bases.vars
+    let regs = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs.view_of()
     let args: Vec<VbaValue> = Vec.with_capacity(arg_count)
     let read: u64 = 0
     for i in 0..arg_count {
@@ -529,7 +614,7 @@ priv fn Vm.builtin(mut vm: Vm, prog: Program, id: Builtin, dst: u16, arg_start: 
 
 /// Executes any instruction that the main loop does not handle itself.
 priv fn Vm.exec(mut vm: Vm, prog: Program, instr: Instr) -> Result<(), Fault> {
-    let b = vm.cur.bases
+    let b = vm.frames[vm.top].bases
     match instr {
         .ConstStr { dst, const_id } => {
             let text = prog.string_consts[const_id.to_u64()].clone()
@@ -617,7 +702,7 @@ priv fn Vm.exec(mut vm: Vm, prog: Program, instr: Instr) -> Result<(), Fault> {
             return vm.builtin(prog, id, dst, arg_start.to_u64(), arg_count.to_u64())
         },
         .RefLocal { dst, src, ty } => {
-            let loc = RefLocation.local(vm.frames.len().to_u32(), vm.cur.generation, src)
+            let loc = RefLocation.local(vm.top.to_u32(), vm.frames[vm.top].generation, src)
             vm.refs[b.refs + dst.to_u64()] = VarRef { loc, ty }
         },
         .RefElem { dst, array, index } => {
@@ -627,7 +712,7 @@ priv fn Vm.exec(mut vm: Vm, prog: Program, instr: Instr) -> Result<(), Fault> {
             if checked_offset_1d(arr, i) is .Err(e) {
                 return .Err(vba_fault(e))
             }
-            let loc = RefLocation.array_elem(vm.frames.len().to_u32(), vm.cur.generation, array, i)
+            let loc = RefLocation.array_elem(vm.top.to_u32(), vm.frames[vm.top].generation, array, i)
             vm.refs[b.refs + dst.to_u64()] = VarRef { loc, ty }
         },
         .LoadRef { dst, src, ty } => {
@@ -665,23 +750,23 @@ priv fn Vm.exec(mut vm: Vm, prog: Program, instr: Instr) -> Result<(), Fault> {
             return vm.redim(b.arrays + array.to_u64(), lo, hi, preserve)
         },
         .SetHandler { mode } => {
-            vm.cur.errors.set_mode(mode)
+            vm.frames[vm.top].errors.set_mode(mode)
             vm.err.clear()
         },
         .EndHandler => {
-            vm.cur.errors.in_handler = false
+            vm.frames[vm.top].errors.in_handler = false
             vm.err.clear()
         },
         .ResumeRetry => {
-            let target = vm.cur.errors.resume_retry(mut vm.err)
+            let target = vm.frames[vm.top].errors.resume_retry(mut vm.err)
             return vm.resume_at(move target)
         },
         .ResumeNext => {
-            let target = vm.cur.errors.resume_next(mut vm.err)
+            let target = vm.frames[vm.top].errors.resume_next(mut vm.err)
             return vm.resume_at(move target)
         },
         .ResumeLabel { target: label } => {
-            let target = vm.cur.errors.resume_label(mut vm.err, label)
+            let target = vm.frames[vm.top].errors.resume_label(mut vm.err, label)
             return vm.resume_at(move target)
         },
         .ErrNumber { dst } => vm.longs[b.longs + dst.to_u64()] = vm.err.number,
@@ -723,6 +808,542 @@ priv fn Vm.exec(mut vm: Vm, prog: Program, instr: Instr) -> Result<(), Fault> {
 
 // ---- Main loop ----------------------------------------------------------
 
+/// Outcome of one instruction in `step`.
+priv enum Step {
+    Next,
+    /// The outermost frame returned.
+    Finished { value: Option<VbaValue> },
+    Failed { fault: Fault },
+}
+
+priv fn stepped(move r: Result<(), Fault>) -> Step {
+    match r {
+        .Ok(_) => .Next,
+        .Err(f) => .Failed { fault: move f },
+    }
+}
+
+/// Raises the error of a checked operation that `run_fast` did not complete.
+priv fn raised<T>(r: Result<T, VbaRuntimeErr>) -> Step {
+    match r {
+        .Ok(_) => .Failed { fault: .Stop {
+            kind: .InternalDefect,
+            code: "VB5904",
+            message: "instruction stopped without an error",
+        } },
+        .Err(e) => .Failed { fault: vba_fault(e) },
+    }
+}
+
+/// Executes one instruction that `run_fast` stopped at.
+priv fn Vm.step(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Step {
+    let b = vm.frames[vm.top].bases
+    match instr {
+        // `run_fast` completes these whenever the result fits.
+        .AddLong { .. } | .SubLong { .. } | .MulLong { .. } | .NegLong { .. } | .AddLongImm { .. }
+        | .MulLongImm { .. } | .NextLong { .. } | .NextInteger { .. } | .CheckInteger { .. } => {
+            .Failed { fault: vba_fault(VbaRuntimeErr.overflow()) }
+        },
+        .DivLong { lhs, rhs, .. } => {
+            raised(vba_int_div_i32(vm.longs[b.longs + lhs.to_u64()], vm.longs[b.longs + rhs.to_u64()]))
+        },
+        .ModLong { lhs, rhs, .. } => {
+            raised(vba_mod_i32(vm.longs[b.longs + lhs.to_u64()], vm.longs[b.longs + rhs.to_u64()]))
+        },
+        .BinaryDouble { op, lhs, rhs, .. } => {
+            raised(vba_f64_binary(op, vm.doubles[b.doubles + lhs.to_u64()], vm.doubles[b.doubles + rhs.to_u64()]))
+        },
+        .Call { proc_id, arg_start, arg_count, has_dst, dst } => {
+            stepped(vm.call(prog, linked, proc_id, arg_start.to_u64(), arg_count.to_u64(), has_dst, dst))
+        },
+        .ReturnVoid => if vm.leave(prog) { .Next } else { .Finished { value: .None } },
+        .ReturnLong { src } => {
+            let n = vm.longs[b.longs + src.to_u64()]
+            let is_integer = prog.procs[vm.frames[vm.top].proc_id.to_u64()].return_kind == .Integer
+            vm.return_value(prog, if is_integer { .Integer(n.to_i16()) } else { .Long(n) })
+        },
+        .ReturnBool { src } => vm.return_value(prog, .Bool(vm.bools[b.bools + src.to_u64()])),
+        .ReturnDouble { src } => vm.return_value(prog, .Double(vm.doubles[b.doubles + src.to_u64()])),
+        .ReturnStr { src } => vm.return_value(prog, .Str(vm.strs[b.strs + src.to_u64()].clone())),
+        .ReturnVar { src } => {
+            let has_dst = vm.frames[vm.top].has_dst
+            let dst = vm.frames[vm.top].dst
+            let v = vm.vars[b.vars + src.to_u64()].clone()
+            if !vm.leave(prog) {
+                return .Finished { value: .Some(move v) }
+            }
+            if !has_dst {
+                return .Next
+            }
+            stepped(vm.write_slot(.Variant, vm.frames[vm.top].bases.vars + dst.to_u64(), v))
+        },
+        _ => stepped(vm.exec(prog, instr)),
+    }
+}
+
+/// Leaves the frame and stores a value of its declared type in the caller.
+priv fn Vm.return_value(mut vm: Vm, prog: Program, move v: VbaValue) -> Step {
+    let has_dst = vm.frames[vm.top].has_dst
+    let dst = vm.frames[vm.top].dst
+    if !vm.leave(prog) {
+        return .Finished { value: .Some(move v) }
+    }
+    if !has_dst {
+        return .Next
+    }
+    let ty: VbaArrayElemKind = match v {
+        .Integer(_) => .Integer,
+        .Long(_) => .Long,
+        .Bool(_) => .Bool,
+        .Double(_) => .Double,
+        _ => .Str,
+    }
+    stepped(vm.write_slot(ty, vm.frames[vm.top].bases.slot(ty, dst), v))
+}
+
+/// What `run_fast` does after an instruction that does not simply continue.
+@derive(Copy)
+priv enum FastExit {
+    Stop,
+    Leave,
+}
+
+/// Executes instructions until one needs `step`. That one is neither counted nor
+/// started. Every register index is still bounds-checked, and Long arithmetic is
+/// done in 64 bits and range-checked, so wrapping never changes a result here.
+@overflow(wrap)
+priv fn Vm.run_fast(mut vm: Vm, prog: Program, linked: Linked) {
+    let max_steps = vm.limits.max_instructions
+    let max_bytes = vm.limits.max_storage_bytes
+    let max_frames = vm.limits.max_call_frames.to_u64()
+    let longs: [i32] = vm.longs.slice_mut(0, vm.longs.len())
+    let bools: [bool] = vm.bools.slice_mut(0, vm.bools.len())
+    let doubles: [f64] = vm.doubles.slice_mut(0, vm.doubles.len())
+
+    let top = vm.top
+    let live_bytes = vm.live_bytes
+    let steps = vm.steps
+    let pc = vm.frames[top].ip.to_u64()
+    let code: [Instr] = linked.code.view_of()
+    let shapes: [FrameShape] = linked.shapes.view_of()
+    let shape = shapes[vm.frames[top].proc_id.to_u64()]
+    let bl = vm.frames[top].bases.longs
+    let bb = vm.frames[top].bases.bools
+    let bd = vm.frames[top].bases.doubles
+
+    while steps < max_steps {
+        steps = steps + 1
+        pc = pc + 1
+        // An arm continues with the next instruction, or yields why it does not.
+        let exit: FastExit = match code[pc - 1] {
+            .ConstLong { dst, val } => {
+                longs[bl + dst.to_u64()] = val
+                continue
+            },
+            .ConstBool { dst, val } => {
+                bools[bb + dst.to_u64()] = val
+                continue
+            },
+            .MoveLong { dst, src } => {
+                longs[bl + dst.to_u64()] = longs[bl + src.to_u64()]
+                continue
+            },
+            .MoveBool { dst, src } => {
+                bools[bb + dst.to_u64()] = bools[bb + src.to_u64()]
+                continue
+            },
+            .AddLong { dst, lhs, rhs } => {
+                let r = longs[bl + lhs.to_u64()].to_i64() + longs[bl + rhs.to_u64()].to_i64()
+                if fits_long(r) {
+                    longs[bl + dst.to_u64()] = r.to_i32()
+                    continue
+                }
+                .Stop
+            },
+            .SubLong { dst, lhs, rhs } => {
+                let r = longs[bl + lhs.to_u64()].to_i64() - longs[bl + rhs.to_u64()].to_i64()
+                if fits_long(r) {
+                    longs[bl + dst.to_u64()] = r.to_i32()
+                    continue
+                }
+                .Stop
+            },
+            .MulLong { dst, lhs, rhs } => {
+                let r = longs[bl + lhs.to_u64()].to_i64() * longs[bl + rhs.to_u64()].to_i64()
+                if fits_long(r) {
+                    longs[bl + dst.to_u64()] = r.to_i32()
+                    continue
+                }
+                .Stop
+            },
+            .AddLongImm { dst, src, imm } => {
+                let r = longs[bl + src.to_u64()].to_i64() + imm.to_i64()
+                if fits_long(r) {
+                    longs[bl + dst.to_u64()] = r.to_i32()
+                    continue
+                }
+                .Stop
+            },
+            .MulLongImm { dst, src, imm } => {
+                let r = longs[bl + src.to_u64()].to_i64() * imm.to_i64()
+                if fits_long(r) {
+                    longs[bl + dst.to_u64()] = r.to_i32()
+                    continue
+                }
+                .Stop
+            },
+            .NegLong { dst, src } => {
+                let r = 0i64 - longs[bl + src.to_u64()].to_i64()
+                if fits_long(r) {
+                    longs[bl + dst.to_u64()] = r.to_i32()
+                    continue
+                }
+                .Stop
+            },
+            .DivLong { dst, lhs, rhs } => match vba_int_div_i32(longs[bl + lhs.to_u64()], longs[bl + rhs.to_u64()]) {
+                .Ok(n) => {
+                    longs[bl + dst.to_u64()] = n
+                    continue
+                },
+                .Err(_) => .Stop,
+            },
+            .ModLong { dst, lhs, rhs } => match vba_mod_i32(longs[bl + lhs.to_u64()], longs[bl + rhs.to_u64()]) {
+                .Ok(n) => {
+                    longs[bl + dst.to_u64()] = n
+                    continue
+                },
+                .Err(_) => .Stop,
+            },
+            .CheckInteger { src } => {
+                if fits_integer(longs[bl + src.to_u64()].to_i64()) {
+                    continue
+                }
+                .Stop
+            },
+            .AndLong { dst, lhs, rhs } => {
+                longs[bl + dst.to_u64()] = longs[bl + lhs.to_u64()] & longs[bl + rhs.to_u64()]
+                continue
+            },
+            .OrLong { dst, lhs, rhs } => {
+                longs[bl + dst.to_u64()] = longs[bl + lhs.to_u64()] | longs[bl + rhs.to_u64()]
+                continue
+            },
+            .XorLong { dst, lhs, rhs } => {
+                longs[bl + dst.to_u64()] = longs[bl + lhs.to_u64()] ^ longs[bl + rhs.to_u64()]
+                continue
+            },
+            .NotLong { dst, src } => {
+                longs[bl + dst.to_u64()] = -1i32 - longs[bl + src.to_u64()]
+                continue
+            },
+            .CmpLongLt { dst, lhs, rhs } => {
+                bools[bb + dst.to_u64()] = longs[bl + lhs.to_u64()] < longs[bl + rhs.to_u64()]
+                continue
+            },
+            .CmpLongLe { dst, lhs, rhs } => {
+                bools[bb + dst.to_u64()] = longs[bl + lhs.to_u64()] <= longs[bl + rhs.to_u64()]
+                continue
+            },
+            .CmpLongEq { dst, lhs, rhs } => {
+                bools[bb + dst.to_u64()] = longs[bl + lhs.to_u64()] == longs[bl + rhs.to_u64()]
+                continue
+            },
+            .CmpLongNe { dst, lhs, rhs } => {
+                bools[bb + dst.to_u64()] = longs[bl + lhs.to_u64()] != longs[bl + rhs.to_u64()]
+                continue
+            },
+            .CmpLongGt { dst, lhs, rhs } => {
+                bools[bb + dst.to_u64()] = longs[bl + lhs.to_u64()] > longs[bl + rhs.to_u64()]
+                continue
+            },
+            .CmpLongGe { dst, lhs, rhs } => {
+                bools[bb + dst.to_u64()] = longs[bl + lhs.to_u64()] >= longs[bl + rhs.to_u64()]
+                continue
+            },
+            .NotBool { dst, src } => {
+                bools[bb + dst.to_u64()] = !bools[bb + src.to_u64()]
+                continue
+            },
+            .AndBool { dst, lhs, rhs } => {
+                bools[bb + dst.to_u64()] = bools[bb + lhs.to_u64()] && bools[bb + rhs.to_u64()]
+                continue
+            },
+            .OrBool { dst, lhs, rhs } => {
+                bools[bb + dst.to_u64()] = bools[bb + lhs.to_u64()] || bools[bb + rhs.to_u64()]
+                continue
+            },
+            .BoolToLong { dst, src } => {
+                longs[bl + dst.to_u64()] = if bools[bb + src.to_u64()] { -1i32 } else { 0i32 }
+                continue
+            },
+            .LongToBool { dst, src } => {
+                bools[bb + dst.to_u64()] = longs[bl + src.to_u64()] != 0i32
+                continue
+            },
+            .ConstDouble { dst, val } => {
+                doubles[bd + dst.to_u64()] = val
+                continue
+            },
+            .MoveDouble { dst, src } => {
+                doubles[bd + dst.to_u64()] = doubles[bd + src.to_u64()]
+                continue
+            },
+            .NegDouble { dst, src } => {
+                doubles[bd + dst.to_u64()] = -doubles[bd + src.to_u64()]
+                continue
+            },
+            .LongToDouble { dst, src } => {
+                doubles[bd + dst.to_u64()] = longs[bl + src.to_u64()].to_f64()
+                continue
+            },
+            .BinaryDouble { op, dst, lhs, rhs } => {
+                match vba_f64_binary(op, doubles[bd + lhs.to_u64()], doubles[bd + rhs.to_u64()]) {
+                    .Ok(x) => {
+                        doubles[bd + dst.to_u64()] = x
+                        continue
+                    },
+                    .Err(_) => .Stop,
+                }
+            },
+            .CmpDouble { op, dst, lhs, rhs } => {
+                let order = vba_compare_f64(doubles[bd + lhs.to_u64()], doubles[bd + rhs.to_u64()])
+                bools[bb + dst.to_u64()] = order_satisfies(op, order)
+                continue
+            },
+            .Jump { target } => {
+                pc = target.to_u64()
+                continue
+            },
+            .JumpIfFalse { cond, target } => {
+                if !bools[bb + cond.to_u64()] {
+                    pc = jump_to(target)
+                }
+                continue
+            },
+            .JumpUnlessLt { lhs, rhs, target } => {
+                if longs[bl + lhs.to_u64()] >= longs[bl + rhs.to_u64()] {
+                    pc = jump_to(target)
+                }
+                continue
+            },
+            .JumpUnlessLe { lhs, rhs, target } => {
+                if longs[bl + lhs.to_u64()] > longs[bl + rhs.to_u64()] {
+                    pc = jump_to(target)
+                }
+                continue
+            },
+            .JumpUnlessEq { lhs, rhs, target } => {
+                if longs[bl + lhs.to_u64()] != longs[bl + rhs.to_u64()] {
+                    pc = jump_to(target)
+                }
+                continue
+            },
+            .JumpUnlessNe { lhs, rhs, target } => {
+                if longs[bl + lhs.to_u64()] == longs[bl + rhs.to_u64()] {
+                    pc = jump_to(target)
+                }
+                continue
+            },
+            .JumpUnlessLtImm { lhs, imm, target } => {
+                if longs[bl + lhs.to_u64()] >= imm {
+                    pc = jump_to(target)
+                }
+                continue
+            },
+            .JumpUnlessGtImm { lhs, imm, target } => {
+                if longs[bl + lhs.to_u64()] <= imm {
+                    pc = jump_to(target)
+                }
+                continue
+            },
+            .JumpUnlessEqImm { lhs, imm, target } => {
+                if longs[bl + lhs.to_u64()] != imm {
+                    pc = jump_to(target)
+                }
+                continue
+            },
+            .JumpUnlessNeImm { lhs, imm, target } => {
+                if longs[bl + lhs.to_u64()] == imm {
+                    pc = jump_to(target)
+                }
+                continue
+            },
+            .NextLong { counter, limit, step, target } => {
+                let r = longs[bl + counter.to_u64()].to_i64() + step.to_i64()
+                if fits_long(r) {
+                    longs[bl + counter.to_u64()] = r.to_i32()
+                    if loop_goes_on(r, step, longs[bl + limit.to_u64()]) {
+                        pc = jump_to(target)
+                    }
+                    continue
+                }
+                .Stop
+            },
+            .NextInteger { counter, limit, step, target } => {
+                let r = longs[bl + counter.to_u64()].to_i64() + step.to_i64()
+                if fits_integer(r) {
+                    longs[bl + counter.to_u64()] = r.to_i32()
+                    if loop_goes_on(r, step, longs[bl + limit.to_u64()]) {
+                        pc = jump_to(target)
+                    }
+                    continue
+                }
+                .Stop
+            },
+            .Call { proc_id, arg_start, arg_count, has_dst, dst } => {
+                let callee = shapes[proc_id.to_u64()]
+                let nl = bl + shape.longs
+                let nb = bb + shape.bools
+                let nd = bd + shape.doubles
+                let fits = callee.is_plain &&
+                    top + 2 <= max_frames && top + 1 < vm.frames.len() &&
+                    callee.bytes <= max_bytes && live_bytes <= max_bytes - callee.bytes &&
+                    nl + callee.longs <= longs.len && nb + callee.bools <= bools.len && nd + callee.doubles <= doubles.len
+                if fits {
+                    for i in 0..callee.longs {
+                        longs[nl + i] = 0i32
+                    }
+                    for i in 0..callee.bools {
+                        bools[nb + i] = false
+                    }
+                    for i in 0..callee.doubles {
+                        doubles[nd + i] = 0.0
+                    }
+                    let to_l = nl
+                    let to_b = nb
+                    let to_d = nd
+                    let proc = prog.procs[proc_id.to_u64()]
+                    let args: [u16] = prog.procs[vm.frames[top].proc_id.to_u64()].call_arg_regs.view_of()
+                    for i in 0..arg_count.to_u64() {
+                        let reg = args[arg_start.to_u64() + i].to_u64()
+                        match proc.param_kinds[i] {
+                            .Bool => {
+                                bools[to_b] = bools[bb + reg]
+                                to_b = to_b + 1
+                            },
+                            .Double => {
+                                doubles[to_d] = doubles[bd + reg]
+                                to_d = to_d + 1
+                            },
+                            // The verifier gives a plain frame no other parameter.
+                            _ => {
+                                longs[to_l] = longs[bl + reg]
+                                to_l = to_l + 1
+                            },
+                        }
+                    }
+                    vm.frames[top].ip = pc.to_u32()
+                    top = top + 1
+                    vm.frames[top] = Frame {
+                        proc_id,
+                        ip: callee.entry,
+                        generation: (steps & 0xFFFF_FFFF).to_u32(),
+                        has_dst,
+                        dst,
+                        // The other windows are empty, and start where the caller's end.
+                        bases: Bases {
+                            longs: nl,
+                            bools: nb,
+                            doubles: nd,
+                            strs: vm.strs.len(),
+                            vars: vm.vars.len(),
+                            refs: vm.refs.len(),
+                            arrays: vm.arrays.len(),
+                        },
+                        errors: FrameErrorState.new(),
+                    }
+                    live_bytes = live_bytes + callee.bytes
+                    shape = callee
+                    bl = nl
+                    bb = nb
+                    bd = nd
+                    pc = callee.entry.to_u64()
+                    continue
+                }
+                .Stop
+            },
+            .ReturnLong { src } => {
+                if shape.is_plain && top > 0 && !vm.frames[top].errors.in_handler {
+                    if vm.frames[top].has_dst {
+                        let to = vm.frames[top - 1].bases.longs + vm.frames[top].dst.to_u64()
+                        longs[to] = longs[bl + src.to_u64()]
+                    }
+                    .Leave
+                } else {
+                    .Stop
+                }
+            },
+            .ReturnBool { src } => {
+                if shape.is_plain && top > 0 && !vm.frames[top].errors.in_handler {
+                    if vm.frames[top].has_dst {
+                        let to = vm.frames[top - 1].bases.bools + vm.frames[top].dst.to_u64()
+                        bools[to] = bools[bb + src.to_u64()]
+                    }
+                    .Leave
+                } else {
+                    .Stop
+                }
+            },
+            .ReturnDouble { src } => {
+                if shape.is_plain && top > 0 && !vm.frames[top].errors.in_handler {
+                    if vm.frames[top].has_dst {
+                        let to = vm.frames[top - 1].bases.doubles + vm.frames[top].dst.to_u64()
+                        doubles[to] = doubles[bd + src.to_u64()]
+                    }
+                    .Leave
+                } else {
+                    .Stop
+                }
+            },
+            .ReturnVoid => {
+                if shape.is_plain && top > 0 && !vm.frames[top].errors.in_handler { .Leave } else { .Stop }
+            },
+            _ => .Stop,
+        }
+
+        if exit is .Stop {
+            steps = steps - 1
+            pc = pc - 1
+            break
+        }
+        live_bytes = live_bytes - shape.bytes
+        top = top - 1
+        shape = shapes[vm.frames[top].proc_id.to_u64()]
+        bl = vm.frames[top].bases.longs
+        bb = vm.frames[top].bases.bools
+        bd = vm.frames[top].bases.doubles
+        pc = vm.frames[top].ip.to_u64()
+    }
+    vm.top = top
+    vm.live_bytes = live_bytes
+    vm.steps = steps
+    vm.frames[top].ip = pc.to_u32()
+}
+
+/// Target of a conditional jump that is taken. Without the barrier LLVM turns the
+/// jump into a select. The next instruction then waits for the compared values,
+/// where a branch would be predicted, and a tight loop takes half as long again.
+@inline(always)
+priv fn jump_to(target: u32) -> u64 {
+    target.to_u64().black_box()
+}
+
+@inline(always)
+priv fn fits_long(r: i64) -> bool {
+    r >= LONG_MIN_I64 && r <= LONG_MAX_I64
+}
+
+@inline(always)
+priv fn fits_integer(r: i64) -> bool {
+    r >= -32768 && r <= 32767
+}
+
+/// Whether a For loop continues after its counter became `n`. A zero step counts up.
+@inline(always)
+priv fn loop_goes_on(n: i64, step: i32, limit: i32) -> bool {
+    if step >= 0i32 { n <= limit.to_i64() } else { n >= limit.to_i64() }
+}
+
 priv fn new_vm(limits: Limits) -> Vm {
     Vm {
         limits,
@@ -731,20 +1352,12 @@ priv fn new_vm(limits: Limits) -> Vm {
         output: "",
         err: ErrObject.new(),
         raised_source: "",
-        cur: Frame {
-            proc_id: 0u32,
-            ip: 0u32,
-            generation: 0u32,
-            has_dst: false,
-            dst: 0u16,
-            bases: Bases { longs: 0, bools: 0, strs: 0, doubles: 0, vars: 0, refs: 0, arrays: 0 },
-            errors: FrameErrorState.new(),
-        },
+        top: 0,
         frames: [],
         longs: [],
         bools: [],
-        strs: [],
         doubles: [],
+        strs: [],
         vars: [],
         refs: [],
         arrays: [],
@@ -765,6 +1378,7 @@ pub fn run_verified(
     limits: Limits,
 ) -> Result<VmResult, Diagnostic> {
     let prog = vp.program
+    let linked = vp.linked
     let mod_name = prog.module_name
     if proc_id.to_u64() >= prog.procs.len() {
         return .Err(run_diag(
@@ -807,7 +1421,8 @@ pub fn run_verified(
     }
 
     let vm = new_vm(limits)
-    if vm.open_frame(entry_proc, proc_id, false, 0u16) is .Err(.Stop { kind, code, message }) {
+    let bottom = Bases { longs: 0, bools: 0, doubles: 0, strs: 0, vars: 0, refs: 0, arrays: 0 }
+    if vm.open_frame(entry_proc, linked.shapes[proc_id.to_u64()].entry, proc_id, bottom, false, 0u16) is .Err(.Stop { kind, code, message }) {
         return .Err(run_diag(mod_name, 1u32, kind, code, message))
     }
     for i in 0..long_args.len {
@@ -815,285 +1430,30 @@ pub fn run_verified(
     }
 
     loop {
-        let proc = prog.procs[vm.cur.proc_id.to_u64()]
-        let pc = vm.cur.ip.to_u64()
+        vm.run_fast(prog, linked)
+        let id = vm.frames[vm.top].proc_id.to_u64()
+        let pc = vm.frames[vm.top].ip.to_u64()
+        let line = prog.procs[id].stmt_lines[pc - linked.shapes[id].entry.to_u64()]
         if vm.steps >= limits.max_instructions {
             return .Err(run_diag(
                 mod_name,
-                proc.stmt_lines[pc],
+                line,
                 .PolicyStop,
                 "VB5002",
                 "instruction count exceeds limit of ${limits.max_instructions}",
             ))
         }
         vm.steps = vm.steps + 1
-        vm.cur.ip = vm.cur.ip + 1u32
-        let instr = proc.code[pc]
-        let bl = vm.cur.bases.longs
-        let bb = vm.cur.bases.bools
-        let bd = vm.cur.bases.doubles
-
-        // Each arm either completes and continues the loop, or yields a fault.
-        let fault: Fault = match instr {
-            .ConstLong { dst, val } => {
-                vm.longs[bl + dst.to_u64()] = val
-                continue
+        vm.frames[vm.top].ip = vm.frames[vm.top].ip + 1u32
+        match vm.step(prog, linked, linked.code[pc]) {
+            .Next => {},
+            .Finished { value } => return .Ok(vm.finish(value)),
+            .Failed { fault: .Stop { kind, code, message } } => {
+                return .Err(run_diag(mod_name, line, kind, code, message))
             },
-            .ConstBool { dst, val } => {
-                vm.bools[bb + dst.to_u64()] = val
-                continue
-            },
-            .MoveLong { dst, src } => {
-                vm.longs[bl + dst.to_u64()] = vm.longs[bl + src.to_u64()]
-                continue
-            },
-            .MoveBool { dst, src } => {
-                vm.bools[bb + dst.to_u64()] = vm.bools[bb + src.to_u64()]
-                continue
-            },
-            .AddLong { dst, lhs, rhs } => {
-                let r = vm.longs[bl + lhs.to_u64()].to_i64() + vm.longs[bl + rhs.to_u64()].to_i64()
-                if r >= LONG_MIN_I64 && r <= LONG_MAX_I64 {
-                    vm.longs[bl + dst.to_u64()] = r.to_i32()
-                    continue
-                }
-                vba_fault(VbaRuntimeErr.overflow())
-            },
-            .SubLong { dst, lhs, rhs } => {
-                let r = vm.longs[bl + lhs.to_u64()].to_i64() - vm.longs[bl + rhs.to_u64()].to_i64()
-                if r >= LONG_MIN_I64 && r <= LONG_MAX_I64 {
-                    vm.longs[bl + dst.to_u64()] = r.to_i32()
-                    continue
-                }
-                vba_fault(VbaRuntimeErr.overflow())
-            },
-            .MulLong { dst, lhs, rhs } => {
-                let r = vm.longs[bl + lhs.to_u64()].to_i64() * vm.longs[bl + rhs.to_u64()].to_i64()
-                if r >= LONG_MIN_I64 && r <= LONG_MAX_I64 {
-                    vm.longs[bl + dst.to_u64()] = r.to_i32()
-                    continue
-                }
-                vba_fault(VbaRuntimeErr.overflow())
-            },
-            .NegLong { dst, src } => {
-                let r = 0i64 - vm.longs[bl + src.to_u64()].to_i64()
-                if r <= LONG_MAX_I64 {
-                    vm.longs[bl + dst.to_u64()] = r.to_i32()
-                    continue
-                }
-                vba_fault(VbaRuntimeErr.overflow())
-            },
-            .DivLong { dst, lhs, rhs } => match vba_int_div_i32(vm.longs[bl + lhs.to_u64()], vm.longs[bl + rhs.to_u64()]) {
-                .Ok(n) => {
-                    vm.longs[bl + dst.to_u64()] = n
-                    continue
-                },
-                .Err(e) => vba_fault(e),
-            },
-            .ModLong { dst, lhs, rhs } => match vba_mod_i32(vm.longs[bl + lhs.to_u64()], vm.longs[bl + rhs.to_u64()]) {
-                .Ok(n) => {
-                    vm.longs[bl + dst.to_u64()] = n
-                    continue
-                },
-                .Err(e) => vba_fault(e),
-            },
-            .CheckInteger { src } => {
-                let n = vm.longs[bl + src.to_u64()]
-                if n >= -32768i32 && n <= 32767i32 {
-                    continue
-                }
-                vba_fault(VbaRuntimeErr.overflow())
-            },
-            .AndLong { dst, lhs, rhs } => {
-                vm.longs[bl + dst.to_u64()] = vm.longs[bl + lhs.to_u64()] & vm.longs[bl + rhs.to_u64()]
-                continue
-            },
-            .OrLong { dst, lhs, rhs } => {
-                vm.longs[bl + dst.to_u64()] = vm.longs[bl + lhs.to_u64()] | vm.longs[bl + rhs.to_u64()]
-                continue
-            },
-            .XorLong { dst, lhs, rhs } => {
-                vm.longs[bl + dst.to_u64()] = vm.longs[bl + lhs.to_u64()] ^ vm.longs[bl + rhs.to_u64()]
-                continue
-            },
-            .NotLong { dst, src } => {
-                vm.longs[bl + dst.to_u64()] = -1i32 - vm.longs[bl + src.to_u64()]
-                continue
-            },
-            .CmpLongLt { dst, lhs, rhs } => {
-                vm.bools[bb + dst.to_u64()] = vm.longs[bl + lhs.to_u64()] < vm.longs[bl + rhs.to_u64()]
-                continue
-            },
-            .CmpLongLe { dst, lhs, rhs } => {
-                vm.bools[bb + dst.to_u64()] = vm.longs[bl + lhs.to_u64()] <= vm.longs[bl + rhs.to_u64()]
-                continue
-            },
-            .CmpLongEq { dst, lhs, rhs } => {
-                vm.bools[bb + dst.to_u64()] = vm.longs[bl + lhs.to_u64()] == vm.longs[bl + rhs.to_u64()]
-                continue
-            },
-            .CmpLongNe { dst, lhs, rhs } => {
-                vm.bools[bb + dst.to_u64()] = vm.longs[bl + lhs.to_u64()] != vm.longs[bl + rhs.to_u64()]
-                continue
-            },
-            .CmpLongGt { dst, lhs, rhs } => {
-                vm.bools[bb + dst.to_u64()] = vm.longs[bl + lhs.to_u64()] > vm.longs[bl + rhs.to_u64()]
-                continue
-            },
-            .CmpLongGe { dst, lhs, rhs } => {
-                vm.bools[bb + dst.to_u64()] = vm.longs[bl + lhs.to_u64()] >= vm.longs[bl + rhs.to_u64()]
-                continue
-            },
-            .NotBool { dst, src } => {
-                vm.bools[bb + dst.to_u64()] = !vm.bools[bb + src.to_u64()]
-                continue
-            },
-            .AndBool { dst, lhs, rhs } => {
-                vm.bools[bb + dst.to_u64()] = vm.bools[bb + lhs.to_u64()] && vm.bools[bb + rhs.to_u64()]
-                continue
-            },
-            .OrBool { dst, lhs, rhs } => {
-                vm.bools[bb + dst.to_u64()] = vm.bools[bb + lhs.to_u64()] || vm.bools[bb + rhs.to_u64()]
-                continue
-            },
-            .BoolToLong { dst, src } => {
-                vm.longs[bl + dst.to_u64()] = if vm.bools[bb + src.to_u64()] { -1i32 } else { 0i32 }
-                continue
-            },
-            .LongToBool { dst, src } => {
-                vm.bools[bb + dst.to_u64()] = vm.longs[bl + src.to_u64()] != 0i32
-                continue
-            },
-            .ConstDouble { dst, val } => {
-                vm.doubles[bd + dst.to_u64()] = val
-                continue
-            },
-            .MoveDouble { dst, src } => {
-                vm.doubles[bd + dst.to_u64()] = vm.doubles[bd + src.to_u64()]
-                continue
-            },
-            .NegDouble { dst, src } => {
-                vm.doubles[bd + dst.to_u64()] = -vm.doubles[bd + src.to_u64()]
-                continue
-            },
-            .LongToDouble { dst, src } => {
-                vm.doubles[bd + dst.to_u64()] = vm.longs[bl + src.to_u64()].to_f64()
-                continue
-            },
-            .BinaryDouble { op, dst, lhs, rhs } => {
-                match vba_f64_binary(op, vm.doubles[bd + lhs.to_u64()], vm.doubles[bd + rhs.to_u64()]) {
-                    .Ok(x) => {
-                        vm.doubles[bd + dst.to_u64()] = x
-                        continue
-                    },
-                    .Err(e) => vba_fault(e),
-                }
-            },
-            .CmpDouble { op, dst, lhs, rhs } => {
-                let order = vba_compare_f64(vm.doubles[bd + lhs.to_u64()], vm.doubles[bd + rhs.to_u64()])
-                vm.bools[bb + dst.to_u64()] = order_satisfies(op, order)
-                continue
-            },
-            .Jump { target } => {
-                vm.cur.ip = target
-                continue
-            },
-            .JumpIfFalse { cond, target } => {
-                if !vm.bools[bb + cond.to_u64()] {
-                    vm.cur.ip = target
-                }
-                continue
-            },
-            .Call { proc_id: callee, arg_start, arg_count, has_dst, dst } => {
-                match vm.call(prog, callee, arg_start.to_u64(), arg_count.to_u64(), has_dst, dst) {
-                    .Ok(_) => continue,
-                    .Err(f) => move f,
-                }
-            },
-            .ReturnVoid => {
-                if vm.leave(prog) {
-                    continue
-                }
-                return .Ok(vm.finish(.None))
-            },
-            .ReturnLong { src } => {
-                let n = vm.longs[bl + src.to_u64()]
-                let has_dst = vm.cur.has_dst
-                let dst = vm.cur.dst.to_u64()
-                if vm.leave(prog) {
-                    if has_dst {
-                        vm.longs[vm.cur.bases.longs + dst] = n
-                    }
-                    continue
-                }
-                let is_integer = proc.return_kind == .Integer
-                return .Ok(vm.finish(.Some(if is_integer { .Integer(n.to_i16()) } else { .Long(n) })))
-            },
-            .ReturnBool { src } => {
-                let x = vm.bools[bb + src.to_u64()]
-                let has_dst = vm.cur.has_dst
-                let dst = vm.cur.dst.to_u64()
-                if vm.leave(prog) {
-                    if has_dst {
-                        vm.bools[vm.cur.bases.bools + dst] = x
-                    }
-                    continue
-                }
-                return .Ok(vm.finish(.Some(.Bool(x))))
-            },
-            .ReturnDouble { src } => {
-                let x = vm.doubles[bd + src.to_u64()]
-                let has_dst = vm.cur.has_dst
-                let dst = vm.cur.dst.to_u64()
-                if vm.leave(prog) {
-                    if has_dst {
-                        vm.doubles[vm.cur.bases.doubles + dst] = x
-                    }
-                    continue
-                }
-                return .Ok(vm.finish(.Some(.Double(x))))
-            },
-            .ReturnStr { src } => {
-                let v: VbaValue = .Str(vm.strs[vm.cur.bases.strs + src.to_u64()].clone())
-                let has_dst = vm.cur.has_dst
-                let dst = vm.cur.dst.to_u64()
-                if !vm.leave(prog) {
-                    return .Ok(vm.finish(.Some(move v)))
-                }
-                if !has_dst {
-                    continue
-                }
-                match vm.write_slot(.Str, vm.cur.bases.strs + dst, v) {
-                    .Ok(_) => continue,
-                    .Err(f) => move f,
-                }
-            },
-            .ReturnVar { src } => {
-                let v = vm.vars[vm.cur.bases.vars + src.to_u64()].clone()
-                let has_dst = vm.cur.has_dst
-                let dst = vm.cur.dst.to_u64()
-                if !vm.leave(prog) {
-                    return .Ok(vm.finish(.Some(move v)))
-                }
-                if !has_dst {
-                    continue
-                }
-                match vm.write_slot(.Variant, vm.cur.bases.vars + dst, v) {
-                    .Ok(_) => continue,
-                    .Err(f) => move f,
-                }
-            },
-            _ => match vm.exec(prog, instr) {
-                .Ok(_) => continue,
-                .Err(f) => move f,
-            },
-        }
-
-        match fault {
-            .Stop { kind, code, message } => return .Err(run_diag(mod_name, proc.stmt_lines[pc], kind, code, message)),
-            .Vba { err } => {
-                if !vm.handle_error(prog, err) {
-                    return .Err(uncaught_diag(mod_name, proc.stmt_lines[pc], err))
+            .Failed { fault: .Vba { err } } => {
+                if !vm.handle_error(prog, linked, err) {
+                    return .Err(uncaught_diag(mod_name, line, err))
                 }
             },
         }

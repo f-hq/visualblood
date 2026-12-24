@@ -276,28 +276,25 @@ priv fn Compiler.mark_stmt(mut c: Compiler) {
     }
 }
 
-/// Emits a jump whose target is filled in later by `patch`.
-priv fn Compiler.emit_jump(mut c: Compiler) -> u32 {
+/// Emits an instruction and returns its place, for `patch`.
+priv fn Compiler.emit_at(mut c: Compiler, instr: Instr) -> u32 {
     let at = c.here()
-    c.emit(.Jump { target: 0u32 })
+    c.emit(instr)
     at
 }
 
+/// Emits a jump whose target is filled in later by `patch`.
+priv fn Compiler.emit_jump(mut c: Compiler) -> u32 {
+    c.emit_at(.Jump { target: 0u32 })
+}
+
 priv fn Compiler.emit_jump_if_false(mut c: Compiler, cond: u16) -> u32 {
-    let at = c.here()
-    c.emit(.JumpIfFalse { cond, target: 0u32 })
-    at
+    c.emit_at(.JumpIfFalse { cond, target: 0u32 })
 }
 
 priv fn Compiler.patch_to(mut c: Compiler, at: u32, target: u32) {
     let i = at.to_u64()
-    let instr = c.code[i]
-    c.code[i] = match instr {
-        .JumpIfFalse { cond, .. } => .JumpIfFalse { cond, target },
-        .SetHandler { .. } => .SetHandler { mode: .GoToLabel { target_ip: target } },
-        .ResumeLabel { .. } => .ResumeLabel { target },
-        _ => .Jump { target },
-    }
+    c.code[i] = with_jump_target(c.code[i], target)
 }
 
 /// Points the jump at `at` to the next instruction.
@@ -544,10 +541,23 @@ priv fn Compiler.bind_expr(mut c: Compiler, m: Module, id: u32, want: Option<Val
         .Call { name, args } => c.bind_call_expr(m, name, args.view_of(), want, expr.span),
         .Unary { op, operand } => c.bind_unary(m, op, operand, want),
         .Binary { op, lhs, rhs } => {
+            if literal_operand(m, lhs) is .Some(k) && (op == .Add || op == .Mul) {
+                let .Some(b) = c.bind_expr(m, rhs, .None) else { return .None }
+                if c.apply_literal(op, b, k, want) is .Some(v) {
+                    return .Some(v)
+                }
+                let a = c.emit_whole(k.val, k.is_integer, .None)
+                return .Some(c.apply_binary(op, a, b, want))
+            }
             let .Some(a) = c.bind_expr(m, lhs, .None) else {
                 // Still bind the other side, so its errors are reported too.
                 let _ = c.bind_expr(m, rhs, .None)
                 return .None
+            }
+            if literal_operand(m, rhs) is .Some(k) {
+                if c.apply_literal(op, a, k, want) is .Some(v) {
+                    return .Some(v)
+                }
             }
             let held = c.hold(a, m, [rhs])
             let .Some(b) = c.bind_expr(m, rhs, .None) else { return .None }
@@ -801,6 +811,41 @@ priv fn binary_type(op: BinaryOp, a: VbaArrayElemKind, b: VbaArrayElemKind) -> V
             }
         },
     }
+}
+
+/// A whole-number literal as an operand.
+@derive(Copy)
+priv struct Literal {
+    val: i32,
+    is_integer: bool,
+}
+
+priv fn literal_operand(m: Module, id: u32) -> Option<Literal> {
+    match m.exprs[id.to_u64()].kind {
+        .IntLit { val, is_integer } => .Some(Literal { val, is_integer }),
+        .Paren { inner } => literal_operand(m, inner),
+        _ => .None,
+    }
+}
+
+priv fn is_whole(ty: VbaArrayElemKind) -> bool {
+    ty == .Integer || ty == .Long
+}
+
+/// Puts a literal operand into the instruction itself where one exists for that.
+priv fn Compiler.apply_literal(mut c: Compiler, op: BinaryOp, a: Value, k: Literal, want: Option<Value>) -> Option<Value> {
+    if !is_whole(a.ty) || (op != .Add && op != .Sub && op != .Mul) {
+        return .None
+    }
+    let ty = binary_type(op, a.ty, if k.is_integer { .Integer } else { .Long })
+    let dst = c.arith_dest(ty, want)
+    if op == .Mul {
+        c.emit(.MulLongImm { dst, src: a.reg, imm: k.val })
+    } else {
+        // A literal is never negative, so its negation always fits.
+        c.emit(.AddLongImm { dst, src: a.reg, imm: if op == .Sub { 0i32 - k.val } else { k.val } })
+    }
+    .Some(c.check_integer(Value { ty, reg: dst }))
 }
 
 priv fn Compiler.apply_binary(mut c: Compiler, op: BinaryOp, a: Value, b: Value, want: Option<Value>) -> Value {
@@ -1368,13 +1413,67 @@ priv fn Compiler.emit_return(mut c: Compiler) {
     }
 }
 
-/// Emits a condition. A failed one still yields a register, so that the block
-/// around it is bound for its own errors.
-priv fn Compiler.bind_condition(mut c: Compiler, m: Module, id: u32) -> u16 {
+/// Emits a jump, to be patched, that is taken unless the condition holds. A
+/// condition that fails to bind still yields one, so that the block around it is
+/// bound for its own errors.
+priv fn Compiler.emit_jump_unless(mut c: Compiler, m: Module, id: u32) -> u32 {
     c.line = m.exprs[id.to_u64()].span.line
-    match c.bind_expr(m, id, .None) {
+    if m.exprs[id.to_u64()].kind is .Binary { op, lhs, rhs } {
+        if is_comparison(op) {
+            return c.emit_compare_jump(m, op, lhs, rhs)
+        }
+    }
+    let cond = match c.bind_expr(m, id, .None) {
         .Some(v) => c.truth(v, .None).reg,
         .None => 0u16,
+    }
+    c.emit_jump_if_false(cond)
+}
+
+/// `emit_jump_unless` for a comparison. Whole numbers need no Boolean register.
+priv fn Compiler.emit_compare_jump(mut c: Compiler, m: Module, op: BinaryOp, lhs: u32, rhs: u32) -> u32 {
+    let .Some(raw) = c.bind_expr(m, lhs, .None) else {
+        let _ = c.bind_expr(m, rhs, .None)
+        return c.emit_jump_if_false(0u16)
+    }
+    if is_whole(raw.ty) && literal_operand(m, rhs) is .Some(k) {
+        if literal_jump(op, raw.reg, k.val) is .Some(jump) {
+            return c.emit_at(jump)
+        }
+    }
+    let a = c.hold(raw, m, [rhs])
+    let .Some(b) = c.bind_expr(m, rhs, .None) else { return c.emit_jump_if_false(0u16) }
+    if is_whole(a.ty) && is_whole(b.ty) {
+        return c.emit_at(register_jump(op, a.reg, b.reg))
+    }
+    let order = c.compare(op, a, b, .None)
+    c.emit_jump_if_false(c.truth(order, .None).reg)
+}
+
+/// Jump taken unless `lhs op rhs`. The caller patches the target.
+priv fn register_jump(op: BinaryOp, lhs: u16, rhs: u16) -> Instr {
+    let target = 0u32
+    match op {
+        .Lt => .JumpUnlessLt { lhs, rhs, target },
+        .Le => .JumpUnlessLe { lhs, rhs, target },
+        .Gt => .JumpUnlessLt { lhs: rhs, rhs: lhs, target },
+        .Ge => .JumpUnlessLe { lhs: rhs, rhs: lhs, target },
+        .Ne => .JumpUnlessNe { lhs, rhs, target },
+        _ => .JumpUnlessEq { lhs, rhs, target },
+    }
+}
+
+/// Jump taken unless `lhs op imm`, or `.None` at the one bound where the next
+/// whole number does not exist.
+priv fn literal_jump(op: BinaryOp, lhs: u16, imm: i32) -> Option<Instr> {
+    let target = 0u32
+    match op {
+        .Lt => .Some(.JumpUnlessLtImm { lhs, imm, target }),
+        .Gt => .Some(.JumpUnlessGtImm { lhs, imm, target }),
+        .Le => if imm == std.i32.MAX { .None } else { .Some(.JumpUnlessLtImm { lhs, imm: imm + 1i32, target }) },
+        .Ge => if imm == std.i32.MIN { .None } else { .Some(.JumpUnlessGtImm { lhs, imm: imm - 1i32, target }) },
+        .Ne => .Some(.JumpUnlessNeImm { lhs, imm, target }),
+        _ => .Some(.JumpUnlessEqImm { lhs, imm, target }),
     }
 }
 
@@ -1385,8 +1484,7 @@ priv fn Compiler.bind_if(mut c: Compiler, m: Module, arms: [IfArm], else_body: [
     for i in 0..arms.len {
         let arm = arms[i]
         c.mark_stmt()
-        let cond = c.bind_condition(m, arm.cond)
-        let skip = c.emit_jump_if_false(cond)
+        let skip = c.emit_jump_unless(m, arm.cond)
         c.release_temps()
         c.bind_block(m, arm.body.view_of())
         if i + 1 < arms.len || else_body.len > 0 {
@@ -1477,8 +1575,26 @@ priv fn Compiler.bind_for(
         c.emit(.ConstBool { dst: ready.reg, val: true })
     }
 
+    let whole_step = whole_counter_step(m, counter, step)
     let top = c.here()
     c.release_temps()
+    if whole_step is .Some(w) {
+        let op: BinaryOp = if w.by >= 0i32 { .Le } else { .Ge }
+        let exit = c.emit_at(register_jump(op, w.reg, limit.reg))
+        c.loops.push(LoopScope { var_name: var_name.clone(), exits: [exit] })
+        let body_start = c.here()
+        c.bind_block(m, body)
+        c.line = end_line
+        c.mark_stmt()
+        c.emit_ready_check(ready)
+        c.emit(if ty == .Integer {
+            .NextInteger { counter: w.reg, limit: limit.reg, step: w.by, target: body_start }
+        } else {
+            .NextLong { counter: w.reg, limit: limit.reg, step: w.by, target: body_start }
+        })
+        c.close_loop()
+        return
+    }
     if direction is .Some(is_up) {
         c.emit_limit_test(counter, if is_up { .Le } else { .Ge }, limit, more, span)
     } else {
@@ -1496,16 +1612,7 @@ priv fn Compiler.bind_for(
     c.bind_block(m, body)
     c.line = end_line
     c.mark_stmt()
-    if c.has_jumps {
-        // A jump or a failed header can reach the body without a valid limit.
-        let bad = c.temp_of(.Bool)
-        c.emit(.NotBool { dst: bad.reg, src: ready.reg })
-        let skip = c.emit_jump_if_false(bad.reg)
-        let number = c.emit_whole(ERR_LOOP_NOT_INITIALIZED, false, .None)
-        let empty = c.emit_str("", .None)
-        c.emit(.ErrRaise { number: number.reg, source: empty.reg, description: empty.reg })
-        c.patch(skip)
-    }
+    c.emit_ready_check(ready)
     if c.read_variable(counter, var_name, .None, span) is .Some(current) {
         let hint: Option<Value> = if counter.place is .Reg { reg } { .Some(Value { ty, reg }) } else { .None }
         let sum = c.apply_binary(.Add, current, step_by, hint)
@@ -1513,6 +1620,48 @@ priv fn Compiler.bind_for(
     }
     c.emit(.Jump { target: top })
     c.close_loop()
+}
+
+/// A counter in a Long-bank register that moves by a literal step.
+@derive(Copy)
+priv struct WholeStep {
+    reg: u16,
+    by: i32,
+}
+
+/// The common For loop, whose end is one instruction.
+priv fn whole_counter_step(m: Module, counter: Variable, step: Option<u32>) -> Option<WholeStep> {
+    let .Reg { reg } = counter.place else { return .None }
+    if !is_whole(counter.ty) {
+        return .None
+    }
+    let by = match step {
+        .Some(id) => match constant_bound(m, id) {
+            .Some(n) => n,
+            .None => return .None,
+        },
+        .None => 1i32,
+    }
+    // A step that does not fit the counter raises Overflow when the loop starts. A
+    // zero step ends on the budget, and the general form then names the For line.
+    if by == 0i32 || (counter.ty == .Integer && (by < -32768i32 || by > 32767i32)) {
+        return .None
+    }
+    .Some(WholeStep { reg, by })
+}
+
+/// A jump or a failed header can reach the body without a valid limit.
+priv fn Compiler.emit_ready_check(mut c: Compiler, ready: Value) {
+    if !c.has_jumps {
+        return
+    }
+    let bad = c.temp_of(.Bool)
+    c.emit(.NotBool { dst: bad.reg, src: ready.reg })
+    let skip = c.emit_jump_if_false(bad.reg)
+    let number = c.emit_whole(ERR_LOOP_NOT_INITIALIZED, false, .None)
+    let empty = c.emit_str("", .None)
+    c.emit(.ErrRaise { number: number.reg, source: empty.reg, description: empty.reg })
+    c.patch(skip)
 }
 
 priv fn Compiler.emit_limit_test(mut c: Compiler, counter: Variable, op: BinaryOp, limit: Value, more: Value, span: Span) {
@@ -1557,16 +1706,14 @@ priv fn Compiler.bind_do(
 
 /// Leaves the innermost loop when its condition says so.
 priv fn Compiler.emit_loop_exit(mut c: Compiler, m: Module, loop_cond: LoopCond) {
-    let cond = c.bind_condition(m, loop_cond.cond)
+    let unless = c.emit_jump_unless(m, loop_cond.cond)
     let last = c.loops.len() - 1
     if loop_cond.is_until {
-        let stay = c.emit_jump_if_false(cond)
         let leave = c.emit_jump()
         c.loops[last].exits.push(leave)
-        c.patch(stay)
+        c.patch(unless)
     } else {
-        let leave = c.emit_jump_if_false(cond)
-        c.loops[last].exits.push(leave)
+        c.loops[last].exits.push(unless)
     }
     c.release_temps()
 }

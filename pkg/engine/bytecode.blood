@@ -138,6 +138,25 @@ pub enum Instr {
     BoolToStr { dst: u16, src: u16 },
     Jump { target: u32 },
     JumpIfFalse { cond: u16, target: u32 },
+
+    /// Long arithmetic with a constant operand. Overflow is checked as usual.
+    AddLongImm { dst: u16, src: u16, imm: i32 },
+    MulLongImm { dst: u16, src: u16, imm: i32 },
+    /// Compare two Long values, and jump when the named relation does not hold.
+    JumpUnlessLt { lhs: u16, rhs: u16, target: u32 },
+    JumpUnlessLe { lhs: u16, rhs: u16, target: u32 },
+    JumpUnlessEq { lhs: u16, rhs: u16, target: u32 },
+    JumpUnlessNe { lhs: u16, rhs: u16, target: u32 },
+    JumpUnlessLtImm { lhs: u16, imm: i32, target: u32 },
+    JumpUnlessGtImm { lhs: u16, imm: i32, target: u32 },
+    JumpUnlessEqImm { lhs: u16, imm: i32, target: u32 },
+    JumpUnlessNeImm { lhs: u16, imm: i32, target: u32 },
+    /// End of a For loop: adds `step` to the counter and jumps to `target` while
+    /// the counter has not passed the limit. A negative step counts down. The sum
+    /// raises Overflow, and leaves the counter alone, when it does not fit.
+    NextLong { counter: u16, limit: u16, step: i32, target: u32 },
+    /// `NextLong` for a counter that must fit a 16-bit Integer.
+    NextInteger { counter: u16, limit: u16, step: i32, target: u32 },
     Call { proc_id: u32, arg_start: u32, arg_count: u16, has_dst: bool, dst: u16 },
     PrintStr { src: u16 },
     PrintLong { src: u16 },
@@ -148,6 +167,41 @@ pub enum Instr {
     ReturnStr { src: u16 },
     ReturnDouble { src: u16 },
     ReturnVar { src: u16 },
+}
+
+/// Code offset that an instruction can jump to, if it has one.
+pub fn jump_target(instr: Instr) -> Option<u32> {
+    match instr {
+        .Jump { target } | .JumpIfFalse { target, .. } | .ResumeLabel { target } => .Some(target),
+        .JumpUnlessLt { target, .. } | .JumpUnlessLe { target, .. } => .Some(target),
+        .JumpUnlessEq { target, .. } | .JumpUnlessNe { target, .. } => .Some(target),
+        .JumpUnlessLtImm { target, .. } | .JumpUnlessGtImm { target, .. } => .Some(target),
+        .JumpUnlessEqImm { target, .. } | .JumpUnlessNeImm { target, .. } => .Some(target),
+        .NextLong { target, .. } | .NextInteger { target, .. } => .Some(target),
+        .SetHandler { mode: .GoToLabel { target_ip } } => .Some(target_ip),
+        _ => .None,
+    }
+}
+
+/// The same instruction with another jump target.
+pub fn with_jump_target(instr: Instr, target: u32) -> Instr {
+    match instr {
+        .Jump { .. } => .Jump { target },
+        .JumpIfFalse { cond, .. } => .JumpIfFalse { cond, target },
+        .ResumeLabel { .. } => .ResumeLabel { target },
+        .JumpUnlessLt { lhs, rhs, .. } => .JumpUnlessLt { lhs, rhs, target },
+        .JumpUnlessLe { lhs, rhs, .. } => .JumpUnlessLe { lhs, rhs, target },
+        .JumpUnlessEq { lhs, rhs, .. } => .JumpUnlessEq { lhs, rhs, target },
+        .JumpUnlessNe { lhs, rhs, .. } => .JumpUnlessNe { lhs, rhs, target },
+        .JumpUnlessLtImm { lhs, imm, .. } => .JumpUnlessLtImm { lhs, imm, target },
+        .JumpUnlessGtImm { lhs, imm, .. } => .JumpUnlessGtImm { lhs, imm, target },
+        .JumpUnlessEqImm { lhs, imm, .. } => .JumpUnlessEqImm { lhs, imm, target },
+        .JumpUnlessNeImm { lhs, imm, .. } => .JumpUnlessNeImm { lhs, imm, target },
+        .NextLong { counter, limit, step, .. } => .NextLong { counter, limit, step, target },
+        .NextInteger { counter, limit, step, .. } => .NextInteger { counter, limit, step, target },
+        .SetHandler { mode: .GoToLabel { .. } } => .SetHandler { mode: .GoToLabel { target_ip: target } },
+        _ => instr,
+    }
 }
 
 /// An array of a procedure. A fixed one is allocated with its frame.

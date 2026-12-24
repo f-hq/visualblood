@@ -444,3 +444,150 @@ test "vm formats PrintLong and executes move/cmp/not instructions" {
     assert res.output == "42\n"
     assert res.instructions_executed == 9u64
 }
+
+/// Runs one instruction on Long registers 5 and 7, then returns register 0. The
+/// jump forms skip an instruction that sets it to 1.
+priv fn run_long_instr(instr: Instr) -> str {
+    let p = ProcCode {
+        name: "One",
+        param_kinds: [.Long, .Long],
+        return_kind: .Long,
+        num_long_regs: 2u16,
+        num_bool_regs: 0u16,
+        num_str_regs: 0u16,
+        code: [instr, .ConstLong { dst: 0u16, val: 1i32 }, .ReturnLong { src: 0u16 }],
+        stmt_lines: [1u32, 2u32, 3u32],
+        call_arg_regs: [],
+    }
+    // The procedure under test comes second, so its jump targets have to be linked.
+    let first = ProcCode {
+        name: "First",
+        param_kinds: [],
+        return_kind: .Void,
+        num_long_regs: 0u16,
+        num_bool_regs: 0u16,
+        num_str_regs: 0u16,
+        code: [.ReturnVoid],
+        stmt_lines: [1u32],
+        call_arg_regs: [],
+    }
+    let prog = Program { module_name: "T", string_consts: [], procs: [move first, move p], entry_proc: .None }
+    let .Ok(vp) = verify_program(move prog) else { return "refused" }
+    match run_verified(vp, 1u32, [5i32, 7i32], Limits.default()) {
+        .Ok(r) => match r.value {
+            .Some(.Long(n)) => "$n",
+            _ => "no value",
+        },
+        .Err(d) => "${d.code}@${d.span.line}",
+    }
+}
+
+test "compare-and-jump instructions jump exactly when the relation fails" {
+    let to = 2u32
+    let a = 0u16
+    let b = 1u16
+    // "5" is the untouched register, so the jump was taken.
+    assert run_long_instr(.JumpUnlessLt { lhs: a, rhs: b, target: to }) == "1"
+    assert run_long_instr(.JumpUnlessLt { lhs: b, rhs: a, target: to }) == "5"
+    assert run_long_instr(.JumpUnlessLt { lhs: a, rhs: a, target: to }) == "5"
+    assert run_long_instr(.JumpUnlessLe { lhs: a, rhs: a, target: to }) == "1"
+    assert run_long_instr(.JumpUnlessLe { lhs: b, rhs: a, target: to }) == "5"
+    assert run_long_instr(.JumpUnlessEq { lhs: a, rhs: a, target: to }) == "1"
+    assert run_long_instr(.JumpUnlessEq { lhs: a, rhs: b, target: to }) == "5"
+    assert run_long_instr(.JumpUnlessNe { lhs: a, rhs: b, target: to }) == "1"
+    assert run_long_instr(.JumpUnlessNe { lhs: a, rhs: a, target: to }) == "5"
+    assert run_long_instr(.JumpUnlessLtImm { lhs: a, imm: 6i32, target: to }) == "1"
+    assert run_long_instr(.JumpUnlessLtImm { lhs: a, imm: 5i32, target: to }) == "5"
+    assert run_long_instr(.JumpUnlessGtImm { lhs: a, imm: 4i32, target: to }) == "1"
+    assert run_long_instr(.JumpUnlessGtImm { lhs: a, imm: 5i32, target: to }) == "5"
+    assert run_long_instr(.JumpUnlessEqImm { lhs: a, imm: 5i32, target: to }) == "1"
+    assert run_long_instr(.JumpUnlessEqImm { lhs: a, imm: 6i32, target: to }) == "5"
+    assert run_long_instr(.JumpUnlessNeImm { lhs: a, imm: 6i32, target: to }) == "1"
+    assert run_long_instr(.JumpUnlessNeImm { lhs: a, imm: 5i32, target: to }) == "5"
+}
+
+test "loop-end instructions count, stop at the limit and overflow" {
+    let to = 2u32
+    assert run_long_instr(.NextLong { counter: 0u16, limit: 1u16, step: 2i32, target: to }) == "7"
+    assert run_long_instr(.NextLong { counter: 0u16, limit: 1u16, step: 3i32, target: to }) == "1"
+    assert run_long_instr(.NextLong { counter: 0u16, limit: 0u16, step: -1i32, target: to }) == "4"
+    assert run_long_instr(.NextLong { counter: 0u16, limit: 1u16, step: -1i32, target: to }) == "1"
+    assert run_long_instr(.NextLong { counter: 0u16, limit: 1u16, step: 2147483647i32, target: to }) == "VB4006@1"
+    assert run_long_instr(.NextInteger { counter: 0u16, limit: 1u16, step: 2i32, target: to }) == "7"
+    assert run_long_instr(.NextInteger { counter: 0u16, limit: 1u16, step: 32763i32, target: to }) == "VB4006@1"
+}
+
+test "constant-operand arithmetic is range-checked" {
+    let dst = 0u16
+    let src = 0u16
+    assert run_long_instr(.AddLongImm { dst, src, imm: 2147483647i32 }) == "VB4006@1"
+    assert run_long_instr(.MulLongImm { dst, src, imm: 429496730i32 }) == "VB4006@1"
+    assert run_long_instr(.AddLongImm { dst, src, imm: -6i32 }) == "1"
+}
+
+test "verifier rejects bad registers and targets in the compound instructions" {
+    let bad: [Instr] = [
+        .AddLongImm { dst: 2u16, src: 0u16, imm: 1i32 },
+        .MulLongImm { dst: 0u16, src: 2u16, imm: 1i32 },
+        .JumpUnlessLt { lhs: 2u16, rhs: 0u16, target: 0u32 },
+        .JumpUnlessLe { lhs: 0u16, rhs: 2u16, target: 0u32 },
+        .JumpUnlessEq { lhs: 0u16, rhs: 0u16, target: 3u32 },
+        .JumpUnlessNe { lhs: 0u16, rhs: 0u16, target: 3u32 },
+        .JumpUnlessLtImm { lhs: 2u16, imm: 0i32, target: 0u32 },
+        .JumpUnlessGtImm { lhs: 0u16, imm: 0i32, target: 3u32 },
+        .JumpUnlessEqImm { lhs: 2u16, imm: 0i32, target: 0u32 },
+        .JumpUnlessNeImm { lhs: 0u16, imm: 0i32, target: 3u32 },
+        .NextLong { counter: 2u16, limit: 0u16, step: 1i32, target: 0u32 },
+        .NextLong { counter: 0u16, limit: 2u16, step: 1i32, target: 0u32 },
+        .NextInteger { counter: 0u16, limit: 0u16, step: 1i32, target: 3u32 },
+    ]
+    for instr in bad {
+        assert run_long_instr(instr) == "refused"
+    }
+}
+
+test "every instruction with a target can be linked" {
+    let with_target: [Instr] = [
+        .Jump { target: 1u32 },
+        .JumpIfFalse { cond: 0u16, target: 1u32 },
+        .ResumeLabel { target: 1u32 },
+        .SetHandler { mode: .GoToLabel { target_ip: 1u32 } },
+        .JumpUnlessLt { lhs: 1u16, rhs: 2u16, target: 1u32 },
+        .JumpUnlessLe { lhs: 1u16, rhs: 2u16, target: 1u32 },
+        .JumpUnlessEq { lhs: 1u16, rhs: 2u16, target: 1u32 },
+        .JumpUnlessNe { lhs: 1u16, rhs: 2u16, target: 1u32 },
+        .JumpUnlessLtImm { lhs: 1u16, imm: 2i32, target: 1u32 },
+        .JumpUnlessGtImm { lhs: 1u16, imm: 2i32, target: 1u32 },
+        .JumpUnlessEqImm { lhs: 1u16, imm: 2i32, target: 1u32 },
+        .JumpUnlessNeImm { lhs: 1u16, imm: 2i32, target: 1u32 },
+        .NextLong { counter: 1u16, limit: 2u16, step: 3i32, target: 1u32 },
+        .NextInteger { counter: 1u16, limit: 2u16, step: 3i32, target: 1u32 },
+    ]
+    for instr in with_target {
+        let moved = with_jump_target(instr, 9u32)
+        assert jump_target(instr) == .Some(1u32)
+        assert jump_target(moved) == .Some(9u32)
+        assert with_jump_target(moved, 1u32) == instr
+    }
+    assert jump_target(.SetHandler { mode: .ResumeNext }) == .None
+    assert with_jump_target(.ReturnVoid, 9u32) == .ReturnVoid
+}
+
+test "a call through reused registers starts from cleared locals" {
+    let text = "Function F(ByVal n As Long) As Long\nDim x As Long, b As Boolean, d As Double\nIf x <> 0 Or b Or d <> 0 Then F = -1: Exit Function\nx = 9: b = True: d = 2.5\nIf n > 0 Then F = F(n - 1) + 1\nEnd Function\nSub Main()\nDebug.Print F(3) & F(0) & F(5)\nEnd Sub"
+    let .Completed { output } = run_buffer("T", std.bytes.of_str(text), .None, Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    assert output == "305\n"
+}
+
+test "an error in a number-only function keeps the caller's text and arrays" {
+    // The first call makes room for the frame, and the second one reuses it.
+    let text = "Function F(ByVal n As Long) As Long\nF = n * 2147483647\nEnd Function\nSub Main()\nDim s As String, v As Variant, a(1 To 2) As Long\ns = \"kept\": v = \"too\": a(2) = 7\nOn Error Resume Next\na(1) = F(1)\na(1) = F(2)\nDebug.Print s & v & a(2) & Err.Number\nEnd Sub"
+    let .Completed { output } = run_buffer("T", std.bytes.of_str(text), .None, Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    assert output == "kepttoo76\n"
+}

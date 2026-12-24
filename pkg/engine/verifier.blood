@@ -7,6 +7,8 @@ namespace engine
 /// Only `verify_program` can construct this value.
 pub struct VerifiedProgram {
     priv program: Program,
+    /// Built from `program` once it has passed every check.
+    priv linked: Linked,
 }
 
 /// Procedure id of the public parameterless `Sub Main`, if there is one.
@@ -406,6 +408,30 @@ priv fn check_instr(
             check_reg(mod_name, name, line, "Bool", cond, nb, mut diags)
             check_jump_target(mod_name, name, line, target, code_len, mut diags)
         },
+        .AddLongImm { dst, src, .. } | .MulLongImm { dst, src, .. } => {
+            check_reg(mod_name, name, line, "Long", dst, nl, mut diags)
+            check_reg(mod_name, name, line, "Long", src, nl, mut diags)
+        },
+        .JumpUnlessLt { lhs, rhs, target }
+        | .JumpUnlessLe { lhs, rhs, target }
+        | .JumpUnlessEq { lhs, rhs, target }
+        | .JumpUnlessNe { lhs, rhs, target } => {
+            check_reg(mod_name, name, line, "Long", lhs, nl, mut diags)
+            check_reg(mod_name, name, line, "Long", rhs, nl, mut diags)
+            check_jump_target(mod_name, name, line, target, code_len, mut diags)
+        },
+        .JumpUnlessLtImm { lhs, target, .. }
+        | .JumpUnlessGtImm { lhs, target, .. }
+        | .JumpUnlessEqImm { lhs, target, .. }
+        | .JumpUnlessNeImm { lhs, target, .. } => {
+            check_reg(mod_name, name, line, "Long", lhs, nl, mut diags)
+            check_jump_target(mod_name, name, line, target, code_len, mut diags)
+        },
+        .NextLong { counter, limit, target, .. } | .NextInteger { counter, limit, target, .. } => {
+            check_reg(mod_name, name, line, "Long", counter, nl, mut diags)
+            check_reg(mod_name, name, line, "Long", limit, nl, mut diags)
+            check_jump_target(mod_name, name, line, target, code_len, mut diags)
+        },
         .Call { proc_id, arg_start, arg_count, has_dst, dst } => {
             check_call(prog, proc, line, proc_id, arg_start, arg_count, has_dst, dst, mut diags)
         },
@@ -657,5 +683,6 @@ pub fn verify_program(move prog: Program) -> Result<VerifiedProgram, Vec<Diagnos
     if diags.len() > 0 {
         return .Err(move diags)
     }
-    .Ok(VerifiedProgram { program: move prog })
+    let linked = link(prog)
+    .Ok(VerifiedProgram { program: move prog, linked: move linked })
 }
