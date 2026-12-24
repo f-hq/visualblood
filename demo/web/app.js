@@ -1,328 +1,18 @@
-// The page: editor, worker control and readouts. The engine itself runs in worker.js.
+// Starts Visual Blood 98: loads the engine and the programs, and wires the windows together.
+
+import { Drips, paintWallpaper } from "./blood.js";
+import { msgBox, openWindow, startDesktop, watchActive } from "./desktop.js";
+import { Engine, describe } from "./engine.js";
+import { connect, startDungeon, startMines, startSnake } from "./games.js";
+import { edit, startIde } from "./ide.js";
+import { loadPrograms, programs, watchSource } from "./programs.js";
 
 /** What Excel returned for the probes, written by tools/reference in this repository. */
 const EXCEL_RECORD = "examples/VbaProbes.excel.json";
-
-/** A run without a result after this time ends with its worker. */
-const DEADLINE_MS = 5000;
-const UNLIMITED = 2n ** 64n - 1n;
-
-const PRESETS = {
-  hello: {
-    file: "hello.bas",
-    budget: 1_000_000,
-    note: "Debug.Print writes to the Immediate window. That is the whole program.",
-  },
-  fib: {
-    file: "fib_batch.bas",
-    budget: 100_000_000,
-    note: "Fibonacci(20), one hundred times, without remembering anything. The answer is 676500 every time.",
-  },
-  loop: {
-    file: "infinite_loop.bas",
-    budget: 1_000_000,
-    note: `The budget ends this program first. Tick "No budget" to end it yourself with Terminate, or wait ${DEADLINE_MS / 1000} seconds and the page will do it.`,
-  },
-  probes: {
-    file: "VbaProbes.bas",
-    entry: "VbaProbes.ProbeReport",
-    budget: 1_000_000,
-    note: "Twelve places where VBA surprises people. Run compares each result with a recording of Microsoft Excel, VBA 7.1.",
-  },
-};
-
-const OUTCOMES = {
-  0: ["Completed", "The program finished."],
-  3: ["Invalid source", "The program was refused before it ran."],
-  4: ["VBA error", "The program stopped on a VBA error, as written."],
-  5: ["Limit reached", "The program was still running. It is not running now."],
-  6: ["Unsupported", "Valid VBA that Visual Blood does not support yet."],
-  70: ["Internal defect", "This one is our fault."],
-};
+const RUNAWAY_BUDGET = 1_000_000;
 
 const $ = (id) => document.getElementById(id);
 const count = new Intl.NumberFormat("en-US");
-const sources = {};
-let excel; // The recorded observation of the probes.
-
-let module;
-let worker;
-let ready = false;
-let active = null; // The run in progress: { id, type, started, timer, frame }.
-let nextId = 1;
-let ended = 0;
-let preset;
-
-function setStatus(text, tone = "") {
-  $("p-status").textContent = text;
-  $("p-status").dataset.tone = tone;
-}
-
-function micros(value) {
-  return `${count.format(Math.round(value))} \u00b5s`;
-}
-
-function bytes(value) {
-  return `${count.format(value)} bytes`;
-}
-
-function updateControls() {
-  $("run").disabled = !ready || active !== null;
-  $("check").disabled = !ready || active !== null;
-  $("terminate").disabled = active === null;
-}
-
-// ---- Worker ----
-
-function startWorker() {
-  ready = false;
-  const mine = new Worker("worker.js", { type: "module" });
-  worker = mine;
-  mine.onmessage = ({ data }) => {
-    // A worker that was replaced may still have a message in the queue.
-    if (mine === worker) receive(data);
-  };
-  mine.onerror = (event) => {
-    if (mine === worker) receive({ type: "crash", message: event.message || "the worker did not load" });
-  };
-  mine.postMessage({ type: "load", module });
-  updateControls();
-}
-
-function receive(data) {
-  if (data.type === "ready") {
-    ready = true;
-    $("p-clock").textContent = micros(data.clockStep);
-    $("p-memory").textContent = bytes(data.memoryBytes);
-    if ($("p-status").textContent === "Loading") {
-      setStatus("Ready");
-      $("message").textContent = "Ready. No ActiveX controls were installed.";
-    }
-    updateControls();
-  } else if (data.type === "crash") {
-    const wasReady = ready;
-    finish();
-    show("Engine trap", "bad", "", `${data.message}\n`, "The engine trapped. This one is our fault.");
-    // A worker that never loaded would fail again, so only a working one is replaced.
-    if (wasReady) replaceWorker();
-  } else if (active !== null && data.id === active.id) {
-    const checked = active.type === "check";
-    // Only the probe report has a recording to compare with.
-    const isReport = active.preset === "probes" && /^(VbaProbes\.)?ProbeReport$/i.test(active.entry);
-    finish();
-    const [label, text] = OUTCOMES[data.status] ?? OUTCOMES[70];
-    const ok = data.status === 0;
-    $("p-code").textContent = data.status;
-    $("p-elapsed").textContent = micros(data.elapsed);
-    $("p-memory").textContent = bytes(data.memoryBytes);
-    show(
-      ok && checked ? "Checked" : label,
-      ok ? "" : "bad",
-      data.output,
-      data.diagnostics,
-      ok && checked ? "No objections. Nothing ran." : text,
-    );
-    if (ok && !checked && isReport) compareWithExcel(data.output);
-  }
-}
-
-function replaceWorker() {
-  worker.terminate();
-  ended += 1;
-  $("p-killed").textContent = count.format(ended);
-  startWorker();
-}
-
-// ---- Runs ----
-
-function start(type) {
-  if (!ready || active !== null) return;
-  const unlimited = $("no-budget").checked;
-  if (!unlimited && !$("budget").reportValidity()) return;
-  const budget = unlimited ? UNLIMITED : BigInt($("budget").value || 0);
-  const entry = $("entry").value.trim();
-
-  active = { id: nextId++, type, preset, entry, started: performance.now() };
-  active.timer = setTimeout(() => stop(`No result after ${DEADLINE_MS / 1000} seconds. The page ended the worker.`), DEADLINE_MS);
-  active.frame = requestAnimationFrame(tick);
-  setStatus("Running", "busy");
-  $("p-code").textContent = "";
-  showOutput("");
-  $("diagnostics").replaceChildren();
-  $("message").textContent = type === "run" ? "Running in a worker." : "Checking in a worker.";
-  updateControls();
-  worker.postMessage({ type, id: active.id, source: $("source").value, budget, entry });
-}
-
-/** Shows time passing. This page can do that because the program is not on its thread. */
-function tick() {
-  if (active === null) return;
-  $("p-elapsed").textContent = micros((performance.now() - active.started) * 1000);
-  active.frame = requestAnimationFrame(tick);
-}
-
-function finish() {
-  if (active !== null) {
-    clearTimeout(active.timer);
-    cancelAnimationFrame(active.frame);
-    active = null;
-  }
-  updateControls();
-}
-
-function stop(message) {
-  if (active === null) return;
-  $("p-elapsed").textContent = micros((performance.now() - active.started) * 1000);
-  finish();
-  replaceWorker();
-  show("Terminated", "bad", "", "", message);
-}
-
-// ---- Results ----
-
-function show(label, tone, output, diagnostics, message) {
-  setStatus(label, tone);
-  $("message").textContent = message;
-  showOutput(output);
-  const lines = diagnostics.split("\n").filter(Boolean);
-  $("diagnostics").replaceChildren(...lines.map(diagnosticItem));
-
-  if ($("msgbox-toggle").checked) {
-    $("msgbox-text").textContent = output.trimEnd() || [message, ...lines].join("\n\n");
-    $("msgbox-icon").textContent = tone === "bad" ? "\u00d7" : "i";
-    $("msgbox-icon").dataset.tone = tone;
-    if (!$("msgbox").open) $("msgbox").showModal();
-  }
-}
-
-/** Shows program text. VBA ends lines with CR LF, and a page shows CR as a stray character. */
-function showOutput(text) {
-  $("output").textContent = text.replaceAll("\r\n", "\n");
-  $("output").hidden = false;
-  $("comparison").hidden = true;
-}
-
-/** Replaces the plain text of a probe report by a table of its rows beside Excel's. */
-function compareWithExcel(output) {
-  const ours = output.split("\r\n");
-  if (ours.at(-1) === "") ours.pop();
-  const theirs = excel.result.rows;
-  let matched = 0;
-  const rows = Array.from({ length: Math.max(ours.length, theirs.length) }, (_, i) => {
-    const same = ours[i] === theirs[i];
-    if (same) matched += 1;
-    const [name, varType = "", ...value] = (ours[i] ?? "(no row)").split("|");
-    const row = document.createElement("tr");
-    row.dataset.tone = same ? "" : "bad";
-    const head = document.createElement("th");
-    head.scope = "row";
-    head.textContent = name;
-    row.append(head);
-    for (const text of [varType, value.join("|"), same ? "agrees" : `gave ${theirs[i] ?? "no row"}`]) {
-      row.insertCell().textContent = text;
-    }
-    return row;
-  });
-  $("comparison-rows").replaceChildren(...rows);
-  $("comparison").scrollTop = 0;
-  $("comparison").hidden = false;
-  $("output").hidden = true;
-  const all = matched === rows.length;
-  if (!all) setStatus("Differs", "bad");
-  $("message").textContent =
-    `${matched} of ${rows.length} rows match ${excel.reference.host_product} ${excel.reference.office_file_version}.` +
-    (all ? " 100% faithfully cursed." : "");
-}
-
-/** A diagnostic with a position goes to its line when it is pressed. */
-function diagnosticItem(text) {
-  const item = document.createElement("li");
-  const position = /^[^:]*:(\d+):(\d+): /.exec(text);
-  if (position === null) {
-    item.textContent = text;
-    return item;
-  }
-  const button = document.createElement("button");
-  button.type = "button";
-  button.textContent = text;
-  button.title = "Go to this line";
-  button.onclick = () => selectLine(Number(position[1]));
-  item.append(button);
-  return item;
-}
-
-function selectLine(line) {
-  const editor = $("source");
-  const lines = editor.value.split("\n");
-  const at = Math.min(line, lines.length) - 1;
-  const from = lines.slice(0, at).reduce((n, text) => n + text.length + 1, 0);
-  editor.focus();
-  editor.setSelectionRange(from, from + lines[at].length);
-  editor.scrollTop = Math.max(0, (at - 3) * parseFloat(getComputedStyle(editor).lineHeight));
-  updateCaret();
-}
-
-function updateCaret() {
-  const before = $("source").value.slice(0, $("source").selectionStart).split("\n");
-  $("caret").textContent = `Ln ${before.length}, Col ${before.at(-1).length + 1}`;
-}
-
-// ---- Presets ----
-
-function select(name) {
-  preset = name;
-  const { budget, note, entry = "" } = PRESETS[name];
-  for (const tab of document.querySelectorAll("[role=tab]")) {
-    const selected = tab.dataset.preset === name;
-    tab.setAttribute("aria-selected", selected);
-    tab.tabIndex = selected ? 0 : -1;
-    if (selected) $("editor-panel").setAttribute("aria-labelledby", tab.id);
-  }
-  $("source").value = sources[name];
-  $("source").scrollTop = 0;
-  $("source").setSelectionRange(0, 0);
-  $("entry").value = entry;
-  $("budget").value = budget;
-  $("no-budget").checked = false;
-  $("budget").disabled = false;
-  $("note").textContent = note;
-  updateCaret();
-}
-
-for (const tab of document.querySelectorAll("[role=tab]")) {
-  tab.onclick = () => {
-    sources[preset] = $("source").value; // Edits stay with their tab until the page closes.
-    select(tab.dataset.preset);
-  };
-  tab.onkeydown = (event) => {
-    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
-    if (step === undefined) return;
-    const tabs = [...document.querySelectorAll("[role=tab]")];
-    const next = tabs[(tabs.indexOf(tab) + step + tabs.length) % tabs.length];
-    next.click();
-    next.focus();
-  };
-}
-
-$("run").onclick = () => start("run");
-$("check").onclick = () => start("check");
-$("terminate").onclick = () => stop("Worker terminated. The tab did not notice.");
-$("no-budget").onchange = () => { $("budget").disabled = $("no-budget").checked; };
-$("source").onkeydown = (event) => {
-  if (event.key === "F5" || (event.key === "Enter" && (event.ctrlKey || event.metaKey))) {
-    event.preventDefault();
-    start("run");
-  }
-};
-$("entry").onkeydown = (event) => {
-  if (event.key === "Enter" || event.key === "F5") {
-    event.preventDefault();
-    start("run");
-  }
-};
-for (const name of ["keyup", "pointerup", "input"]) $("source").addEventListener(name, updateCaret);
-
-// ---- Loading ----
 
 async function load(path) {
   const response = await fetch(path);
@@ -335,21 +25,146 @@ async function gzipLength(data) {
   return (await new Response(packed).arrayBuffer()).byteLength;
 }
 
+// ---- 12 cursed probes ----
+
+async function runProbes(engine, excel) {
+  if (engine.busy) return;
+  $("probes-verdict").textContent = "Asking VBA.";
+  const { source, entry } = programs.probes;
+  const result = await engine.call("run", source, { entry });
+  if (result.status !== 0) {
+    $("probes-rows").replaceChildren();
+    $("probes-verdict").textContent = `${describe(result).text} ${result.diagnostics}`;
+    return;
+  }
+  const ours = result.output.split("\r\n");
+  if (ours.at(-1) === "") ours.pop();
+  const theirs = excel.result.rows;
+  let matched = 0;
+  const rows = Array.from({ length: Math.max(ours.length, theirs.length) }, (_, i) => {
+    const same = ours[i] === theirs[i];
+    if (same) matched += 1;
+    const [name, ...mine] = (ours[i] ?? "(no row)|").split("|");
+    const row = document.createElement("tr");
+    row.dataset.tone = same ? "" : "bad";
+    const head = document.createElement("th");
+    head.scope = "row";
+    head.textContent = name;
+    row.append(head);
+    const recorded = (theirs[i] ?? "(no row)|").split("|").slice(1);
+    for (const text of [mine.join(" | "), recorded.join(" | "), same ? "MATCH" : "DIFFERS"]) row.insertCell().textContent = text;
+    return row;
+  });
+  $("probes-rows").replaceChildren(...rows);
+  const all = matched === rows.length;
+  $("probes-verdict").textContent = `${matched}/${rows.length} ${all ? "MATCH \u2014 100% Faithfully Cursed" : "MATCH"}`;
+  $("probes-time").textContent = `VBA report ${count.format(Math.round(result.elapsed))} \u00b5s`;
+  $("probes-host").textContent =
+    `Excel column: a recording of ${excel.reference.host_product} ${excel.reference.office_file_version}, VBA ${excel.reference.vba_engine_version}. Each value follows its VarType.`;
+}
+
+// ---- Runaway macro ----
+
+async function launchRunaway(engine) {
+  if (engine.busy) return;
+  $("runaway-launch").disabled = true;
+  $("runaway-status").textContent = "Not responding, on purpose.";
+  const result = await engine.call("run", programs.runaway.source, { budget: RUNAWAY_BUDGET });
+  $("runaway-launch").disabled = false;
+  const time = `${count.format(Math.round(result.elapsed / 100) / 10)} ms`;
+  $("runaway-status").textContent = `${describe(result).label} after ${time}`;
+  if (result.status === 5) {
+    // The module has no host imports, so the macro had nothing to touch a file with.
+    await msgBox(
+      "skull",
+      "Runaway Macro Sandbox",
+      `Macro halted at ${count.format(RUNAWAY_BUDGET)} instructions. Zero files touched. No Windows 98 was harmed.\n\nTime to halt: ${time}`,
+    );
+  } else {
+    await msgBox("info", "Runaway Macro Sandbox", `${describe(result).text}\n\n${result.output}${result.diagnostics}`.trim());
+  }
+}
+
+// ---- Settings that stay in this browser ----
+
+function remembered(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function remember(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // A private window may refuse. The setting then lasts until the page closes.
+  }
+}
+
+// ---- Start ----
+
+const drips = new Drips();
+
+function setDrips(on) {
+  drips.on = on;
+  remember("drips", on ? "on" : "off");
+  $("toggle-drips").setAttribute("aria-checked", on);
+}
+
+function shutDown() {
+  $("start-menu").hidden = true;
+  $("off").showModal();
+}
+
+startDesktop();
+paintWallpaper($("wallpaper"));
+addEventListener("resize", () => paintWallpaper($("wallpaper")));
+setDrips(remembered("drips") !== "off");
+$("toggle-drips").onclick = () => setDrips(!drips.on);
+$("shut-down").onclick = shutDown;
+$("off").onclick = () => $("off").close();
+$("bin").onclick = () => msgBox("info", "Recycle Bin", "The Recycle Bin is empty. Blood has no garbage collector.");
+
 try {
-  const [wasm] = await Promise.all([
+  const [wasm, excel] = await Promise.all([
     load("visualblood.wasm").then((r) => r.arrayBuffer()),
-    load(EXCEL_RECORD).then(async (r) => { excel = await r.json(); }),
-    ...Object.entries(PRESETS).map(async ([name, { file }]) => {
-      sources[name] = (await (await load(`examples/${file}`)).text()).replaceAll("\r\n", "\n");
-    }),
+    load(EXCEL_RECORD).then((r) => r.json()),
+    loadPrograms(load),
   ]);
-  select("hello");
-  module = await WebAssembly.compile(wasm);
-  $("p-raw").textContent = bytes(wasm.byteLength);
-  $("p-imports").textContent = WebAssembly.Module.imports(module).length;
-  startWorker();
-  $("p-gzip").textContent = bytes(await gzipLength(wasm));
+  const module = await WebAssembly.compile(wasm);
+  Engine.module = module;
+  $("about-raw").textContent = `${count.format(wasm.byteLength)} bytes`;
+  $("about-imports").textContent = WebAssembly.Module.imports(module).length;
+  gzipLength(wasm).then((size) => ($("about-gzip").textContent = `${count.format(size)} bytes`));
+
+  startIde();
+  document.addEventListener("viewsource", (event) => edit(event.detail));
+  for (const button of document.querySelectorAll("[data-edit]")) button.onclick = () => edit(button.dataset.edit);
+  $("open-ide").onclick = $("menu-ide").onclick = () => edit($("program").value);
+
+  const wake = {
+    "window-dungeon": connect(startDungeon()),
+    "window-snake": connect(startSnake()),
+    "window-mines": connect(startMines()),
+  };
+  watchActive((element) => {
+    drips.attach(element);
+    wake[element?.id]?.();
+  });
+
+  const probeEngine = new Engine();
+  const probe = () => runProbes(probeEngine, excel);
+  $("window-probes").addEventListener("shown", probe);
+  $("probes-again").onclick = probe;
+  watchSource((name) => name === "probes" && probe());
+
+  const runawayEngine = new Engine();
+  $("runaway-launch").onclick = () => launchRunaway(runawayEngine);
+
+  document.body.dataset.ready = "";
+  openWindow("dungeon");
 } catch (error) {
-  setStatus("Not loaded", "bad");
-  $("message").textContent = `The page could not load the engine. ${error.message}`;
+  await msgBox("skull", "Visual Blood 98", `The page could not start. ${error.message}`);
 }

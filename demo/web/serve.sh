@@ -1,5 +1,5 @@
 #!/bin/sh
-# Assemble the playground in target/web and serve it.
+# Assemble Visual Blood 98 in target/web and serve it.
 #
 # Usage: demo/web/serve.sh [--assemble-only]
 # HOST and PORT select the address. The default is 127.0.0.1:8098.
@@ -13,8 +13,8 @@ cd "$REPO_ROOT"
 mkdir -p target "$SITE/examples"
 blood build bindings/wasm --target wasm32-unknown --emit cdylib --opt 3 --lto thin -o target/visualblood.wasm
 cp target/visualblood.wasm bindings/wasm/visualblood.mjs "$SITE/"
-cp demo/web/index.html demo/web/style.css demo/web/app.js demo/web/worker.js "$SITE/"
-cp tests/examples/hello.bas bench/cases/fib_recursive/fib_batch.bas demo/web/examples/infinite_loop.bas \
+cp demo/web/index.html demo/web/style.css demo/web/*.js demo/web/protocol.mjs "$SITE/"
+cp demo/web/examples/*.bas tests/examples/hello.bas bench/cases/fib_recursive/fib_batch.bas \
     tests/probes/VbaProbes.bas "$SITE/examples/"
 # The rows that Microsoft Excel returned for VbaProbes.bas. The page compares its own run with them.
 cp tests/probes/observations/vba71-win64-excel-en-SG.json "$SITE/examples/VbaProbes.excel.json"
