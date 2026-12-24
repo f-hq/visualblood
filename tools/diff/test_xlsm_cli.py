@@ -90,15 +90,25 @@ class XlsmCliTests(unittest.TestCase):
         done = self.vb("check", self.book)
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
 
-    def test_two_modules_need_a_choice(self) -> None:
+    def test_all_modules_form_one_project(self) -> None:
         both = self.tmp / "both.xlsm"
         pack_xlsm.pack_xlsm([PROBES, HELLO], both)
-        name = pack_xlsm._infer_module_name(HELLO, HELLO.read_bytes())
-        unclear = self.vb("run", both)
-        self.assertEqual((unclear.returncode, unclear.stdout), (3, b""))
-        self.assertIn(b"--module", unclear.stderr)
-        self.assertEqual(self.vb("run", both, "--module", name).stdout, b"Hello, Visual Blood\n")
-        self.assert_matches_excel(self.vb("run", both, "--entry", "VbaProbes.ProbeReport").stdout)
+        self.assertEqual(self.vb("run", both).stdout, b"Hello, Visual Blood\n")
+        self.assert_matches_excel(self.vb("run", both, "--entry", "ProbeReport").stdout)
+        self.assert_matches_excel(self.vb("run", both, "--module", "VbaProbes", "--entry", "ProbeReport").stdout)
+
+    def test_conformance_cases_with_classes_run_from_a_workbook(self) -> None:
+        cases = REPO_ROOT / "tests" / "conformance"
+        rows = json.loads((cases / "observations" / f"{PROFILE}.json").read_text(encoding="utf-8"))["result"]["rows"]
+        excel = dict(row.split("|", 1) for row in rows)
+        for name in ("properties", "terminate-order", "late-binding"):
+            with self.subTest(case=name):
+                book = self.tmp / f"{name}.xlsm"
+                pack_xlsm.pack_xlsm(sorted((cases / "classes" / name).glob("*.[bc][al]s")), book)
+                done = self.vb("run", book, "--entry", "Case.Probe")
+                self.assertEqual((done.returncode, done.stderr), (0, b""))
+                self.assertEqual(done.stdout.decode("utf-8"), excel[f"classes.{name}"] + "\n")
+                self.assertIn(b"module: class ", self.vb("inspect", book).stdout)
 
     def test_damaged_and_macro_free_files_are_refused(self) -> None:
         cut = self.tmp / "cut.xlsm"

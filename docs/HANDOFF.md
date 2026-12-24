@@ -2,28 +2,29 @@
 
 ## TL;DR
 
-`vb` runs the full probe module and matches Microsoft Excel VBA 7.1 on all 12 probe rows and all 73 conformance cases, with no known difference.
-Continue with modules and classes (P08).
+`vb` runs projects with several modules and classes. It matches Microsoft Excel VBA 7.1 on all 12 probe rows and all 91 conformance cases, with no known difference.
+Continue with the open part of P08 (events, default members, `For Each`, `Static`) or with the first host (P09).
 Keep Microsoft Office measurements separate from predictions.
 
-## Current state (after P00–P07, R01, P09 foundations)
+## Current state (after P00–P07, the core of P08, R01, P09 foundations)
 
 - **Completed milestones on `main`:**
   - **P00**: Pinned Blood `0.0.21` workspace (`apps/cli`, `pkg/engine`, `pkg/host` with `caps: []`), integrated into `Makefile` and `.github/workflows/check.yml`.
-  - **R01 + 73-case Excel corpus**: Pure-stdlib MS-OVBA `.xlsm` packer ([pack_xlsm.py](../tools/reference/pack_xlsm.py)) verified in two independent 64-bit Excel `16.0.20729.20116` (`VBE7.DLL 7.01.1164`, `en-SG`) runs via a single scoped Trusted Location (global Trust Center & Word untouched). Both composite 12-probe ([vba71-win64-excel-en-SG.json](../tests/probes/observations/vba71-win64-excel-en-SG.json)) and 73 standalone conformance cases ([tests/conformance/observations/vba71-win64-excel-en-SG.json](../tests/conformance/observations/vba71-win64-excel-en-SG.json)) verified byte-for-byte.
+  - **R01 + 91-case Excel corpus**: Pure-stdlib MS-OVBA `.xlsm` packer ([pack_xlsm.py](../tools/reference/pack_xlsm.py)) verified in two independent 64-bit Excel `16.0.20729.20116` (`VBE7.DLL 7.01.1164`, `en-SG`) runs via a single scoped Trusted Location (global Trust Center & Word untouched). Both composite 12-probe ([vba71-win64-excel-en-SG.json](../tests/probes/observations/vba71-win64-excel-en-SG.json)) and 91 standalone conformance cases ([tests/conformance/observations/vba71-win64-excel-en-SG.json](../tests/conformance/observations/vba71-win64-excel-en-SG.json)) verified byte-for-byte.
   - **P01**: Source buffer, BOM, LF/CRLF/CR line index, explicit continuations, and VBA tokenizer ([source.blood](../pkg/engine/source.blood), [lexer.blood](../pkg/engine/lexer.blood)).
   - **P02, P03, P04**: Module parser ([parser.blood](../pkg/engine/parser.blood)), two-pass binder and typed register bytecode compiler ([compiler.blood](../pkg/engine/compiler.blood)), independent static verifier ([verifier.blood](../pkg/engine/verifier.blood)), and typed register VM ([vm.blood](../pkg/engine/vm.blood)) wired to `vb check` and `vb run`. `compile_buffer` and `run_main` are cleanly separated so benchmarks reuse verified programs.
   - **P05**: Integer, Long, Double, String, Boolean and Variant values with declared and Variant arithmetic, conversions and library functions ([value.blood](../pkg/engine/value.blood), [ops.blood](../pkg/engine/ops.blood), [builtins.blood](../pkg/engine/builtins.blood), [stdlib.blood](../pkg/engine/stdlib.blood)).
   - **P06**: `ByRef` and parenthesized temporaries, one-dimensional arrays with `ReDim`, `On Error`, `Resume` and `Err`, labels, `Do` and `While` loops ([compiler.blood](../pkg/engine/compiler.blood), [vm.blood](../pkg/engine/vm.blood), [array.blood](../pkg/engine/array.blood), [err_obj.blood](../pkg/engine/err_obj.blood)).
-  - **P07**: `make check` replays both Excel captures without Office. [compare.py](../tools/diff/compare.py) reports 12/12 probe rows and [run_conformance.py](../tools/diff/run_conformance.py) reports 73/73 cases with 0 known differences. Both refuse a source that differs from the captured one.
+  - **P07**: `make check` replays both Excel captures without Office. [compare.py](../tools/diff/compare.py) reports 12/12 probe rows and [run_conformance.py](../tools/diff/run_conformance.py) reports 91/91 cases with 0 known differences. Both refuse a source that differs from the captured one.
+  - **P08 core**: Projects with several standard and class modules, `Const`, module-level variables, `Property` procedures, `New`, `Set`, `Is`, `TypeOf`, `With`, early and late binding, and object lifetime ([symbols.blood](../pkg/engine/symbols.blood), [members.blood](../pkg/engine/members.blood), [objects.blood](../pkg/engine/objects.blood)). [session.blood](../pkg/engine/session.blood) keeps module-level state between calls. The 18 cases in `const`, `modules` and `classes` cover it against Excel.
   - **P09 foundations**: Host dispatch and mock Word document ([mock_word.blood](../pkg/host/mock_word.blood)).
 - **Toolchain & host verified:** `blood 0.0.21 (#584b0f4c, store vintage #84dcf744)` on `aarch64-unknown-linux-gnu` with Clang `23.1.8` / LLD `23.1.8`.
 - **CLI verified:** `vb check tests/examples/hello.bas` exits `0` with no output; `vb run tests/examples/hello.bas` prints `Hello, Visual Blood`; `vb run tests/examples/fibonacci.bas` prints `55`; `vb run --max-instructions 50000000 bench/cases/fib_recursive/fib_batch.bas` prints `676500` (default budget halts with exit `5`, `VB5002`).
-- **Tests:** 218 Blood tests pass with 0 lint findings, the new language behavior in [language_tests.blood](../pkg/engine/language_tests.blood). A run of 102,400 random and mutated programs through the release `vb` gave no crash and no internal defect.
+- **Tests:** 245 Blood tests pass with 0 lint findings, the language in [language_tests.blood](../pkg/engine/language_tests.blood) and projects in [project_tests.blood](../pkg/engine/project_tests.blood). A run of 47,400 random object programs through the optimized `vb` gave no crash and no internal defect. A run of 102,400 random and mutated programs through the release `vb` gave no crash and no internal defect.
 - **Entry arguments:** `vb run --arg TEXT` and `--arg-file FILE` pass texts, in order, to the `ByVal` String or Variant parameters of the entry. The CLI reads the file, so the engine still has no IO. `--max-storage-bytes N` raises the 32 MiB default.
 - **vbgrep:** [vbgrep.bas](../bench/cases/vbgrep/vbgrep.bas) counts the lines of a 50 MB log that hold a fixed text. [run_vbgrep_bench.py](../tools/bench/run_vbgrep_bench.py) compares it with Python, GNU grep and ripgrep. See the numbers below.
 - **WebAssembly:** a one-off `wasm32-unknown-unknown` build of the engine compiled and ran a small VBA function in Node with no imports and the right result. No wasm check runs in `make check` yet.
-- **Next milestones:** **P08** (several modules, module-level variables, classes), **R02** benchmarks, and **P11** (`formats/ovba`).
+- **Next milestones:** the open part of **P08**, **P09** with the session API, and **R02** benchmarks.
 
 ### Diagnostic codes
 
@@ -40,12 +41,15 @@ Keep Microsoft Office measurements separate from predictions.
 
 - The corpus covers one case of each edge. The neighbors of the last 7 fixes, such as `Null Imp 5` or a `For` loop with a failed `Step`, were read from one extra Excel capture that is not in the corpus. [language_tests.blood](../pkg/engine/language_tests.blood) holds its values.
 - Two results of that capture are not reproduced. With a Double counter, `For i = 1 To 1 / zero` under `On Error Resume Next` keeps running in Excel from 1 without a limit, while the engine uses the limit it had. `InStr` with a fourth argument is not supported.
+- Excel releases several object variables of one procedure in the order of an internal hash of their names. The engine uses the order of their declarations. Only objects whose `Class_Terminate` has visible effects show the difference.
+- Classes have no default members, events, `Implements` or default instances. A source that marks one gets `VB2924`. `As Collection` and other library types get `VB2901`.
+- Compile errors about members and types follow the VBA rules, but no Excel capture confirms them, because a compile error stops a capture.
 - `InStr` on a Variant copies its text on every call. Only declared Strings are searched in place.
 - `Debug.Print` writes a number without the surrounding spaces that Office shows.
 - A runtime error that no handler catches discards output that the program printed before it.
 - Runtime diagnostics carry a line but always report column 1.
 - Expressions deeper than `max_parser_depth` stop with `VB0004`. This includes a flat chain of more than about 128 operators.
-- Not implemented: module-level variables and constants, `Const`, `With`, `For Each`, arrays with several dimensions, array parameters, arrays in a Variant, `Optional` parameters, named arguments, and the Single, Currency, Date, Byte and Decimal types. Each gives a `VB29xx` diagnostic and exit 6.
+- Not implemented: `For Each`, `Static`, `Enum`, `Type`, arrays with several dimensions, array parameters, arrays in a Variant, `Optional` parameters, named arguments, and the Single, Currency, Date, Byte and Decimal types. Each gives a `VB29xx` diagnostic and exit 6.
 
 ## Checks
 

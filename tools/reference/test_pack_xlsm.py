@@ -259,6 +259,20 @@ class XlsmPackTests(unittest.TestCase):
         self.assertIn("VbaProbes".encode("utf-16le"), dir_raw)
         self.assertEqual(px.decompress_ovba(vba["VbaProbes"]), expected_src)
 
+    def test_class_module_loses_its_export_header(self) -> None:
+        exported = (
+            b"VERSION 1.0 CLASS\r\nBEGIN\r\n  MultiUse = -1  'True\r\nEND\r\n"
+            b'Attribute VB_Name = "Item"\r\nAttribute VB_Exposed = False\r\nPublic N As Long\r\n'
+        )
+        lines = px._class_stream_source(exported).split(b"\r\n")
+        self.assertEqual(lines[0], b'Attribute VB_Name = "Item"')
+        self.assertTrue(lines[1].startswith(b"Attribute VB_Base = "))
+        self.assertEqual(lines[2:], [b"Attribute VB_Exposed = False", b"Public N As Long", b""])
+        modules = [px.VbaModule(name="Item", source_bytes=exported, is_class=True)]
+        self.assertIn(b"Class=Item\r\n", px._build_project_stream(modules, "P"))
+        with self.assertRaises(ValueError):
+            px._class_stream_source(b"Public N As Long\r\n")
+
     def test_rejects_duplicate_or_reserved_names(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             mod1 = Path(tmp) / "ThisWorkbook.bas"

@@ -29,7 +29,7 @@ Leave an unchecked row open when only part of its evidence exists. No date or co
 | [x] P05 | P04 | Typed arithmetic and conversions pass the specified edge cases ([ops.blood](../pkg/engine/ops.blood), [language_tests.blood](../pkg/engine/language_tests.blood)) |
 | [x] P06 | P05 | References, error handlers and arrays run the full probe module ([vm.blood](../pkg/engine/vm.blood), [language_tests.blood](../pkg/engine/language_tests.blood)) |
 | [x] P07 | P06 and R01 | Replayed Microsoft results match for the named profile, with a reproducible report ([run_conformance.py](../tools/diff/run_conformance.py), [check-blood.sh](../tools/check-blood.sh)) |
-| [ ] P08 | P06 | Multiple modules and classes pass object identity and event tests |
+| [ ] P08 | P06 | Multiple modules and classes pass object identity and event tests. Modules, constants, sessions and classes are done ([symbols.blood](../pkg/engine/symbols.blood), [members.blood](../pkg/engine/members.blood), [objects.blood](../pkg/engine/objects.blood), [session.blood](../pkg/engine/session.blood), [project_tests.blood](../pkg/engine/project_tests.blood)). Events, default members, `For Each` and `Static` are open |
 | [ ] P09 | P08 | In-memory host receives checked calls and denies undeclared operations |
 | [ ] P10 | P09 | Word example produces the same text and formatting as the reviewed Word run |
 | [x] P11 | P06 | Read-only loader extracts known module bytes from synthetic Office files ([formats/ovba/](../formats/ovba/ovba.blood), [ovba_tests.blood](../formats/ovba/ovba_tests.blood)) |

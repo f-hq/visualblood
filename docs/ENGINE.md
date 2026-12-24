@@ -35,6 +35,7 @@ An internal error ends the session. Return the best available source location an
 |---|---|
 | `vb check file.bas` | Decode, parse, bind and verify without invoking procedures |
 | `vb run file.bas` | Run one public parameterless Main in a fresh standalone session |
+| `vb run Main.bas Other.bas Item.cls` | Run several source files as one project (implemented). An Office file is a project of its own, with all its standard and class modules |
 | `vb run --max-instructions N file.bas` | Replace the default budget of 1,000,000 instructions (implemented) |
 | `vb run file.bas --entry Module1.ProbeReport` | Run one public parameterless procedure, with or without the module name (implemented). See the output rule below |
 | `vb run file.bas --entry Find --arg-file log.txt --arg TEXT` | Pass texts, in this order, to the `ByVal` String or Variant parameters of the entry (implemented). Without `--entry` the entry is `Main` |
@@ -50,6 +51,13 @@ Keep stdout for program output. The CLI can offer a separate structured report w
 In the CLI, use exit 0 for success, 2 for invalid arguments, 3 for input or compile failures, 4 for unhandled VBA errors, 5 for a policy stop, 6 for a missing feature and 70 for an internal defect.
 Test the exit status, stdout and stderr independently. A diagnostic includes module, original line and column, stage, stable code and a short message.
 Choose a stable order for diagnostics across modules. Limit the length of quoted source and redact private input in shared logs.
+
+### Projects and sessions in the engine
+
+`compile_project` takes the modules of a project and returns one verified program. `compile_buffer` and `run_buffer` do the same for a single standard module.
+`Session.open` allocates the module-level variables. `Session.call_entry` runs one public procedure and keeps those variables, and the objects in them, for the next call. Two sessions of one program share nothing.
+Each call gets the full instruction, output and depth limits. The storage limit covers everything that the session keeps.
+After a VBA error that nothing handled, the session goes on with the state that the error left. A policy stop or a defect ends it. `Session.close` runs no user code and reports the objects that were still alive.
 
 ## Target profile
 
@@ -187,6 +195,22 @@ Keep the runtime's visible `Err` data distinct from that frame state. Record the
 3. If the frame cannot handle the error, unwind to the caller and consider its call statement. Do not re-enter an already active handler.
 4. Implement retry, next and labeled resume using statement metadata. Test a same-line colon, a loop header and an error inside a called procedure.
 5. Compare `Err.Clear`, `On Error GoTo 0`, normal procedure exit and a fresh error with [Microsoft's On Error](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/on-error-statement) and [Resume](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/resume-statement) behavior.
+
+## Objects
+
+An object lives in a slot of the VM with a generation number, its fields and its arrays. Var registers, fields and array elements count as references. When the count reaches zero the object waits in a queue, and the main loop settles the queue before the next instruction.
+Settling runs `Class_Terminate` in a frame of its own and then releases the fields. It never recurses, so a long chain of objects is safe. Objects in a cycle stay until the session ends, as in VBA, and count against the storage limit.
+The compiler ends each statement by releasing its temporaries, so an object that nothing keeps ends before the next statement.
+
+These rules come from Excel. The cases in `tests/conformance/classes` check most of them.
+
+- When `Class_Initialize` fails, the object ends without `Class_Terminate`.
+- An error that leaves a procedure ends its objects first. The handler then sees the error, whatever `Class_Terminate` did to `Err`.
+- An error cannot leave `Class_Terminate`. It stops the program even under `On Error Resume Next`.
+- A call evaluates its arguments first and its object last. `Property Let` evaluates the new value before both, or after the arguments when the call is late bound.
+- A late-bound call passes a variable to a `ByRef` parameter only when the types are equal. Other variables raise Error 13, and other expressions pass a converted copy.
+
+If the declared type of an object is a class, its members are bound at compile time. Otherwise `CallMember` looks the name up at run time.
 
 ## Library and lifetime
 

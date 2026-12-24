@@ -1,0 +1,359 @@
+/// Tests for projects: several modules, constants, classes and sessions. What Excel
+/// does is in `tests/conformance`; these cover compile errors, limits and the API.
+namespace engine
+
+/// Compiles modules written as `kind name` and source, where kind is `bas` or `cls`.
+priv fn compile_all(modules: [(str, str)], limits: Limits) -> Result<VerifiedProgram, Vec<Diagnostic>> {
+    let sources: Vec<ModuleSource> = []
+    for m in modules {
+        let kind: ModuleKind = if m.0.ends_with(".cls") { .Class } else { .Standard }
+        sources.push(ModuleSource { label: m.0.clone(), kind, bytes: std.bytes.of_str(m.1) })
+    }
+    compile_project(sources.view_of(), Profile.default(), limits)
+}
+
+/// Output of `Sub Main`, or `code@module:line` for every diagnostic.
+priv fn run_all_at(modules: [(str, str)], limits: Limits) -> str {
+    let outcome: RunOutcome = match compile_all(modules, limits) {
+        .Ok(vp) => run_main(vp, limits),
+        .Err(diagnostics) => .Failed { diagnostics: move diagnostics },
+    }
+    match outcome {
+        .Completed { output, .. } => move output,
+        .Failed { diagnostics } => {
+            let parts: Vec<str> = []
+            for d in diagnostics {
+                parts.push("${d.code}@${d.module_name}:${d.span.line}")
+            }
+            std.text.join(parts, " ")
+        },
+    }
+}
+
+priv fn run_all(modules: [(str, str)]) -> str {
+    run_all_at(modules, Limits.default())
+}
+
+/// Runs `Sub Main` with this body next to class `C`, which logs when an object ends.
+/// The body starts on line 2.
+priv fn with_class(body: str) -> str {
+    run_all([("Main.bas", "Sub Main()\n$body\nEnd Sub\n"), ("C.cls", CLASS_C)])
+}
+
+priv const CLASS_C: str = "Public N As Long\nPublic Next1 As C\nPublic V As Variant\nPrivate hidden As Long\nPrivate Sub Class_Terminate()\nDebug.Print \"end \" & N\nEnd Sub\nPublic Sub Show()\nDebug.Print \"C\" & N\nEnd Sub\nProperty Get RO() As Long\nRO = 1\nEnd Property\nFunction Twice(ByVal x As Long) As Long\nTwice = x * 2\nEnd Function\n"
+
+priv fn main_with(header: str, body: str) -> str {
+    run_text("$header\nSub Main()\n$body\nEnd Sub\n")
+}
+
+test "constants resolve in any order and across modules" {
+    assert main_with("Const A = B + 1\nConst B = 2", "Debug.Print A & B") == "32\n"
+    let other = ("Other.bas", "Public Const LIMIT = 4\nPrivate Const SECRET = 9\nPublic Const DERIVED = SECRET * 2")
+    assert run_all([("Main.bas", "Const HERE = LIMIT * 10\nSub Main()\nDim a(1 To LIMIT) As Long\nDebug.Print HERE & UBound(a) & Other.DERIVED\nEnd Sub"), other.clone()]) == "40418\n"
+    assert run_all([("Main.bas", "Option Explicit\nSub Main()\nDebug.Print SECRET\nEnd Sub"), other.clone()]) == "VB2103@Main.bas:3"
+}
+
+test "constant errors" {
+    assert main_with("Const A = B\nConst B = A", "") == "VB2121@1:7"
+    assert main_with("Const A = 200 * 200", "") == "VB2121@1:7"
+    assert main_with("Const A As Integer = 40000", "") == "VB2121@1:7"
+    assert main_with("Const A = Len(\"x\")", "") == "VB2121@1:7"
+    assert main_with("Const A = 1 / 0", "") == "VB2121@1:7"
+    assert main_with("Const A = 1", "A = 2") == "VB2122@3:1"
+    assert main_with("", "Const A = 1\nA = 2") == "VB2122@4:1"
+    assert main_with("Const A = 1\nDim a As Long", "") == "VB2104@2:5"
+    assert main_with("", "Dim a As Long\nConst A = 1") == "VB2104@4:7"
+    assert main_with("Const A", "") == "VB2001@1:8"
+    assert run_text("Sub Main()\nEnd Sub\nConst A = 1") == "VB2006@3:1"
+}
+
+test "a long chain of constants stops with a diagnostic" {
+    let header = "Const A0 = 1\n"
+    for i in 1..300u64 {
+        header = "Const A$i = A${i - 1} + 1\n$header"
+    }
+    assert main_with(header, "Debug.Print A5").starts_with("VB2121@")
+}
+
+test "module-level variables have the scope that their modifier gives" {
+    let other = ("Other.bas", "Public Total As Long\nDim hidden As Long\nPublic Items(1 To 2) As String\nPublic Sub Add(ByVal n As Long)\nTotal = Total + n\nhidden = hidden + 1\nItems(1) = Items(1) & n\nEnd Sub")
+    assert run_all([("Main.bas", "Sub Main()\nAdd 2\nOther.Add 3\nTotal = Total * 2\nOther.Items(2) = \"z\"\nDebug.Print Total & Items(1) & Other.Items(2)\nEnd Sub"), other.clone()]) == "1023z\n"
+    assert run_all([("Main.bas", "Option Explicit\nSub Main()\nhidden = 1\nEnd Sub"), other.clone()]) == "VB2103@Main.bas:3"
+    assert run_all([("Main.bas", "Sub Main()\nOther.hidden = 1\nEnd Sub"), other.clone()]) == "VB2102@Main.bas:2"
+}
+
+test "a local hides a module-level variable, and that hides another module" {
+    let other = ("Other.bas", "Public X As Long\nPublic Function F() As Long\nF = X\nEnd Function")
+    let main = ("Main.bas", "Dim X As Long\nSub Main()\nOther.X = 1\nX = 2\nInner\nDebug.Print X & Other.X & F\nEnd Sub\nSub Inner()\nDim X As Long\nX = 3\nEnd Sub")
+    assert run_all([main, other]) == "211\n"
+}
+
+test "names that two modules share must be qualified" {
+    let a = ("A.bas", "Public Z As Long\nPublic Sub Hello()\nDebug.Print \"a\"\nEnd Sub")
+    let b = ("B.bas", "Public Z As Long\nPublic Sub Hello()\nDebug.Print \"b\"\nEnd Sub\nPublic Sub Own()\nHello\nEnd Sub")
+    assert run_all([("Main.bas", "Sub Main()\nA.Hello\nB.Hello\nOwn\nEnd Sub"), a.clone(), b.clone()]) == "a\nb\nb\n"
+    assert run_all([("Main.bas", "Sub Main()\nHello\nZ = 1\nEnd Sub"), a.clone(), b.clone()]) == "VB2119@Main.bas:2 VB2119@Main.bas:3"
+    assert run_all([("A.bas", "Sub Main()\nEnd Sub"), ("x/a.bas", "")]) == "VB2120@x/a.bas:1"
+    assert run_all([("A.bas", "Sub Main()\nEnd Sub"), ("B.bas", "Sub Main()\nEnd Sub")]) == "VB2100@A.bas:1"
+}
+
+test "a runtime error names the module it happened in" {
+    assert run_all([("Main.bas", "Sub Main()\nBoom\nEnd Sub"), ("Other.bas", "\n\nSub Boom()\nErr.Raise 5\nEnd Sub")]) == "VB4005@Other.bas:4"
+}
+
+test "exported class headers and unknown types" {
+    let header = "VERSION 1.0 CLASS\r\nBEGIN\r\n  MultiUse = -1  'True\r\nEND\r\nAttribute VB_Name = \"D\"\r\nAttribute VB_PredeclaredId = False\r\nPublic X As Long\r\n"
+    assert run_all([("Main.bas", "Sub Main()\nDim d As New D\nd.X = 4\nDebug.Print d.X & TypeName(d)\nEnd Sub"), ("whatever.cls", header)]) == "4D\n"
+    assert run_text("Sub Main()\nDim d As Missing\nEnd Sub") == "VB2124@2:5"
+    assert run_text("Sub Main()\nDim d As Collection\nEnd Sub") == "VB2901@2:5"
+    assert run_text("Sub Main()\nDim d As Excel.Range\nEnd Sub") == "VB2901@2:10"
+    assert run_all([("Main.bas", "Sub Main()\nEnd Sub"), ("D.cls", "Attribute VB_PredeclaredId = True")]) == "VB2924@D.cls:1"
+    assert run_all([("Main.bas", "Sub Main()\nEnd Sub"), ("D.cls", "Property Get X()\nAttribute X.VB_UserMemId = 0\nEnd Property")]) == "VB2924@D.cls:2"
+}
+
+test "member errors that the compiler finds" {
+    assert with_class("Dim c As C\nc.Missing") == "VB2123@Main.bas:3"
+    assert with_class("Dim c As C\nc.hidden = 1") == "VB2123@Main.bas:3"
+    assert with_class("Dim c As C\nc.RO = 1") == "VB2129@Main.bas:3"
+    assert with_class("Dim c As C\nDebug.Print c.Show") == "VB2107@Main.bas:3"
+    assert with_class("Dim c As C\nDebug.Print c.Twice(1, 2)") == "VB2106@Main.bas:3"
+    assert with_class("Dim c As C\nSet c.N = c") == "VB2126@Main.bas:3"
+    assert with_class("Dim n As Long\nSet n = Nothing") == "VB2126@Main.bas:3"
+    assert with_class("Dim c As C\nSet c = 5") == "VB2126@Main.bas:3"
+    assert with_class("Debug.Print Me.N") == "VB2128@Main.bas:2"
+    assert with_class("Debug.Print .N") == "VB2127@Main.bas:2"
+    assert with_class("Dim n As Long\nDebug.Print n Is Nothing") == "VB2126@Main.bas:3"
+    assert with_class("Dim c As C\nWith c\n.N = 1") == "VB2003@Main.bas:3"
+    assert with_class("Dim c As C\nDebug.Print c(1)") == "VB2924@Main.bas:3"
+    assert run_all([("Main.bas", "Sub Main()\nEnd Sub"), ("D.cls", "Public A(3) As Long")]) == "VB2131@D.cls:1"
+    assert run_all([("Main.bas", "Sub Main()\nEnd Sub"), ("D.cls", "Sub Class_Initialize(n As Long)\nEnd Sub")]) == "VB2132@D.cls:1"
+    assert run_all([("Main.bas", "Sub Main()\nEnd Sub"), ("D.cls", "Property Get A(x As Long)\nEnd Property\nProperty Let A(v)\nEnd Property")]) == "VB2130@D.cls:3"
+    assert run_text("Property Let P()\nEnd Property") == "VB2008@1:1"
+}
+
+test "objects of two classes do not mix" {
+    let d = ("D.cls", "Public N As Long")
+    let class = ("C.cls", CLASS_C)
+    assert run_all([("Main.bas", "Sub Main()\nDim c As C, d As D\nSet c = d\nEnd Sub"), class.clone(), d.clone()]) == "VB2125@Main.bas:3"
+    assert run_all([("Main.bas", "Sub Main()\nDim c As C, o As Object\nSet o = New D\nSet c = o\nEnd Sub"), class.clone(), d.clone()]) == "VB4013@Main.bas:4"
+    assert run_all([("Main.bas", "Sub Main()\nDim o As Object\nSet o = New D\nTake o\nEnd Sub\nSub Take(c As C)\nEnd Sub"), class.clone(), d.clone()]) == "VB4013@Main.bas:4"
+    assert run_all([("Main.bas", "Sub Main()\nDim o\nSet o = New D\nDim k As Object\nSet k = New C\nSet k.Next1 = o\nEnd Sub"), class.clone(), d.clone()]) == "VB4013@Main.bas:6"
+}
+
+test "properties work in standard modules" {
+    assert run_text("Dim mX As Long\nProperty Get X() As Long\nX = mX + 1\nEnd Property\nProperty Let X(ByVal n As Long)\nmX = n * 10\nEnd Property\nSub Main()\nX = 2\nDebug.Print X\nX = X + 1\nDebug.Print X\nEnd Sub") == "21\n221\n"
+}
+
+test "objects end when the outermost procedure returns, but module-level ones stay" {
+    assert with_class("Dim c As New C\nc.N = 1\nDebug.Print \"last\"") == "last\nend 1\n"
+    assert run_all([("Main.bas", "Dim g As C\nSub Main()\nSet g = New C\nEnd Sub"), ("C.cls", CLASS_C)]) == ""
+}
+
+test "a long chain of objects ends without deep recursion" {
+    let body = "Dim first As C, item As C, i As Long\nFor i = 1 To 3000\nSet item = New C\nSet item.Next1 = first\nSet first = item\nNext\nSet item = Nothing\nDebug.Print \"built\"\nSet first = Nothing\nDebug.Print \"done\""
+    let quiet = CLASS_C.replace("Debug.Print \"end \" & N", "hidden = 1")
+    assert run_all([("Main.bas", "Sub Main()\n$body\nEnd Sub"), ("C.cls", quiet)]) == "built\ndone\n"
+}
+
+test "objects in a cycle stay and count against the storage limit" {
+    let body = "Dim c As C, i As Long\nFor i = 1 To COUNT\nSet c = New C\nSet c.Next1 = c\nNext\nDebug.Print \"ok\""
+    let limits = Limits { max_storage_bytes: 60_000, ..Limits.default() }
+    let run_with = [("10", "ok\n"), ("5000", "VB5004@Main.bas:4")]
+    for case in run_with {
+        let text = body.replace("COUNT", case.0)
+        assert run_all_at([("Main.bas", "Sub Main()\n$text\nEnd Sub"), ("C.cls", CLASS_C)], limits) == case.1
+    }
+    // Without the cycle each object makes room for the next one.
+    let text = body.replace("COUNT", "2000").replace("Set c.Next1 = c", "c.V = i")
+    let quiet = CLASS_C.replace("Debug.Print \"end \" & N", "hidden = 1")
+    assert run_all_at([("Main.bas", "Sub Main()\n$text\nEnd Sub"), ("C.cls", quiet)], limits) == "ok\n"
+}
+
+test "Class_Terminate cannot escape the limits or an error" {
+    let forever = ("F.cls", "Private Sub Class_Terminate()\nOn Error Resume Next\nDo\nLoop\nEnd Sub")
+    assert run_all([("Main.bas", "Sub Main()\nOn Error Resume Next\nDim f As F\nSet f = New F\nSet f = Nothing\nEnd Sub"), forever]) == "VB5002@F.cls:4"
+    let breeding = ("B.cls", "Private Sub Class_Terminate()\nDim b As B\nSet b = New B\nEnd Sub")
+    let stop = run_all([("Main.bas", "Sub Main()\nDim b As New B\nb.X = 1\nEnd Sub"), ("B.cls", "Public X As Long\n${breeding.1}")])
+    assert stop == "VB5001@B.cls:5" || stop.starts_with("VB5002@")
+    let failing = ("F.cls", "Private Sub Class_Terminate()\nErr.Raise 5\nEnd Sub")
+    assert run_all([("Main.bas", "Sub Main()\nOn Error Resume Next\nDim f As F\nSet f = New F\nSet f = Nothing\nDebug.Print \"no\"\nEnd Sub"), failing]) == "VB4005@F.cls:2"
+}
+
+test "an object can save itself once" {
+    let c = ("S.cls", "Public N As Long\nPrivate Sub Class_Terminate()\nDebug.Print \"end\"\nSet Saved = Me\nEnd Sub")
+    let main = "Public Saved As Object\nSub Main()\nDim s As S\nSet s = New S\ns.N = 4\nSet s = Nothing\nDebug.Print Saved.N\nSet Saved = Nothing\nDebug.Print Saved Is Nothing\nEnd Sub"
+    assert run_all([("Main.bas", main), c]) == "end\n4\nTrue\n"
+}
+
+test "member syntax in statements" {
+    assert with_class("Dim c As New C\nWith c\n.N = 3\n.Show\nCall .Show\nIf .N = 3 Then .N = .Twice(.N) Else .N = 0\nDebug.Print .N\nEnd With\nLet c.N = 0") == "C3\nC3\n6\nend 0\n"
+    assert with_class("Dim c As New C, d As New C\nd.N = 5\nSet c.Next1 = d\nc.Next1.Show\nCall c.Next1.Show\nDebug.Print c.Next1.Twice((c.Next1.N)) + 1\nSet d = Nothing\nSet c = Nothing\nDebug.Print \"x\"") == "C5\nC5\n11\nend 0\nend 5\nx\n"
+    assert with_class("Dim a(1 To 2) As C\nSet a(2) = New C\na(2).N = 7\nWith a(2)\n.Show\nEnd With") == "C7\nend 7\n"
+}
+
+// ---- Sessions -----------------------------------------------------------
+
+priv const COUNTER: str = "Option Explicit\nPrivate mCount As Long\nPrivate mItem As C\nPublic Function Tick(ByVal by As Integer) As Long\nmCount = mCount + by\nTick = mCount\nEnd Function\nPublic Sub Make()\nSet mItem = New C\nmItem.N = mCount\nEnd Sub\nPublic Function Read() As String\nRead = mItem.N & \"\"\nEnd Function\nPublic Sub Drop()\nSet mItem = Nothing\nEnd Sub\nPublic Sub Fail()\nDim c As New C\nc.N = 99\nmCount = 1000\nErr.Raise 5\nEnd Sub\nPublic Sub Spin()\nDo\nLoop\nEnd Sub\nPublic Function Same(ByVal v As Variant) As Variant\nSame = v\nEnd Function"
+
+priv fn open_counter() -> Result<Session, str> {
+    let limits = Limits { max_instructions: 500, ..Limits.default() }
+    let .Ok(vp) = compile_all([("Main.bas", COUNTER), ("C.cls", CLASS_C)], limits) else { return .Err("does not compile") }
+    match Session.open(move vp, limits) {
+        .Ok(s) => .Ok(move s),
+        .Err(d) => .Err(d.message.clone()),
+    }
+}
+
+/// Output and value of a call, or its diagnostic code.
+priv fn call(mut s: Session, entry: str, move args: Vec<VbaValue>) -> str {
+    match s.call_entry(entry, move args) {
+        .Completed { output, value } => "$output${if value is .Some(v) { vba_display(v) } else { "" }}",
+        .Failed { diagnostics } => diagnostics[0].code.clone(),
+    }
+}
+
+test "a session keeps module-level state between calls" {
+    let .Ok(s) = open_counter() else {
+        assert false
+        return
+    }
+    assert call(mut s, "Tick", [.Long(2i32)]) == "2"
+    assert call(mut s, "Main.Tick", [.Str("3")]) == "5"
+    assert call(mut s, "Make", []) == ""
+    assert call(mut s, "Tick", [.Integer(1i16)]) == "6"
+    assert call(mut s, "Read", []) == "5"
+    assert call(mut s, "Drop", []) == "end 5\n"
+    assert call(mut s, "Read", []) == "VB4091"
+    assert call(mut s, "Same", [.Null]) == "Null"
+    // Each call has the whole instruction budget.
+    for _ in 0..100u64 {
+        assert call(mut s, "Tick", [.Integer(0i16)]) == "6"
+    }
+    assert s.close().live_objects == 0
+}
+
+test "two sessions of one program are independent" {
+    let .Ok(a) = open_counter() else {
+        assert false
+        return
+    }
+    let .Ok(b) = open_counter() else {
+        assert false
+        return
+    }
+    assert call(mut a, "Tick", [.Long(2i32)]) == "2"
+    assert call(mut b, "Tick", [.Long(7i32)]) == "7"
+    assert call(mut a, "Make", []) == ""
+    assert a.close().live_objects == 1
+    assert call(mut b, "Tick", [.Long(1i32)]) == "8"
+}
+
+test "a session goes on after a VBA error and ends after a policy stop" {
+    let .Ok(s) = open_counter() else {
+        assert false
+        return
+    }
+    // The object of the failed call ends without running its Class_Terminate.
+    assert call(mut s, "Fail", []) == "VB4005"
+    assert call(mut s, "Tick", [.Long(1i32)]) == "1001"
+    assert call(mut s, "Tick", []) == "VB2100"
+    assert call(mut s, "Tick", [.Str("x")]) == "VB2100"
+    assert call(mut s, "Tick", [.Long(40000i32)]) == "VB2100"
+    assert call(mut s, "Nope", []) == "VB2100"
+    assert call(mut s, "C.Show", []) == "VB2100"
+    assert call(mut s, "Spin", []) == "VB5002"
+    assert call(mut s, "Tick", [.Long(1i32)]) == "VB5005"
+    assert s.close().live_objects == 0
+}
+
+test "a session refuses module-level storage past its limit" {
+    let limits = Limits { max_storage_bytes: 1_000, ..Limits.default() }
+    let .Ok(vp) = compile_all([("Main.bas", "Dim a(1 To 1000) As Long\nSub Main()\nEnd Sub")], limits) else {
+        assert false
+        return
+    }
+    match Session.open(move vp, limits) {
+        .Ok(_) => assert false,
+        .Err(d) => assert d.code == "VB5004",
+    }
+}
+
+// ---- Verifier -----------------------------------------------------------
+
+test "verifier rejects bad objects, fields and module-level slots" {
+    let bad: [(Instr, str)] = [
+        (.LoadGlobal { dst: 0u16, slot: 0u16, ty: .Long }, "1 VB3019"),
+        (.StoreGlobal { slot: 0u16, src: 1u16, ty: .Bool }, "2 VB3019"),
+        (.RefGlobal { dst: 0u16, slot: 0u16, ty: .Long }, "2 VB3004"),
+        (.LoadField { dst: 0u16, obj: 0u16, class: 0u16, field: 0u16, ty: .Long }, "2 VB3004"),
+        (.StoreField { obj: 0u16, class: 0u16, field: 0u16, src: 0u16, ty: .Long }, "2 VB3004"),
+        (.RefField { dst: 0u16, field: 0u16, ty: .Long }, "2 VB3004"),
+        (.NewObject { dst: 0u16, class: 0u16 }, "2 VB3004"),
+        (.ConstNothing { dst: 0u16 }, "1 VB3004"),
+        (.IsSame { dst: 0u16, lhs: 0u16, rhs: 0u16 }, "2 VB3004"),
+        (.IsClass { dst: 0u16, src: 0u16, class: 3u16 }, "2 VB3004"),
+        (.CallMember { obj: 0u16, name: 0u16, mode: .Get, arg_count: 0u8, dst: 0u16, arg_start: 0u32 }, "3 VB3004"),
+        (.DropVars { first: 0u16, count: 1u16 }, "1 VB3004"),
+        (.LoadElem { dst: 0u16, array: ArrayId { scope: .Global, index: 0u16 }, index: 0u16, ty: .Long }, "1 VB3013"),
+        (.LoadElem { dst: 0u16, array: ArrayId { scope: .Field, index: 0u16 }, index: 0u16, ty: .Long }, "1 VB3013"),
+    ]
+    for case in bad {
+        assert verify_code(case.0) == case.1
+    }
+}
+
+test "verifier checks the tables of a class" {
+    let limits = Limits.default()
+    let main = ("Main.bas", "Sub Main()\nEnd Sub")
+    let .Ok(vp) = compile_all([main, ("C.cls", CLASS_C)], limits) else {
+        assert false
+        return
+    }
+    let broken = vp.program.clone()
+    broken.classes[0].terminate = .Some(0u32)
+    match verify_program(move broken) {
+        .Ok(_) => assert false,
+        .Err(d) => assert d[0].code == "VB3017",
+    }
+    let short = vp.program.clone()
+    short.classes[0].fields.clear()
+    match verify_program(move short) {
+        .Ok(_) => assert false,
+        .Err(d) => assert d.len() > 0,
+    }
+}
+
+test "property: random object programs run to a defined end" (seed: u64, mut t: std.Tape) {
+    // Every line is well-formed, so most programs compile and reach the VM.
+    let lines: [str] = [
+        "Set a = New C", "Set b = a", "Set a = b.Next1", "Set a.Next1 = b", "Set b.Next1 = New C", "Set a = Nothing", "Set v = a",
+        "Set o = v", "Set o = New D", "v = o", "v = a.V", "a.V = v", "Set a.V = b", "a.N = a.N + 1", "o.N = 5", "o.Show", "v.Show",
+        "n = o.Twice(n)", "o.Bump n", "g = g + n", "Set gc = a", "Set a = gc", "Set list(1) = a", "Set b = list(2)", "Set o = list(1)",
+        "On Error Resume Next", "On Error GoTo 0", "Err.Raise 5", "With a\n.N = 2\nSet a = Nothing\nn = .N\nEnd With",
+        "With New D\n.Bump n\nEnd With", "If a Is b Then Set b = Nothing", "Do While Make(n).N > 3\nn = n + 1\nLoop", "Set b = Make(n)",
+        "Make 3", "For i = 1 To 2\nSet a = Make(i)\nNext", "v = TypeName(o)", "Swap a, b", "Set lazy = Nothing", "n = lazy.N", "Set v = lazy.Next1",
+        "If TypeOf o Is D Then n = 1", "Select Case Make(2).N\nCase 2\nn = 4\nEnd Select", "ReDim more(1 To 2)", "Set more(1) = Make(1)",
+        "ReDim Preserve more(1 To 1)", "o.N = o.Twice(o.N)", "Set o.Next1 = a", "GoTo L1", "Exit Sub",
+    ]
+    let main = "Dim g As Long\nDim gc As C\nFunction Make(ByVal n As Long) As C\nSet Make = New C\nMake.N = n\nEnd Function\nSub Swap(x As C, y As C)\nDim z As C\nSet z = x\nSet x = y\nSet y = z\nEnd Sub\nSub Main()\nDim a As C, b As C, o As Object, v, n As Long, i As Long, list(1 To 2) As C, more() As C, lazy As New C\n"
+    let d = "Public N As Long\nPublic Next1 As D\nSub Bump(n As Long)\nn = n + 1\nEnd Sub\nPrivate Sub Class_Initialize()\nIf N = 0 Then N = 1\nEnd Sub\nPrivate Sub Class_Terminate()\nErr.Clear\nEnd Sub\nFunction Twice(ByVal n As Long) As Long\nTwice = n * 2\nEnd Function"
+    for b in t.bytes(24) {
+        main.push(lines[b.to_u64() % lines.len])
+        main.push("\n")
+    }
+    main.push("L1:\nEnd Sub\n")
+    let limits = Limits { max_instructions: 3_000, max_storage_bytes: 100_000, ..Limits.default() }
+    let modules = [("Main.bas", main.clone()), ("C.cls", CLASS_C), ("D.cls", d)]
+    let ended_as = match compile_all(modules, limits) {
+        .Err(diagnostics) => "${diagnostics[0].format()} in\n$main",
+        .Ok(vp) => match run_main(vp, limits) {
+            .Completed { .. } => "ok",
+            .Failed { diagnostics } => match diagnostics[0].kind {
+                .VbaError => "ok",
+                .PolicyStop => "ok",
+                _ => "${diagnostics[0].format()} in\n$main",
+            },
+        },
+    }
+    assert ended_as == "ok"
+}
