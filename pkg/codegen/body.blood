@@ -63,6 +63,8 @@ struct Body {
     form: Form,
     /// What an early `return` gives, with a blank in front, or nothing for a Sub.
     zero: str,
+    /// What stands in front of the name of a number.
+    numbers: str,
     temps: u64,
     /// Last source line that a comment showed.
     line: u32,
@@ -79,9 +81,14 @@ struct Body {
     around: Vec<Around>,
     skips: Vec<SkipRange>,
     has_new_skip: bool,
-    /// Order in which the parts appear in the text, by label.
+    /// Order in which the parts appear in the text, by label, from 1 on. 0 is for a block
+    /// that starts no part in this round.
     placed: Vec<u64>,
     count: u64,
+    /// Blocks that only a `break` gets to, never the end of the text in front of them.
+    distant: Vec<u64>,
+    /// How many `else` branches are open around this place.
+    else_depth: u64,
     /// For each loop of the text, by key: the blocks that `leave` can name, whether a
     /// `break` ends it, and the line for its variable.
     leaves: Vec<Vec<u64>>,
@@ -96,12 +103,8 @@ fn Body.new(u: Unit, id: u64, form: Form) -> Body {
         id,
         out: Writer { lines: [], depth: 1 },
         form,
-        zero: match proc.return_kind {
-            .Integer | .Long => " 0",
-            .Double => " 0.0",
-            .Bool => " false",
-            _ => "",
-        },
+        zero: if form == .Split { " engine.ENDED" } else { zero_of(proc.return_kind) },
+        numbers: if form == .Split { "v." } else { "" },
         temps: 0,
         line: 0u32,
         used: Banks.new(proc),
@@ -116,11 +119,27 @@ fn Body.new(u: Unit, id: u64, form: Form) -> Body {
         has_new_skip: false,
         placed: [],
         count: 0,
+        distant: [],
+        else_depth: 0,
         leaves: [],
         breaks: [],
         holes: [],
         has_failed: false,
     }
+}
+
+priv fn zero_of(kind: engine.ReturnKind) -> str {
+    match kind {
+        .Integer | .Long => " 0",
+        .Double => " 0.0",
+        .Bool => " false",
+        _ => "",
+    }
+}
+
+/// Whether the function is a loop over numbered steps, so that an error can go anywhere.
+fn Body.has_steps(b: Body) -> bool {
+    b.form == .Stepped || b.form == .Split
 }
 
 // ---- Blocks -------------------------------------------------------------
@@ -209,7 +228,8 @@ fn Body.structured(mut b: Body, u: Unit, f: Flow) -> bool {
     // procedures have none.
     for _ in 0..MAX_ROUNDS {
         let skips = b.skips.clone()
-        b = Body { skips: move skips, ..Body.new(u, b.id, b.form) }
+        let distant = b.distant.clone()
+        b = Body { skips: move skips, distant: move distant, ..Body.new(u, b.id, b.form) }
         for _ in 0..f.blocks.len() {
             b.placed.push(0)
         }
@@ -225,7 +245,13 @@ fn Body.structured(mut b: Body, u: Unit, f: Flow) -> bool {
     false
 }
 
-priv const MAX_ROUNDS: u64 = 12
+priv const MAX_ROUNDS: u64 = 40
+
+/// From this many open `else` branches on, a chain of tests is written flat.
+priv const MAX_ELSE: u64 = 3
+
+/// Deeper text would be hard to read, and the Blood compiler has a limit too.
+priv const MAX_DEPTH: u64 = 60
 
 /// Makes ranges nest that overlap: the one that ends later starts first.
 priv fn Body.order_skips(mut b: Body) {
@@ -279,15 +305,42 @@ priv fn Body.parts(mut b: Body, u: Unit, f: Flow, first: u64, is_loop: bool) -> 
         }
         b.lists[list].at = i
         b.open_skips(label)
-        b.placed[label] = b.count
         b.count = b.count + 1
+        b.placed[label] = b.count
         b.around.push(.Part { list })
         ends = b.part(u, f, label, is_loop && i == 0)
         b.around.truncate(b.around.len() - 1)
         i = i + 1
     }
+    // A skip whose end is in another list by now is out of date.
+    while b.around.len() > 0 && b.around[b.around.len() - 1] is .Skip { label, .. } && b.opened_here(list, label) {
+        b.out.close("}")
+        b.around.truncate(b.around.len() - 1)
+        b.drop_skip(label)
+    }
     b.lists.truncate(list)
     ends
+}
+
+/// Whether the innermost thing around the end of a list is a skip that the list opened.
+priv fn Body.opened_here(b: Body, list: u64, label: u64) -> bool {
+    for skip in b.skips {
+        if skip.label == label {
+            return b.lists[list].labels.contains(skip.start)
+        }
+    }
+    false
+}
+
+priv fn Body.drop_skip(mut b: Body, label: u64) {
+    let kept: Vec<SkipRange> = []
+    for skip in b.skips {
+        if skip.label != label {
+            kept.push(skip)
+        }
+    }
+    b.skips = move kept
+    b.has_new_skip = true
 }
 
 /// Opens the skips that start at a part, the one that ends last first.
@@ -437,10 +490,35 @@ priv fn Body.branch(mut b: Body, u: Unit, f: Flow, yes: u64, no: u64) -> Option<
         b.out.close("}")
         return .Some(second)
     }
+    if b.else_depth >= MAX_ELSE && b.next_label() is .Some(label) && !b.distant.contains(label) {
+        b.distant.push(label)
+        b.has_new_skip = true
+    }
+    b.has_failed = b.has_failed || b.out.depth > MAX_DEPTH
     b.out.close("} else {")
     b.out.depth = b.out.depth + 1
+    b.else_depth = b.else_depth + 1
     let _ = b.arm(u, f, second)
+    b.else_depth = b.else_depth - 1
     b.out.close("}")
+    .None
+}
+
+/// The block that the text around this place gets to at its end, if that is a part.
+priv fn Body.next_label(b: Body) -> Option<u64> {
+    let i = b.around.len()
+    while i > 0 {
+        i = i - 1
+        match b.around[i] {
+            .Part { list } => {
+                let at = b.lists[list].at
+                if at + 1 < b.lists[list].labels.len() {
+                    return .Some(b.lists[list].labels[at + 1])
+                }
+            },
+            _ => return .None,
+        }
+    }
     .None
 }
 
@@ -491,7 +569,7 @@ priv fn Body.way(b: Body, to: u64, depth: u64, has_more: bool) -> Way {
                         found = k
                     }
                 }
-                if found == at + 1 && !is_blocked {
+                if found == at + 1 && !is_blocked && !b.distant.contains(to) {
                     return .Falls
                 }
                 if found != NONE && !b.has_skip(to, i) {
@@ -558,7 +636,8 @@ priv fn Body.go(mut b: Body, to: u64, way: Way) -> bool {
             for i in 0..b.skips.len() {
                 if b.skips[i].label == to {
                     // The first jump comes first in the text.
-                    if b.placed[start] < b.placed[b.skips[i].start] {
+                    let old = b.placed[b.skips[i].start]
+                    if old == 0 || b.placed[start] < old {
                         b.skips[i].start = start
                     }
                     return true
@@ -577,6 +656,10 @@ fn Body.stepped(mut b: Body, u: Unit) {
     let proc = u.prog.procs[b.id]
     let blocks = find_blocks(proc.code.view_of(), resume_places(proc).view_of())
     b.out.line("let pc: u32 = ${b.address(u, 0)}")
+    b.steps(u, blocks.view_of())
+}
+
+priv fn Body.steps(mut b: Body, u: Unit, blocks: [Block]) {
     b.out.open("loop {")
     b.out.open("match pc {")
     for block in blocks {
@@ -592,9 +675,41 @@ fn Body.stepped(mut b: Body, u: Unit) {
         }
         b.out.close("},")
     }
-    b.out.line("_ => return${b.zero},")
+    b.out.line(if b.form == .Split { "_ => return pc," } else { "_ => return${b.zero}," })
     b.out.close("}")
     b.out.close("}")
+}
+
+/// Instructions in one part of a long procedure, if a block does not take more.
+priv const PART: u64 = 120
+
+/// Writes the parts of a long procedure as functions that give the next step. The result has
+/// the first step behind each part.
+fn Body.split(mut b: Body, u: Unit) -> Vec<u32> {
+    let proc = u.prog.procs[b.id]
+    let places = resume_places(proc)
+    // A long run of statements without a jump is cut too.
+    for i in 1..places.len() {
+        places[i] = places[i] || i % PART == 0
+    }
+    let blocks = find_blocks(proc.code.view_of(), places.view_of())
+    let ends: Vec<u32> = []
+    let from: u64 = 0
+    b.out.depth = 0
+    for i in 0..blocks.len() {
+        if i + 1 < blocks.len() && blocks[i + 1].to - blocks[from].from <= PART {
+            continue
+        }
+        b.out.line("")
+        b.out.open("fn ${u.facts[b.id].name}_part${ends.len()}(mut rt: engine.Native, me: u64, mut v: ${u.facts[b.id].name}_numbers, from: u32) -> u32 {")
+        b.out.line("let pc = from")
+        b.temps = 0
+        b.steps(u, blocks.view_of()[from..i + 1])
+        b.out.close("}")
+        ends.push(b.address(u, blocks[i].to))
+        from = i + 1
+    }
+    ends
 }
 
 /// Places where `Resume` or `On Error Resume Next` can go on.

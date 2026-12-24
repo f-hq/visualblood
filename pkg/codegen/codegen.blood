@@ -35,7 +35,8 @@ pub fn generate(vp: engine.VerifiedProgram, sources: [Source], options: Options)
         .Some(name) => vp.resolve_entry(name)?,
         .None => match vp.entry() {
             .Some(id) => id,
-            .None => return .Err(engine.NO_MAIN.clone()),
+            // A `Main` with parameters starts with the texts of the command line.
+            .None => main_with_texts(vp) ?? { return .Err(engine.NO_MAIN.clone()) },
         },
     }
     let prog = vp.program()
@@ -60,6 +61,13 @@ pub fn generate(vp: engine.VerifiedProgram, sources: [Source], options: Options)
         }
     }
     .Ok(move files)
+}
+
+priv fn main_with_texts(vp: engine.VerifiedProgram) -> Option<u32> {
+    match vp.resolve_entry("Main") {
+        .Ok(id) => .Some(id),
+        .Err(_) => .None,
+    }
 }
 
 /// Lines of each module of the program, or none for one without a source.
@@ -138,6 +146,9 @@ priv fn passed_params(proc: engine.ProcCode, form: Form) -> Vec<(engine.RegKind,
 priv fn write_function(mut out: Writer, u: Unit, id: u64) {
     let proc = u.prog.procs[id]
     let form = u.facts[id].form
+    if form == .Split {
+        return write_parts(mut out, u, id)
+    }
     let b = Body.new(u, id, form)
     if form != .Stepped {
         let flow = study_flow(proc.code.view_of())
@@ -204,6 +215,88 @@ priv fn write_function(mut out: Writer, u: Unit, id: u64) {
     let Body { out: text, .. } = move b
     out.append(move text)
     out.line("}")
+}
+
+/// Writes a long procedure: a struct with its numbers, the functions for its parts, and the
+/// one that goes from part to part.
+priv fn write_parts(mut out: Writer, u: Unit, id: u64) {
+    let proc = u.prog.procs[id]
+    let name = u.facts[id].name
+    let b = Body.new(u, id, .Split)
+    let ends = b.split(u)
+
+    let given: Vec<str> = ["mut rt: engine.Native"]
+    let head = Writer { lines: [], depth: 1 }
+    let values: Vec<str> = []
+    let params = passed_params(proc, .Split)
+    for (kind, reg) in params {
+        given.push("${letter(kind)}$reg: ${type_of(kind)}")
+        if u.facts[id].boxed.has(kind, reg) {
+            head.line("rt.set_${word(kind)}($reg, ${letter(kind)}$reg)")
+        }
+    }
+    out.line("")
+    out.line("/// Numbers of `${comment_text(proc.name)}`.")
+    out.open("struct ${name}_numbers {")
+    let result = result_kind(proc.return_kind)
+    if result is .Some(kind) {
+        out.line("result: ${type_of(kind)},")
+        values.push("result: ${start_value(kind)}")
+    }
+    let kinds: [engine.RegKind; 3] = [.Long, .Bool, .Double]
+    let counts: [u16; 3] = [proc.num_long_regs, proc.num_bool_regs, proc.num_double_regs]
+    for k in 0..kinds.len {
+        for i in 0..counts[k].to_u64() {
+            let reg = i.to_u16()
+            let is_param = false
+            for (kind, at) in params {
+                is_param = is_param || (kind == kinds[k] && at == reg)
+            }
+            let field = "${letter(kinds[k])}$reg"
+            if u.facts[id].boxed.has(kinds[k], reg) {
+                if !is_param {
+                    head.line("rt.set_${word(kinds[k])}($reg, ${start_value(kinds[k])})")
+                }
+            } else if b.used.has(kinds[k], reg) {
+                out.line("$field: ${type_of(kinds[k])},")
+                values.push(if is_param { move field } else { "$field: ${start_value(kinds[k])}" })
+            }
+        }
+    }
+    out.close("}")
+    let Body { out: parts, .. } = move b
+    out.append(move parts)
+    out.line("")
+    out.line("/// `${comment_text(proc.name)}`")
+    out.open("fn $name(${std.text.join(given, ", ")})${result_type(proc.return_kind)} {")
+    out.line("let me = rt.level()")
+    out.depth = 0
+    out.append(move head)
+    out.depth = 1
+    out.line("let v = ${name}_numbers { ${std.text.join(values, ", ")} }")
+    out.line("let pc: u32 = ${u.facts[id].entry}")
+    out.open("while pc != engine.ENDED {")
+    let line = "pc = "
+    for i in 0..ends.len() {
+        let call = "${name}_part$i(mut rt, me, mut v, pc)"
+        line.push(if i + 1 < ends.len() { "if pc < ${ends[i]} { $call } else " } else if i > 0 { "{ $call }" } else { move call })
+    }
+    out.line(line)
+    out.close("}")
+    if result.is_some() {
+        out.line("v.result")
+    }
+    out.close("}")
+}
+
+/// Kind of number that a procedure gives.
+priv fn result_kind(kind: engine.ReturnKind) -> Option<engine.RegKind> {
+    match kind {
+        .Integer | .Long => .Some(.Long),
+        .Bool => .Some(.Bool),
+        .Double => .Some(.Double),
+        .Str | .Var | .Void => .None,
+    }
 }
 
 priv fn start_value(kind: engine.RegKind) -> str {
@@ -302,6 +395,7 @@ priv fn program_file(u: Unit, used: [bool], entry: u32, name: Option<str>) -> st
     out.line("")
     out.line("/// Does what comes before the next instruction of the frame at level `me`: errors look for")
     out.line("/// their handlers, objects end, and members that were found at run time run.")
+    out.line("@inline(never)")
     out.open("fn settle(mut rt: engine.Native, me: u64) {")
     out.open("while rt.next_frame(me) is .Some(id) {")
     out.line("run_frame(mut rt, id)")
@@ -309,30 +403,35 @@ priv fn program_file(u: Unit, used: [bool], entry: u32, name: Option<str>) -> st
     out.close("}")
     out.line("")
     out.line("/// `settle`, and whether the procedure has ended.")
+    out.line("@inline(never)")
     out.open("fn gone(mut rt: engine.Native, me: u64) -> bool {")
     out.line("settle(mut rt, me)")
     out.line("rt.busy")
     out.close("}")
     out.line("")
     out.line("/// `settle`, and whether the instruction has to run once more.")
+    out.line("@inline(never)")
     out.open("fn again(mut rt: engine.Native, me: u64, at: u32) -> bool {")
     out.line("settle(mut rt, me)")
     out.line("rt.repeats(at)")
     out.close("}")
     out.line("")
     out.line("/// `settle`, and whether the procedure goes on anywhere else than at `next`.")
+    out.line("@inline(never)")
     out.open("fn moved(mut rt: engine.Native, me: u64, next: u32) -> bool {")
     out.line("settle(mut rt, me)")
     out.line("rt.has_moved(next)")
     out.close("}")
     out.line("")
     out.line("/// `settle`, and the place where the procedure goes on.")
+    out.line("@inline(never)")
     out.open("fn resolve(mut rt: engine.Native, me: u64) -> u32 {")
     out.line("settle(mut rt, me)")
     out.line("rt.place()")
     out.close("}")
     out.line("")
     out.line("/// Runs the procedure whose frame was opened last: the entry, or a member of a class.")
+    out.line("@inline(never)")
     out.open("fn run_frame(mut rt: engine.Native, id: u32) {")
     out.line("let to = rt.result_place()")
     out.open("match id {")

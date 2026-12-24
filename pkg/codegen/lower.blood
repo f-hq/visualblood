@@ -35,7 +35,7 @@ fn Body.num(mut b: Body, u: Unit, kind: engine.RegKind, reg: u16) -> str {
         return t
     }
     b.used.mark(kind, reg)
-    "${letter(kind)}$reg"
+    "${b.numbers}${letter(kind)}$reg"
 }
 
 fn Body.set(mut b: Body, u: Unit, kind: engine.RegKind, reg: u16, value: str) {
@@ -50,7 +50,7 @@ fn Body.set(mut b: Body, u: Unit, kind: engine.RegKind, reg: u16, value: str) {
     }
     b.used.mark(kind, reg)
     b.written.mark(kind, reg)
-    b.out.line("${letter(kind)}$reg = $value")
+    b.out.line("${b.numbers}${letter(kind)}$reg = $value")
 }
 
 /// The numbers in `count` registers from `first` on, as a list.
@@ -89,7 +89,7 @@ fn Body.check(mut b: Body, u: Unit, at: u64, call: str, note: str) {
             b.has_level = true
             b.out.line("if $call && gone(mut rt, me) { return${b.zero} }$tail")
         },
-        .Stepped => {
+        .Stepped | .Split => {
             b.has_level = true
             let next = b.address(u, at) + 1u32
             b.out.line("if $call && moved(mut rt, me, $next) { pc = rt.place(); continue }$tail")
@@ -111,7 +111,7 @@ fn Body.repeat(mut b: Body, u: Unit, at: u64, call: str, note: str) {
     let tail = if note.is_empty() { "" } else { " // ${comment_text(note)}" }
     let here = b.address(u, at)
     b.out.line("while $call && again(mut rt, me, $here) {}$tail")
-    if b.form == .Stepped {
+    if b.has_steps() {
         b.out.line("if rt.has_moved(${here + 1u32}) { pc = rt.place(); continue }")
     } else {
         b.out.line("if rt.busy { return${b.zero} }")
@@ -120,7 +120,7 @@ fn Body.repeat(mut b: Body, u: Unit, at: u64, call: str, note: str) {
 
 /// How a block ends in which an instruction has failed, for the inside of braces.
 priv fn Body.way_out(mut b: Body) -> str {
-    if b.form == .Stepped {
+    if b.has_steps() {
         b.has_level = true
         "pc = resolve(mut rt, me); continue"
     } else {
@@ -137,7 +137,7 @@ priv fn Body.tell_steps(b: Body, u: Unit) -> str {
 priv fn Body.fail(mut b: Body, call: str) -> Exit {
     b.out.line("let _ = $call")
     let way = b.way_out()
-    if b.form == .Stepped {
+    if b.has_steps() {
         b.out.line("pc = resolve(mut rt, me)")
         b.out.line("continue")
     } else {
@@ -392,7 +392,7 @@ fn Body.instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) -> Exit 
         },
         .ReturnVoid => {
             b.leave(u)
-            b.out.line("return")
+            b.out.line(b.plain_return())
             return .Gone
         },
         .ReturnLong { src } => return b.return_number(u, .Long, src),
@@ -400,12 +400,12 @@ fn Body.instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) -> Exit 
         .ReturnDouble { src } => return b.return_number(u, .Double, src),
         .ReturnStr { src } => {
             b.out.line("rt.return_text($here, $src)")
-            b.out.line("return")
+            b.out.line(b.plain_return())
             return .Gone
         },
         .ReturnVar { src } => {
             b.out.line("rt.return_variant($here, $src)")
-            b.out.line("return")
+            b.out.line(b.plain_return())
             return .Gone
         },
         .LoadGlobal { dst, slot, ty } => {
@@ -451,6 +451,11 @@ priv fn Body.long_op(mut b: Body, u: Unit, dst: u16, lhs: u16, rhs: u16, sign: s
     b.exact(u, dst, at, "$x.to_i64() $sign $y.to_i64()", "long")
 }
 
+/// `return` without a value of the procedure.
+priv fn Body.plain_return(b: Body) -> str {
+    if b.form == .Split { "return engine.ENDED" } else { "return" }
+}
+
 /// What a function does before it returns normally.
 priv fn Body.leave(mut b: Body, u: Unit) {
     if b.form != .Plain {
@@ -463,6 +468,11 @@ priv fn Body.leave(mut b: Body, u: Unit) {
 priv fn Body.return_number(mut b: Body, u: Unit, kind: engine.RegKind, src: u16) -> Exit {
     let x = b.num(u, kind, src)
     b.leave(u)
+    if b.form == .Split {
+        b.out.line("v.result = $x")
+        b.out.line(b.plain_return())
+        return .Gone
+    }
     b.out.line("return $x")
     .Gone
 }
