@@ -37,6 +37,12 @@ EXPECTED_CASES = {
     "values.round-vs-fix-int",
     "strings.concat-amp",
     "strings.concat-vs-plus",
+    "strings.left-right-mid",
+    "strings.instr-basic",
+    "strings.trim-spaces-only",
+    "strings.ucase-lcase",
+    "strings.null-amp-string",
+    "strings.null-amp-null",
     "arrays.negative-lbound",
     "arrays.option-base-explicit-lbound",
     "arrays.inclusive-ubound",
@@ -49,13 +55,43 @@ EXPECTED_CASES = {
     "arithmetic.integer-product-unhandled",
     "arithmetic.long-product-widened",
     "arithmetic.widen-after-product-overflow",
+    "arithmetic.int-div-round-operands",
+    "arithmetic.mod-negative-dividend",
+    "arithmetic.unary-minus-exponent",
+    "arithmetic.div-by-zero-error",
+    "arithmetic.bankers-round-neg-3-5",
+    "arithmetic.bankers-round-0-5",
+    "arithmetic.int-vs-fix-negative",
+    "arithmetic.cint-overflow-32768",
+    "arithmetic.cint-min-neg-32768",
+    "arithmetic.empty-in-arithmetic",
+    "bitwise.bool-and-bool",
+    "bitwise.bool-and-int",
+    "bitwise.int-xor-int",
+    "bitwise.not-zero-int",
+    "bitwise.not-true-bool",
+    "bitwise.null-and-false",
+    "controlflow.for-positive-step",
+    "controlflow.for-negative-step",
+    "controlflow.for-zero-iterations",
+    "controlflow.for-exit-for",
+    "controlflow.select-case-ranges",
+    "controlflow.do-while-loop",
+    "controlflow.do-loop-until",
+    "controlflow.single-line-if-else",
+    "errors.on-error-goto-label",
+    "errors.resume-next-continues",
+    "errors.err-clear-resets",
+    "errors.err-raise-custom",
+    "errors.redim-preserve-keeps-data",
+    "errors.option-base-1-default",
 }
 
 
 class TestConformanceCorpusAndBatchPack(unittest.TestCase):
-    def test_discovers_all_24_cases_and_validates_predictions(self) -> None:
+    def test_discovers_all_60_cases_and_validates_predictions(self) -> None:
         cases = bp.discover_cases(CONFORMANCE_DIR)
-        self.assertEqual(len(cases), 24)
+        self.assertEqual(len(cases), 60)
 
         ids = [c.case_id for c in cases]
         self.assertEqual(len(ids), len(set(ids)), "Duplicate case IDs found")
@@ -86,11 +122,11 @@ class TestConformanceCorpusAndBatchPack(unittest.TestCase):
             self.assertIn("Option Explicit", bas_text)
             self.assertIn("Public Function Probe() As String", bas_text)
 
-    def test_packs_all_24_modules_and_batch_runner_into_valid_xlsm(self) -> None:
+    def test_packs_all_60_modules_and_batch_runner_into_valid_xlsm(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_xlsm = Path(tmp) / "conformance-batch.xlsm"
             cases = bp.pack_conformance_xlsm(CONFORMANCE_DIR, out_xlsm)
-            self.assertEqual(len(cases), 24)
+            self.assertEqual(len(cases), 60)
             self.assertTrue(out_xlsm.is_file())
 
             with zipfile.ZipFile(out_xlsm, "r") as zf:
