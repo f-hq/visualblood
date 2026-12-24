@@ -1,0 +1,336 @@
+/// Typed register VM for verified Visual Blood bytecode.
+/// Owns an explicit heap-backed frame stack and checks instruction, call-depth,
+/// output, and 32-bit signed `Long` arithmetic bounds on every step.
+namespace engine
+
+priv const LONG_MIN_I64: i64 = -2_147_483_648
+priv const LONG_MAX_I64: i64 = 2_147_483_647
+
+@derive(Eq, Show)
+pub enum VmValue {
+    Void,
+    Long(i32),
+    Bool(bool),
+    Str(str),
+}
+
+@derive(Eq, Show)
+pub struct VmResult {
+    pub value: VmValue,
+    pub output: str,
+    pub instructions_executed: u64,
+}
+
+priv struct Frame {
+    proc_id: u32,
+    ip: u32,
+    longs: Vec<i32>,
+    bools: Vec<bool>,
+    strs: Vec<str>,
+    has_dst: bool,
+    dst: u16,
+}
+
+priv fn make_frame(proc: ProcCode, proc_id: u32, has_dst: bool, dst: u16) -> Frame {
+    let longs: Vec<i32> = Vec.with_capacity(proc.num_long_regs.to_u64())
+    for _ in 0..proc.num_long_regs.to_u64() {
+        longs.push(0i32)
+    }
+    let bools: Vec<bool> = Vec.with_capacity(proc.num_bool_regs.to_u64())
+    for _ in 0..proc.num_bool_regs.to_u64() {
+        bools.push(false)
+    }
+    let strs: Vec<str> = Vec.with_capacity(proc.num_str_regs.to_u64())
+    for _ in 0..proc.num_str_regs.to_u64() {
+        strs.push("")
+    }
+    Frame {
+        proc_id,
+        ip: 0u32,
+        longs: move longs,
+        bools: move bools,
+        strs: move strs,
+        has_dst,
+        dst,
+    }
+}
+
+priv fn run_diag(
+    module_name: str,
+    line: u32,
+    kind: DiagKind,
+    code: str,
+    message: str,
+) -> Diagnostic {
+    Diagnostic {
+        module_name: module_name.clone(),
+        stage: .Run,
+        kind,
+        code: code.clone(),
+        message: message.clone(),
+        span: Span { module_id: 0u32, start: 0, end: 0, line, col: 1u32 },
+    }
+}
+
+priv fn overflow_diag(module_name: str, line: u32) -> Diagnostic {
+    run_diag(module_name, line, .VbaError, "VB4006", "Overflow (Error 6)")
+}
+
+priv fn checked_long(val: i64, module_name: str, line: u32) -> Result<i32, Diagnostic> {
+    if val < LONG_MIN_I64 || val > LONG_MAX_I64 {
+        return .Err(overflow_diag(module_name, line))
+    }
+    .Ok(val.to_i32())
+}
+
+priv fn append_line(
+    mut output: str,
+    text: str,
+    max_output_bytes: u64,
+    module_name: str,
+    line: u32,
+) -> Result<(), Diagnostic> {
+    let added = text.len() + 1
+    if added > max_output_bytes || output.len() > max_output_bytes - added {
+        return .Err(run_diag(
+            module_name,
+            line,
+            .PolicyStop,
+            "VB5003",
+            "output exceeds limit of $max_output_bytes bytes",
+        ))
+    }
+    output.push(text)
+    output.push("\n")
+    .Ok(())
+}
+
+/// Runs a procedure on an immutable `VerifiedProgram` with fresh VM state.
+/// Calling this multiple times on the same `VerifiedProgram` never shares state.
+pub fn run_verified(
+    vp: VerifiedProgram,
+    proc_id: u32,
+    long_args: [i32],
+    limits: Limits,
+) -> Result<VmResult, Diagnostic> {
+    let prog = vp.program
+    let mod_name = prog.module_name
+    if proc_id.to_u64() >= prog.procs.len() {
+        return .Err(run_diag(
+            mod_name,
+            1u32,
+            .InternalDefect,
+            "VB5901",
+            "entry proc_id $proc_id out of bounds",
+        ))
+    }
+    if limits.max_call_frames == 0u32 {
+        return .Err(run_diag(
+            mod_name,
+            1u32,
+            .PolicyStop,
+            "VB5001",
+            "call depth exceeds limit of ${limits.max_call_frames} frames",
+        ))
+    }
+    let entry_proc = prog.procs[proc_id.to_u64()]
+    if long_args.len != entry_proc.param_kinds.len() {
+        return .Err(run_diag(
+            mod_name,
+            1u32,
+            .InternalDefect,
+            "VB5902",
+            "entry procedure '${entry_proc.name}' expects ${entry_proc.param_kinds.len()} args, got ${long_args.len}",
+        ))
+    }
+    let cur = make_frame(entry_proc, proc_id, false, 0u16)
+    for i in 0..long_args.len {
+        if entry_proc.param_kinds[i] != .Long {
+            return .Err(run_diag(
+                mod_name,
+                1u32,
+                .InternalDefect,
+                "VB5902",
+                "entry procedure '${entry_proc.name}' param $i is not Long",
+            ))
+        }
+        cur.longs[i] = long_args[i]
+    }
+    let frames: Vec<Frame> = Vec.new()
+    let output = ""
+    let steps = 0u64
+
+    loop {
+        let proc = prog.procs[cur.proc_id.to_u64()]
+        let pc = cur.ip.to_u64()
+        let line = proc.stmt_lines[pc]
+        if steps >= limits.max_instructions {
+            return .Err(run_diag(
+                mod_name,
+                line,
+                .PolicyStop,
+                "VB5002",
+                "instruction count exceeds limit of ${limits.max_instructions}",
+            ))
+        }
+        steps = steps + 1
+        let instr = proc.code[pc]
+        cur.ip = cur.ip + 1u32
+
+        match instr {
+            .ConstLong { dst, val } => cur.longs[dst.to_u64()] = val,
+            .ConstBool { dst, val } => cur.bools[dst.to_u64()] = val,
+            .ConstStr { dst, const_id } => cur.strs[dst.to_u64()] = prog.string_consts[const_id.to_u64()].clone(),
+            .MoveLong { dst, src } => cur.longs[dst.to_u64()] = cur.longs[src.to_u64()],
+            .MoveBool { dst, src } => cur.bools[dst.to_u64()] = cur.bools[src.to_u64()],
+            .MoveStr { dst, src } => cur.strs[dst.to_u64()] = cur.strs[src.to_u64()].clone(),
+            .AddLong { dst, lhs, rhs } => {
+                let sum = cur.longs[lhs.to_u64()].to_i64() + cur.longs[rhs.to_u64()].to_i64()
+                cur.longs[dst.to_u64()] = checked_long(sum, mod_name, line)?
+            },
+            .SubLong { dst, lhs, rhs } => {
+                let diff = cur.longs[lhs.to_u64()].to_i64() - cur.longs[rhs.to_u64()].to_i64()
+                cur.longs[dst.to_u64()] = checked_long(diff, mod_name, line)?
+            },
+            .MulLong { dst, lhs, rhs } => {
+                let prod = cur.longs[lhs.to_u64()].to_i64() * cur.longs[rhs.to_u64()].to_i64()
+                cur.longs[dst.to_u64()] = checked_long(prod, mod_name, line)?
+            },
+            .NegLong { dst, src } => {
+                let neg = 0i64 - cur.longs[src.to_u64()].to_i64()
+                cur.longs[dst.to_u64()] = checked_long(neg, mod_name, line)?
+            },
+            .CmpLongLt { dst, lhs, rhs } => cur.bools[dst.to_u64()] = cur.longs[lhs.to_u64()] < cur.longs[rhs.to_u64()],
+            .CmpLongLe { dst, lhs, rhs } => cur.bools[dst.to_u64()] = cur.longs[lhs.to_u64()] <= cur.longs[rhs.to_u64()],
+            .CmpLongEq { dst, lhs, rhs } => cur.bools[dst.to_u64()] = cur.longs[lhs.to_u64()] == cur.longs[rhs.to_u64()],
+            .CmpLongNe { dst, lhs, rhs } => cur.bools[dst.to_u64()] = cur.longs[lhs.to_u64()] != cur.longs[rhs.to_u64()],
+            .CmpLongGt { dst, lhs, rhs } => cur.bools[dst.to_u64()] = cur.longs[lhs.to_u64()] > cur.longs[rhs.to_u64()],
+            .CmpLongGe { dst, lhs, rhs } => cur.bools[dst.to_u64()] = cur.longs[lhs.to_u64()] >= cur.longs[rhs.to_u64()],
+            .NotBool { dst, src } => cur.bools[dst.to_u64()] = !cur.bools[src.to_u64()],
+            .Jump { target } => cur.ip = target,
+            .JumpIfFalse { cond, target } => {
+                if !cur.bools[cond.to_u64()] {
+                    cur.ip = target
+                }
+            },
+            .Call { proc_id: callee_id, arg_start, arg_count, has_dst, dst } => {
+                let next_depth = frames.len() + 2
+                if next_depth > limits.max_call_frames.to_u64() {
+                    return .Err(run_diag(
+                        mod_name,
+                        line,
+                        .PolicyStop,
+                        "VB5001",
+                        "call depth exceeds limit of ${limits.max_call_frames} frames",
+                    ))
+                }
+                let callee = prog.procs[callee_id.to_u64()]
+                let child = make_frame(callee, callee_id, has_dst, dst)
+                let start = arg_start.to_u64()
+                let li = 0u64
+                let bi = 0u64
+                let si = 0u64
+                for i in 0..arg_count.to_u64() {
+                    let caller_reg = proc.call_arg_regs[start + i].to_u64()
+                    match callee.param_kinds[i] {
+                        .Long => {
+                            child.longs[li] = cur.longs[caller_reg]
+                            li = li + 1
+                        },
+                        .Bool => {
+                            child.bools[bi] = cur.bools[caller_reg]
+                            bi = bi + 1
+                        },
+                        .Str => {
+                            child.strs[si] = cur.strs[caller_reg].clone()
+                            si = si + 1
+                        },
+                    }
+                }
+                frames.push(move cur)
+                cur = move child
+            },
+            .PrintStr { src } => {
+                append_line(mut output, cur.strs[src.to_u64()], limits.max_output_bytes, mod_name, line)?
+            },
+            .PrintLong { src } => {
+                let text = "${cur.longs[src.to_u64()]}"
+                append_line(mut output, text, limits.max_output_bytes, mod_name, line)?
+            },
+            .ReturnVoid => {
+                if frames.is_empty() {
+                    return .Ok(VmResult {
+                        value: .Void,
+                        output: move output,
+                        instructions_executed: steps,
+                    })
+                }
+                cur = try {
+                    frames.pop()?
+                } catch {
+                    std.NotFound => return .Err(run_diag(mod_name, line, .InternalDefect, "VB5903", "frame stack underflow")),
+                }
+            },
+            .ReturnLong { src } => {
+                let ret_val = cur.longs[src.to_u64()]
+                let want_dst = cur.has_dst
+                let dst_reg = cur.dst.to_u64()
+                if frames.is_empty() {
+                    return .Ok(VmResult {
+                        value: .Long(ret_val),
+                        output: move output,
+                        instructions_executed: steps,
+                    })
+                }
+                cur = try {
+                    frames.pop()?
+                } catch {
+                    std.NotFound => return .Err(run_diag(mod_name, line, .InternalDefect, "VB5903", "frame stack underflow")),
+                }
+                if want_dst {
+                    cur.longs[dst_reg] = ret_val
+                }
+            },
+            .ReturnBool { src } => {
+                let ret_val = cur.bools[src.to_u64()]
+                let want_dst = cur.has_dst
+                let dst_reg = cur.dst.to_u64()
+                if frames.is_empty() {
+                    return .Ok(VmResult {
+                        value: .Bool(ret_val),
+                        output: move output,
+                        instructions_executed: steps,
+                    })
+                }
+                cur = try {
+                    frames.pop()?
+                } catch {
+                    std.NotFound => return .Err(run_diag(mod_name, line, .InternalDefect, "VB5903", "frame stack underflow")),
+                }
+                if want_dst {
+                    cur.bools[dst_reg] = ret_val
+                }
+            },
+            .ReturnStr { src } => {
+                let ret_val = cur.strs[src.to_u64()].clone()
+                let want_dst = cur.has_dst
+                let dst_reg = cur.dst.to_u64()
+                if frames.is_empty() {
+                    return .Ok(VmResult {
+                        value: .Str(move ret_val),
+                        output: move output,
+                        instructions_executed: steps,
+                    })
+                }
+                cur = try {
+                    frames.pop()?
+                } catch {
+                    std.NotFound => return .Err(run_diag(mod_name, line, .InternalDefect, "VB5903", "frame stack underflow")),
+                }
+                if want_dst {
+                    cur.strs[dst_reg] = move ret_val
+                }
+            },
+        }
+    }
+}
