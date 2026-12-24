@@ -1,0 +1,518 @@
+/// State of the desktop, and what each message does to it.
+namespace vb98
+
+@derive(Copy, Eq, Hash, Show)
+pub enum App { Dungeon, Snake, Mines, Probes, Pad }
+
+pub const APPS: [App; 5] = [.Dungeon, .Snake, .Mines, .Probes, .Pad]
+
+pub fn App.title(a: App) -> str {
+    match a {
+        .Dungeon => "Dungeon 3D",
+        .Snake => "Blood Snake 98",
+        .Mines => "BloodSweeper 98",
+        .Probes => "12 Cursed Probes",
+        .Pad => "VBA Scratchpad",
+    }
+}
+
+/// A name for the taskbar of a phone.
+pub fn App.short_title(a: App) -> str {
+    match a {
+        .Dungeon => "Dungeon",
+        .Snake => "Snake",
+        .Mines => "Mines",
+        .Probes => "Probes",
+        .Pad => "Pad",
+    }
+}
+
+pub enum Msg {
+    Open(App)
+    Close
+    Minimize
+    ToggleStart
+    ToggleDrips
+    DripTick
+    /// Moves the window by the way since the drag began.
+    Drag { dx: f32, dy: f32, done: bool }
+    Dismiss
+    NewGame
+    /// A key or an on-screen button. Directions are the bits that raycaster3d.bas documents.
+    Press(u32)
+    Release(u32)
+    /// A tap on an on-screen button, which has no length: walk on for a moment.
+    Nudge(u32)
+    DungeonTick(u64)
+    SnakeTick(u64)
+    SecondTick(u64)
+    Cell { index: u64, flag: bool }
+    ToggleFlags
+    RunProbes
+    Preset(u64)
+    SelectLine(u64)
+    Edit(ui.FieldChange)
+    SplitLine
+    DeleteLine
+    RunPad
+}
+
+pub const FORWARD: u32 = 1u32
+pub const BACK: u32 = 2u32
+pub const LEFT: u32 = 4u32
+pub const RIGHT: u32 = 8u32
+pub const STEP_LEFT: u32 = 16u32
+pub const STEP_RIGHT: u32 = 32u32
+pub const MAP: u32 = 64u32
+
+priv const PICTURE_MS: u64 = 33
+priv const DRIP_MS: u64 = 110
+/// Frames that a tap on an on-screen button walks.
+priv const NUDGE_FRAMES: u32 = 7u32
+
+@derive(Eq)
+pub struct Notice {
+    pub icon: Icon,
+    pub title: str,
+    pub text: str,
+}
+
+pub struct Preset {
+    pub name: str,
+    pub source: str,
+    pub entry: Option<str>,
+    pub budget: u64,
+}
+
+pub fn presets() -> Vec<Preset> {
+    [
+        Preset { name: "hello.bas", source: vb98.sources.HELLO.clone(), entry: .None, budget: 1_000_000 },
+        Preset { name: "fib_batch.bas", source: vb98.sources.FIBONACCI.clone(), entry: .None, budget: 100_000_000 },
+        Preset { name: "infinite_loop.bas", source: vb98.sources.RUNAWAY.clone(), entry: .None, budget: 1_000_000 },
+        Preset { name: "VbaProbes.bas", source: vb98.sources.PROBES.clone(), entry: .Some("VbaProbes.ProbeReport"), budget: 1_000_000 },
+    ]
+}
+
+pub struct Scratchpad {
+    pub preset: u64 = 0,
+    pub lines: Vec<str> = [],
+    /// The line in the text field. A browser text field holds one line, so lines are edited one by one.
+    pub line: u64 = 0,
+    pub field: ui.TextField = ui.TextField {},
+    pub report: Option<Report> = .None,
+}
+
+pub fn Scratchpad.open(preset: u64) -> Scratchpad {
+    let lines = presets()[preset].source.lines()
+    let field = ui.TextField {}
+    field.set(lines[0])
+    Scratchpad { preset, lines: move lines, field: move field }
+}
+
+pub fn Scratchpad.source(p: Scratchpad) -> str {
+    std.text.join(p.lines, "\n")
+}
+
+@derive(Copy, Eq)
+pub struct Offset {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+}
+
+pub struct Desktop {
+    /// The window on the desk. The others that are open wait in the taskbar.
+    pub front: Option<App> = .None,
+    pub open: Vec<App> = [],
+    pub start_open: bool = false,
+    pub notice: Option<Notice> = .None,
+    /// Position of the window relative to its own place, and the same while it is dragged.
+    pub offset: Offset = Offset {},
+    pub drag: Offset = Offset {},
+    pub drips: bool = true,
+    pub reduced: bool = false,
+    pub drip_age: u64 = 0,
+
+    pub dungeon: Game,
+    pub held: u32 = 0u32,
+    pub coast: u32 = 0u32,
+    pub coast_frames: u32 = 0u32,
+    /// Frames left in which the visitor looks around, until the first key.
+    pub glances: u32 = 0u32,
+    pub walking: bool = false,
+
+    pub snake: Game,
+    pub turns: Vec<u32> = [],
+    pub mines: Game,
+    pub flagging: bool = false,
+    pub probes: Vec<str> = [],
+    pub probes_failure: str = "",
+    pub pad: Scratchpad,
+
+    /// Counts what happened. It is the only source of chance, because there is no clock here.
+    pub events: u64 = 0,
+    /// A timer that belongs to an earlier generation does nothing.
+    pub generation: u64 = 0,
+    pub drips_running: bool = false,
+}
+
+pub fn Desktop.new(reduced: bool) -> Desktop {
+    Desktop {
+        reduced,
+        drips: !reduced,
+        glances: if reduced { 0u32 } else { 86u32 },
+        dungeon: Game.new(vb98.sources.DUNGEON),
+        snake: Game.new(vb98.sources.SNAKE),
+        mines: Game.new(vb98.sources.MINES),
+        pad: Scratchpad.open(0),
+    }
+}
+
+/// How many probe rows equal the recording from Excel.
+pub fn Desktop.probes_matched(s: Desktop) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(s.probes.len(), vb98.sources.EXCEL_ROWS.len) {
+        if s.probes[i] == vb98.sources.EXCEL_ROWS[i] {
+            n = n + 1
+        }
+    }
+    n
+}
+
+priv fn Desktop.is_front(s: Desktop, a: App) -> bool {
+    s.front == .Some(a) && s.notice.is_none()
+}
+
+priv fn milliseconds(ms: u64) -> std.time.Duration {
+    std.time.nanos(ms * 1_000_000)
+}
+
+/// Shows why a game stopped, or the message that its last frame asked for.
+priv fn Desktop.report_game(mut s: Desktop, a: App) {
+    let (failure, message) = match a {
+        .Snake => (s.snake.failure.clone(), s.snake.picture.value("MSGBOX")),
+        .Mines => (s.mines.failure.clone(), s.mines.picture.value("MSGBOX")),
+        _ => (s.dungeon.failure.clone(), s.dungeon.picture.value("MSGBOX")),
+    }
+    if failure != "" {
+        s.notice = .Some(Notice { icon: .Skull, title: a.title(), text: failure })
+    } else if message != "" {
+        let parts = message.split("|")
+        let icon: Icon = if parts[0] == "critical" { .Drop } else { .Computer }
+        s.notice = .Some(Notice { icon, title: a.title(), text: parts[parts.len() - 1].clone() })
+    }
+    if s.notice.is_some() {
+        s.held = 0u32
+        s.coast_frames = 0u32
+    }
+}
+
+// ---- Dungeon ----
+
+priv fn Desktop.walk(mut s: Desktop, keys: u32) {
+    s.dungeon.frame("$keys, 0")
+    s.report_game(.Dungeon)
+}
+
+/// Starts the picture timer when something moves and it is not running yet.
+priv fn Desktop.keep_walking(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
+    if s.walking || !s.is_front(.Dungeon) {
+        return
+    }
+    if s.held != 0u32 || s.coast_frames > 0u32 {
+        s.walking = true
+        cmds.after(milliseconds(PICTURE_MS), .DungeonTick(s.generation))
+    } else if s.glances > 0u32 {
+        s.walking = true
+        cmds.after(milliseconds(80), .DungeonTick(s.generation))
+    }
+}
+
+priv fn Desktop.dungeon_tick(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
+    s.walking = false
+    if !s.is_front(.Dungeon) {
+        return
+    }
+    let keys = s.held
+    if s.coast_frames > 0u32 {
+        keys = keys | s.coast
+        s.coast_frames = s.coast_frames - 1u32
+    }
+    if keys != 0u32 {
+        s.glances = 0u32
+    } else if s.glances > 0u32 {
+        s.glances = s.glances - 1u32
+        keys = RIGHT
+    }
+    if keys != 0u32 {
+        s.walk(keys)
+    }
+    s.keep_walking(mut cmds)
+}
+
+// ---- Snake ----
+
+/// Windows key code of a direction.
+priv fn arrow_code(direction: u32) -> u32 {
+    match direction {
+        LEFT => 37u32,
+        FORWARD => 38u32,
+        RIGHT => 39u32,
+        _ => 40u32,
+    }
+}
+
+priv fn Desktop.snake_waits(s: Desktop) -> bool {
+    s.snake.picture.value("HINT") != ""
+}
+
+priv fn Desktop.snake_frame(mut s: Desktop, key: u32) {
+    s.snake.frame("$key, ${s.events % 7875}")
+    s.report_game(.Snake)
+}
+
+priv fn Desktop.schedule_snake(s: Desktop, mut cmds: ui.Cmds<Msg>) {
+    if s.is_front(.Snake) && s.snake.failure == "" && !s.snake_waits() {
+        let speed = std.num.max(number(s.snake.picture.value("SPEED")), 30)
+        cmds.after(milliseconds(speed), .SnakeTick(s.generation))
+    }
+}
+
+// ---- Windows ----
+
+/// Makes a window the front one and starts what belongs to it.
+priv fn Desktop.show(mut s: Desktop, a: App, mut cmds: ui.Cmds<Msg>) {
+    s.front = .Some(a)
+    s.start_open = false
+    s.offset = Offset {}
+    s.drag = Offset {}
+    if !s.open.contains(a) {
+        s.open.push(a)
+    }
+    s.wake(mut cmds)
+}
+
+/// Restarts the timers of the front window after something stopped them.
+priv fn Desktop.wake(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
+    s.generation = s.generation + 1
+    s.walking = false
+    s.held = 0u32
+    let .Some(front) = s.front else { return }
+    match front {
+        .Dungeon => {
+            if s.dungeon.state == "" {
+                s.walk(0u32)
+            }
+            s.keep_walking(mut cmds)
+        },
+        .Snake => {
+            if s.snake.state == "" {
+                s.snake_frame(0u32)
+            }
+            s.schedule_snake(mut cmds)
+        },
+        .Mines => {
+            if s.mines.state == "" {
+                s.mines.frame("0, 0, 0, 0")
+                s.report_game(.Mines)
+            }
+            cmds.after(milliseconds(1000), .SecondTick(s.generation))
+        },
+        .Probes => {
+            if s.probes.is_empty() {
+                s.run_probes()
+            }
+        },
+        .Pad => {},
+    }
+    if s.drips && !s.drips_running {
+        s.drips_running = true
+        cmds.after(milliseconds(DRIP_MS), .DripTick)
+    }
+}
+
+/// Starts the game in the front window again.
+priv fn Desktop.new_game(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
+    let .Some(front) = s.front else { return }
+    match front {
+        .Dungeon => s.dungeon = Game.new(vb98.sources.DUNGEON),
+        // The best score is part of the state, so the snake restarts itself.
+        .Snake => if s.snake.failure == "" && s.snake.state != "" && !s.snake_waits() {
+            s.turns.clear()
+            let state = s.snake.state.clone()
+            s.snake.state = "0002${state[4..state.len()]}"
+            s.snake_frame(32u32)
+        },
+        .Mines => s.mines.frame("4, 0, 0, 0"),
+        _ => {},
+    }
+    s.wake(mut cmds)
+}
+
+priv fn Desktop.run_probes(mut s: Desktop) {
+    let report = run_program(vb98.sources.PROBES, .Some("VbaProbes.ProbeReport"), 1_000_000)
+    s.probes = []
+    for line in report.output.lines() {
+        if line != "" {
+            s.probes.push(line.clone())
+        }
+    }
+    s.probes_failure = report.diagnostics.clone()
+}
+
+// ---- Input ----
+
+priv fn Desktop.press(mut s: Desktop, key: u32, mut cmds: ui.Cmds<Msg>) {
+    if s.is_front(.Dungeon) {
+        s.glances = 0u32
+        if key == MAP {
+            s.walk(MAP)
+        } else {
+            s.held = s.held | key
+            // The first frame comes at once, so that a short press is never lost.
+            if !s.walking {
+                s.walk(s.held)
+            }
+            s.keep_walking(mut cmds)
+        }
+    } else if s.is_front(.Snake) && key < STEP_LEFT {
+        if s.snake_waits() {
+            s.snake_frame(arrow_code(key))
+            s.schedule_snake(mut cmds)
+        } else if s.turns.len() < 3 {
+            s.turns.push(arrow_code(key))
+        }
+    }
+}
+
+// ---- Scratchpad ----
+
+/// Puts the text field back into its line, and another line into the field.
+priv fn Scratchpad.select(mut p: Scratchpad, line: u64) {
+    p.line = std.num.min(line, p.lines.len() - 1)
+    p.field = ui.TextField {}
+    p.field.set(p.lines[p.line])
+}
+
+/// Breaks the line at the caret, as Enter does.
+priv fn Scratchpad.split(mut p: Scratchpad) {
+    let text = p.lines[p.line].clone()
+    let at = std.num.min(p.field.selection.caret, text.len())
+    p.lines[p.line] = text[0..at].clone()
+    let rest = text[at..text.len()].clone()
+    // The line exists, so the place after it does too.
+    try { p.lines.insert(p.line + 1, move rest)? } catch { std.NotFound { .. } => p.lines.push("") }
+    p.select(p.line + 1)
+    p.field.select(0, 0)
+}
+
+priv fn Scratchpad.delete(mut p: Scratchpad) {
+    if p.lines.len() == 1 {
+        p.lines[0] = ""
+    } else {
+        let _ = p.lines.remove(p.line) ?? ""
+    }
+    p.select(p.line)
+}
+
+// ---- Update ----
+
+pub fn update(mut s: Desktop, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.events = s.events + 1
+    match move msg {
+        .Open(a) => s.show(a, mut cmds),
+        .Close | .Minimize if s.front.is_none() => {},
+        .Close => {
+            if s.front is .Some(front) {
+                s.open.retain { a => a != front }
+            }
+            s.front = .None
+        },
+        .Minimize => s.front = .None,
+        .ToggleStart => s.start_open = !s.start_open,
+        .ToggleDrips => {
+            s.drips = !s.drips
+            s.start_open = false
+            s.wake(mut cmds)
+        },
+        .DripTick => {
+            s.drips_running = s.drips && s.front.is_some()
+            if s.drips_running {
+                s.drip_age = s.drip_age + 1
+                cmds.after(milliseconds(DRIP_MS), .DripTick)
+            }
+        },
+        .Drag { dx, dy, done } => {
+            if done {
+                s.offset = Offset { x: s.offset.x + dx, y: s.offset.y + dy }
+                s.drag = Offset {}
+            } else {
+                s.drag = Offset { x: dx, y: dy }
+            }
+        },
+        .Dismiss => {
+            s.notice = .None
+            let over = s.front == .Some(.Snake) && s.snake.failure == ""
+            if over { s.new_game(mut cmds) } else { s.wake(mut cmds) }
+        },
+        .NewGame => s.new_game(mut cmds),
+        .Press(key) => s.press(key, mut cmds),
+        .Release(key) => s.held = s.held & (0x7Fu32 ^ key),
+        .Nudge(key) => {
+            if s.is_front(.Dungeon) {
+                s.glances = 0u32
+                s.coast = key
+                s.coast_frames = NUDGE_FRAMES
+                s.keep_walking(mut cmds)
+            } else {
+                s.press(key, mut cmds)
+            }
+        },
+        .DungeonTick(generation) => if generation == s.generation {
+            s.dungeon_tick(mut cmds)
+        },
+        .SnakeTick(generation) => if generation == s.generation && s.is_front(.Snake) {
+            let key = 0u32
+            if !s.turns.is_empty() {
+                key = s.turns.remove(0) ?? 0u32
+            }
+            s.snake_frame(key)
+            s.schedule_snake(mut cmds)
+        },
+        .SecondTick(generation) => if generation == s.generation && s.is_front(.Mines) {
+            if s.mines.picture.value("STATUS") == "1" {
+                s.mines.frame("3, 0, 0, 0")
+            }
+            cmds.after(milliseconds(1000), .SecondTick(generation))
+        },
+        .Cell { index, flag } => if s.is_front(.Mines) {
+            let action = if flag || s.flagging { 2u32 } else { 1u32 }
+            s.mines.frame("$action, ${index % 9}, ${index / 9}, ${(s.events * 631) % 7875}")
+            s.report_game(.Mines)
+        },
+        .ToggleFlags => s.flagging = !s.flagging,
+        .RunProbes => s.run_probes(),
+        .Preset(i) => s.pad = Scratchpad.open(i),
+        .SelectLine(line) => {
+            s.pad.select(line)
+            cmds.focus(field_id(s.pad.line))
+        },
+        .Edit(change) => {
+            let _ = s.pad.field.apply_change(change)
+            s.pad.lines[s.pad.line] = s.pad.field.value.clone()
+        },
+        .SplitLine => {
+            s.pad.split()
+            cmds.focus(field_id(s.pad.line))
+        },
+        .DeleteLine => {
+            s.pad.delete()
+            cmds.focus(field_id(s.pad.line))
+        },
+        .RunPad => {
+            let all = presets()
+            let preset = all[s.pad.preset]
+            s.pad.report = .Some(run_program(s.pad.source(), preset.entry, preset.budget))
+        },
+    }
+    cmds
+}

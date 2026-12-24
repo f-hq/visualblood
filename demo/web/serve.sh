@@ -18,6 +18,13 @@ cp demo/web/examples/*.bas tests/examples/hello.bas bench/cases/fib_recursive/fi
     tests/probes/VbaProbes.bas "$SITE/examples/"
 # The rows that Microsoft Excel returned for VbaProbes.bas. The page compares its own run with them.
 cp tests/probes/observations/vba71-win64-excel-en-SG.json "$SITE/examples/VbaProbes.excel.json"
+
+# The same desktop with its user interface in Blood too, at /blood-ui/.
+apps/vb98/build.sh
+mkdir -p "$SITE/blood-ui/blood"
+cp demo/blood-ui/index.html demo/blood-ui/style.css demo/blood-ui/shell.js target/vb98.wasm "$SITE/blood-ui/"
+cp -f target/vb98-host/*.js "$SITE/blood-ui/blood/"
+cp demo/blood-ui/BLOOD-LICENSE.txt "$SITE/blood-ui/blood/LICENSE.txt"
 echo "Assembled target/web"
 [ "${1:-}" != "--assemble-only" ] || exit 0
 

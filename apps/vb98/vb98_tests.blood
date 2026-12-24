@@ -1,0 +1,330 @@
+/// Drives the desktop through the same surface that the browser page uses, without a window.
+namespace vb98
+
+struct Rig {
+    desktop: Desktop,
+    surface: ui.web.Surface<Msg>,
+    now: u64 = 1_000_000,
+    header: Option<ui.web.FrameHeader> = .None,
+}
+
+fn Rig.open(w: f32, h: f32) -> Rig {
+    let rig = Rig { desktop: Desktop.new(true), surface: ui.web.Surface.open<Msg>(w, h, true) }
+    rig.step(0u32, 0u32, 0i32, 0i32)
+    rig
+}
+
+fn Rig.step(mut r: Rig, kind: u32, mods: u32, a: i32, b: i32) {
+    r.now = r.now + 1_000_000
+    r.header = .Some(r.surface.step_with(mut r.desktop, r.now, kind, mods, a, b, draw, update))
+}
+
+/// Lets time pass until every timer that is due has run.
+fn Rig.wait(mut r: Rig, ms: u64) {
+    let end = r.now + ms * 1_000_000
+    while r.now < end {
+        r.now = r.now + 9_000_000
+        r.step(0u32, 0u32, 0i32, 0i32)
+    }
+}
+
+fn Rig.key(mut r: Rig, code: i32) {
+    r.step(ui.engine.EV_KEY, 0u32, code, 0i32)
+}
+
+fn Rig.name(r: Rig, i: u64) -> str {
+    let c = r.surface.controls[i]
+    let bytes = r.surface.win.a11y.curr.bytes.view_of()
+    let at = c.label_at.to_u64()
+    std.text.from_utf8_slice(bytes[at..at + c.label_len.to_u64()]) ?? ""
+}
+
+fn Rig.find(r: Rig, name: str) -> Option<u64> {
+    for i in 0..r.surface.controls.len() {
+        if r.name(i) == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn Rig.has(r: Rig, name: str) -> bool {
+    r.find(name).is_some()
+}
+
+/// Presses a control by its name, as a screen reader would.
+fn Rig.press(mut r: Rig, name: str) {
+    let .Some(i) = r.find(name) else {
+        assert name == "a control with this name"
+        return
+    }
+    let id = r.surface.controls[i].id
+    r.step(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, (id & 0xFFFF_FFFF).to_u32().to_i32(), (id >> 32).to_u32().to_i32())
+}
+
+/// Presses the pointer in the middle of a control. `button` is 1 for the right one.
+fn Rig.click(mut r: Rig, name: str, button: u32) {
+    let .Some(i) = r.find(name) else {
+        assert name == "a control with this name"
+        return
+    }
+    let c = r.surface.controls[i]
+    let x = ((c.x + c.w * 0.5) * 16.0).to_i32()
+    let y = ((c.y + c.h * 0.5) * 16.0).to_i32()
+    r.step(ui.engine.EV_MOVE, 0u32, x, y)
+    r.step(ui.engine.EV_DOWN, button << 16, x, y)
+    r.step(ui.engine.EV_UP, button << 16, x, y)
+}
+
+fn Rig.strokes(r: Rig) -> u32 {
+    match r.header {
+        .Some(h) => h.strokes,
+        .None => 0u32,
+    }
+}
+
+test "the desk opens with its shortcuts and the wallpaper" {
+    let r = Rig.open(1280.0, 800.0)
+    for a in APPS {
+        assert r.has(a.title())
+    }
+    assert r.has("    Start")
+    assert r.strokes() > 1000u32
+}
+
+test "every window opens, waits in the taskbar and closes" {
+    for size in [ui.Size { w: 1280.0, h: 800.0 }, ui.Size { w: 390.0, h: 844.0 }] {
+        let r = Rig.open(size.w, size.h)
+        for a in APPS {
+            r.press("    Start")
+            assert r.desktop.start_open
+            r.press(a.title())
+            assert r.desktop.front == .Some(a)
+            assert !r.desktop.start_open
+            assert r.desktop.notice.is_none()
+            r.press("Minimize")
+            assert r.desktop.front.is_none()
+        }
+        assert r.desktop.open.len() == 5
+        r.press("    Start")
+        r.press("VBA Scratchpad")
+        r.press("Close")
+        assert r.desktop.open.len() == 4
+    }
+}
+
+test "nothing that a window shows is outside of it" {
+    for size in [ui.Size { w: 1280.0, h: 800.0 }, ui.Size { w: 900.0, h: 640.0 }, ui.Size { w: 390.0, h: 844.0 }, ui.Size { w: 360.0, h: 640.0 }] {
+        for a in APPS {
+            let r = Rig.open(size.w, size.h)
+            r.press(a.title())
+            for i in 0..r.surface.controls.len() {
+                let c = r.surface.controls[i]
+                assert c.x >= -0.5 && c.x + c.w <= size.w + 0.5
+            }
+        }
+    }
+}
+
+test "the dungeon turns and walks while a key is held" {
+    let r = Rig.open(1280.0, 800.0)
+    r.press("Dungeon 3D")
+    assert r.desktop.dungeon.failure == ""
+    let start = r.desktop.dungeon.state.clone()
+    assert r.desktop.dungeon.picture.cells.len() == 96 * 60
+    assert r.strokes() > 1500u32
+    r.key(ui.engine.HOST_KEY_UP)
+    r.wait(200)
+    let moved = r.desktop.dungeon.state.clone()
+    assert moved[0..5] != start[0..5]
+    r.key((RELEASED + FORWARD).to_i32())
+    r.wait(100)
+    let stopped = r.desktop.dungeon.state.clone()
+    r.wait(200)
+    assert r.desktop.dungeon.state == stopped
+    // The letter d turns right.
+    r.key(0x64i32)
+    assert r.desktop.dungeon.state[10..15] != stopped[10..15]
+    r.key((RELEASED + RIGHT).to_i32())
+}
+
+test "the buttons on a phone walk for a moment" {
+    let r = Rig.open(390.0, 844.0)
+    r.press("Dungeon 3D")
+    let start = r.desktop.dungeon.state.clone()
+    r.press("Up")
+    r.wait(400)
+    let after = r.desktop.dungeon.state.clone()
+    assert after != start
+    r.wait(200)
+    assert r.desktop.dungeon.state == after
+    r.press("Close")
+    r.press("Blood Snake 98")
+    r.press("Down")
+    assert r.desktop.snake.picture.value("HINT") == ""
+}
+
+test "the snake waits, moves by itself and ends with a message box" {
+    let r = Rig.open(1280.0, 800.0)
+    r.press("Blood Snake 98")
+    assert r.desktop.snake.picture.value("HINT") != ""
+    let before = r.desktop.snake.state.clone()
+    r.wait(500)
+    assert r.desktop.snake.state == before
+    r.key(ui.engine.HOST_KEY_RIGHT)
+    assert r.desktop.snake.state != before
+    r.wait(4000)
+    let .Some(n) = r.desktop.notice else {
+        assert false
+        return
+    }
+    assert n.text.starts_with("You left the worksheet.")
+    r.press("OK")
+    assert r.desktop.notice.is_none()
+    assert r.desktop.snake.picture.value("HINT") != ""
+}
+
+test "a snake that meets itself reports a circular reference" {
+    let r = Rig.open(1280.0, 800.0)
+    r.press("Blood Snake 98")
+    // The head is above its own tail end, so a turn to the left runs into the body.
+    r.desktop.snake.state = "00010038000000090000000501430163016201420141"
+    r.key(ui.engine.HOST_KEY_LEFT)
+    let .Some(n) = r.desktop.notice else {
+        assert false
+        return
+    }
+    assert n.text.starts_with("Circular reference in cell C8.")
+    r.key(13i32)
+    assert r.desktop.notice.is_none()
+}
+
+test "the mine field opens, takes flags and shows its mines" {
+    let r = Rig.open(1280.0, 800.0)
+    r.press("BloodSweeper 98")
+    r.click("Row 1, column 1: covered", 1u32)
+    assert r.has("Row 1, column 1: flag")
+    assert r.desktop.mines.picture.value("MINES") == "9"
+    r.press("Flags")
+    r.press("Row 1, column 1: flag")
+    assert r.desktop.mines.picture.value("MINES") == "10"
+    r.press("Flags")
+    r.click("Row 5, column 5: covered", 0u32)
+    assert r.desktop.mines.picture.value("STATUS") == "1"
+    r.wait(2200)
+    assert r.desktop.mines.picture.value("SECONDS") == "2"
+    // The state holds a 1 for a mine that nobody has touched.
+    let cells = r.desktop.mines.state[4..85].clone()
+    let at = cells.find("1")?
+    r.press("Row ${at / 9 + 1}, column ${at % 9 + 1}: covered")
+    let .Some(n) = r.desktop.notice else {
+        assert false
+        return
+    }
+    assert n.text.starts_with("You found a mine.")
+    r.press("OK")
+    r.press("New game")
+    assert r.desktop.mines.picture.value("STATUS") == "0"
+}
+
+test "all twelve probes match the recording from Excel" {
+    let r = Rig.open(1280.0, 800.0)
+    r.press("12 Cursed Probes")
+    assert r.desktop.probes_failure == ""
+    assert r.desktop.probes_matched() == 12
+    assert r.desktop.probes.len() == 12
+}
+
+test "the scratchpad runs, edits and halts programs" {
+    let r = Rig.open(1280.0, 800.0)
+    r.press("VBA Scratchpad")
+    r.press("Run")
+    assert r.desktop.pad.report == .Some(Report { ok: true, output: "Hello, Visual Blood\n" })
+    // Line 4 is the only Debug.Print. Choosing it moves the keyboard focus into the text field.
+    r.press("    Debug.Print \"Hello, Visual Blood\"")
+    assert r.desktop.pad.line == 3
+    assert r.surface.win.eph.focus == field_id(3)
+    let field = field_id(3).bits
+    let all = r.desktop.pad.field.value.len().to_u32()
+    assert r.surface.edit_with(mut r.desktop, field, r.now, r.desktop.pad.field.rev, ui.web.EDIT_PASTE, 0u32, all, std.bytes.of_str("Debug.Print 6 * 7"), draw, update)
+    r.step(0u32, 0u32, 0i32, 0i32)
+    r.press("Run")
+    assert r.desktop.pad.report == .Some(Report { ok: true, output: "42\n" })
+    let count = r.desktop.pad.lines.len()
+    r.press("New line")
+    assert r.desktop.pad.lines.len() == count + 1
+    r.press("Delete line")
+    assert r.desktop.pad.lines.len() == count
+
+    r.press("fib_batch.bas")
+    r.press("Run")
+    assert r.desktop.pad.report == .Some(Report { ok: true, output: "676500\n" })
+    r.press("infinite_loop.bas")
+    r.press("Run")
+    let .Some(halted) = r.desktop.pad.report else {
+        assert false
+        return
+    }
+    assert !halted.ok && halted.diagnostics.contains("VB5002")
+}
+
+test "drips move only when they are on" {
+    let r = Rig.open(1280.0, 800.0)
+    r.press("12 Cursed Probes")
+    r.wait(500)
+    assert !r.desktop.drips && r.desktop.drip_age == 0
+    r.press("    Start")
+    r.press("Start blood drips")
+    r.wait(600)
+    assert r.desktop.drip_age >= 3
+    r.press("    Start")
+    r.press("Stop blood drips")
+    let age = r.desktop.drip_age
+    r.wait(600)
+    assert r.desktop.drip_age <= age + 1
+}
+
+test "a window follows the pointer and stays on the desk" {
+    let r = Rig.open(1280.0, 800.0)
+    r.press("12 Cursed Probes")
+    let m = metrics(ui.Size { w: 1280.0, h: 800.0 })
+    let from = window_rect(r.desktop, .Probes, m)
+    let x = ((from.x + 200.0) * 16.0).to_i32()
+    let y = ((from.y + 12.0) * 16.0).to_i32()
+    r.step(ui.engine.EV_MOVE, 0u32, x, y)
+    r.step(ui.engine.EV_DOWN, 0u32, x, y)
+    r.step(ui.engine.EV_MOVE, 0u32, x + 80 * 16, y + 40 * 16)
+    r.step(ui.engine.EV_UP, 0u32, x + 80 * 16, y + 40 * 16)
+    let to = window_rect(r.desktop, .Probes, m)
+    assert to.x == from.x + 80.0 && to.y == from.y + 40.0
+    r.desktop.offset = Offset { x: -5000.0, y: 5000.0 }
+    let edge = window_rect(r.desktop, .Probes, m)
+    assert edge.x == ICONS_W && edge.y + edge.h <= 766.5
+}
+
+test "a game that breaks its protocol says so" {
+    let g = Game.new("Public Function Frame(ByVal s As String, ByVal k As Long) As String\nFrame = \"x\"\nEnd Function")
+    g.frame("0")
+    assert g.failure.starts_with("Frame must return")
+    let bad = Game.new("Public Function Frame(ByVal s As String, ByVal k As Long) As String\nFrame = 1 = = 2\nEnd Function")
+    bad.frame("0")
+    assert bad.failure.contains("Module1.bas:2:")
+}
+
+test "the wallpaper keeps all of its dots on a wide desk" {
+    // The right end of the lowest full row, where a canvas with too many strokes would lose its dots.
+    for w in [390.0f32, 1280.0, 1900.0, 2560.0, 5120.0] {
+        let r = Rig.open(w, 800.0)
+        let strokes = r.surface.shell.core.fb.strokes.view_of()
+        let far: f32 = 0.0
+        let low: f32 = 0.0
+        for s in strokes {
+            if s.end_w.lane(0) > far && s.end_w.lane(1) > 600.0 {
+                far = s.end_w.lane(0)
+            }
+            low = std.num.max(low, s.end_w.lane(1))
+        }
+        assert far > w - 25.0
+        assert low < 800.0
+    }
+}

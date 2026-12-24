@@ -1,0 +1,134 @@
+/// Runs the VBA programs. Everything here is plain data in and out: no clock, no drawing.
+namespace vb98
+
+/// A frame needs far less. This only stops an edited game that never ends.
+priv const FRAME_BUDGET: u64 = 20_000_000
+
+/// What a game asked to have drawn, and its one-line commands such as `SCORE 3`.
+pub struct Picture {
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    /// One byte for each tile or pixel, row by row.
+    pub cells: Vec<u8> = [],
+    pub values: Map<str, str> = Map.new<str, str>(),
+}
+
+pub fn Picture.value(p: Picture, name: str) -> str {
+    p.values.lookup(name) ?? ""
+}
+
+pub fn Picture.at(p: Picture, x: u64, y: u64) -> u8 {
+    p.cells[y * p.width + x]
+}
+
+/// A game is a VBA function, `Frame(state, ...)`. It returns the next state, a line with `---`,
+/// and drawing commands.
+pub struct Game {
+    pub source: str,
+    /// Text that the game handed back after its last frame. Empty starts a new game.
+    pub state: str = "",
+    pub picture: Picture = Picture {},
+    /// Why the game stopped, or empty.
+    pub failure: str = "",
+}
+
+pub fn Game.new(source: str) -> Game {
+    Game { source: source.clone() }
+}
+
+/// Runs one frame. `args` are the arguments after the state, as VBA source text.
+pub fn Game.frame(mut g: Game, args: str) {
+    if g.failure != "" {
+        return
+    }
+    // The call goes after the program, so that a diagnostic names the program's own line.
+    let quoted = g.state.replace("\"", "\"\"")
+    let source = "${g.source}\nPublic Function DesktopCall() As String\n    DesktopCall = Frame(\"$quoted\", $args)\nEnd Function\n"
+    let limits = engine.Limits { max_instructions: FRAME_BUDGET, ..engine.Limits.default() }
+    match engine.run_buffer("Module1.bas", std.bytes.of_str(source), .Some("DesktopCall"), engine.Profile.default(), limits) {
+        .Completed { output, value } => g.read(shown(output, value)),
+        .Failed { diagnostics } => g.failure = describe(diagnostics),
+    }
+}
+
+/// What the program printed, then the value that a Function returned.
+priv fn shown(output: str, value: Option<engine.VbaValue>) -> str {
+    let text = output.replace("\r\n", "\n")
+    if value is .Some(v) {
+        text.push(engine.vba_display(v).replace("\r\n", "\n"))
+        if !text.ends_with("\n") {
+            text.push("\n")
+        }
+    }
+    text
+}
+
+/// Takes the state and the picture out of the text that Frame returned.
+priv fn Game.read(mut g: Game, output: str) {
+    let lines = output.lines()
+    if lines.len() < 2 || lines[1] != "---" {
+        g.failure = "Frame must return the state, a \"---\" line and drawing commands."
+        return
+    }
+    let picture = Picture {}
+    let i: u64 = 2
+    while i < lines.len() {
+        let words = lines[i].split(" ")
+        i = i + 1
+        if words[0] == "" {
+            continue
+        }
+        if words[0] != "TILES" && words[0] != "PIXELS" {
+            let line = lines[i - 1]
+            let from = std.num.min(words[0].len() + 1, line.len())
+            picture.values.insert(words[0].clone(), line[from..line.len()].clone())
+            continue
+        }
+        picture.width = number(if words.len() > 1 { words[1] } else { "" })
+        picture.height = number(if words.len() > 2 { words[2] } else { "" })
+        for row in 0..picture.height {
+            if i + row >= lines.len() || lines[i + row].len() != picture.width {
+                g.failure = "${words[0]} does not match the rows after it."
+                return
+            }
+            picture.cells.push_str(lines[i + row])
+        }
+        break
+    }
+    if picture.cells.is_empty() {
+        g.failure = "Frame returned no TILES or PIXELS."
+        return
+    }
+    g.state = lines[0].clone()
+    g.picture = move picture
+}
+
+/// A whole number, or 0 for anything else.
+pub fn number(text: str) -> u64 {
+    std.num.parse_u64(text) ?? 0
+}
+
+priv fn describe(diagnostics: [engine.Diagnostic]) -> str {
+    let out = ""
+    for d in diagnostics {
+        out.push(d.format())
+        out.push("\n")
+    }
+    out
+}
+
+/// Result of a program that runs once.
+@derive(Eq)
+pub struct Report {
+    pub ok: bool = false,
+    pub output: str = "",
+    pub diagnostics: str = "",
+}
+
+pub fn run_program(source: str, entry: Option<str>, budget: u64) -> Report {
+    let limits = engine.Limits { max_instructions: budget, ..engine.Limits.default() }
+    match engine.run_buffer("Module1.bas", std.bytes.of_str(source), entry, engine.Profile.default(), limits) {
+        .Completed { output, value } => Report { ok: true, output: shown(output, value) },
+        .Failed { diagnostics } => Report { diagnostics: describe(diagnostics) },
+    }
+}

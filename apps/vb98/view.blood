@@ -1,0 +1,753 @@
+/// Draws the desktop. One window is on the desk at a time and the taskbar holds the others, because
+/// strokes lie above boxes and a window below would show through.
+namespace vb98
+
+priv const PAPER: u32 = 0xFFFFFFu32
+priv const SHADE: u32 = 0x808080u32
+priv const PALE: u32 = 0xDFDFDFu32
+
+/// Width of the icon column, which a window never covers.
+priv const ICONS_W: f32 = 104.0
+
+/// Height between a title bar and the first control, where the blood runs.
+priv const DRIP_ROOM: f32 = 14.0
+
+@derive(Copy)
+priv struct Metrics {
+    vw: f32,
+    vh: f32,
+    /// A phone: one window over the whole desk, and larger controls.
+    narrow: bool,
+    taskbar: f32,
+    title: f32,
+    button: f32,
+}
+
+priv fn metrics(size: ui.Size) -> Metrics {
+    let narrow = size.w < 720.0
+    Metrics {
+        vw: size.w,
+        vh: size.h,
+        narrow,
+        taskbar: if narrow { 44.0 } else { 34.0 },
+        title: if narrow { 32.0 } else { 22.0 },
+        button: if narrow { 36.0 } else { 26.0 },
+    }
+}
+
+// ---- Styles and boxes ----
+
+priv fn fill(mut v: ui.View<Msg>, hex: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(hex)), transition: .Snap })
+}
+
+priv fn font(mut v: ui.View<Msg>, size: f32, face: u8, align: ui.TextAlign, hex: u32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.aligned(size, face, align), color: .Some(rgb(hex)), pad: ui.Insets.zero(), transition: .Snap })
+}
+
+priv fn label(mut v: ui.View<Msg>, key: str, words: str, w: ui.Sizing, h: f32, style: ui.StyleId) {
+    v.text_box(key, words, w, .Fixed(h), style)
+}
+
+/// Pads a box on two sides, so that its colour shows there as an edge.
+priv fn edge(mut v: ui.View<Msg>, w: ui.Sizing, h: ui.Sizing, hex: u32, first: bool) -> ui.Box {
+    let pad = if first { ui.Insets { left: 1.0, top: 1.0 } } else { ui.Insets { right: 1.0, bottom: 1.0 } }
+    ui.Box { w, h, pad, style: fill(mut v, hex) }
+}
+
+/// The boxes of a Windows 98 bevel, from the outside to the inside. What is declared between
+/// `open_bevel` and `close_bevel` is inside it.
+priv linear struct Bevel {
+    lower: ui.Group,
+    upper: ui.Group,
+    lower_inner: ui.Group,
+    upper_inner: ui.Group,
+    face: ui.Group,
+}
+
+priv fn open_bevel(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing, raised: bool, face: u32) -> Bevel {
+    let inner_w: ui.Sizing = if w is .Hug { .Hug } else { .Fill }
+    let inner_h: ui.Sizing = if h is .Hug { .Hug } else { .Fill }
+    let hexes: [u32; 4] = if raised { [INK, PAPER, SHADE, PALE] } else { [PAPER, SHADE, PALE, INK] }
+    let lower = edge(mut v, w, h, hexes[0], false)
+    let g0 = v.open_col(key, lower)
+    let upper = edge(mut v, inner_w, inner_h, hexes[1], true)
+    let g1 = v.open_col("b", upper)
+    let lower_inner = edge(mut v, inner_w, inner_h, hexes[2], false)
+    let g2 = v.open_col("c", lower_inner)
+    let upper_inner = edge(mut v, inner_w, inner_h, hexes[3], true)
+    let g3 = v.open_col("d", upper_inner)
+    let style = fill(mut v, face)
+    let g4 = v.open_col("e", ui.Box { w: inner_w, h: inner_h, style })
+    Bevel { lower: move g0, upper: move g1, lower_inner: move g2, upper_inner: move g3, face: move g4 }
+}
+
+priv fn close_bevel(mut v: ui.View<Msg>, move frame: Bevel) {
+    let Bevel { lower, upper, lower_inner, upper_inner, face } = move frame
+    v.end(move face)
+    v.end(move upper_inner)
+    v.end(move lower_inner)
+    v.end(move upper)
+    v.end(move lower)
+}
+
+priv fn button_in(mut v: ui.View<Msg>, key: str, words: str, w: f32, h: f32, down: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(if down { 0xE3DEDEu32 } else { FACE_COLOUR })),
+        hover_bg: .Some(rgb(0xCDC9C9u32)),
+        pressed_bg: .Some(rgb(0xB4AFAFu32)),
+        color: .Some(rgb(INK)),
+        pad: ui.Insets.zero(),
+        font: ui.Font.aligned(12.0, if down { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center),
+        transition: .Snap,
+    })
+    let frame = open_bevel(mut v, key, .Fixed(w), .Fixed(h), !down, FACE_COLOUR)
+    v.button_box("button", words, .Fill, .Fill, style, move msg)
+    if down {
+        v.describe(ui.SELECTABLE | ui.SELECTED, "")
+    }
+    close_bevel(mut v, move frame)
+}
+
+priv fn button(mut v: ui.View<Msg>, m: Metrics, key: str, words: str, w: f32, move msg: Msg) {
+    button_in(mut v, key, words, w, m.button, false, move msg)
+}
+
+/// A line of text in a sunken strip at the end of a window.
+priv fn status(mut v: ui.View<Msg>, words: str) {
+    v.row("status", ui.Box { pad: ui.Insets { left: 3.0, top: 4.0, right: 3.0, bottom: 2.0 } }) { mut v =>
+        let shade = fill(mut v, SHADE)
+        v.col("well", ui.Box { pad: ui.Insets { left: 1.0, top: 1.0 }, style: shade }) { mut v =>
+            let face = fill(mut v, FACE_COLOUR)
+            v.row("face", ui.Box { pad: ui.Insets.xy(6.0, 2.0), style: face }) { mut v =>
+                let style = font(mut v, 12.0, ui.FACE_REGULAR, .Left, INK)
+                label(mut v, "words", words, .Fill, 16.0, style)
+            }
+        }
+    }
+}
+
+// ---- Window ----
+
+/// Size of the content that each window wants, without its frame and title.
+priv fn content_size(a: App, m: Metrics) -> ui.Size {
+    if m.narrow {
+        return ui.Size { w: m.vw - 6.0, h: m.vh - m.taskbar - m.title - 6.0 }
+    }
+    match a {
+        .Dungeon => {
+            let scale = pixel_scale(m)
+            ui.Size { w: 96.0 * scale + 10.0, h: 60.0 * scale + 80.0 }
+        },
+        .Snake => ui.Size { w: 520.0, h: 457.0 },
+        .Mines => ui.Size { w: 284.0, h: 364.0 },
+        .Probes => ui.Size { w: 600.0, h: 384.0 },
+        .Pad => ui.Size {
+            w: std.num.min(m.vw - ICONS_W - 20.0, 860.0),
+            h: std.num.min(m.vh - m.taskbar - m.title - 30.0, 620.0),
+        },
+    }
+}
+
+/// Points for each pixel of the dungeon, in halves so that a sharp screen has no seams.
+priv fn pixel_scale(m: Metrics) -> f32 {
+    let wide = (m.vw - (if m.narrow { 14.0 } else { ICONS_W + 40.0 })) / 96.0
+    let high = (m.vh - m.taskbar - m.title - 170.0) / 60.0
+    std.num.max(std.f32.floor(std.num.min(std.num.min(wide, high), 6.0) * 2.0) * 0.5, 1.0)
+}
+
+/// Place of the front window on the desk.
+priv fn window_rect(s: Desktop, a: App, m: Metrics) -> ui.Rect {
+    if m.narrow {
+        return ui.Rect.new(0.0, 0.0, m.vw, m.vh - m.taskbar)
+    }
+    let content = content_size(a, m)
+    let w = content.w + 6.0
+    let h = content.h + m.title + 6.0
+    let room_x = std.num.max(m.vw - ICONS_W - w, 0.0)
+    let room_y = std.num.max(m.vh - m.taskbar - h, 0.0)
+    let x = room_x * 0.16 + s.offset.x + s.drag.x
+    let y = room_y * 0.42 + s.offset.y + s.drag.y
+    ui.Rect.new(ICONS_W + std.num.clamp(x, 0.0, room_x), std.num.clamp(y, 0.0, room_y), w, h)
+}
+
+priv fn window(mut v: ui.View<Msg>, s: Desktop, a: App, m: Metrics, r: ui.Rect) {
+    let frame = open_bevel(mut v, "window", .Fixed(r.w), .Fixed(r.h), true, FACE_COLOUR)
+    let bar_style = fill(mut v, TITLE)
+    v.row("title", ui.Box { h: .Fixed(m.title), align: .Center, gap: 5.0, pad: ui.Insets { left: 4.0, right: 3.0 }, style: bar_style }) { mut v =>
+        icon(mut v, "icon", a.icon(), 1.0)
+        let style = font(mut v, 12.5, ui.FACE_SEMIBOLD, .Left, PAPER)
+        label(mut v, "name", a.title(), .Fill, 16.0, style)
+        if !m.narrow {
+            v.on_drag { e => match e.kind {
+                .Move => .Some(Msg.Drag { dx: e.dx, dy: e.dy, done: false }),
+                .End => .Some(Msg.Drag { dx: e.dx, dy: e.dy, done: true }),
+                _ => .None,
+            } }
+        }
+        let side = m.title - 6.0
+        title_button(mut v, "minimize", "Minimize", side, false, .Minimize)
+        title_button(mut v, "close", "Close", side, true, .Close)
+    }
+    v.stack("body", ui.Box { h: .Fill }) { mut v =>
+        if s.drips {
+            let size = ui.Size { w: r.w - 8.0, h: DRIP_ROOM }
+            v.canvas_static("drips", size) { mut c => drips(mut c, size.w, size.h, s.drip_age) }
+            v.decorative()
+        }
+        v.col("content", ui.Box { h: .Fill }) { mut v =>
+            match a {
+                .Dungeon => dungeon(mut v, s, m),
+                .Snake => snake(mut v, s, m),
+                .Mines => mines(mut v, s, m),
+                .Probes => probes(mut v, s, m),
+                .Pad => scratchpad(mut v, s, m),
+            }
+        }
+    }
+    close_bevel(mut v, move frame)
+}
+
+/// A small button with a drawn sign, because its name is for screen readers only.
+priv fn title_button(mut v: ui.View<Msg>, key: str, name: str, side: f32, is_close: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.canvas_static("sign", ui.Size { w: side, h: side }) { mut c =>
+            bar(mut c, 0.0, 0.0, side, side, rgb(FACE_COLOUR))
+            bar(mut c, 0.0, 0.0, side, 1.0, rgb(PAPER))
+            bar(mut c, 0.0, 0.0, 1.0, side, rgb(PAPER))
+            bar(mut c, 0.0, side - 1.0, side, 1.0, rgb(INK))
+            bar(mut c, side - 1.0, 0.0, 1.0, side, rgb(INK))
+            if is_close {
+                let from = std.f32.floor(side * 0.27)
+                for i in 0..(side - from * 2.0).to_u64() {
+                    let d = i.to_f32()
+                    bar(mut c, from + d, from + d, 2.0, 1.0, rgb(INK))
+                    bar(mut c, side - from - d - 2.0, from + d, 2.0, 1.0, rgb(INK))
+                }
+            } else {
+                bar(mut c, side * 0.25, side - 5.0, side * 0.45, 2.0, rgb(INK))
+            }
+        }
+        v.decorative()
+        v.button_box("button", name, .Fill, .Fill, clear, move msg)
+    }
+}
+
+/// A row of controls under the title bar.
+priv fn toolbar(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.row("tools", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets { left: 4.0, top: DRIP_ROOM, right: 6.0, bottom: 6.0 } }) { mut v => body(mut v) }
+}
+
+/// Four buttons for a touch screen. A press holds the direction and a tap moves on for a moment.
+priv fn pad_buttons(mut v: ui.View<Msg>, m: Metrics) {
+    v.row("pad", ui.Box { gap: 8.0, justify: .Center, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        let names: [(str, str, u32); 4] = [("left", "Left", LEFT), ("up", "Up", FORWARD), ("down", "Down", BACK), ("right", "Right", RIGHT)]
+        for n in names {
+            let w: f32 = if m.narrow { 72.0 } else { 60.0 }
+            let h: f32 = if m.narrow { 48.0 } else { 24.0 }
+            let key = n.2
+            let style = v.style(ui.Style {
+                bg: .Some(rgb(FACE_COLOUR)),
+                hover_bg: .Some(rgb(0xCDC9C9u32)),
+                pressed_bg: .Some(rgb(0xB4AFAFu32)),
+                color: .Some(rgb(INK)),
+                pad: ui.Insets.zero(),
+                font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center),
+                transition: .Snap,
+            })
+            let frame = open_bevel(mut v, n.0, .Fixed(w), .Fixed(h), true, FACE_COLOUR)
+            v.button_box("button", n.1, .Fill, .Fill, style, .Nudge(key))
+            v.on_drag { e => match e.kind {
+                .Start => .Some(Msg.Press(key)),
+                .End | .Cancel => .Some(Msg.Release(key)),
+                _ => .None,
+            } }
+            close_bevel(mut v, move frame)
+        }
+    }
+}
+
+// ---- Dungeon ----
+
+priv fn dungeon(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
+    let scale = pixel_scale(m)
+    toolbar(mut v) { mut v =>
+        button(mut v, m, "new", "New game", 84.0, .NewGame)
+        button(mut v, m, "map", "Map", 50.0, .Press(MAP))
+        if !m.narrow {
+            let style = font(mut v, 12.0, ui.FACE_REGULAR, .Right, INK)
+            label(mut v, "keys", "Arrows or WASD walk, Q and E step aside", .Fill, 16.0, style)
+        }
+    }
+    v.row("place", ui.Box { justify: .Center }) { mut v =>
+        let frame = open_bevel(mut v, "well", .Hug, .Hug, false, INK)
+        v.col("picture", ui.Box { w: .Fixed(96.0 * scale), h: .Fixed(60.0 * scale) }) { mut v => pixels(mut v, s.dungeon.picture, scale) }
+        close_bevel(mut v, move frame)
+    }
+    if m.narrow {
+        pad_buttons(mut v, m)
+    }
+    status(mut v, "96 x 60 pixels, each one computed by raycaster3d.bas")
+}
+
+// ---- Snake ----
+
+priv fn snake(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
+    let p = s.snake.picture
+    toolbar(mut v) { mut v =>
+        button(mut v, m, "new", "New game", 84.0, .NewGame)
+        let style = font(mut v, 12.0, ui.FACE_SEMIBOLD, .Right, INK)
+        label(mut v, "score", "Score ${p.value("SCORE")}   Best ${p.value("BEST")}", .Fill, 16.0, style)
+    }
+    let margin: f32 = 24.0
+    let cell = if m.narrow { std.f32.floor((m.vw - 14.0 - margin) / 20.0) } else { 24.0 }
+    v.row("place", ui.Box { justify: .Center }) { mut v =>
+        let frame = open_bevel(mut v, "well", .Hug, .Hug, false, FACE_COLOUR)
+        let head = font(mut v, 10.5, ui.FACE_REGULAR, .Center, INK)
+        v.row("columns", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center }) { mut v =>
+            v.decorative()
+            v.spacer("corner", .Fixed(margin), .Fixed(1.0))
+            for x in 0..p.width {
+                let letters = "ABCDEFGHIJKLMNOPQRST"
+                v.col_ix(x, ui.Box { w: .Fixed(cell) }) { mut v => label(mut v, "n", letters[x..x + 1], .Fill, 13.0, head) }
+            }
+        }
+        let paper = fill(mut v, PAPER)
+        for y in 0..p.height {
+            v.row_ix(y, ui.Box { w: .Hug, h: .Fixed(cell), align: .Center }) { mut v =>
+                label(mut v, "number", "${y + 1}", .Fixed(margin), 13.0, head)
+                v.decorative()
+                v.col("row", ui.Box { w: .Fixed(cell * p.width.to_f32()), h: .Fixed(cell), style: paper }) { mut v => sheet_row(mut v, p, y, cell) }
+            }
+        }
+        close_bevel(mut v, move frame)
+    }
+    if m.narrow {
+        pad_buttons(mut v, m)
+    }
+    let hint = p.value("HINT")
+    status(mut v, if hint == "" { "snake.bas decides every move" } else { hint })
+}
+
+// ---- BloodSweeper ----
+
+priv const NUMBER_INKS: [u32; 9] = [
+    0x000000u32, 0x1A1AE6u32, 0x0B7A2Bu32, 0xD91B2Cu32, 0x10106Eu32, 0x5A0009u32, 0x0A7D7Du32, 0x000000u32, 0x707070u32,
+]
+
+priv fn mines(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
+    let p = s.mines.picture
+    let cell: f32 = if m.narrow { std.f32.floor(std.num.min(m.vw - 24.0, 380.0) / 9.0) } else { 28.0 }
+    toolbar(mut v) { mut v =>
+        button(mut v, m, "new", "New game", 84.0, .NewGame)
+        button_in(mut v, "flags", "Flags", 64.0, m.button, s.flagging, .ToggleFlags)
+    }
+    v.row("counters", ui.Box { w: .Fill, justify: .Center, gap: cell * 9.0 - 116.0, pad: ui.Insets { bottom: 6.0 } }) { mut v =>
+        counter(mut v, "left", "mines left", p.value("MINES"))
+        counter(mut v, "seconds", "seconds", p.value("SECONDS"))
+    }
+    v.row("place", ui.Box { justify: .Center }) { mut v =>
+        let frame = open_bevel(mut v, "well", .Hug, .Hug, false, FACE_COLOUR)
+        for y in 0..p.height {
+            v.row_ix(y, ui.Box { w: .Hug, h: .Fixed(cell) }) { mut v =>
+                for x in 0..p.width {
+                    mine_button(mut v, x, y, p.at(x, y), cell)
+                }
+            }
+        }
+        close_bevel(mut v, move frame)
+    }
+    let ending = match p.value("STATUS") {
+        "2" => "Cleared",
+        "3" => "Lost. New game starts over",
+        _ => if m.narrow { "Turn Flags on to mark a cell" } else { "Right click marks a cell" },
+    }
+    status(mut v, ending)
+}
+
+priv fn counter(mut v: ui.View<Msg>, key: str, name: str, value: str) {
+    let frame = open_bevel(mut v, key, .Fixed(58.0), .Fixed(28.0), false, 0x100002u32)
+    let digits = "000$value"
+    let style = font(mut v, 19.0, ui.FACE_TABULAR_MONO, .Center, 0xFF2A3Fu32)
+    label(mut v, "value", digits[digits.len() - 3..digits.len()], .Fill, 23.0, style)
+    v.describe(0u8, "$value $name")
+    close_bevel(mut v, move frame)
+}
+
+priv fn mine_button(mut v: ui.View<Msg>, x: u64, y: u64, what: u8, cell: f32) {
+    let index = y * 9 + x
+    v.stack_ix(x, ui.Box { w: .Fixed(cell), h: .Fixed(cell) }) { mut v =>
+        v.canvas_static("face", ui.Size { w: cell, h: cell }) { mut c => mine_cell(mut c, what, cell) }
+        v.decorative()
+        if what >= 0x31u8 && what <= 0x38u8 {
+            let n = (what - 0x30u8).to_u64()
+            let style = font(mut v, cell * 0.62, ui.FACE_BOLD, .Center, NUMBER_INKS[n])
+            v.col("number", ui.Box { h: .Fill, justify: .Center }) { mut v => label(mut v, "n", "$n", .Fill, cell * 0.8, style) }
+            v.decorative()
+        }
+        let seen = match what {
+            0x23u8 => "covered",
+            0x46u8 => "flag",
+            0x57u8 => "wrong flag",
+            0x4Du8 | 0x58u8 => "mine",
+            _ => "open, ${(what - 0x30u8).to_u64()} near",
+        }
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.button_box("button", "Row ${y + 1}, column ${x + 1}: $seen", .Fill, .Fill, clear, .Cell { index, flag: false })
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button: .Right, .. } => .Send(Msg.Cell { index, flag: true }),
+        _ => .Pass,
+    } }
+}
+
+// ---- Probes ----
+
+priv fn probes(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
+    let total = vb98.sources.EXCEL_ROWS.len
+    let matched = s.probes_matched()
+    toolbar(mut v) { mut v =>
+        button(mut v, m, "again", "Run again", 84.0, .RunProbes)
+        let verdict = if s.probes_failure != "" {
+            "VbaProbes.bas stopped"
+        } else if matched == total && s.probes.len() == total {
+            "$matched/$total MATCH, 100% faithfully cursed"
+        } else {
+            "$matched/$total MATCH"
+        }
+        let style = font(mut v, if m.narrow { 13.0 } else { 16.0 }, ui.FACE_BOLD, .Left, TITLE)
+        label(mut v, "verdict", verdict, .Fill, 22.0, style)
+    }
+    v.row("place", ui.Box { pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        let frame = open_bevel(mut v, "well", .Fill, .Hug, false, PAPER)
+        let text: f32 = if m.narrow { 11.0 } else { 12.0 }
+        let head = font(mut v, text, ui.FACE_SEMIBOLD, .Left, INK)
+        probe_row(mut v, "head", m, FACE_COLOUR, ["Probe", "Visual Blood", "Excel", "Result"], head, head)
+        let plain = font(mut v, text, ui.FACE_REGULAR, .Left, INK)
+        let good = font(mut v, text, ui.FACE_SEMIBOLD, .Left, 0x0B6B27u32)
+        let bad = font(mut v, text, ui.FACE_SEMIBOLD, .Left, BLOOD)
+        for i in 0..total {
+            let theirs = vb98.sources.EXCEL_ROWS[i]
+            let ours = if i < s.probes.len() { s.probes[i].clone() } else { "(no row)|" }
+            let same = ours == theirs
+            let cut = try { theirs.find("|")? } catch { std.NotFound { .. } => theirs.len() }
+            let result = if same { "MATCH" } else { "DIFFERS" }
+            let back = if i % 2 == 0 { PAPER } else { 0xF5EFEFu32 }
+            v.col_ix(i, ui.Box {}) { mut v =>
+                probe_row(mut v, "row", m, back, [theirs[0..cut].clone(), after_bar(ours), after_bar(theirs), result.clone()], plain, if same { good } else { bad })
+            }
+        }
+        close_bevel(mut v, move frame)
+    }
+    status(mut v, "Excel column: a recording of ${vb98.sources.EXCEL_HOST}. VarType, then value")
+}
+
+priv fn after_bar(row: str) -> str {
+    let cut = try { row.find("|")? + 1 } catch { std.NotFound { .. } => 0 }
+    let rest = row[cut..row.len()].clone()
+    rest.replace("|", " | ")
+}
+
+priv fn probe_row(mut v: ui.View<Msg>, key: str, m: Metrics, back: u32, cells: [str], style: ui.StyleId, last: ui.StyleId) {
+    let shares: [f32; 4] = [0.37, 0.24, 0.21, 0.18]
+    let width = if m.narrow { m.vw - 34.0 } else { 570.0 }
+    let bg = fill(mut v, back)
+    v.row(key, ui.Box { h: .Fixed(23.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: bg }) { mut v =>
+        for i in 0..cells.len {
+            v.col_ix(i, ui.Box { w: .Fixed(width * shares[i]) }) { mut v => label(mut v, "t", cells[i], .Fill, 16.0, if i == 3 { last } else { style }) }
+        }
+    }
+}
+
+// ---- Scratchpad ----
+
+priv fn scratchpad(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
+    let p = s.pad
+    let line_h: f32 = if m.narrow { 26.0 } else { 20.0 }
+    let all = presets()
+    toolbar(mut v) { mut v =>
+        for i in 0..all.len() {
+            let words = if m.narrow { ["Hello", "Fib", "Loop", "Probes"][i] } else { all[i].name.clone() }
+            button_in(mut v, "preset$i", words, if m.narrow { (m.vw - 34.0) / 4.0 } else { 112.0 }, m.button, i == p.preset, .Preset(i))
+        }
+    }
+    v.row("actions", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets { left: 4.0, right: 4.0, bottom: 6.0 } }) { mut v =>
+        button(mut v, m, "run", "Run", 64.0, .RunPad)
+        button(mut v, m, "split", "New line", 78.0, .SplitLine)
+        button(mut v, m, "delete", "Delete line", 88.0, .DeleteLine)
+        if !m.narrow {
+            let style = font(mut v, 12.0, ui.FACE_REGULAR, .Right, INK)
+            label(mut v, "help", "Click a line to edit it. Enter breaks it", .Fill, 16.0, style)
+        }
+    }
+    v.col("editor", ui.Box { h: .Fill, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        let frame = open_bevel(mut v, "well", .Fill, .Fill, false, PAPER)
+        v.scroll("lines", ui.Box { h: .Fill }) { mut v =>
+            let number = font(mut v, 11.0, ui.FACE_MONO, .Right, 0x9A8F90u32)
+            for i in 0..p.lines.len() {
+                v.row_ix(i, ui.Box { h: .Fixed(line_h), align: .Center, gap: 8.0 }) { mut v =>
+                    label(mut v, "number", "${i + 1}", .Fixed(28.0), 15.0, number)
+                    v.decorative()
+                    if i == p.line {
+                        active_line(mut v, p, line_h)
+                    } else {
+                        code_line(mut v, i, p.lines[i], line_h)
+                    }
+                }
+            }
+        }
+        close_bevel(mut v, move frame)
+    }
+    v.col("result", ui.Box { h: .Fixed(if m.narrow { 150.0 } else { 128.0 }), pad: ui.Insets { left: 4.0, top: 5.0, right: 4.0 } }) { mut v =>
+        let head = fill(mut v, TITLE)
+        v.row("head", ui.Box { h: .Fixed(18.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: head }) { mut v =>
+            let style = font(mut v, 12.0, ui.FACE_SEMIBOLD, .Left, PAPER)
+            label(mut v, "words", "Immediate", .Fill, 15.0, style)
+        }
+        let frame = open_bevel(mut v, "well", .Fill, .Fill, false, PAPER)
+        v.scroll("output", ui.Box { h: .Fill, pad: ui.Insets.all(5.0) }) { mut v =>
+            if p.report is .Some(r) {
+                let style = font(mut v, 12.0, ui.FACE_MONO, .Left, if r.ok { INK } else { BLOOD })
+                let text = if r.ok { r.output.clone() } else { r.diagnostics.clone() }
+                let lines = text.lines()
+                for i in 0..lines.len() {
+                    v.col_ix(i, ui.Box {}) { mut v => v.text("t", lines[i], style) }
+                }
+            }
+        }
+        close_bevel(mut v, move frame)
+    }
+    let words = match p.report {
+        .None => "Ready. No ActiveX controls were installed",
+        .Some(r) => if r.ok {
+            "The program finished"
+        } else if r.diagnostics.contains("VB5002") {
+            "Halted at ${all[p.preset].budget} instructions. Zero files touched"
+        } else {
+            "The program stopped"
+        },
+    }
+    status(mut v, words)
+}
+
+priv fn code_ink(line: str) -> u32 {
+    if line.trim().starts_with("'") { 0x2B7A3Du32 } else { INK }
+}
+
+/// A line that turns into the text field when it is pressed.
+priv fn code_line(mut v: ui.View<Msg>, i: u64, line: str, h: f32) {
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        hover_bg: .Some(rgb(0xFBE9EBu32)),
+        color: .Some(rgb(code_ink(line))),
+        font: ui.Font.aligned(12.5, ui.FACE_MONO, .Left),
+        pad: ui.Insets.xy(4.0, 0.0),
+        transition: .Snap,
+    })
+    v.button_box("line", if line == "" { " " } else { line }, .Fill, .Fixed(h), style, .SelectLine(i))
+}
+
+/// The one line that is a text field. Its caret decides where Enter breaks the line.
+priv fn active_line(mut v: ui.View<Msg>, p: Scratchpad, h: f32) {
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(0xFBE9EBu32)),
+        color: .Some(rgb(INK)),
+        caret_ink: .Some(rgb(BLOOD)),
+        font: ui.Font.aligned(12.5, ui.FACE_MONO, .Left),
+        pad: ui.Insets.xy(4.0, 0.0),
+        transition: .Snap,
+    })
+    let spec = ui.FieldSpec { h: .Fixed(h), font: .Some(ui.Font.aligned(12.5, ui.FACE_MONO, .Left)), style }
+    v.text_field("field", "Line ${p.line + 1}", p.field, spec) { move change => .Edit(move change) }
+}
+
+/// Identity of the text field in line `line`: the keys of the boxes around it, from the outside.
+pub fn field_id(line: u64) -> ui.Id {
+    let id = ui.key("root")
+    for name in ["desk", "window", "b", "c", "d", "e", "body", "content", "editor", "well", "b", "c", "d", "e", "lines"] {
+        id = id.child(name)
+    }
+    id.index(line).child("field")
+}
+
+// ---- Desk ----
+
+priv fn shortcuts(mut v: ui.View<Msg>, m: Metrics) {
+    let w: f32 = if m.narrow { m.vw / 3.0 } else { ICONS_W - 8.0 }
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(TITLE).with_alpha(0.7)), color: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let words = font(mut v, 12.0, ui.FACE_REGULAR, .Center, PAPER)
+    let per_row: u64 = if m.narrow { 3 } else { 1 }
+    v.col("shortcuts", ui.Box { w: if m.narrow { .Fill } else { .Fixed(ICONS_W) }, h: .Hug, gap: 8.0, pad: ui.Insets { left: if m.narrow { 0.0 } else { 4.0 }, top: 12.0 } }) { mut v =>
+        for row in 0..(APPS.len + per_row - 1) / per_row {
+            v.row_ix(row, ui.Box { h: .Fixed(76.0) }) { mut v =>
+                for i in row * per_row..std.num.min((row + 1) * per_row, APPS.len) {
+                    let a = APPS[i]
+                    v.stack_ix(i, ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+                        v.button_box("open", a.title(), .Fill, .Fill, clear, .Open(a))
+                        v.col("face", ui.Box { h: .Fill, align: .Center, gap: 5.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+                            icon(mut v, "icon", a.icon(), 2.0)
+                            label(mut v, "name", a.title(), .Fill, 16.0, words)
+                        }
+                        v.decorative()
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn taskbar(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
+    let face = fill(mut v, FACE_COLOUR)
+    let light = fill(mut v, PAPER)
+    v.col("bar", ui.Box { h: .Fixed(m.taskbar), pad: ui.Insets { top: 1.0 }, style: light }) { mut v =>
+        v.row("items", ui.Box { h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets.xy(4.0, 0.0), style: face }) { mut v =>
+            v.stack("start", ui.Box { w: .Fixed(78.0), h: .Fixed(m.button) }) { mut v =>
+                button_in(mut v, "press", "    Start", 78.0, m.button, s.start_open, .ToggleStart)
+                v.col("drop", ui.Box { w: .Fixed(28.0), h: .Fill, justify: .Center, pad: ui.Insets { left: 8.0 } }) { mut v => icon(mut v, "icon", .Drop, 1.0) }
+                v.decorative()
+            }
+            for i in 0..s.open.len() {
+                let a = s.open[i]
+                let down = s.front == .Some(a)
+                let msg: Msg = if down { .Minimize } else { .Open(a) }
+                let room = (m.vw - 100.0) / s.open.len().to_f32() - 4.0
+                button_in(mut v, "task$i", if m.narrow { a.short_title() } else { a.title() }, std.num.min(room, 150.0), m.button, down, move msg)
+            }
+        }
+    }
+}
+
+priv fn start_menu(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
+    let over = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(INK).with_alpha(0.01)), transition: .Snap })
+    v.stack("start-layer", ui.Box { w: .Fill, h: .Fill, style: over }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("away", ui.Box { w: .Fill, h: .Fill, style: clear })
+        v.on_click(.ToggleStart)
+        v.decorative()
+        v.col("low", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 4.0, bottom: m.taskbar - 3.0 } }) { mut v =>
+            let frame = open_bevel(mut v, "menu", .Fixed(230.0), .Hug, true, FACE_COLOUR)
+            v.key(.Escape, ui.Mods {}, .ToggleStart)
+            let head = fill(mut v, TITLE)
+            v.row("head", ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: head }) { mut v =>
+                let style = font(mut v, 14.0, ui.FACE_BOLD, .Left, PAPER)
+                label(mut v, "name", "Visual Blood 98", .Fill, 18.0, style)
+            }
+            for i in 0..APPS.len {
+                menu_item(mut v, "app$i", APPS[i].title(), .Some(APPS[i].icon()), .Open(APPS[i]))
+            }
+            let line = fill(mut v, SHADE)
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+            menu_item(mut v, "drips", if s.drips { "Stop blood drips" } else { "Start blood drips" }, .Some(.Drop), .ToggleDrips)
+            close_bevel(mut v, move frame)
+        }
+    }
+}
+
+priv fn menu_item(mut v: ui.View<Msg>, key: str, words: str, picture: Option<Icon>, move msg: Msg) {
+    v.stack(key, ui.Box { h: .Fixed(34.0) }) { mut v =>
+        let style = v.style(ui.Style {
+            bg: .Some(rgb(FACE_COLOUR)),
+            hover_bg: .Some(rgb(BLOOD)),
+            pressed_bg: .Some(rgb(TITLE)),
+            color: .Some(rgb(INK)),
+            hover_color: .Some(rgb(PAPER)),
+            pressed_color: .Some(rgb(PAPER)),
+            font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Left),
+            pad: ui.Insets { left: 36.0 },
+            transition: .Snap,
+        })
+        v.button_box("button", words, .Fill, .Fill, style, move msg)
+        if picture is .Some(which) {
+            v.col("face", ui.Box { w: .Fixed(30.0), h: .Fill, justify: .Center, pad: ui.Insets { left: 9.0 } }) { mut v => icon(mut v, "icon", which, 1.0) }
+            v.decorative()
+        }
+    }
+}
+
+priv fn message_box(mut v: ui.View<Msg>, n: Notice, m: Metrics) {
+    let over = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(INK).with_alpha(0.35)), transition: .Snap })
+    let w = std.num.min(m.vw - 24.0, 400.0)
+    v.col("box-layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: over }) { mut v =>
+        let frame = open_bevel(mut v, "box", .Fixed(w), .Hug, true, FACE_COLOUR)
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.key(.Enter, ui.Mods {}, .Dismiss)
+        v.key(.Space, ui.Mods {}, .Dismiss)
+        let head = fill(mut v, TITLE)
+        v.row("title", ui.Box { h: .Fixed(m.title), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: head }) { mut v =>
+            let style = font(mut v, 12.5, ui.FACE_SEMIBOLD, .Left, PAPER)
+            label(mut v, "name", n.title, .Fill, 16.0, style)
+        }
+        v.row("text", ui.Box { align: .Center, gap: 14.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            icon(mut v, "icon", n.icon, 2.0)
+            let style = font(mut v, 12.5, ui.FACE_REGULAR, .Left, INK)
+            v.text_box("words", n.text, .Fixed(w - 90.0), .Hug, style)
+        }
+        v.row("answer", ui.Box { justify: .Center, pad: ui.Insets { bottom: 12.0 } }) { mut v => button(mut v, m, "ok", "OK", 84.0, .Dismiss) }
+        close_bevel(mut v, move frame)
+        v.describe_dialog()
+    }
+}
+
+/// The page sends the release of a held key as a character of the private use area, because a
+/// message can only be bound to a key press.
+pub const RELEASED: u32 = 0xE000u32
+
+priv fn game_keys(mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    v.key(.Up, none, .Press(FORWARD))
+    v.key(.Down, none, .Press(BACK))
+    v.key(.Left, none, .Press(LEFT))
+    v.key(.Right, none, .Press(RIGHT))
+    let letters: [(u32, u32); 7] = [
+        (0x77u32, FORWARD), (0x73u32, BACK), (0x61u32, LEFT), (0x64u32, RIGHT), (0x71u32, STEP_LEFT), (0x65u32, STEP_RIGHT), (0x6Du32, MAP),
+    ]
+    for l in letters {
+        v.key(.Char { ch: l.0 }, none, .Press(l.1))
+    }
+    for bit in [FORWARD, BACK, LEFT, RIGHT, STEP_LEFT, STEP_RIGHT] {
+        v.key(.Char { ch: RELEASED + bit }, none, .Release(bit))
+    }
+}
+
+pub fn draw(s: Desktop, mut v: ui.View<Msg>) {
+    let size = v.vp()
+    let m = metrics(size)
+    let r = if s.front is .Some(a) { window_rect(s, a, m) } else { ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    let back = fill(mut v, 0x0B0305u32)
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
+        let is_covered = m.narrow && s.front.is_some()
+        if !is_covered {
+            // The picture only depends on these numbers.
+            let rev = (size.w * 4.0).to_u64() * 31 + (size.h * 4.0).to_u64() * 104729 +
+                (r.x + 7.0).to_u64() * 7919 + (r.y + 3.0).to_u64() * 15485863 + (r.w * 2.0).to_u64() * 32452843 + r.h.to_u64() * 49979687
+            v.col_rev("wallpaper", rev, ui.Box { h: .Fill }) { mut v => wallpaper(mut v, ui.Size { w: size.w, h: size.h - m.taskbar }, r) }
+            v.decorative()
+            shortcuts(mut v, m)
+        }
+        if s.front is .Some(a) {
+            if a != .Pad {
+                game_keys(mut v)
+            } else {
+                v.key(.Enter, ui.Mods {}, .SplitLine)
+                v.key(.Up, ui.Mods {}, .SelectLine(s.pad.line - std.num.min(s.pad.line, 1)))
+                v.key(.Down, ui.Mods {}, .SelectLine(s.pad.line + 1))
+            }
+            v.col("desk", ui.Box { h: .Fill, pad: ui.Insets { left: r.x, top: r.y } }) { mut v =>
+                window(mut v, s, a, m, r)
+                let below = std.num.min(size.h - m.taskbar - r.y - r.h, 56.0)
+                if s.drips && !m.narrow && below >= 12.0 {
+                    v.canvas_static("drips", ui.Size { w: r.w, h: below }) { mut c => drips(mut c, r.w, below, s.drip_age + 60) }
+                    v.decorative()
+                }
+            }
+        }
+        v.col("bottom", ui.Box { h: .Fill, justify: .End }) { mut v => taskbar(mut v, s, m) }
+        if s.start_open {
+            start_menu(mut v, s, m)
+        }
+        if s.notice is .Some(n) {
+            message_box(mut v, n, m)
+        }
+    }
+}

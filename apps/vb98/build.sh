@@ -1,0 +1,41 @@
+#!/bin/sh
+# Build target/vb98.wasm and collect Blood's browser host in target/vb98-host.
+#
+# Usage: apps/vb98/build.sh [--workspace-only]
+#
+# vb98 needs the engine as a workspace member. The root workspace leaves vb98 out, because its ui
+# package needs desktop libraries. So this makes a second workspace in target, with a copy of both.
+set -eu
+
+export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
+REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+SPACE="$REPO_ROOT/target/vb98-workspace"
+HOST="$REPO_ROOT/target/vb98-host"
+
+mkdir -p "$SPACE/apps/vb98" "$SPACE/pkg/engine" "$HOST"
+for package in apps/vb98 pkg/engine; do
+    # A source file that no longer exists must not stay in the copy.
+    rm -f "$SPACE/$package"/*.blood
+    cp "$REPO_ROOT/$package"/*.blood "$SPACE/$package/"
+done
+cp "$REPO_ROOT/apps/vb98/package.lock" "$SPACE/package.lock"
+cat > "$SPACE/workspace.blood" <<'WORKSPACE'
+Workspace {
+    toolchain: "0.0.21"
+    members: ["apps/vb98", "pkg/engine"]
+}
+WORKSPACE
+[ "${1:-}" != "--workspace-only" ] || exit 0
+
+python3 "$REPO_ROOT/apps/vb98/sync_sources.py" --check
+cd "$SPACE"
+blood build apps/vb98 --target wasm32-unknown --emit cdylib --opt 3 --lto thin -o "$REPO_ROOT/target/vb98.wasm"
+
+# The files in the cache are read-only, hence -f here and in serve.sh.
+# The build has put the pinned packages into Blood's cache, each in a folder named after its hash.
+HASH="$(sed -n '/name: "ui.web"/,/hash:/s/.*hash: "blake3:\([0-9a-f]*\)".*/\1/p' package.lock)"
+PACKAGE="${XDG_CACHE_HOME:-$HOME/.cache}/blood/pkgs/$HASH/js"
+[ -n "$HASH" ] && [ -f "$PACKAGE/host.js" ] || { echo "Blood's cache has no ui.web package $HASH" >&2; exit 1; }
+for name in abi editor host render trap window; do
+    cp -f "$PACKAGE/$name.js" "$HOST/$name.js"
+done
