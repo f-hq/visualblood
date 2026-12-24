@@ -28,6 +28,7 @@ class RunConformanceTests(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         self.record = json.loads(OBSERVATION.read_text(encoding="utf-8"))
         answers = {row.split("|", 1)[0]: row.split("|", 1)[1] for row in self.record["result"]["rows"]}
+        self.total = len(answers)
         (self.tmp / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
 
     def stub(self, body: str = "") -> Path:
@@ -55,13 +56,13 @@ class RunConformanceTests(unittest.TestCase):
     def test_all_matching(self) -> None:
         code, out, _ = self.run_main(self.stub())
         self.assertEqual(code, 0)
-        self.assertIn("60/60 cases match", out)
+        self.assertIn(f"{self.total}/{self.total} cases match", out)
 
     def test_one_difference_fails(self) -> None:
         code, out, _ = self.run_main(self.stub("if case == 'calls.byref-direct': answer = '3|10'"))
         self.assertEqual(code, 1)
         self.assertIn("DIFF     calls.byref-direct: expected '3|11', got '3|10'", out)
-        self.assertIn("59/60 cases match", out)
+        self.assertIn(f"{self.total - 1}/{self.total} cases match", out)
 
     def test_failing_process_is_an_error(self) -> None:
         code, out, _ = self.run_main(self.stub("if case == 'calls.byval-copy': sys.exit('boom')"))

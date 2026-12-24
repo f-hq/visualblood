@@ -85,13 +85,26 @@ EXPECTED_CASES = {
     "errors.err-raise-custom",
     "errors.redim-preserve-keeps-data",
     "errors.option-base-1-default",
+    "arithmetic.zero-div-zero-error",
+    "arithmetic.integer-div-mod-edges",
+    "arithmetic.power-edges",
+    "bitwise.null-with-numbers",
+    "errors.resume-next-failed-if",
+    "errors.resume-next-failed-for",
+    "errors.resume-next-failed-select",
+    "errors.resume-next-failed-case",
+    "errors.resume-next-failed-do",
+    "strings.str-number-spacing",
+    "strings.double-text-digits",
+    "values.library-result-types",
+    "values.variant-compare-types",
 }
 
 
 class TestConformanceCorpusAndBatchPack(unittest.TestCase):
-    def test_discovers_all_60_cases_and_validates_predictions(self) -> None:
+    def test_discovers_all_cases_and_validates_predictions(self) -> None:
         cases = bp.discover_cases(CONFORMANCE_DIR)
-        self.assertEqual(len(cases), 60)
+        self.assertEqual(len(cases), len(EXPECTED_CASES))
 
         ids = [c.case_id for c in cases]
         self.assertEqual(len(ids), len(set(ids)), "Duplicate case IDs found")
@@ -122,11 +135,11 @@ class TestConformanceCorpusAndBatchPack(unittest.TestCase):
             self.assertIn("Option Explicit", bas_text)
             self.assertIn("Public Function Probe() As String", bas_text)
 
-    def test_packs_all_60_modules_and_batch_runner_into_valid_xlsm(self) -> None:
+    def test_packs_all_modules_and_batch_runner_into_valid_xlsm(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_xlsm = Path(tmp) / "conformance-batch.xlsm"
             cases = bp.pack_conformance_xlsm(CONFORMANCE_DIR, out_xlsm)
-            self.assertEqual(len(cases), 60)
+            self.assertEqual(len(cases), len(EXPECTED_CASES))
             self.assertTrue(out_xlsm.is_file())
 
             with zipfile.ZipFile(out_xlsm, "r") as zf:
