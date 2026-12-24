@@ -96,7 +96,9 @@ def main(argv: list[str] | None = None) -> int:
         for name, case in chosen.items():
             program = str(Path(folder) / name.removesuffix(".bas"))
             sources = [str(path) for path in case.sources]
-            subprocess.run([vb, "build", *sources, "--entry", case.entry, "-o", program], cwd=REPO_ROOT, check=True, capture_output=True)
+            built = subprocess.run([vb, "build", *sources, "--entry", case.entry, "-o", program], cwd=REPO_ROOT, check=False, capture_output=True, text=True)
+            if built.returncode != 0:
+                raise RuntimeError(built.stderr.strip())
             commands = ([vb, "run", *sources, "--entry", case.entry, *case.arguments, *LIMITS], [program, *case.arguments, *LIMITS])
             times: tuple[list[float], list[float]] = ([], [])
             before = os.sched_getaffinity(0)
