@@ -1,0 +1,174 @@
+/// Intrinsic VBA Err object and procedure-local On Error / Resume state machine.
+namespace engine
+
+/// Active error-handling mode for a single procedure frame.
+@derive(Copy, Eq, Show)
+pub enum ErrorHandlerMode {
+    Disabled,
+    ResumeNext,
+    GoToLabel { target_ip: u32 },
+}
+
+/// Procedure-local error handler state kept distinct from the visible Err object.
+@derive(Copy, Eq, Show)
+pub struct FrameErrorState {
+    pub mode: ErrorHandlerMode,
+    pub in_handler: bool,
+    pub failed_stmt_ip: u32,
+    pub next_stmt_ip: u32,
+    pub has_failed_stmt: bool,
+}
+
+/// Action returned by `dispatch_vba_error`.
+@derive(Copy, Eq, Show)
+pub enum ErrorDispatchAction {
+    JumpTo(u32),
+    UnwindToCaller,
+}
+
+/// Returns the default MS-VBAL description string for known error numbers.
+pub fn vba_default_error_description(number: i32) -> str {
+    match number {
+        0i32 => "",
+        5i32 => VbaErrCode.InvalidProcedureCall.default_message(),
+        6i32 => VbaErrCode.Overflow.default_message(),
+        9i32 => VbaErrCode.SubscriptOutOfRange.default_message(),
+        10i32 => "This array is fixed or temporarily locked",
+        11i32 => VbaErrCode.DivisionByZero.default_message(),
+        13i32 => VbaErrCode.TypeMismatch.default_message(),
+        20i32 => "Resume without error",
+        94i32 => VbaErrCode.InvalidUseOfNull.default_message(),
+        _ => "Application-defined or object-defined error",
+    }
+}
+
+priv fn resume_without_error() -> VbaRuntimeErr {
+    VbaRuntimeErr.new(20i32, vba_default_error_description(20i32))
+}
+
+/// Runtime-visible VBA `Err` object state.
+@derive(Eq, Show)
+pub struct ErrObject {
+    pub number: i32,
+    pub description: str,
+    pub source: str,
+}
+
+pub fn ErrObject.new() -> ErrObject {
+    ErrObject {
+        number: 0i32,
+        description: "",
+        source: "",
+    }
+}
+
+/// Clears `Err.Number`, `Err.Description`, and `Err.Source`.
+pub fn ErrObject.clear(mut e: ErrObject) {
+    e.number = 0i32
+    e.description = ""
+    e.source = ""
+}
+
+/// Populates `Err` with the given number, source, and description (filling the
+/// default description when `description` is empty).
+pub fn ErrObject.raise(mut e: ErrObject, number: i32, source: str, description: str) {
+    e.number = number
+    e.source = source.clone()
+    e.description = if description.len() == 0 {
+        vba_default_error_description(number)
+    } else {
+        description.clone()
+    }
+}
+
+pub fn FrameErrorState.new() -> FrameErrorState {
+    FrameErrorState {
+        mode: .Disabled,
+        in_handler: false,
+        failed_stmt_ip: 0u32,
+        next_stmt_ip: 0u32,
+        has_failed_stmt: false,
+    }
+}
+
+/// Updates the frame's `On Error` mode without clearing `Err`.
+pub fn FrameErrorState.set_mode(mut frame: FrameErrorState, mode: ErrorHandlerMode) {
+    frame.mode = mode
+}
+
+/// Pure error-dispatch transition for a single procedure frame.
+/// Never re-enters an already active handler; updates `err_obj` when caught.
+pub fn dispatch_vba_error(
+    mut frame: FrameErrorState,
+    mut err_obj: ErrObject,
+    err: VbaRuntimeErr,
+    failed_ip: u32,
+    next_ip: u32,
+) -> ErrorDispatchAction {
+    if frame.in_handler {
+        return .UnwindToCaller
+    }
+    match frame.mode {
+        .Disabled => .UnwindToCaller,
+        .ResumeNext => {
+            err_obj.raise(err.number, "", err.message)
+            frame.failed_stmt_ip = failed_ip
+            frame.next_stmt_ip = next_ip
+            frame.has_failed_stmt = true
+            .JumpTo(next_ip)
+        },
+        .GoToLabel { target_ip } => {
+            err_obj.raise(err.number, "", err.message)
+            frame.in_handler = true
+            frame.failed_stmt_ip = failed_ip
+            frame.next_stmt_ip = next_ip
+            frame.has_failed_stmt = true
+            .JumpTo(target_ip)
+        },
+    }
+}
+
+priv fn finish_resume(
+    mut frame: FrameErrorState,
+    mut err_obj: ErrObject,
+    target_ip: u32,
+) -> Result<u32, VbaRuntimeErr> {
+    frame.in_handler = false
+    frame.has_failed_stmt = false
+    err_obj.clear()
+    .Ok(target_ip)
+}
+
+/// `Resume` (retry failing statement); returns Error 20 outside an active handler.
+pub fn FrameErrorState.resume_retry(
+    mut frame: FrameErrorState,
+    mut err_obj: ErrObject,
+) -> Result<u32, VbaRuntimeErr> {
+    if !frame.in_handler || !frame.has_failed_stmt {
+        return .Err(resume_without_error())
+    }
+    finish_resume(mut frame, mut err_obj, frame.failed_stmt_ip)
+}
+
+/// `Resume Next` (continue after failing statement); returns Error 20 outside an active handler.
+pub fn FrameErrorState.resume_next(
+    mut frame: FrameErrorState,
+    mut err_obj: ErrObject,
+) -> Result<u32, VbaRuntimeErr> {
+    if !frame.in_handler || !frame.has_failed_stmt {
+        return .Err(resume_without_error())
+    }
+    finish_resume(mut frame, mut err_obj, frame.next_stmt_ip)
+}
+
+/// `Resume <label>`; returns Error 20 outside an active handler.
+pub fn FrameErrorState.resume_label(
+    mut frame: FrameErrorState,
+    mut err_obj: ErrObject,
+    target_ip: u32,
+) -> Result<u32, VbaRuntimeErr> {
+    if !frame.in_handler || !frame.has_failed_stmt {
+        return .Err(resume_without_error())
+    }
+    finish_resume(mut frame, mut err_obj, target_ip)
+}

@@ -1,0 +1,183 @@
+namespace engine
+
+priv fn expect_arr(move res: Result<VbaArray, VbaRuntimeErr>, fallback_kind: VbaArrayElemKind) -> VbaArray {
+    match res {
+        .Ok(a) => a,
+        .Err(_) => {
+            assert false
+            VbaArray.new_unallocated(fallback_kind)
+        },
+    }
+}
+
+priv fn assert_ok_unit(res: Result<(), VbaRuntimeErr>) {
+    assert res is .Ok(())
+}
+
+test "negative-bound integer array supports defaults, indexing, and bounds errors" {
+    let arr = expect_arr(VbaArray.new_1d(.Integer, -2i32, 3i32), .Integer)
+
+    assert arr.lbound() == .Ok(-2i32)
+    assert arr.ubound() == .Ok(3i32)
+    assert arr.get(-2i32) == .Ok(.Integer(0i16))
+    assert arr.get(0i32) == .Ok(.Integer(0i16))
+    assert arr.get(3i32) == .Ok(.Integer(0i16))
+
+    assert arr.get(-3i32) == .Err(VbaRuntimeErr.subscript_out_of_range())
+    assert arr.get(4i32) == .Err(VbaRuntimeErr.subscript_out_of_range())
+
+    assert_ok_unit(arr.set(-2i32, .Long(42i32)))
+    assert_ok_unit(arr.set(3i32, .Bool(true)))
+    assert arr.get(-2i32) == .Ok(.Integer(42i16))
+    assert arr.get(3i32) == .Ok(.Integer(-1i16))
+
+    assert arr.set(0i32, .Long(32768i32)) is .Err(VbaRuntimeErr { number: 6i32, .. })
+    assert arr.get(0i32) == .Ok(.Integer(0i16))
+    assert arr.set(-3i32, .Integer(1i16)) is .Err(VbaRuntimeErr { number: 9i32, .. })
+}
+
+test "array defaults, invalid bounds, erase, and multi-dim linear index" {
+    assert VbaArray.new_1d(.Long, 5i32, 2i32) == .Err(VbaRuntimeErr.subscript_out_of_range())
+
+    let v = expect_arr(VbaArray.new_1d(.Variant, 0i32, 1i32), .Variant)
+    assert v.get(0i32) == .Ok(.Empty)
+
+    let s = expect_arr(VbaArray.new_1d(.Str, 1i32, 2i32), .Str)
+    assert s.get(1i32) == .Ok(.Str(""))
+    assert_ok_unit(s.set(2i32, .Long(730000i32)))
+    assert s.get(2i32) == .Ok(.Str("730000"))
+
+    let b = expect_arr(VbaArray.new_1d(.Bool, 0i32, 0i32), .Bool)
+    assert b.get(0i32) == .Ok(.Bool(false))
+    b.erase()
+    assert !b.allocated
+    assert b.lbound() == .Err(VbaRuntimeErr.subscript_out_of_range())
+    assert b.ubound() == .Err(VbaRuntimeErr.subscript_out_of_range())
+    assert b.get(0i32) == .Err(VbaRuntimeErr.subscript_out_of_range())
+
+    let unalloc = VbaArray.new_unallocated(.Double)
+    assert unalloc.get(0i32) == .Err(VbaRuntimeErr.subscript_out_of_range())
+    assert_ok_unit(unalloc.redim(1i32, 2i32, true))
+    assert unalloc.get(1i32) == .Ok(.Double(0.0))
+
+    let bounds = [(-1i32, 1i32), (10i32, 12i32)]
+    assert vba_linear_index_nd(bounds, [-1i32, 10i32]) == .Ok(0u64)
+    assert vba_linear_index_nd(bounds, [1i32, 10i32]) == .Ok(2u64)
+    assert vba_linear_index_nd(bounds, [-1i32, 11i32]) == .Ok(3u64)
+    assert vba_linear_index_nd(bounds, [2i32, 10i32]) == .Err(VbaRuntimeErr.subscript_out_of_range())
+}
+
+test "redim preserve keeps overlapping values, rejects lbound change, and honors lock" {
+    let arr = expect_arr(VbaArray.new_1d(.Integer, -2i32, 3i32), .Integer)
+    assert_ok_unit(arr.set(-2i32, .Integer(10i16)))
+    assert_ok_unit(arr.set(0i32, .Integer(20i16)))
+    assert_ok_unit(arr.set(3i32, .Integer(30i16)))
+
+    assert_ok_unit(arr.redim(-2i32, 5i32, true))
+    assert arr.lbound() == .Ok(-2i32)
+    assert arr.ubound() == .Ok(5i32)
+    assert arr.get(-2i32) == .Ok(.Integer(10i16))
+    assert arr.get(0i32) == .Ok(.Integer(20i16))
+    assert arr.get(3i32) == .Ok(.Integer(30i16))
+    assert arr.get(4i32) == .Ok(.Integer(0i16))
+    assert arr.get(5i32) == .Ok(.Integer(0i16))
+
+    assert_ok_unit(arr.redim(-2i32, 1i32, true))
+    assert arr.get(-2i32) == .Ok(.Integer(10i16))
+    assert arr.get(0i32) == .Ok(.Integer(20i16))
+    assert arr.get(2i32) == .Err(VbaRuntimeErr.subscript_out_of_range())
+
+    assert arr.redim(-1i32, 3i32, true) is .Err(VbaRuntimeErr { number: 9i32, .. })
+    assert arr.lbound() == .Ok(-2i32)
+
+    arr.lock()
+    assert arr.redim(-2i32, 4i32, false) is .Err(VbaRuntimeErr { number: 10i32, .. })
+    arr.unlock()
+    assert_ok_unit(arr.redim(0i32, 2i32, false))
+    assert arr.lbound() == .Ok(0i32)
+    assert arr.get(0i32) == .Ok(.Integer(0i16))
+}
+
+test "generational RefLocation encodes frame, generation, slot, and element index" {
+    let loc_var = RefLocation.local(2u32, 7u32, 3u16)
+    assert !loc_var.is_array_elem
+    assert loc_var.owner_frame == 2u32
+    assert loc_var.slot == 3u16
+    assert loc_var.matches_generation(7u32)
+    assert !loc_var.matches_generation(8u32)
+
+    let loc_elem = RefLocation.array_elem(1u32, 4u32, 0u16, -2i32)
+    assert loc_elem.is_array_elem
+    assert loc_elem.array_index == -2i32
+    assert loc_elem.matches_generation(4u32)
+    assert !loc_elem.matches_generation(5u32)
+}
+
+test "On Error Resume Next catches Error 6 and Err.Clear resets state" {
+    let frame = FrameErrorState.new()
+    let err_obj = ErrObject.new()
+
+    assert dispatch_vba_error(mut frame, mut err_obj, VbaRuntimeErr.overflow(), 10u32, 11u32) == .UnwindToCaller
+    assert err_obj.number == 0i32
+
+    frame.set_mode(.ResumeNext)
+    let action = dispatch_vba_error(mut frame, mut err_obj, VbaRuntimeErr.overflow(), 10u32, 11u32)
+    assert action == .JumpTo(11u32)
+    assert !frame.in_handler
+    assert err_obj.number == 6i32
+    assert err_obj.description == "Overflow"
+
+    err_obj.clear()
+    assert err_obj.number == 0i32
+    assert err_obj.description == ""
+    assert err_obj.source == ""
+
+    err_obj.raise(9i32, "VbaProbes", "")
+    assert err_obj.number == 9i32
+    assert err_obj.source == "VbaProbes"
+    assert err_obj.description == "Subscript out of range"
+}
+
+test "On Error GoTo enters handler, prevents re-entry, and supports Resume" {
+    let frame = FrameErrorState.new()
+    let err_obj = ErrObject.new()
+
+    // Resume outside an active handler produces Error 20.
+    let no_err = VbaRuntimeErr.new(20i32, "Resume without error")
+    assert frame.resume_retry(mut err_obj) == .Err(no_err.clone())
+    assert frame.resume_next(mut err_obj) == .Err(no_err.clone())
+    assert frame.resume_label(mut err_obj, 5u32) == .Err(no_err)
+
+    frame.set_mode(.GoToLabel { target_ip: 40u32 })
+    assert dispatch_vba_error(mut frame, mut err_obj, VbaRuntimeErr.overflow(), 12u32, 13u32) == .JumpTo(40u32)
+    assert frame.in_handler
+    assert err_obj.number == 6i32
+
+    // Second error while already inside the active handler must unwind instead of re-entering.
+    assert dispatch_vba_error(mut frame, mut err_obj, VbaRuntimeErr.division_by_zero(), 41u32, 42u32) == .UnwindToCaller
+    assert frame.in_handler
+    assert err_obj.number == 6i32
+
+    // Resume retries failed statement and clears in_handler and ErrObject.
+    assert frame.resume_retry(mut err_obj) == .Ok(12u32)
+    assert !frame.in_handler
+    assert err_obj.number == 0i32
+
+    // After Resume, handler can catch a new error again.
+    assert dispatch_vba_error(mut frame, mut err_obj, VbaRuntimeErr.type_mismatch(), 20u32, 21u32) == .JumpTo(40u32)
+    assert frame.in_handler
+    assert err_obj.number == 13i32
+    assert frame.resume_next(mut err_obj) == .Ok(21u32)
+    assert !frame.in_handler
+    assert err_obj.number == 0i32
+
+    // Resume to an explicit label.
+    assert dispatch_vba_error(mut frame, mut err_obj, VbaRuntimeErr.subscript_out_of_range(), 30u32, 31u32) == .JumpTo(40u32)
+    assert frame.resume_label(mut err_obj, 99u32) == .Ok(99u32)
+    assert !frame.in_handler
+    assert err_obj.number == 0i32
+
+    // On Error GoTo 0 disables handler.
+    frame.set_mode(.Disabled)
+    assert dispatch_vba_error(mut frame, mut err_obj, VbaRuntimeErr.overflow(), 50u32, 51u32) == .UnwindToCaller
+}
