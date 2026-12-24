@@ -184,7 +184,7 @@ priv fn text_reads(instr: Instr) -> TextReads {
         | .RefLocal { .. } | .RefElem { .. } | .RefGlobal { .. } | .ArrayBound { .. } | .RedimArray { .. } | .ErrNumber { .. }
         | .ErrClear | .SetHandler { .. } | .EndHandler | .ResumeRetry | .ResumeNext | .ResumeLabel { .. } | .AddLong { .. }
         | .SubLong { .. } | .MulLong { .. } | .NegLong { .. } | .AddLongImm { .. } | .MulLongImm { .. } | .NextLong { .. }
-        | .NextInteger { .. } | .CheckInteger { .. } | .DivLong { .. } | .ModLong { .. } | .BinaryDouble { .. } | .MathDouble { .. } => .Nothing,
+        | .NextInteger { .. } | .CheckInteger { .. } | .DivLong { .. } | .ModLong { .. } | .ModLongImm { .. } | .BinaryDouble { .. } | .MathDouble { .. } => .Nothing,
         _ => .Unknown,
     }
 }
@@ -216,18 +216,23 @@ fn Vm.step_lent(mut vm: Vm, prog: Program, linked: Linked, instr: Instr, mut len
             let order = vba_compare_text(x, y)
             return stepped(vm.finish_compare(op, b.bools + dst.to_u64(), order, read))
         },
+        .CmpStrConst { op, dst, lhs, const_id } => {
+            let x = vm.text_bytes(b.strs + lhs.to_u64(), lent)
+            let y = prog.string_consts[const_id.to_u64()]
+            let read = std.num.min(x.len, y.len())
+            return stepped(vm.finish_compare(op, b.bools + dst.to_u64(), vba_compare_text(x, y), read))
+        },
         .MoveStr { dst, src } => {
             if vm.loan_at(b.strs + src.to_u64()) is .Some(loan) {
                 return stepped(vm.lend(b.strs + dst.to_u64(), loan.text, loan.size))
             }
         },
         .Call { proc_id, arg_start, arg_count, .. } => {
-            let caller = vm.frames[vm.top].proc_id.to_u64()
             let first = arg_start.to_u64()
             let outcome = vm.step(prog, linked, instr)
             if outcome is .Next {
                 // The parameters got the "" of the slots, and get the loans now.
-                let regs = prog.procs[caller].call_arg_regs.view_of()
+                let regs = linked.args.view_of()
                 let kinds = prog.procs[proc_id.to_u64()].param_kinds.view_of()
                 return stepped(vm.lend_params(kinds, regs[first..first + arg_count.to_u64()], b.strs))
             }

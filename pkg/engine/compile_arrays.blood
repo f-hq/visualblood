@@ -20,7 +20,7 @@ fn Variable.is_array(v: Variable) -> bool {
 
 /// The variable around the array, which holds the array as its value.
 fn Variable.whole(v: Variable) -> Variable {
-    Variable { ty: .Variant, array: .Scalar, class: NO_CLASS, ..v }
+    Variable { ty: .Variant, array: .Scalar, class: NO_CLASS, is_new: false, ..v }
 }
 
 /// Whether arguments behind the name can mean an element or an item.
@@ -172,11 +172,30 @@ priv fn Compiler.add_table(mut c: Compiler, table: [u16]) -> u32 {
     start
 }
 
+/// Reads an element of an array that was declared with `As New`, and first makes the object
+/// that is missing. `For Each`, a copy of the array and `Set` leave such an element alone.
+priv fn Compiler.read_new_element(mut c: Compiler, v: Variable, index: u16, rank: u8) -> Value {
+    let held = c.temp(.Var)
+    c.emit_on(v, .LoadElem { dst: held, array: SOME_ARRAY, index, rank, ty: .Object })
+    let missing = c.temp(.Bool)
+    c.emit(.IsNothing { dst: missing, src: held })
+    let skip = c.emit_jump_if_false(missing)
+    let fresh = c.temp(.Var)
+    c.emit_new(v.class, fresh)
+    c.emit(.MoveVar { dst: held, src: fresh })
+    c.emit_on(v, .StoreElem { array: SOME_ARRAY, index, rank, src: held, ty: .Object })
+    c.patch(skip)
+    Value { ty: .Object, reg: held, class: v.class }
+}
+
 fn Compiler.bind_item_get(mut c: Compiler, m: Module, chain: ItemChain, want: Option<Value>, span: Span) -> Option<Value> {
     let v = chain.v
     if chain.groups.len() == 1 && !c.may_hold_object(v) {
         let args = chain.groups[0].view_of()
         let .Some(index) = c.bind_indices(m, v, chain.name, args, span) else { return .None }
+        if v.is_new {
+            return .Some(c.read_new_element(v, index, args.len.to_u8()))
+        }
         let dst = c.dest(bank_of(v.ty), want)
         c.emit_on(v, .LoadElem { dst, array: SOME_ARRAY, index, rank: args.len.to_u8(), ty: v.ty })
         return .Some(Value { ty: v.ty, reg: dst, class: v.class })
@@ -189,6 +208,17 @@ fn Compiler.bind_item_get(mut c: Compiler, m: Module, chain: ItemChain, want: Op
     .Some(Value { ty: .Variant, reg: dst })
 }
 
+/// The indices of an element that gets `value`. Calls in them keep their order, and what
+/// the value calls cannot change them any more.
+priv fn Compiler.bind_put_indices(mut c: Compiler, m: Module, chain: ItemChain, value: u32, span: Span) -> Option<u16> {
+    c.keeps_order = c.keeps_order + 1u32
+    let found = c.bind_indices(m, chain.v, chain.name, chain.groups[0].view_of(), span)
+    c.keeps_order = c.keeps_order - 1u32
+    let .Some(index) = found else { return .None }
+    let only = Value { ty: .Long, reg: index }
+    .Some(if chain.groups[0].len() == 1 && c.is_kept(only) && c.may_call(m, value) { c.copy_to_temp(only).reg } else { index })
+}
+
 /// Assigns to an element, or to the default member of an object.
 fn Compiler.bind_item_put(mut c: Compiler, m: Module, chain: ItemChain, value: u32, is_set: bool, span: Span) {
     let v = chain.v
@@ -196,26 +226,37 @@ fn Compiler.bind_item_put(mut c: Compiler, m: Module, chain: ItemChain, value: u
         c.bind_object_element_put(m, chain, value, span)
         return
     }
-    let bound = if is_set {
-        if v.ty != .Object && v.ty != .Variant {
-            c.invalid("VB2126", "'Set' needs an object variable", span)
-            return
-        }
-        c.bind_object(m, value, v.class)
-    } else {
-        c.bind_expr(m, value, .None)
+    if is_set && v.ty != .Object && v.ty != .Variant {
+        c.invalid("VB2126", "'Set' needs an object variable", span)
+        return
+    }
+    let is_simple = chain.groups.len() == 1 && !c.may_hold_object(v)
+    // Excel evaluates the index of such an element before the value, but after the calls of
+    // the value that run early.
+    let index_first = c.has_float_order && (if v.is_array() { v.ty == .Double || v.ty == .Single } else { true })
+    if index_first {
+        c.open_expr(m, value)
+    }
+    let early_index: Option<u16> = if index_first && is_simple { c.bind_put_indices(m, chain, value, span) } else { .None }
+    let early_table: Option<Vec<u16>> = if index_first && !is_simple { c.bind_groups(m, chain) } else { .None }
+    let bound = if is_set { c.bind_object(m, value, v.class) } else { c.bind_expr(m, value, .None) }
+    if index_first {
+        c.close_expr()
     }
     let .Some(raw) = bound else { return }
-    if chain.groups.len() == 1 && !c.may_hold_object(v) {
+    if is_simple {
         let args = chain.groups[0].view_of()
         let simple = if is_set { raw } else { c.plain(m, value, raw, if v.ty == .Variant { .Assign } else { .Operand }) }
-        let src = c.hold(if is_set { simple } else { c.convert(simple, v.ty, .None) }, m, args)
-        let .Some(index) = c.bind_indices(m, v, chain.name, args, span) else { return }
+        let converted = if is_set { simple } else { c.convert(simple, v.ty, .None) }
+        let src = if index_first { converted } else { c.hold(converted, m, args) }
+        let found = if index_first { early_index } else { c.bind_put_indices(m, chain, value, span) }
+        let .Some(index) = found else { return }
         c.emit_on(v, .StoreElem { array: SOME_ARRAY, index, rank: args.len.to_u8(), src: src.reg, ty: v.ty })
         return
     }
     let new = c.late_temp(if is_set { raw } else { c.plain(m, value, raw, .Assign) })
-    let .Some(table) = c.bind_groups(m, chain) else { return }
+    let found = if index_first { move early_table } else { c.bind_groups(m, chain) }
+    let .Some(table) = move found else { return }
     table.push(new)
     let arg_start = c.add_table(table.view_of())
     let dst = c.temp(.Var)
@@ -244,6 +285,10 @@ fn Compiler.bind_item_ref(mut c: Compiler, m: Module, chain: ItemChain, span: Sp
     if chain.groups.len() == 1 && !c.may_hold_object(v) {
         let args = chain.groups[0].view_of()
         let .Some(index) = c.bind_indices(m, v, chain.name, args, span) else { return .None }
+        if v.is_new {
+            // The callee must see the object that a read would make.
+            let _ = c.read_new_element(v, index, args.len.to_u8())
+        }
         let dst = c.temp(.Ref)
         c.emit_on(v, .RefElem { dst, array: SOME_ARRAY, index, rank: args.len.to_u8() })
         return .Some(dst)

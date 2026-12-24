@@ -1,0 +1,520 @@
+/// The common case of references, array elements and short texts, for `run_fast`.
+///
+/// Every function here completes an instruction or changes nothing. The main loop then
+/// stops in front of it, and `step` runs it with all the rules and all the errors.
+namespace engine
+
+// ---- References and arrays ----------------------------------------------
+
+/// Bank bases of the frame that a reference to a variable points into. `.None` for a
+/// field, for an element and for a frame that has ended.
+@inline(always)
+fn target_bases(frames: [Frame], top: u64, r: VarRef) -> Option<Bases> {
+    let owner = r.loc.owner_frame.to_u64()
+    if r.loc.depth > 0u8 || !r.object.is_nothing() || owner > top || frames[owner].generation != r.loc.generation {
+        return .None
+    }
+    .Some(frames[owner].bases)
+}
+
+/// Var slot of the array whose element a reference names, for an array in a variable.
+@inline(always)
+fn element_home(frames: [Frame], top: u64, r: VarRef) -> Option<u64> {
+    let owner = r.loc.owner_frame.to_u64()
+    if r.loc.depth != 1u8 || !r.object.is_nothing() || owner > top || frames[owner].generation != r.loc.generation {
+        return .None
+    }
+    .Some(frames[owner].bases.vars + r.loc.slot.to_u64())
+}
+
+/// Var slot of the array that an instruction names, for an array in a variable.
+@inline(always)
+fn array_home(frames: [Frame], refs: [VarRef], top: u64, array: ArrayId) -> Option<u64> {
+    let at = array.index.to_u64()
+    match array.scope {
+        .Local => .Some(frames[top].bases.vars + at),
+        .Global => .Some(at),
+        .Reference => {
+            let r = refs[frames[top].bases.refs + at]
+            if target_bases(frames, top, r) is .Some(b) { .Some(b.vars + r.loc.slot.to_u64()) } else { .None }
+        },
+        .Field => .None,
+    }
+}
+
+/// Type of the elements of the array in a value.
+@inline(always)
+fn elem_kind_of(v: VbaValue) -> VbaArrayElemKind {
+    if v is .Arr(a) { a.info.view().elem_kind } else { .Variant }
+}
+
+/// Offset of an element of the array in a value, or `.None` when there is none.
+@inline(always)
+fn offset_in(v: VbaValue, indices: [i32]) -> Option<u64> {
+    let .Arr(a) = v else { return .None }
+    let dims: [Bounds] = a.info.view().dims.view_of()
+    if indices.len != dims.len || indices.len == 0 {
+        return .None
+    }
+    if indices[0] < dims[0].lower || indices[0] > dims[0].upper {
+        return .None
+    }
+    let at = (indices[0].to_i64() - dims[0].lower.to_i64()).to_u64()
+    if indices.len == 1 {
+        return .Some(at)
+    }
+    let stride = dims[0].count()
+    for d in 1..indices.len {
+        let b = dims[d]
+        if indices[d] < b.lower || indices[d] > b.upper {
+            return .None
+        }
+        at = at + (indices[d].to_i64() - b.lower.to_i64()).to_u64() * stride
+        stride = stride * b.count()
+    }
+    .Some(at)
+}
+
+/// Element of an array of Long or Integer.
+@inline(always)
+fn long_at(v: VbaValue, at: u64) -> Option<i32> {
+    let .Arr(a) = v else { return .None }
+    if at >= a.elements.len() {
+        return .None
+    }
+    match a.elements[at] {
+        .Long(n) => .Some(n),
+        .Integer(n) => .Some(n.to_i32()),
+        _ => .None,
+    }
+}
+
+/// Element of an array of Double.
+@inline(always)
+fn double_at(v: VbaValue, at: u64) -> Option<f64> {
+    let .Arr(a) = v else { return .None }
+    if at < a.elements.len() && a.elements[at] is .Double(x) { .Some(x) } else { .None }
+}
+
+/// Element of an array of Boolean.
+@inline(always)
+fn bool_at(v: VbaValue, at: u64) -> Option<bool> {
+    let .Arr(a) = v else { return .None }
+    if at < a.elements.len() && a.elements[at] is .Bool(x) { .Some(x) } else { .None }
+}
+
+/// Puts a number or a Boolean in an array whose elements have the same type.
+@inline(always)
+fn put_number(mut v: VbaValue, at: u64, move n: VbaValue) -> bool {
+    let .Arr(a) = std.mem.replace(mut v, .Empty) else { return false }
+    let fits = at < a.elements.len()
+    if fits {
+        a.elements[at] = move n
+    }
+    v = .Arr(move a)
+    fits
+}
+
+// ---- Short texts --------------------------------------------------------
+
+/// Bytes of a text from which on its cost counts as extra instructions.
+priv const LONG_TEXT: u64 = 256
+
+/// The storage that a new text may take.
+@derive(Copy)
+struct TextRoom {
+    live_bytes: u64,
+    max_bytes: u64,
+}
+
+/// How many bytes of the text in a slot are ASCII, as far as that is known or quick to
+/// find out for the first `wanted` ones.
+priv fn known_ascii(text: [u8], mut marks: Vec<KnownText>, slot: u64, wanted: u64) -> u64 {
+    if text.len <= MIN_MARKED_BYTES {
+        return if std.bytes.is_ascii(text) { text.len } else { 0 }
+    }
+    let place: TextPlace = .Text { slot }
+    for i in 0..marks.len() {
+        if marks[i].place != place {
+            continue
+        }
+        let known = marks[i].mark.ascii_to
+        if known >= wanted || marks[i].mark.is_wide {
+            return known
+        }
+        // One step may read as much as it costs.
+        let to = std.num.min(known + LONG_TEXT, text.len)
+        if to >= wanted && std.bytes.is_ascii(text[known..to]) {
+            marks[i].mark.ascii_to = to
+            return to
+        }
+        return known
+    }
+    0
+}
+
+/// Whether a text in this slot has a mark, which a new text would have to clear.
+priv fn is_marked(marks: Vec<KnownText>, slot: u64) -> bool {
+    let place: TextPlace = .Text { slot }
+    for known in marks {
+        if known.place == place {
+            return true
+        }
+    }
+    false
+}
+
+/// Puts a short text in a slot. Gives the bytes that are live then.
+priv fn put_text(mut strs: Vec<str>, marks: Vec<KnownText>, w: TextRoom, slot: u64, move text: str) -> Option<u64> {
+    let size = text.len()
+    if size >= LONG_TEXT || w.live_bytes + size > w.max_bytes || is_marked(marks, slot) {
+        return .None
+    }
+    let live = w.live_bytes + size - strs[slot].len()
+    strs[slot] = move text
+    .Some(live)
+}
+
+/// Part of a text that is ASCII up to its end, or `.None`.
+priv fn quick_cut(
+    strs: Vec<str>,
+    mut marks: Vec<KnownText>,
+    slot: u64,
+    op: CutOp,
+    first: i32,
+    count: Option<i32>,
+) -> Option<str> {
+    let text: [u8] = strs[slot]
+    let n = text.len
+    if first < (if op == .Mid { 1i32 } else { 0i32 }) || (count ?? 0i32) < 0i32 {
+        return .None
+    }
+    let from: u64 = 0
+    let to = n
+    match op {
+        .Left => to = first.to_u64(),
+        .Right => from = if first.to_u64() < n { n - first.to_u64() } else { 0 },
+        .Mid => {
+            from = first.to_u64() - 1
+            if count is .Some(size) {
+                to = from + size.to_u64()
+            }
+        },
+    }
+    to = std.num.min(to, n)
+    if from >= to && known_ascii(text, mut marks, slot, n) == n {
+        return .Some("")
+    }
+    // The last characters of a text are only found when all of it is ASCII.
+    let wanted = if op == .Right { n } else { to }
+    if from >= to || to - from >= LONG_TEXT || known_ascii(text, mut marks, slot, wanted) < wanted {
+        return .None
+    }
+    .Some(strs[slot][from..to].clone())
+}
+
+/// Slot of a text that an instruction reads where it is, or `.None`.
+@inline(always)
+fn quick_text_slot(frames: [Frame], refs: [VarRef], top: u64, source: TextSource) -> Option<u64> {
+    let at = source.reg.to_u64()
+    match source.bank {
+        .Text => .Some(frames[top].bases.strs + at),
+        .GlobalText => .Some(at),
+        .Reference => {
+            let r = refs[frames[top].bases.refs + at]
+            if r.ty != .Str {
+                return .None
+            }
+            if target_bases(frames, top, r) is .Some(b) { .Some(b.strs + r.loc.slot.to_u64()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// `Left`, `Right` or `Mid` of a text in a slot. Gives the bytes that are live then.
+@inline(never)
+fn quick_part(
+    mut strs: Vec<str>,
+    mut marks: Vec<KnownText>,
+    w: TextRoom,
+    slot: u64,
+    op: CutOp,
+    dst: u64,
+    first: i32,
+    count: Option<i32>,
+) -> Option<u64> {
+    let .Some(part) = quick_cut(strs, mut marks, slot, op, first, count) else { return .None }
+    put_text(mut strs, marks, w, dst, part)
+}
+
+/// `Len` of a text that is known to be ASCII.
+@inline(never)
+fn quick_length(strs: Vec<str>, mut marks: Vec<KnownText>, slot: u64) -> Option<i32> {
+    let n = strs[slot].len()
+    if known_ascii(strs[slot], mut marks, slot, n) == n { .Some(n.to_i32()) } else { .None }
+}
+
+/// Copies a short text into a slot. Gives the bytes that are live then.
+@inline(never)
+fn quick_copy(mut strs: Vec<str>, marks: Vec<KnownText>, w: TextRoom, dst: u64, text: str) -> Option<u64> {
+    if text.len() >= LONG_TEXT {
+        return .None
+    }
+    let copy = text.clone()
+    put_text(mut strs, marks, w, dst, move copy)
+}
+
+/// `quick_copy` between two slots.
+@inline(never)
+fn quick_move(mut strs: Vec<str>, marks: Vec<KnownText>, w: TextRoom, dst: u64, src: u64) -> Option<u64> {
+    if strs[src].len() >= LONG_TEXT {
+        return .None
+    }
+    let copy = strs[src].clone()
+    put_text(mut strs, marks, w, dst, move copy)
+}
+
+/// `&` with a short text on the right. Gives the bytes that are live then.
+@inline(never)
+fn quick_join(mut strs: Vec<str>, marks: Vec<KnownText>, w: TextRoom, dst: u64, lhs: u64, rhs: u64) -> Option<u64> {
+    let added = strs[rhs].len()
+    let size = strs[lhs].len() + added
+    if added >= LONG_TEXT || w.live_bytes + size > w.max_bytes || is_marked(marks, dst) {
+        return .None
+    }
+    if dst == lhs && lhs != rhs {
+        let text = std.mem.take(mut strs[lhs])
+        text.push(strs[rhs])
+        strs[lhs] = move text
+        return .Some(w.live_bytes + added)
+    }
+    if size >= LONG_TEXT {
+        return .None
+    }
+    let joined = std.text.with_capacity(size)
+    joined.push(strs[lhs])
+    joined.push(strs[rhs])
+    put_text(mut strs, marks, w, dst, move joined)
+}
+
+/// Order of two texts, of which at least one is short.
+@inline(always)
+fn quick_order(a: [u8], b: [u8]) -> Option<i32> {
+    if std.num.min(a.len, b.len) >= LONG_TEXT {
+        return .None
+    }
+    .Some(vba_compare_text(a, b))
+}
+
+/// Value of a text of up to 9 digits and nothing else.
+@inline(never)
+fn quick_number(text: [u8]) -> Option<i32> {
+    if text.len == 0 || text.len > 9 {
+        return .None
+    }
+    let n: i32 = 0i32
+    for b in text {
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        n = n * 10i32 + (b - 0x30u8).to_i32()
+    }
+    .Some(n)
+}
+
+// ---- Variants with a number ---------------------------------------------
+
+/// Whether a value owns nothing, so that a copy or an overwrite is all there is to do.
+@inline(always)
+priv fn is_simple(v: VbaValue) -> bool {
+    match v {
+        .Empty | .Null | .Integer(_) | .Long(_) | .Double(_) | .Bool(_) | .Single(_) | .LongLong(_) => true,
+        _ => false,
+    }
+}
+
+/// Copies a value that owns nothing over another one.
+@inline(always)
+fn copy_simple(mut vars: Vec<VbaValue>, dst: u64, src: u64) -> bool {
+    if !is_simple(vars[src]) || !is_simple(vars[dst]) {
+        return false
+    }
+    let v: VbaValue = vars[src].clone()
+    vars[dst] = move v
+    true
+}
+
+/// Runs an instruction on Variants that own nothing, with a result of that kind.
+@inline(never)
+fn quick_variant(
+    instr: Instr,
+    mut vars: Vec<VbaValue>,
+    b: Bases,
+    mut longs: [i32],
+    mut bools: [bool],
+    mut doubles: [f64],
+) -> bool {
+    match instr {
+        .MoveVar { dst, src } => return copy_simple(mut vars, b.vars + dst.to_u64(), b.vars + src.to_u64()),
+        .ConstEmpty { dst } => {
+            let to = b.vars + dst.to_u64()
+            if is_simple(vars[to]) {
+                vars[to] = .Empty
+                return true
+            }
+        },
+        .ToVar { dst, src, ty } => {
+            let to = b.vars + dst.to_u64()
+            let from = src.to_u64()
+            if !is_simple(vars[to]) {
+                return false
+            }
+            vars[to] = match ty {
+                .Long => .Long(longs[b.longs + from]),
+                .Integer => .Integer(longs[b.longs + from].to_i16()),
+                .Double => .Double(doubles[b.doubles + from]),
+                .Bool => .Bool(bools[b.bools + from]),
+                _ => return false,
+            }
+            return true
+        },
+        .FromVar { dst, src, ty } => {
+            let to = dst.to_u64()
+            match vars[b.vars + src.to_u64()] {
+                .Long(n) if ty == .Long => longs[b.longs + to] = n,
+                .Integer(n) if ty == .Long || ty == .Integer => longs[b.longs + to] = n.to_i32(),
+                .Double(x) if ty == .Double => doubles[b.doubles + to] = x,
+                .Bool(x) if ty == .Bool => bools[b.bools + to] = x,
+                _ => return false,
+            }
+            return true
+        },
+        .TruthVar { dst, src } => {
+            if vars[b.vars + src.to_u64()] is .Bool(x) {
+                bools[b.bools + dst.to_u64()] = x
+                return true
+            }
+        },
+        .BinaryVar { op, dst, lhs, rhs } => {
+            let l = b.vars + lhs.to_u64()
+            let r = b.vars + rhs.to_u64()
+            let to = b.vars + dst.to_u64()
+            if op == .Concat || !is_simple(vars[l]) || !is_simple(vars[r]) || !is_simple(vars[to]) {
+                return false
+            }
+            if vba_variant_binary(op, vars[l], vars[r]) is .Ok(v) {
+                if is_simple(v) {
+                    vars[to] = v.clone()
+                    return true
+                }
+            }
+        },
+        .CompareVar { op, mode, dst, lhs, rhs } => {
+            let l = b.vars + lhs.to_u64()
+            let r = b.vars + rhs.to_u64()
+            let to = b.vars + dst.to_u64()
+            if !is_simple(vars[l]) || !is_simple(vars[r]) || !is_simple(vars[to]) {
+                return false
+            }
+            if vba_variant_compare(op, mode, vars[l], vars[r]) is .Ok(v) {
+                vars[to] = v.clone()
+                return true
+            }
+        },
+        _ => {},
+    }
+    false
+}
+
+// ---- Frames with texts and Variants -------------------------------------
+
+/// Opens the text and Variant windows of a call and copies those arguments. Gives the
+/// bytes that are live then, without the registers, or `.None` for an argument that is long
+/// or owns more than a text.
+@inline(never)
+fn open_light(
+    mut strs: Vec<str>,
+    mut vars: Vec<VbaValue>,
+    room: TextRoom,
+    kinds: [RegKind],
+    args: [u16],
+    from: Bases,
+    callee: FrameShape,
+) -> Option<u64> {
+    let live = room.live_bytes
+    for i in 0..args.len {
+        let reg = args[i].to_u64()
+        if kinds[i] == .Str {
+            let size = strs[from.strs + reg].len()
+            if size >= LONG_TEXT {
+                return .None
+            }
+            live = live + size
+        } else if kinds[i] == .Var && !is_simple(vars[from.vars + reg]) {
+            return .None
+        }
+    }
+    if live > room.max_bytes {
+        return .None
+    }
+    for i in 0..args.len {
+        let reg = args[i].to_u64()
+        if kinds[i] == .Str {
+            let text = strs[from.strs + reg].clone()
+            strs.push(move text)
+        } else if kinds[i] == .Var {
+            let v: VbaValue = vars[from.vars + reg].clone()
+            vars.push(move v)
+        }
+    }
+    // The parameters come first in their windows, and `close_light` finds the ends.
+    let texts = strs.len()
+    let values = vars.len()
+    for i in 0..args.len {
+        if kinds[i] == .Str {
+            texts = texts - 1
+        } else if kinds[i] == .Var {
+            values = values - 1
+        }
+    }
+    for _ in strs.len()..texts + callee.strs.to_u64() {
+        strs.push("")
+    }
+    for _ in vars.len()..values + callee.vars.to_u64() {
+        vars.push(.Empty)
+    }
+    .Some(live)
+}
+
+/// Whether the main loop can close a frame with texts and Variants: nothing ends with it
+/// that needs more than its storage, and the frame below waits for nothing else.
+@inline(never)
+fn can_close(frames: [Frame], vars: Vec<VbaValue>, top: u64, has_loans: bool) -> bool {
+    if has_loans || frames[top].is_late || frames[top].stops_errors || frames[top - 1].is_repeating || frames[top - 1].has_spares {
+        return false
+    }
+    for i in frames[top].bases.vars..vars.len() {
+        if vars[i] is .Obj(_) | .Arr(_) {
+            return false
+        }
+    }
+    true
+}
+
+/// Closes the text and Variant windows of a frame. Gives the bytes of their texts.
+@inline(never)
+fn close_light(mut strs: Vec<str>, mut vars: Vec<VbaValue>, mut marks: Vec<KnownText>, b: Bases) -> u64 {
+    let freed: u64 = 0
+    for i in b.strs..strs.len() {
+        freed = freed + strs[i].len()
+    }
+    for i in b.vars..vars.len() {
+        freed = freed + value_text_bytes(vars[i])
+    }
+    if !marks.is_empty() {
+        let _ = drop_frame_marks(mut marks, b)
+    }
+    strs.truncate(b.strs)
+    vars.truncate(b.vars)
+    freed
+}

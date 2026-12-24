@@ -1,0 +1,71 @@
+/// Tests of what the main loop does itself: references, short texts, and calls that own
+/// texts or Variants. Each has a neighbor that `step` must do.
+namespace engine
+
+priv const SUBS: str = "Option Explicit\nPrivate g(1 To 3) As Long, d() As Long, s As String, v\nSub Bump(n As Long)\nn = n + 1\nEnd Sub\nSub Both(a As Long, b As Long)\na = a + 1\nb = b * 10\nEnd Sub\nSub Halve(x As Double, ok As Boolean)\nx = x / 2\nok = Not ok\nEnd Sub\nSub Tail(t As String, ByVal more As String)\nt = t & more\nEnd Sub\nSub Raise(x)\nx = x + 1\nEnd Sub\nSub At(a() As Long, ByVal i As Long)\na(i) = a(i) + 1\nBump a(i)\nEnd Sub\nSub Shrink(n As Long)\nReDim d(0)\nn = 5\nEnd Sub\nFunction Deep(ByVal n As Long, t As String) As String\nDim c As String\nc = Mid$(t, n, 1)\nIf n > 1 Then Deep = Deep(n - 1, t) & c Else Deep = c\nEnd Function\n"
+
+priv fn run_subs(body: str) -> str {
+    run_text("${SUBS}Sub Main()\nDim n As Long, i As Long, x As Double, ok As Boolean, t As String, w\n$body\nEnd Sub")
+}
+
+test "references reach variables, elements and parameters" {
+    assert run_subs("Bump n\nBump g(2)\nBump g(2)\nBump (n)\nDebug.Print n & g(1) & g(2)") == "102\n"
+    assert run_subs("n = 1\nBoth n, n\nBoth g(1), g(1)\nDebug.Print n & g(1)") == "2010\n"
+    assert run_subs("x = 5\nHalve x, ok\nDebug.Print x & ok") == "2.5True\n"
+    assert run_subs("ReDim d(4)\nAt d, 3\nAt g, 3\nDebug.Print d(3) & g(3)") == "22\n"
+    assert run_subs("At g, 4") == "VB4009@21:1"
+    assert run_subs("n = 2147483647\nBump n") == "VB4006@4:1"
+}
+
+test "a reference to an element that is gone changes nothing" {
+    assert run_subs("ReDim d(4)\nOn Error Resume Next\nShrink d(4)\nDebug.Print UBound(d) & d(0) & Err.Number") == "009\n"
+}
+
+test "short and long texts give the same through a reference" {
+    assert run_subs("t = \"ab\"\nTail t, \"c\"\nTail s, t\nTail s, s\nDebug.Print t & s") == "abcabcabc\n"
+    assert run_subs("t = String$(255, \"a\")\nTail t, \"b\"\nTail t, \"c\"\nTail s, t\nDebug.Print Len(t) & Len(s) & Right$(s, 2) & InStr(t, \"b\")") == "257257bc256\n"
+    assert run_subs("t = \"abcdef\"\nDebug.Print Deep(6, t)") == "abcdef\n"
+}
+
+test "Mid$ on a long text sees each change" {
+    let head = "t = String$(300, \"a\")\nn = Len(t)\n"
+    assert run_subs("${head}s = Mid$(t, 299, 1)\nt = t & \"é1\"\nDebug.Print s & Mid$(t, 301, 1) & Mid$(t, 302, 1) & Mid$(t, 303, 1) & Right$(t, 1) & Left$(t, 1)") == "aé11a\n"
+    assert run_subs("${head}t = \"é\" & t\nDebug.Print Mid$(t, 1, 1) & Mid$(t, 301, 5) & Len(t)") == "éa301\n"
+    assert run_subs("${head}s = Mid$(t, 0, 1)") == "VB4005@37:1"
+    assert run_subs("t = \"a😀b\"\nDebug.Print Mid$(t, 4, 1) & Len(t) & Left$(t, 3) & Mid$(t, 9, 1)") == "b4a😀\n"
+}
+
+test "texts compare with constants" {
+    let names = [("\"b\" < \"c\"", true), ("t = \"b\"", true), ("t <> \"b\"", false), ("t >= \"\"", true), ("t > \"ba\"", false), ("t < \"é\"", true), ("t = vbNullString", false)]
+    for case in names {
+        assert run_subs("t = \"b\"\nok = ${case.0}\nDebug.Print ok") == (if case.1 { "True\n" } else { "False\n" })
+    }
+    assert run_subs("t = String$(300, \"a\")\nDebug.Print (t = String$(300, \"a\")) & (t < String$(299, \"a\") & \"b\") & (t = \"a\")") == "TrueTrueFalse\n"
+}
+
+test "a text becomes a Long" {
+    assert run_subs("t = \"123456789\"\nn = t\nDebug.Print n & CLng(\"-7\") & CLng(\" 8 \") & CLng(\"2.5\") & CLng(\"1e3\") & CInt(\"42\")") == "123456789-782100042\n"
+    assert run_subs("t = \"x\"\nn = t") == "VB4013@36:1"
+    assert run_subs("t = \"\"\nn = CLng(t)") == "VB4013@36:1"
+    assert run_subs("t = \"9999999999\"\nn = CLng(t)") == "VB4006@36:1"
+    assert run_subs("n = CInt(\"40000\")") == "VB4006@35:1"
+}
+
+test "Mod with a constant" {
+    assert run_subs("n = -7\nDebug.Print n Mod 3 & \" \" & n Mod 1 & \" \" & (n * 3) Mod 65521") == "-1 0 -21\n"
+    assert run_subs("n = 5\nn = n Mod 0") == "VB4011@36:1"
+}
+
+test "a Variant behind a reference keeps its kind" {
+    assert run_subs("Raise w\nRaise w\nRaise n\nRaise t") == "VB4013@18:1"
+    assert run_subs("w = 2147483647\nRaise w\nDebug.Print w & TypeName(w)\nw = \"4\"\nRaise w\nDebug.Print w & TypeName(w)") == "2147483648Double\n5Double\n"
+    assert run_subs("w = Null\nRaise w\nDebug.Print IsNull(w)\nw = Array(1)\nRaise w") == "VB4013@18:1"
+}
+
+test "calls that own texts count against the storage and the depth" {
+    let limits = Limits { max_storage_bytes: 14_000, ..Limits.default() }
+    let deep = "Function F(ByVal n As Long, ByVal t As String) As Long\nDim u As String, w\nu = t & t\nw = n\nIf n > 0 Then F = F(n - 1, t) + Len(u)\nEnd Function\n"
+    assert run_at("${deep}Sub Main()\nDebug.Print F(20, String$(100, \"a\"))\nEnd Sub", limits) == "4000\n"
+    assert run_at("${deep}Sub Main()\nDebug.Print F(60, String$(100, \"a\"))\nEnd Sub", limits).starts_with("VB5004@")
+    assert run_at("${deep}Sub Main()\nDebug.Print F(5000, \"\")\nEnd Sub", Limits.default()).starts_with("VB5001@")
+}

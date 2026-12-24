@@ -1,0 +1,53 @@
+/// Tests of the order in which 64-bit VBA runs the calls of an expression, and of arrays
+/// declared with `As New`. The expected values come from Excel 7.1.
+namespace engine
+
+priv const NOTES: str = "Dim o As String\nFunction D(ByVal n As Long) As Double\no = o & n\nD = n\nEnd Function\nFunction L(ByVal n As Long) As Long\no = o & n\nL = n\nEnd Function\nFunction V(ByVal n As Long)\no = o & n\nV = n\nEnd Function\nFunction M(ByVal a As Double, ByVal b As Double) As Double\no = o & \"m\"\nEnd Function\nFunction G(x As Double) As Double\no = o & \"g\"\nEnd Function\nFunction Up(x As Double) As Double\nx = x + 10\nUp = 1\nEnd Function\n"
+
+priv fn order_as(profile: Profile, expr: str) -> str {
+    run_as(profile, "${NOTES}Sub Main()\nDim x, a(9) As Double\nx = $expr\nDebug.Print o\nEnd Sub")
+}
+
+test "calls on the right of a floating-point operator run first" {
+    let cases: [(str, str)] = [
+        ("D(1) + D(2)", "21"), ("L(1) + L(2)", "12"), ("V(1) + D(2)", "12"), ("L(1) + D(2)", "21"), ("L(1) / L(2)", "21"),
+        ("D(1) + D(2) * D(3)", "231"), ("D(1) * D(2) + D(3) * D(4)", "2341"), ("(D(1) + D(2)) & (D(3) + D(4))", "2413"),
+        ("D(1) = L(2)", "21"), ("L(1) = L(2)", "12"), ("D(1) & D(2)", "12"), ("Sqr(D(1)) * Cos(D(2))", "21"),
+        ("M(D(1) + D(2), D(3) + D(4))", "1243m"), ("D(1) + M(D(2), D(3))", "23m1"), ("G(D(1) + D(2))", "12g"),
+        ("L(1) & M(L(2), L(3))", "213m"), ("Array(D(1), D(2) + D(3))(0) + 1", "312"), ("a(L(1)) + a(L(2))", "21"),
+        ("Round(D(1) + D(2))", "12"), ("Int(D(1) + D(2))", "21"), ("-D(1) - -D(2)", "21"),
+    ]
+    for case in cases {
+        assert order_as(Profile.default(), case.0) == "${case.1}\n"
+    }
+    // Nobody has measured 32-bit VBA, so it keeps the plain order.
+    assert order_as(win32(), "D(1) + D(2) * D(3)") == "123\n"
+    assert script("Function D(n)\nWScript.Echo n\nD = CDbl(n)\nEnd Function\nx = D(1) + D(2)") == "1\n2\n"
+}
+
+test "statements keep or change the order of calls" {
+    let head = "${NOTES}Sub Take(ByVal x As Double, Optional ByVal y As Double)\nEnd Sub\nSub Main()\nDim x As Double, a(9) As Double, n(9) As Long, w, c As New Collection\nw = Array(1, 2)\n"
+    let cases: [(str, str)] = [
+        ("Take D(1) + D(2)", "12"), ("Take D(1), D(2) + D(3)", "132"), ("c.Add D(1) + D(2)", "12"),
+        ("a(L(1)) = L(2)", "12"), ("a(L(1)) = D(2) + D(3)", "312"), ("n(L(1)) = L(2)", "21"), ("w(L(1)) = L(2)", "12"),
+        ("If D(1) + D(2) = D(3) Then x = 1", "231"), ("Do While D(1) > D(2)\nLoop", "21"),
+    ]
+    for case in cases {
+        assert run_text("$head${case.0}\nDebug.Print o\nEnd Sub") == "${case.1}\n"
+    }
+    assert run_text("${head}x = 1\nx = x * 2 + Up(x)\nDebug.Print x\nEnd Sub") == "23\n"
+}
+
+test "Rnd in one expression" {
+    let head = "Rnd -1\n"
+    assert run_text("Sub Main()\n${head}Debug.Print CStr(1 * (Rnd - Rnd))\n${head}x = Rnd - Rnd\nDebug.Print x > 0\nEnd Sub") == "-5.050653E-02\nTrue\n"
+}
+
+test "an element of an array As New makes its object when it is read" {
+    let part = ("Part.cls", "Public N As Long\nPrivate Sub Class_Initialize()\nDebug.Print \"new\"\nEnd Sub\nPrivate Sub Class_Terminate()\nDebug.Print \"end \" & N\nEnd Sub")
+    let head = "Sub Take(p As Part)\nDebug.Print p Is Nothing\nEnd Sub\nSub Main()\nDim a(1 To 2) As New Part, k, x As Part\n"
+    assert run_all([part.clone(), ("Main.bas", "${head}a(1).N = 5\nDebug.Print a(1).N\nSet a(1) = Nothing\nDebug.Print a(1).N\nEnd Sub")]) == "new\n5\nend 5\nnew\n0\nend 0\n"
+    assert run_all([part.clone(), ("Main.bas", "${head}For Each k In a\nDebug.Print k Is Nothing\nNext\nDebug.Print a(2) Is Nothing\nEnd Sub")]) == "True\nTrue\nnew\nFalse\nend 0\n"
+    assert run_all([part.clone(), ("Main.bas", "${head}Take a(2)\nErase a\nDebug.Print \"erased\"\nSet x = a(2)\nDebug.Print x Is a(2)\nEnd Sub")]) == "new\nFalse\nend 0\nerased\nnew\nTrue\nend 0\n"
+    assert run_all([part.clone(), ("Main.bas", "Private g(1) As New Part\nSub Main()\nDim d() As New Part\nReDim d(1)\nd(1).N = 2\nReDim Preserve d(2)\nDebug.Print d(1).N & d(2).N\ng(0).N = 1\nDebug.Print g(0).N\nEnd Sub")]).starts_with("new\nnew\n20\nnew\n1\n")
+}

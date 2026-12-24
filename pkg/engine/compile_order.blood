@@ -1,0 +1,300 @@
+/// Order of the calls in one expression.
+///
+/// 64-bit VBA computes with the registers of the floating-point unit, which a call does not
+/// keep. So it runs some calls before everything else and stores their results: those in
+/// the right operand of a floating-point operator, and those in an argument that is not the
+/// last parameter. In `Rnd() - Rnd()` the second call therefore gets the first number.
+/// Excel gave the order of 160 expressions. A script goes from left to right.
+namespace engine
+
+/// Result of a call that has already run, by its expression.
+@derive(Copy)
+struct EarlyValue {
+    id: u32,
+    v: Value,
+}
+
+/// Expressions right below another one.
+priv fn child_exprs(m: Module, id: u32) -> Vec<u32> {
+    match m.exprs[id.to_u64()].kind {
+        .Paren { inner } => [inner],
+        .Unary { operand, .. } | .TypeOf { operand, .. } => [operand],
+        .Binary { lhs, rhs, .. } => [lhs, rhs],
+        .Call { args, .. } => args.clone(),
+        .Member { object, args, .. } => {
+            let all: Vec<u32> = [object]
+            for arg in args {
+                all.push(arg)
+            }
+            all
+        },
+        .NamedArg { value, .. } => [value],
+        _ => [],
+    }
+}
+
+/// Whether an expression calls something whose place in the order can be seen: a procedure,
+/// a member of an object, or `Rnd`.
+priv fn Compiler.has_effect(c: Compiler, m: Module, id: u32) -> bool {
+    if c.early_value(id).is_some() {
+        return false
+    }
+    let is_rnd = match m.exprs[id.to_u64()].kind {
+        .Name { name } | .Call { name, .. } => {
+            ascii_eq_ignore_case(name, "rnd") && c.find_variable(name).is_none() && !c.is_procedure("rnd")
+        },
+        _ => false,
+    }
+    if is_rnd || c.runs_code(m, id) {
+        return true
+    }
+    for child in child_exprs(m, id) {
+        if c.has_effect(m, child) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the expression itself is such a call, without its operands and arguments.
+priv fn Compiler.runs_code(c: Compiler, m: Module, id: u32) -> bool {
+    match m.exprs[id.to_u64()].kind {
+        .Name { name } => c.find_variable(name).is_none() && c.is_procedure(ascii_lower(name)),
+        .Call { name, .. } => c.indexed_variable(name).is_none() && c.is_procedure(ascii_lower(name)),
+        .Member { .. } => c.static_type(m, id) != .Object,
+        _ => false,
+    }
+}
+
+fn Compiler.early_value(c: Compiler, id: u32) -> Option<Value> {
+    for early in c.early {
+        if early.id == id {
+            return .Some(early.v)
+        }
+    }
+    .None
+}
+
+/// Type that an expression will have, or Variant.
+priv fn Compiler.static_type(c: Compiler, m: Module, id: u32) -> VbaArrayElemKind {
+    match m.exprs[id.to_u64()].kind {
+        .IntLit { is_integer, .. } => if is_integer { .Integer } else { .Long },
+        .BigLit { .. } => .LongLong,
+        .DblLit { .. } => .Double,
+        .SglLit { .. } => .Single,
+        .StrLit { .. } => .Str,
+        .BoolLit { .. } => .Bool,
+        .Paren { inner } => c.static_type(m, inner),
+        .Unary { op, operand } => match c.static_type(m, operand) {
+            .Double | .Single | .Str => if op == .Not { .Long } else { .Double },
+            other => other,
+        },
+        .Binary { op, lhs, rhs } => {
+            let a = c.static_type(m, lhs)
+            let b = c.static_type(m, rhs)
+            if op == .Is {
+                return .Bool
+            }
+            if is_open_type(a) || is_open_type(b) {
+                return .Variant
+            }
+            if op == .Like || is_comparison(op) {
+                return .Bool
+            }
+            if a == .Single || b == .Single {
+                // Of all types only these two matter here.
+                return if op == .Concat { .Str } else if is_float_op(op, a, b) { .Double } else { .Long }
+            }
+            binary_type(op, a, b)
+        },
+        .Name { name } => c.static_call_type(m, id, name, []),
+        .Call { name, args } => c.static_call_type(m, id, name, args.view_of()),
+        .Member { object, name, args } => {
+            if m.exprs[object.to_u64()].kind is .Name { name: owner } {
+                if ascii_eq_ignore_case(owner, "vba") && c.find_variable(owner).is_none() && !c.is_procedure("vba") {
+                    return c.static_library_type(m, name, args.view_of())
+                }
+            }
+            c.object_type(m, id).ty
+        },
+        _ => .Variant,
+    }
+}
+
+priv fn Compiler.static_call_type(c: Compiler, m: Module, id: u32, name: str, args: [u32]) -> VbaArrayElemKind {
+    let key = ascii_lower(name)
+    let found = if args.len > 0 { c.indexed_variable(name) } else { c.find_variable(name) }
+    if found is .Some(v) {
+        return if v.is_array() && args.len == 0 { .Variant } else { v.ty }
+    }
+    if c.named_const(key) is .Some(.Ok(v)) {
+        return kind_of_value(v)
+    }
+    if c.is_procedure(key) { c.object_type(m, id).ty } else { c.static_library_type(m, name, args) }
+}
+
+priv fn Compiler.static_library_type(c: Compiler, m: Module, name: str, args: [u32]) -> VbaArrayElemKind {
+    let .Some(target) = c.library_name(ascii_lower(name)) else {
+        return if find_library_constant(ascii_lower(name), c.profile) is .Some(v) { kind_of_value(v) } else { .Variant }
+    }
+    match target {
+        .Convert { to } => to,
+        .Bound { .. } => .Long,
+        .TypeName => .Str,
+        .IsArray => .Bool,
+        .MakeArray => .Variant,
+        .Function { id, result } => {
+            for arg in args {
+                if is_open_type(c.static_type(m, arg)) {
+                    return result
+                }
+            }
+            builtin_result_type(id, if args.len > 0 { c.static_type(m, args[0]) } else { .Variant }, result)
+        },
+    }
+}
+
+/// Whether the type of a value is known only when the program runs.
+priv fn is_open_type(ty: VbaArrayElemKind) -> bool {
+    ty == .Variant || ty == .Object
+}
+
+/// Whether an operator on these types computes with floating-point numbers.
+priv fn is_float_op(op: BinaryOp, a: VbaArrayElemKind, b: VbaArrayElemKind) -> bool {
+    if is_open_type(a) || is_open_type(b) {
+        return false
+    }
+    let has_float = a == .Double || b == .Double || a == .Single || b == .Single
+    let has_text = a == .Str || b == .Str
+    match op {
+        .Div | .Pow => true,
+        .Add | .Sub | .Mul => has_float || (has_text && (a != b || op != .Add)),
+        _ => is_comparison(op) && (has_float || (has_text && a != b)),
+    }
+}
+
+/// Whether an expression has a call that runs early: right of a floating-point operator, or
+/// in an argument that is not the last one.
+priv fn Compiler.needs_order(c: Compiler, m: Module, id: u32) -> bool {
+    match m.exprs[id.to_u64()].kind {
+        .Binary { op, lhs, rhs } => {
+            if c.has_effect(m, rhs) && is_float_op(op, c.static_type(m, lhs), c.static_type(m, rhs)) {
+                return true
+            }
+        },
+        .Call { args, .. } | .Member { args, .. } => {
+            for i in 1..args.len() {
+                if c.has_effect(m, args[i - 1]) {
+                    return true
+                }
+            }
+        },
+        _ => {},
+    }
+    for child in child_exprs(m, id) {
+        if c.needs_order(m, child) {
+            return true
+        }
+    }
+    false
+}
+
+/// Starts a whole expression, and runs the calls that come before all others.
+fn Compiler.open_expr(mut c: Compiler, m: Module, id: u32) {
+    c.expr_depth = c.expr_depth + 1u32
+    if c.expr_depth == 1u32 && c.has_float_order && c.keeps_order == 0u32 && c.needs_order(m, id) {
+        c.walk_early(m, id, false)
+    }
+}
+
+/// Ends what `open_expr` has started.
+fn Compiler.close_expr(mut c: Compiler) {
+    c.expr_depth = c.expr_depth - 1u32
+    if c.expr_depth == 0u32 {
+        c.early.clear()
+    }
+}
+
+/// Binds the calls below `id` that run early. With `is_early` this includes `id` itself.
+priv fn Compiler.walk_early(mut c: Compiler, m: Module, id: u32, is_early: bool) {
+    if !c.has_effect(m, id) {
+        return
+    }
+    match m.exprs[id.to_u64()].kind {
+        .Paren { inner } => c.walk_early(m, inner, is_early),
+        .Unary { operand, .. } => c.walk_early(m, operand, is_early),
+        .NamedArg { value, .. } => c.walk_early(m, value, is_early),
+        .Binary { op, lhs, rhs } => {
+            let is_float = is_float_op(op, c.static_type(m, lhs), c.static_type(m, rhs))
+            c.walk_early(m, lhs, is_early)
+            c.walk_early(m, rhs, is_early || is_float)
+        },
+        .Name { .. } => if is_early {
+            c.bind_early(m, id)
+        },
+        .Call { name, args } => {
+            if c.indexed_variable(name).is_some() {
+                // The indices of an element, the last one first when they run early.
+                for i in 0..args.len() {
+                    c.walk_early(m, args[if is_early { args.len() - 1 - i } else { i }], is_early)
+                }
+                return
+            }
+            let key = ascii_lower(name)
+            let count = args.len()
+            if !c.is_procedure(key) && c.library_name(key) is .Some(target) {
+                match target {
+                    .MakeArray => {
+                        // `Array` stores each value at once.
+                        for arg in args {
+                            c.walk_early(m, arg, is_early)
+                        }
+                        return
+                    },
+                    .Function { id: function, .. } => count = builtin_arity(function).1,
+                    .Bound { .. } => count = 2,
+                    _ => {},
+                }
+            }
+            c.walk_args(m, id, args.view_of(), count)
+            if is_early {
+                c.bind_early(m, id)
+            }
+        },
+        .Member { object, name, args } => {
+            if name.is_empty() {
+                c.walk_early(m, object, false)
+            }
+            c.walk_args(m, id, args.view_of(), args.len())
+            if is_early {
+                c.bind_early(m, id)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// The arguments of the call `id`. All but that of the last parameter run early. `count` is
+/// the number of parameters unless the program declares them.
+priv fn Compiler.walk_args(mut c: Compiler, m: Module, id: u32, args: [u32], count: u64) {
+    let params: Vec<ParamSig> = match c.symbol_of(m, id) {
+        .Some(Symbol { kind: .Proc { proc_id }, .. }) => c.sigs[proc_id.to_u64()].params.clone(),
+        .Some(Symbol { kind: .Property { get_proc: .Some(proc_id), .. }, .. }) => c.sigs[proc_id.to_u64()].params.clone(),
+        _ => [],
+    }
+    let last = if params.is_empty() { count } else { params.len() }
+    for i in 0..args.len {
+        c.walk_early(m, args[i], i + 1 < last || (i < params.len() && is_stored_first(params[i])))
+    }
+}
+
+/// Whether an argument for this parameter goes to a variable of its own before the call.
+fn is_stored_first(param: ParamSig) -> bool {
+    param.by_ref && param.ty != .Variant && param.ty != .Object
+}
+
+priv fn Compiler.bind_early(mut c: Compiler, m: Module, id: u32) {
+    let .Some(bound) = c.bind_expr(m, id, .None) else { return }
+    let v = if c.is_kept(bound) { c.copy_to_temp(bound) } else { bound }
+    c.early.push(EarlyValue { id, v })
+}

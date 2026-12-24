@@ -211,6 +211,14 @@ struct Compiler {
     /// Parameters and locals in the order of their declarations.
     locals: Vec<Variable>,
     withs: Vec<Value>,
+    /// Calls of the current expression that have already run, see `compile_order.blood`.
+    early: Vec<EarlyValue>,
+    /// Expressions around the one that is being bound.
+    expr_depth: u32,
+    /// Above 0 where the calls of an expression keep their order.
+    keeps_order: u32,
+    /// Whether the target computes with the registers of the floating-point unit.
+    has_float_order: bool,
     nothing_regs: Vec<u16>,
     long_long_regs: Vec<u16>,
     single_regs: Vec<u16>,
@@ -517,6 +525,11 @@ fn Compiler.convert(mut c: Compiler, v: Value, to: VbaArrayElemKind, want: Optio
         (.Bool, .Integer) | (.Bool, .Long) | (.Bool, .Str) | (.Long, .Bool) | (.Long, .Str) | (.Long, .Double) => true,
         _ => to == .Variant || v.ty == .Variant,
     }
+    if !direct && v.ty == .Str && is_whole(to) {
+        let dst = c.dest(.Long, if to == .Long { want } else { .None })
+        c.emit(.StrToLong { dst, src })
+        return c.check_integer(Value { ty: to, reg: dst })
+    }
     if !direct {
         // The other pairs share the Variant conversion rules.
         let boxed = c.convert(v, .Variant, .None)
@@ -708,7 +721,8 @@ fn Compiler.may_call(c: Compiler, m: Module, id: u32) -> bool {
             .None => c.is_procedure(ascii_lower(name)),
         },
         .Call { name, args } => {
-            (c.indexed_variable(name).is_none() && c.is_procedure(ascii_lower(name))) || c.any_may_call(m, args.view_of())
+            let runs = if c.indexed_variable(name) is .Some(v) { v.is_new } else { c.is_procedure(ascii_lower(name)) }
+            runs || c.any_may_call(m, args.view_of())
         },
         .Member { .. } | .New { .. } => true,
         .NamedArg { value, .. } => c.may_call(m, value),
@@ -736,6 +750,18 @@ fn Compiler.hold(mut c: Compiler, v: Value, m: Module, later: [u32]) -> Value {
 /// Binds an expression and returns where its value lives.
 /// `want` is a destination hint that only the last instruction may write.
 fn Compiler.bind_expr(mut c: Compiler, m: Module, id: u32, want: Option<Value>) -> Option<Value> {
+    if !c.early.is_empty() {
+        if c.early_value(id) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    c.open_expr(m, id)
+    let result = c.bind_now(m, id, want)
+    c.close_expr()
+    result
+}
+
+priv fn Compiler.bind_now(mut c: Compiler, m: Module, id: u32, want: Option<Value>) -> Option<Value> {
     if !c.is_script {
         let .Some(v) = c.bind_typed(m, id, want) else { return .None }
         // The operators find the rules for a Single in the value.
@@ -1109,12 +1135,11 @@ priv fn is_whole(ty: VbaArrayElemKind) -> bool {
 
 /// Puts a literal operand into the instruction itself where one exists for that.
 fn Compiler.apply_literal(mut c: Compiler, op: BinaryOp, a: Value, k: Literal, want: Option<Value>) -> Option<Value> {
-    if op == .Mod && a.ty == .Integer && k.is_integer && k.val > 0i32 && !c.is_script {
-        // Only a divisor of -1 can overflow, so this needs no check.
-        let rhs = c.emit_whole(k.val, true, .None).reg
+    if op == .Mod && is_whole(a.ty) && k.val > 0i32 && !c.is_script {
+        // Only a divisor of 0 or -1 can fail, so this needs no check.
         let dst = c.dest(.Long, want)
-        c.emit(.ModLong { dst, lhs: a.reg, rhs })
-        return .Some(Value { ty: .Integer, reg: dst })
+        c.emit(.ModLongImm { dst, src: a.reg, imm: k.val })
+        return .Some(Value { ty: binary_type(op, a.ty, if k.is_integer { .Integer } else { .Long }), reg: dst })
     }
     if c.is_script || !is_whole(a.ty) || (op != .Add && op != .Sub && op != .Mul) {
         return .None
@@ -1629,10 +1654,10 @@ fn Compiler.declare_local(mut c: Compiler, m: Module, d: VarDecl, is_static: boo
             }
             Variable { ty, place: .Reg { reg }, class, is_new: d.ty.is_new }
         },
-        .DynamicArray => c.add_array(ty, class, []),
+        .DynamicArray => Variable { is_new: d.ty.is_new, ..c.add_array(ty, class, []) },
         .FixedArray { dims } => {
             let .Some(bounds) = c.array_bounds(m, d, dims.view_of()) else { return }
-            c.add_array(ty, class, move bounds)
+            Variable { is_new: d.ty.is_new, ..c.add_array(ty, class, move bounds) }
         },
     }
     c.declare(d.name, v, "variable", d.span)
@@ -1739,7 +1764,10 @@ fn Compiler.bind_print(mut c: Compiler, m: Module, value: Option<u32>) {
         c.emit(.PrintStr { src: empty.reg })
         return
     }
-    let .Some(v) = c.bind_expr(m, id, .None) else { return }
+    c.keeps_order = c.keeps_order + 1u32
+    let bound = c.bind_expr(m, id, .None)
+    c.keeps_order = c.keeps_order - 1u32
+    let .Some(v) = bound else { return }
     match v.ty {
         .Integer | .Long => c.emit(.PrintLong { src: v.reg }),
         .Variant | .Object => c.emit(.PrintVar { src: c.plain(m, id, v, .Operand).reg }),
@@ -1836,7 +1864,10 @@ fn Compiler.emit_jump_unless(mut c: Compiler, m: Module, id: u32) -> u32 {
     c.line = m.exprs[id.to_u64()].span.line
     if m.exprs[id.to_u64()].kind is .Binary { op, lhs, rhs } {
         if is_comparison(op) {
-            return c.emit_compare_jump(m, op, lhs, rhs)
+            c.open_expr(m, id)
+            let at = c.emit_compare_jump(m, op, lhs, rhs)
+            c.close_expr()
+            return at
         }
     }
     let cond = match c.bind_expr(m, id, .None) {
@@ -2590,6 +2621,10 @@ priv fn new_compiler() -> Compiler {
         local_consts: Map.new(),
         locals: [],
         withs: [],
+        early: [],
+        expr_depth: 0u32,
+        keeps_order: 0u32,
+        has_float_order: false,
         nothing_regs: [],
         long_long_regs: [],
         single_regs: [],
@@ -2615,6 +2650,7 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
     let c = new_compiler()
     c.profile = profile.clone()
     c.is_script = profile.is_script()
+    c.has_float_order = !profile.is_script() && profile.target == .Win64
     for name in roots {
         c.host_roots.push(name.clone())
     }

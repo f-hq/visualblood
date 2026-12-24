@@ -162,6 +162,10 @@ EXPECTED_CASES = {
     "arithmetic.round-function",
     "arithmetic.rnd-sequence",
     "values.single",
+    "arrays.as-new-objects",
+    "calls.float-evaluation-order",
+    "arithmetic.rnd-in-expressions",
+    "calls.byref-aliasing",
 }
 
 
