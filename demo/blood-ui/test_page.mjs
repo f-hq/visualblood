@@ -19,6 +19,9 @@ const server = createServer((request, response) => {
   let path = join(site, normalize(new URL(request.url, "http://site").pathname));
   if (path.endsWith("/")) path += "index.html";
   if (!existsSync(path)) return response.writeHead(404).end();
+  // Like demo/web/serve.sh: these two give the page its fine clock.
+  response.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+  response.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
   response.writeHead(200, { "Content-Type": TYPES[extname(path)] ?? "application/octet-stream" }).end(readFileSync(path));
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
@@ -151,7 +154,7 @@ class Page {
 const still = [{ name: "prefers-reduced-motion", value: "reduce" }];
 
 async function ready(page) {
-  await page.until(`document.documentElement.dataset.ready === "yes"`, "the page starts");
+  await page.until(`document.documentElement?.dataset.ready === "yes"`, "the page starts");
   await page.reads("VBA Scratchpad");
 }
 
@@ -169,6 +172,9 @@ async function desktop() {
   const before = await page.eval("paints");
   await sleep(1000);
   const rate = await page.eval("paints") - before;
+  await page.reads(" FPS. raycaster3d.bas compiled once, in ");
+  const timing = await page.eval(`painted.find((t) => t.startsWith("VBA frame"))`);
+  assert.match(timing, /^VBA frame \d+\.\d\d ms, median \d+\.\d\d ms, \d+ FPS\./);
   assert(rate >= 10, `only ${rate} pictures in a second`);
   await page.key("keyUp", "ArrowUp", "ArrowUp");
   await sleep(120);
@@ -180,7 +186,7 @@ async function desktop() {
   await sleep(80);
   assert.notEqual(await page.picture(), walked, "D turns");
   await page.shot("dungeon");
-  console.log(`Dungeon 3D: ${rate} pictures in one second of walking`);
+  console.log(`Dungeon 3D: ${rate} pictures in one second of walking. The window says: ${timing}`);
 
   await page.click("Minimize");
   await page.click("Blood Snake 98");
@@ -188,6 +194,7 @@ async function desktop() {
   const waits = await page.picture();
   await page.tap("ArrowRight");
   await sleep(400);
+  await page.reads("snake.bas compiled once, in ");
   assert.notEqual(await page.picture(), waits, "the snake moves by itself");
   await page.shot("snake");
   // Up and to the left takes it off the worksheet.
@@ -204,6 +211,7 @@ async function desktop() {
   await page.reads("009");
   await page.click("Row 5, column 5: covered");
   await page.until(`!!document.querySelector('[aria-label^="Row 5, column 5: open"]')`, "a cell opens");
+  await page.reads("VBA frame ");
   await page.shot("mines");
 
   await page.click("12 Cursed Probes");
@@ -243,7 +251,7 @@ async function phone() {
   assert.equal(await page.eval("document.documentElement.scrollWidth"), 390);
 
   await page.click("Dungeon 3D");
-  await page.reads("raycaster3d.bas");
+  await page.reads("VBA frame ");
   const start = await page.picture();
   await page.click("Up");
   await sleep(500);
@@ -254,7 +262,7 @@ async function phone() {
   await page.click("Blood Snake 98");
   await page.reads("Press an arrow key to start");
   await page.click("Down");
-  await page.reads("snake.bas decides every move");
+  await page.reads("VBA frame ");
   await page.shot("phone-snake");
   await page.click("Close");
 
@@ -279,6 +287,40 @@ async function phone() {
   await page.shot("phone-scratchpad");
 }
 
+/** The HTML desktop at /, whose games run in sessions of the engine's own module. */
+async function htmlDesktop() {
+  const page = await Page.open("/", 1280, 800, false, still);
+  const readout = (name) => `document.querySelector("#window-${name} .timing").textContent`;
+  const hold = async (key, code, ms) => {
+    await page.key("keyDown", key, code);
+    await sleep(ms);
+    await page.key("keyUp", key, code);
+  };
+  await page.until(`${readout("dungeon")}.startsWith("VBA frame")`, "the first dungeon frame");
+  assert.match(await page.eval(`document.querySelector("#window-dungeon .timing").title`), /^raycaster3d\.bas compiled once, in \d/);
+  await hold("ArrowRight", "ArrowRight", 1000);
+  const timing = await page.eval(readout("dungeon"));
+  assert.match(timing, /^VBA frame \d+\.\d\d ms, median \d+\.\d\d ms, \d+ FPS$/);
+  console.log(`HTML desktop, Dungeon 3D: ${timing}`);
+
+  await page.eval(`document.querySelector('.shortcuts [data-open="snake"]').click()`);
+  await page.until(`${readout("snake")}.startsWith("VBA frame")`, "the first snake frame");
+  await page.tap("ArrowRight");
+  await sleep(500);
+  console.log(`HTML desktop, Blood Snake 98: ${await page.eval(readout("snake"))}`);
+
+  // F5 in the editor compiles the changed source, and the window plays it.
+  await page.eval(`document.querySelector("#window-snake .view-source").click()`);
+  await page.until(`document.getElementById("source").value.includes("Press an arrow key to start")`, "the editor opens snake.bas");
+  await page.eval(`(() => {
+    const source = document.getElementById("source");
+    source.value = source.value.replace("Press an arrow key to start", "Edited and compiled again");
+    source.dispatchEvent(new Event("input", { bubbles: true }));
+    document.getElementById("run").click();
+  })()`);
+  await page.until(`document.querySelector("#window-snake .hint").textContent === "Edited and compiled again"`, "the edited program runs");
+}
+
 async function links() {
   const page = await Page.open("/", 1280, 800, false, still);
   await page.until(`!!document.querySelector('a[href="./blood-ui/"]')`, "the HTML desktop links here");
@@ -291,9 +333,9 @@ async function links() {
 let bell;
 const late = new Promise((_, failed) => { bell = setTimeout(() => failed(Error("the check took more than 60 seconds")), 60_000); });
 try {
-  await Promise.race([late, Promise.all([desktop(), phone(), links()])]);
+  await Promise.race([late, Promise.all([desktop(), phone(), htmlDesktop(), links()])]);
   assert.deepEqual(problems, [], "the console stays empty");
-  console.log("Browser check: PASS (desktop, phone and links, no console errors)");
+  console.log("Browser check: PASS (Blood desktop, phone, HTML desktop and links, no console errors)");
 } catch (error) {
   console.error(error, problems);
   process.exitCode = 1;

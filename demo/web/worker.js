@@ -2,6 +2,26 @@
 import { VisualBlood } from "./visualblood.mjs";
 
 let engine;
+/** The program that `open` compiled, or null. */
+let session = null;
+
+function perform({ type, source, entry, budget: maxInstructions, args }) {
+  switch (type) {
+    case "check":
+      return engine.check(source, maxInstructions);
+    case "run":
+      return engine.run(source, { maxInstructions, entry });
+    case "open": {
+      session?.close();
+      const opened = engine.openSession(source, { maxInstructions });
+      session = opened.session;
+      return { status: opened.status, output: opened.output, diagnostics: opened.diagnostics };
+    }
+    case "invoke":
+      if (session === null) throw new Error("no program is open");
+      return session.call(entry, ...args);
+  }
+}
 
 /** The smallest step of `performance.now()` that this worker observes, in microseconds. */
 function clockStep() {
@@ -24,9 +44,7 @@ self.onmessage = async ({ data }) => {
     }
     const start = performance.now();
     // The wrapper takes a new view of linear memory after every call into the module.
-    const result = data.type === "run"
-      ? engine.run(data.source, { maxInstructions: data.budget, entry: data.entry })
-      : engine.check(data.source, data.budget);
+    const result = perform(data);
     const elapsed = (performance.now() - start) * 1000;
     postMessage({ type: "result", id: data.id, ...result, elapsed, memoryBytes: engine.memoryBytes });
   } catch (error) {

@@ -1,6 +1,12 @@
 /// The exports that Blood's browser host reads frames through. They follow the wire contract of
-/// `ui.web`, so every one is a plain forward to the surface.
+/// `ui.web`, so every one is a plain forward to the surface. `step_surface` has one event more.
 namespace vb98
+
+/// An event of this page alone. It makes the next VBA call that waits and draws nothing, so the
+/// time of the step is the time of the call. `a` is what the call before it took, in microseconds.
+/// The answer has no content. Its selection anchor is 1 if a call was made. After a 0 the page asks
+/// for a frame as usual.
+priv const EV_WORK: u32 = 98u32
 
 struct Session {
     desktop: Desktop,
@@ -20,12 +26,36 @@ pub fn close_surface(handle: u64) -> bool {
     std.hot.try_box_drop<Session>(handle)
 }
 
+/// The header of a frame without content.
+priv fn empty_header(anchor: u32, mut header: [u32]) -> u32 {
+    for word in mut header {
+        word = 0u32
+    }
+    header[0] = ui.web.ABI_VERSION
+    header[18] = anchor
+    1u32
+}
+
 @export("step_surface")
 pub fn step_surface(
     handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32],
 ) -> u32 {
     let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0u32 }
     defer { std.hot.box_put<Session>(handle, move s) }
+    if kind == EV_WORK {
+        let did_work = s.desktop.work(std.num.max(a, 0i32).to_u32(), now_ns / 1_000_000)
+        if did_work {
+            s.surface.win.invalidate()
+        }
+        return empty_header(if did_work { 1u32 } else { 0u32 }, mut header)
+    }
+    if kind == 0u32 {
+        // A timer that asks for a call needs no frame yet: the page makes the call and asks again.
+        let tick = ui.engine.HostEvent { kind, mods, a, b, t_ns: std.num.max(now_ns, s.surface.win.now_ns) }
+        if ui.engine.route_event_tick_with(tick, mut s.surface.win, mut s.desktop, draw, update) && s.desktop.has_work() {
+            return empty_header(0u32, mut header)
+        }
+    }
     let h = s.surface.step_with(mut s.desktop, now_ns, kind, mods, a, b, draw, update)
     ui.web.write_header(h, mut header)
 }

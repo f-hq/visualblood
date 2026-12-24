@@ -3,18 +3,28 @@
 import { isActive, msgBox } from "./desktop.js";
 import { Engine, describe } from "./engine.js";
 import { programs, watchSource } from "./programs.js";
-import { ENTRY, frameSource, parseFrame } from "./protocol.mjs";
+import { ENTRY, parseFrame } from "./protocol.mjs";
 
 /** A frame needs far less. This only stops an edited game that never ends. */
 const FRAME_BUDGET = 20_000_000n;
 const millis = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+/** Throws what a visitor should read when a call did not succeed. */
+function check(result) {
+  if (result.status !== 0) throw new Error(`${describe(result).text}\n\n${result.diagnostics.trim()}`.trim());
+}
+
 class Game {
   state = "";
+  /** Whether the readout has frames per second. Only a game that runs without a pause has any. */
+  showsRate = false;
   failed = false;
   engine = new Engine();
-  /** Times of the last frames, for the readout. */
+  /** Whether the worker holds this game's source as it is now. */
+  #isOpen = false;
+  /** Times of the last frames in microseconds and when they ended in milliseconds. */
   #times = [];
+  #stamps = [];
   #queue = Promise.resolve();
 
   constructor(name, title, paint) {
@@ -32,11 +42,18 @@ class Game {
     });
   }
 
-  /** Starts again with the source as it is now. */
+  /** Compiles the source as it is now and starts again. */
   reload() {
+    this.#isOpen = false;
+    this.#times = [];
+    this.#stamps = [];
+    return this.restart();
+  }
+
+  /** Starts a new game with the program that is compiled already. */
+  restart() {
     this.state = "";
     this.failed = false;
-    this.#times = [];
     return this.frame(...this.idle);
   }
 
@@ -48,17 +65,19 @@ class Game {
 
   async #frame(args) {
     if (this.failed) return;
-    const { source } = programs[this.name];
     // A changing number for games that need chance. VBA has Rnd; this engine does not yet.
     const clock = Math.floor(performance.now()) % 1_000_000;
     let result;
     try {
-      result = await this.engine.call("run", frameSource(source, [this.state, ...args, clock]), {
-        entry: ENTRY,
-        budget: FRAME_BUDGET,
-        deadline: 4000,
-      });
-      if (result.status !== 0) throw new Error(`${describe(result).text}\n\n${result.diagnostics.trim()}`.trim());
+      if (!this.#isOpen) {
+        // From here on a new source sets this to false again.
+        this.#isOpen = true;
+        const opened = await this.engine.open(programs[this.name].source, { budget: FRAME_BUDGET, deadline: 4000 });
+        check(opened);
+        this.readout.title = `${programs[this.name].file} compiled once, in ${millis.format(opened.elapsed / 1000)} ms`;
+      }
+      result = await this.engine.invoke(ENTRY, [this.state, ...args, clock], { deadline: 4000 });
+      check(result);
       const { state, values, grid } = parseFrame(result.output);
       this.state = state;
       this.values = values;
@@ -66,6 +85,8 @@ class Game {
       this.#showTime(result.elapsed);
     } catch (error) {
       this.failed = true;
+      // A stop ends the session, and a deadline ends the worker with it.
+      this.#isOpen = false;
       this.readout.textContent = "Stopped";
       await msgBox("skull", this.title, `${error.message}\n\nThe source is open in Visual Blood 6.0.`);
       this.element.querySelector(".view-source").click();
@@ -84,8 +105,15 @@ class Game {
   #showTime(elapsed) {
     this.#times.push(elapsed);
     if (this.#times.length > 31) this.#times.shift();
+    const now = performance.now();
+    // A pause does not count as a slow frame.
+    if (now - this.#stamps.at(-1) > 250) this.#stamps = [];
+    this.#stamps.push(now);
+    if (this.#stamps.length > 31) this.#stamps.shift();
+    const rate = ((this.#stamps.length - 1) * 1000) / (now - this.#stamps[0]);
+    const speed = this.showsRate && this.#stamps.length >= 8 ? `, ${Math.round(rate)} FPS` : "";
     const middle = [...this.#times].sort((a, b) => a - b)[this.#times.length >> 1];
-    this.readout.textContent = `VBA frame ${millis.format(elapsed / 1000)} ms, median ${millis.format(middle / 1000)} ms`;
+    this.readout.textContent = `VBA frame ${millis.format(elapsed / 1000)} ms, median ${millis.format(middle / 1000)} ms${speed}`;
     this.readout.dataset.median = middle;
   }
 
@@ -240,7 +268,7 @@ export function startSnake() {
   game.onfocus = loop;
   game.element.querySelector(".new-game").onclick = () => {
     keys.length = 0;
-    game.reload();
+    game.restart();
   };
   return game;
 }
@@ -395,6 +423,7 @@ export function startDungeon() {
   let held = 0;
   let running = false;
   game.idle = [0];
+  game.showsRate = true;
 
   /** Until the first key, the visitor looks around once. These are frames like any other. */
   let glances = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : Math.round(256 / 3);
@@ -440,7 +469,7 @@ export function startDungeon() {
   addEventListener("blur", () => (held = 0));
   game.onpause = () => (held = 0);
   padButtons(game.element, press, release);
-  game.element.querySelector(".new-game").onclick = () => game.reload();
+  game.element.querySelector(".new-game").onclick = () => game.restart();
   return game;
 }
 

@@ -25,7 +25,7 @@ test("the module has no host imports", () => {
 
 test("the direct engine probes keep their results", () => {
   const e = raw();
-  assert.equal(e.vb_wasm_version(), 3);
+  assert.equal(e.vb_wasm_version(), 4);
   assert.equal(e.vb_cint_f64(2.5), 2);
   assert.equal(e.vb_cint_f64(3.5), 4);
   assert.equal(e.vb_fib_vm(10), 55);
@@ -183,4 +183,163 @@ test("deep nesting and recursion stop at a limit without a trap", () => {
   assert.equal(vb.run(deep).status, STATUS.LIMIT);
   const recursive = "Function F(ByVal n As Long) As Long\nF = F(n)\nEnd Function\nSub Main()\nDebug.Print F(1)\nEnd Sub\n";
   assertFails(vb.run(recursive), STATUS.LIMIT, "VB5001");
+});
+
+// ---- Sessions ----
+
+const COUNTER = `
+Private count As Long
+Private log As String
+Public Function Add(ByVal n As Long) As Long
+    count = count + n
+    Add = count
+End Function
+Public Function Note(ByVal text As String) As String
+    log = log & text & "|"
+    Note = log
+End Function
+Public Sub Fail(ByVal n As Long)
+    count = count + 1
+    Debug.Print 1 \\ n
+End Sub
+Public Sub Spin()
+    Do
+    Loop
+End Sub
+Private Sub Hidden()
+End Sub
+`;
+
+function open(source, options) {
+  const { session, ...result } = vb.openSession(source, options);
+  assert.deepEqual(result, { status: STATUS.OK, output: "", diagnostics: "" });
+  return session;
+}
+
+test("a session keeps its module variables from call to call", () => {
+  const one = open(COUNTER);
+  const two = open(COUNTER);
+  assert.deepEqual(one.call("Add", 5), { status: 0, output: "5\n", diagnostics: "" });
+  assert.equal(one.call("Module1.add", "7").output, "12\n");
+  assert.equal(two.call("Add", 1).output, "1\n", "sessions share nothing");
+  assert.equal(one.call("Add", -2).output, "10\n");
+  assert.ok(two.close());
+  assert.equal(one.call("Add", 0).output, "10\n");
+  assert.ok(one.close());
+});
+
+test("arguments arrive whole, whatever is in them", () => {
+  const session = open(COUNTER);
+  const texts = ["", 'a"b', "one\r\ntwo", "Größe 血 🩸", "\0"];
+  let expected = "";
+  for (const text of texts) {
+    expected += `${text}|`;
+    assert.equal(session.call("Note", text).output, `${expected}\n`);
+  }
+  const long = "x".repeat(100_000);
+  assert.equal(session.call("Note", long).output, `${expected}${long}|\n`);
+  session.close();
+});
+
+test("a call that does not fit is refused, and the session goes on", () => {
+  const session = open(COUNTER);
+  assertFails(session.call("Add"), STATUS.INVALID, "has parameters");
+  assertFails(session.call("Add", 1, 2), STATUS.INVALID, "has 1 parameters, got 2 arguments");
+  assertFails(session.call("Add", "many"), STATUS.INVALID, "argument 1 of entry 'Add' does not fit");
+  assertFails(session.call("Hidden"), STATUS.INVALID, "is Private");
+  assertFails(session.call("Missing"), STATUS.INVALID, "no procedure 'Missing'");
+  assertFails(session.call("Add", ...Array(61).fill(1)), STATUS.LIMIT, "at most 60 arguments");
+  assertFails(session.call("Note", "x".repeat(1 << 20)), STATUS.LIMIT, "exceeds the limit");
+  assert.equal(session.call("Add", 3).output, "3\n");
+  session.close();
+});
+
+test("a VBA error keeps the session and what it had done", () => {
+  const session = open(COUNTER);
+  session.call("Add", 10);
+  assertFails(session.call("Fail", 0), STATUS.VBA_ERROR, "[run/");
+  assert.equal(session.call("Add", 1).output, "12\n");
+  assert.equal(session.call("Fail", 1).output, "1\n");
+  session.close();
+});
+
+test("the budget holds for each call, and a stop ends the session", () => {
+  const session = open(COUNTER, { maxInstructions: 5000 });
+  for (let i = 0; i < 5000; i++) assert.equal(session.call("Add", 1).status, 0);
+  assertFails(session.call("Spin"), STATUS.LIMIT, "VB5002");
+  assertFails(session.call("Add", 1), STATUS.LIMIT, "VB5005");
+  assert.ok(session.close());
+  assert.equal(vb.run(LOOP).output, "1001\n", "the instance goes on");
+});
+
+test("a source that does not compile opens no session", () => {
+  const { session, ...result } = vb.openSession("Sub Main()\nx = = 1\nEnd Sub\n");
+  assert.equal(session, null);
+  assertFails(result, STATUS.INVALID, "Module1.bas:2:5: [parse/VB2001]");
+});
+
+test("a closed session stays closed", () => {
+  const session = open(COUNTER);
+  assert.equal(session.close(), true);
+  assert.equal(session.close(), false);
+  assertFails(session.call("Add", 1), STATUS.INVALID, "no such session");
+  const next = open(COUNTER);
+  assert.equal(session.close(), false, "an old handle does not reach a new session");
+  assert.equal(next.call("Add", 1).output, "1\n");
+  next.close();
+});
+
+test("the session exports refuse a bad handle and a damaged argument list", () => {
+  const e = raw();
+  const diagnostics = () =>
+    new TextDecoder().decode(new Uint8Array(e.memory.buffer, e.vb_wasm_diag_ptr() >>> 0, e.vb_wasm_diag_len()));
+  assert.equal(e.vb_wasm_session_handle(), 0n);
+  for (const handle of [0n, 1n, 12345678901n, 0xffffffffffffffffn]) {
+    assert.equal(e.vb_wasm_session_call(handle, 0, 0, 0, 0), STATUS.INVALID);
+    assert.match(diagnostics(), /no such session/);
+    assert.equal(e.vb_wasm_session_close(handle), 0);
+  }
+  const place = (bytes) => {
+    const ptr = e.vb_alloc(bytes.length) >>> 0;
+    new Uint8Array(e.memory.buffer).set(bytes, ptr);
+    return [ptr, bytes.length];
+  };
+  assert.equal(e.vb_wasm_session_open(...place(new TextEncoder().encode(COUNTER)), 0n), STATUS.OK);
+  const session = e.vb_wasm_session_handle();
+  assert.notEqual(session, 0n);
+  const entry = place(new TextEncoder().encode("Note"));
+  for (const [bytes, text] of [
+    [[1, 0, 0], /cut off/],
+    [[2, 0, 0, 0, 65], /cut off/],
+    [[255, 255, 255, 255, 65], /cut off/],
+    [[2, 0, 0, 0, 0xc3, 0x28], /argument 1 is not valid UTF-8/],
+  ]) {
+    assert.equal(e.vb_wasm_session_call(session, ...entry, ...place(bytes)), STATUS.INVALID);
+    assert.match(diagnostics(), text);
+  }
+  assert.equal(e.vb_wasm_session_call(session, ...entry, 0xfffffff0, 0xffffffff), STATUS.INVALID);
+  assert.equal(e.vb_wasm_session_call(session, ...entry, 0, 4), STATUS.INVALID);
+  assert.equal(e.vb_wasm_session_handle(), 0n, "only an open sets the handle");
+  assert.equal(e.vb_wasm_session_call(session, ...entry, ...place([1, 0, 0, 0, 65])), STATUS.OK);
+  assert.equal(e.vb_wasm_session_close(session), 1);
+});
+
+test("thousands of frames and sessions do not grow the memory", async () => {
+  const fresh = await VisualBlood.create(module);
+  const source = repo("demo/web/examples/snake.bas");
+  const play = (frames) => {
+    const { session } = fresh.openSession(source);
+    let state = "";
+    for (let i = 0; i < frames; i++) {
+      const result = session.call("Frame", state, 0, i);
+      assert.equal(result.status, 0, result.diagnostics);
+      state = result.output.slice(0, result.output.indexOf("\n"));
+    }
+    session.close();
+  };
+  for (let i = 0; i < 20; i++) play(20);
+  const settled = fresh.memoryBytes;
+  play(5000);
+  for (let i = 0; i < 200; i++) play(2);
+  assert.equal(fresh.memoryBytes, settled);
 });

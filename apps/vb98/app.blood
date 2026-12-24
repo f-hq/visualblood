@@ -167,6 +167,33 @@ pub fn Desktop.new(reduced: bool) -> Desktop {
     }
 }
 
+/// A number for games that need chance. VBA has Rnd; this engine does not yet.
+priv fn Desktop.chance(s: Desktop) -> i32 {
+    ((s.events * 631) % 7875).to_i32()
+}
+
+pub fn Desktop.has_work(s: Desktop) -> bool {
+    s.dungeon.has_work() || s.snake.has_work() || s.mines.has_work()
+}
+
+/// Makes the next VBA call that a game asked for, and nothing else. `us` is the time that the call
+/// before this one took. Returns false when no call waits; the desktop then needs a new frame.
+pub fn Desktop.work(mut s: Desktop, us: u32, now_ms: u64) -> bool {
+    s.dungeon.time(us, now_ms)
+    s.snake.time(us, now_ms)
+    s.mines.time(us, now_ms)
+    if s.dungeon.work() {
+        s.report_game(.Dungeon)
+    } else if s.snake.work() {
+        s.report_game(.Snake)
+    } else if s.mines.work() {
+        s.report_game(.Mines)
+    } else {
+        return false
+    }
+    true
+}
+
 /// How many probe rows equal the recording from Excel.
 pub fn Desktop.probes_matched(s: Desktop) -> u64 {
     let n: u64 = 0
@@ -209,8 +236,7 @@ priv fn Desktop.report_game(mut s: Desktop, a: App) {
 // ---- Dungeon ----
 
 priv fn Desktop.walk(mut s: Desktop, keys: u32) {
-    s.dungeon.frame("$keys, 0")
-    s.report_game(.Dungeon)
+    s.dungeon.ask([keys.to_i32(), 0i32])
 }
 
 /// Starts the picture timer when something moves and it is not running yet.
@@ -266,12 +292,11 @@ priv fn Desktop.snake_waits(s: Desktop) -> bool {
 }
 
 priv fn Desktop.snake_frame(mut s: Desktop, key: u32) {
-    s.snake.frame("$key, ${s.events % 7875}")
-    s.report_game(.Snake)
+    s.snake.ask([key.to_i32(), s.chance()])
 }
 
 priv fn Desktop.schedule_snake(s: Desktop, mut cmds: ui.Cmds<Msg>) {
-    if s.is_front(.Snake) && s.snake.failure == "" && !s.snake_waits() {
+    if s.is_front(.Snake) && s.snake.failure == "" {
         let speed = std.num.max(number(s.snake.picture.value("SPEED")), 30)
         cmds.after(milliseconds(speed), .SnakeTick(s.generation))
     }
@@ -308,12 +333,13 @@ priv fn Desktop.wake(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
             if s.snake.state == "" {
                 s.snake_frame(0u32)
             }
-            s.schedule_snake(mut cmds)
+            if !s.snake_waits() {
+                s.schedule_snake(mut cmds)
+            }
         },
         .Mines => {
             if s.mines.state == "" {
-                s.mines.frame("0, 0, 0, 0")
-                s.report_game(.Mines)
+                s.mines.ask([0i32, 0i32, 0i32, 0i32])
             }
             cmds.after(milliseconds(1000), .SecondTick(s.generation))
         },
@@ -334,7 +360,7 @@ priv fn Desktop.wake(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
 priv fn Desktop.new_game(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
     let .Some(front) = s.front else { return }
     match front {
-        .Dungeon => s.dungeon = Game.new(vb98.sources.DUNGEON),
+        .Dungeon => s.dungeon.restart(),
         // The best score is part of the state, so the snake restarts itself.
         .Snake => if s.snake.failure == "" && s.snake.state != "" && !s.snake_waits() {
             s.turns.clear()
@@ -342,7 +368,7 @@ priv fn Desktop.new_game(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
             s.snake.state = "0002${state[4..state.len()]}"
             s.snake_frame(32u32)
         },
-        .Mines => s.mines.frame("4, 0, 0, 0"),
+        .Mines => s.mines.ask([4i32, 0i32, 0i32, 0i32]),
         _ => {},
     }
     s.wake(mut cmds)
@@ -470,7 +496,7 @@ pub fn update(mut s: Desktop, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds
         .DungeonTick(generation) => if generation == s.generation {
             s.dungeon_tick(mut cmds)
         },
-        .SnakeTick(generation) => if generation == s.generation && s.is_front(.Snake) {
+        .SnakeTick(generation) => if generation == s.generation && s.is_front(.Snake) && !s.snake_waits() {
             let key = 0u32
             if !s.turns.is_empty() {
                 key = s.turns.remove(0) ?? 0u32
@@ -480,14 +506,13 @@ pub fn update(mut s: Desktop, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds
         },
         .SecondTick(generation) => if generation == s.generation && s.is_front(.Mines) {
             if s.mines.picture.value("STATUS") == "1" {
-                s.mines.frame("3, 0, 0, 0")
+                s.mines.ask([3i32, 0i32, 0i32, 0i32])
             }
             cmds.after(milliseconds(1000), .SecondTick(generation))
         },
         .Cell { index, flag } => if s.is_front(.Mines) {
-            let action = if flag || s.flagging { 2u32 } else { 1u32 }
-            s.mines.frame("$action, ${index % 9}, ${index / 9}, ${(s.events * 631) % 7875}")
-            s.report_game(.Mines)
+            let action = if flag || s.flagging { 2i32 } else { 1i32 }
+            s.mines.ask([action, (index % 9).to_i32(), (index / 9).to_i32(), s.chance()])
         },
         .ToggleFlags => s.flagging = !s.flagging,
         .RunProbes => s.run_probes(),

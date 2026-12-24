@@ -2,10 +2,14 @@
 ///
 /// Memory protocol, for one instance on one thread:
 /// 1. `vb_alloc(len)` gives a buffer in linear memory. The host writes UTF-8 source there.
-/// 2. `vb_wasm_check`, `vb_wasm_run` or `vb_wasm_run_entry` reads it and returns a status.
+/// 2. `vb_wasm_check`, `vb_wasm_run`, `vb_wasm_run_entry` or a `vb_wasm_session_*` function reads
+///    it and returns a status.
 /// 3. The `vb_wasm_out_*` and `vb_wasm_diag_*` functions locate the text of that last call. It
-///    stays valid until the next check or run.
+///    stays valid until the next one.
 /// 4. `vb_free` gives the buffer back.
+///
+/// A session keeps a compiled program and its module-level variables. `vb_wasm_session_open`
+/// makes one, `vb_wasm_session_call` runs a procedure in it, and `vb_wasm_session_close` ends it.
 ///
 /// Any call may grow memory, so the host takes a new view of `memory.buffer` after each one.
 /// A trap leaves the instance unusable. `visualblood.mjs` follows these rules.
@@ -14,10 +18,10 @@
 namespace vb_wasm
 
 /// The interface version: 2 added source execution to the version 1 probe, and 3 added
-/// `vb_wasm_run_entry`.
+/// `vb_wasm_run_entry`. Version 4 added sessions.
 @export("vb_wasm_version")
 pub fn vb_wasm_version() -> u32 {
-    3u32
+    4u32
 }
 
 /// The process exit codes of `vb`. A failed program reports the engine's own code.
@@ -29,6 +33,10 @@ priv const MODULE_NAME: str = "Module1.bas"
 
 /// Longest entry name. A VBA name has at most 255 characters, and an entry has at most two.
 priv const MAX_ENTRY_BYTES: u64 = 2_048
+
+/// Longest argument list of one session call, and the most arguments in it.
+priv const MAX_ARGS_BYTES: u64 = 1_048_576
+priv const MAX_ARGS: u64 = 60
 
 priv extern service CMemory {
     fn alloc(size: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "malloc"
@@ -46,6 +54,7 @@ priv struct LastResult {
     text: std.ffi.MutPtr<u8>,
     out_len: u32,
     diag_len: u32,
+    session: u64,
 }
 
 /// What a check or run found, before it is copied into linear memory.
@@ -128,7 +137,7 @@ fn limits_for(max_instr: u64) -> engine.Limits {
 priv fn clear_last() needs { CMemory, std.Unsafe } {
     let last = CMemory.last_result()
     let old = last.read()
-    last.write(LastResult { text: std.ffi.MutPtr.null(), out_len: 0, diag_len: 0 })
+    last.write(LastResult { text: std.ffi.MutPtr.null(), out_len: 0, diag_len: 0, session: 0 })
     if !old.text.is_null() {
         CMemory.release(old.text)
     }
@@ -149,6 +158,7 @@ priv fn publish(r: Report) -> u32 needs { CMemory, std.Unsafe } {
             text: block,
             out_len: out_len.to_u32(),
             diag_len: r.diagnostics.len().to_u32(),
+            session: 0
         })
     }
     r.status
@@ -237,6 +247,129 @@ pub fn vb_wasm_run_entry(
             .Err(r) => move r,
         })
     }
+}
+
+/// Compiles a program and opens a session with it.
+fn open_session(source: [u8], limits: engine.Limits) -> Result<engine.Session, Report> {
+    let program = match engine.compile_buffer(MODULE_NAME, source, engine.Profile.default(), limits) {
+        .Ok(p) => move p,
+        .Err(diagnostics) => return .Err(failed(diagnostics)),
+    }
+    match engine.Session.open(move program, limits) {
+        .Ok(session) => .Ok(move session),
+        .Err(diagnostic) => .Err(failed([move diagnostic])),
+    }
+}
+
+/// Takes the arguments of a call apart. Each one is its length in four bytes, the lowest first,
+/// and then its UTF-8 text.
+fn split_args(bytes: [u8]) -> Result<Vec<engine.VbaValue>, Report> {
+    let args: Vec<engine.VbaValue> = []
+    let at: u64 = 0
+    while at < bytes.len {
+        if args.len() == MAX_ARGS {
+            return .Err(refuse(STATUS_POLICY, "a call takes at most $MAX_ARGS arguments"))
+        }
+        if bytes.len - at < 4 {
+            return .Err(refuse(STATUS_INVALID, "the argument list is cut off"))
+        }
+        let len = bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24)
+        at = at + 4
+        if bytes.len - at < len {
+            return .Err(refuse(STATUS_INVALID, "the argument list is cut off"))
+        }
+        try {
+            args.push(.Str(std.text.from_utf8_slice(bytes[at..at + len])?.clone()))
+        } catch {
+            std.Malformed { .. } => return .Err(refuse(STATUS_INVALID, "argument ${args.len() + 1} is not valid UTF-8")),
+        }
+        at = at + len
+    }
+    .Ok(move args)
+}
+
+fn call_session(mut session: engine.Session, entry: str, move args: Vec<engine.VbaValue>) -> Report {
+    match session.call_entry(entry, move args) {
+        .Completed { output, value } => Report { status: STATUS_OK, output: render_run(output, value) },
+        .Failed { diagnostics } => failed(diagnostics),
+    }
+}
+
+/// Compiles UTF-8 source once, opens a session with it, and returns a status. After a 0
+/// `vb_wasm_session_handle` gives the session. No program text runs yet. The instruction budget
+/// holds for each call of the session.
+@export("vb_wasm_session_open")
+pub fn vb_wasm_session_open(source: Option<std.ffi.Ptr<u8>>, len: u32, max_instr: u64) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let limits = limits_for(max_instr)
+        let bytes = match read_input("source", source, len, limits.max_source_bytes) {
+            .Ok(b) => move b,
+            .Err(r) => return publish(r),
+        }
+        match open_session(bytes, limits) {
+            .Ok(session) => {
+                let last = CMemory.last_result()
+                let handle = std.hot.box_new<engine.Session>(move session)
+                last.write(LastResult { session: handle, ..last.read() })
+                STATUS_OK
+            },
+            .Err(r) => publish(r),
+        }
+    }
+}
+
+/// The session that the last call opened, or 0.
+@export("vb_wasm_session_handle")
+pub fn vb_wasm_session_handle() -> u64 {
+    provide { CMemory, std.Unsafe } { last_result().session }
+}
+
+/// Runs a public procedure of a session and returns a status. The entry is named as for
+/// `vb_wasm_run_entry`. `args` holds one text for each parameter, as `split_args` reads it, and
+/// the engine converts each text to the type of its parameter.
+///
+/// After a VBA error (4) the session goes on. After a limit (5) or a defect (70) every later call
+/// fails, and the host closes the session.
+@export("vb_wasm_session_call")
+pub fn vb_wasm_session_call(
+    session: u64,
+    entry: Option<std.ffi.Ptr<u8>>,
+    entry_len: u32,
+    args: Option<std.ffi.Ptr<u8>>,
+    args_len: u32,
+) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let name = match read_entry(entry, entry_len) {
+            .Ok(n) => n ?? "Main",
+            .Err(r) => return publish(r),
+        }
+        let packed: Vec<u8> = []
+        if args_len > 0 {
+            match read_input("argument", args, args_len, MAX_ARGS_BYTES) {
+                .Ok(b) => packed = move b,
+                .Err(r) => return publish(r),
+            }
+        }
+        let values = match split_args(packed) {
+            .Ok(v) => move v,
+            .Err(r) => return publish(r),
+        }
+        let .Some(live) = std.hot.try_box_take<engine.Session>(session) else {
+            return publish(refuse(STATUS_INVALID, "there is no such session"))
+        }
+        let report = call_session(mut live, name, move values)
+        std.hot.box_put<engine.Session>(session, move live)
+        publish(report)
+    }
+}
+
+/// Ends a session and frees what it holds. Returns 1, or 0 when there is no such session, so a
+/// second close does nothing. It leaves the text of the last call alone.
+@export("vb_wasm_session_close")
+pub fn vb_wasm_session_close(session: u64) -> u32 {
+    if std.hot.try_box_drop<engine.Session>(session) { 1u32 } else { 0u32 }
 }
 
 priv fn last_result() -> LastResult needs { CMemory, std.Unsafe } {

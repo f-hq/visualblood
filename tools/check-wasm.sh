@@ -19,7 +19,8 @@ echo "Raw bytes:       $(wc -c < "$OUT_WASM" | tr -d ' ')"
 echo "gzip -9 bytes:   $(gzip -9 -n -c "$OUT_WASM" | wc -c | tr -d ' ')"
 
 node bindings/wasm/test_wasm.mjs "$OUT_WASM"
-for script in demo/web/app.js demo/web/worker.js; do
+node demo/web/test_games.mjs "$OUT_WASM"
+for script in demo/web/*.js; do
     node --check "$script"
 done
 echo "WebAssembly check: PASS"

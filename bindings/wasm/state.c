@@ -4,11 +4,13 @@
  */
 #include <stdint.h>
 
-/* The text of the last check or run: the output bytes, then the diagnostic bytes. */
+/* The text of the last call: the output bytes, then the diagnostic bytes. `session` is the handle
+ * of a session that the call opened, or 0. */
 struct vb_wasm_last {
     uint8_t *text;
     uint32_t out_len;
     uint32_t diag_len;
+    uint64_t session;
 };
 
 struct vb_wasm_last *vb_wasm_last_result(void) {

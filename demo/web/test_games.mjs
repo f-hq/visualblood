@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { VisualBlood } from "../../bindings/wasm/visualblood.mjs";
-import { ENTRY, frameSource, literal, parseFrame } from "./protocol.mjs";
+import { ENTRY, parseFrame } from "./protocol.mjs";
 
 const root = new URL("../../", import.meta.url);
 const vb = await VisualBlood.create(readFileSync(process.argv[2] ?? new URL("target/visualblood.wasm", root)));
@@ -15,21 +15,51 @@ const dungeon = read("raycaster3d.bas");
 const [LEFT, UP, RIGHT, DOWN, SPACE] = [37, 38, 39, 40, 32];
 const [OPEN, FLAG, SECOND, NEW] = [1, 2, 3, 4];
 
-/** Runs one frame exactly as the desktop does. */
+const BUDGET = { maxInstructions: 20_000_000 };
+const sessions = new Map();
+
+function open(source) {
+  const { session, diagnostics } = vb.openSession(source, BUDGET);
+  assert.ok(session, diagnostics);
+  return session;
+}
+
+/** Runs one frame exactly as the desktop does: each source is compiled once. */
 function frame(source, state, ...args) {
-  const result = vb.run(frameSource(source, [state, ...args]), { entry: ENTRY, maxInstructions: 20_000_000 });
+  if (!sessions.has(source)) sessions.set(source, open(source));
+  return playFrame(sessions.get(source), state, ...args);
+}
+
+function playFrame(session, state, ...args) {
+  const result = session.call(ENTRY, state, ...args);
   assert.equal(result.status, 0, result.diagnostics);
   return parseFrame(result.output);
 }
 
-function timed(t, name, limit, play) {
-  const times = Array.from({ length: 60 }, (_, i) => {
+function median(play) {
+  const times = Array.from({ length: 101 }, (_, i) => {
     const start = performance.now();
     play(i);
     return performance.now() - start;
   }).sort((a, b) => a - b);
-  t.diagnostic(`${name}: median ${times[30].toFixed(2)} ms, slowest ${times[59].toFixed(2)} ms, parse and compile included`);
-  assert.ok(times[30] < limit, `${name} must be playable`);
+  return times[50];
+}
+
+/** `play(frame, i)` plays one frame. This measures it with a kept session and with a new compile each time. */
+function timed(t, name, source, limit, play) {
+  const kept = open(source);
+  const once = median((i) => play((...args) => playFrame(kept, ...args), i));
+  kept.close();
+  const each = median((i) => play((...args) => {
+    const session = open(source);
+    try {
+      return playFrame(session, ...args);
+    } finally {
+      session.close();
+    }
+  }, i));
+  t.diagnostic(`${name}: median ${once.toFixed(3)} ms a frame, ${each.toFixed(3)} ms with a compile in each frame`);
+  assert.ok(once < limit, `${name} must be playable`);
 }
 
 /** Column and row of the first tile that `match` accepts. */
@@ -40,9 +70,7 @@ function find({ grid }, match) {
   return null;
 }
 
-test("state text survives as a VBA literal", () => {
-  assert.equal(literal('a"b'), '"a""b"');
-  assert.throws(() => literal("a\nb"), RangeError);
+test("a result that breaks the protocol is refused", () => {
   assert.throws(() => parseFrame("no marker"), /---/);
   assert.throws(() => parseFrame("s\n---\nTILES 2 2\nab\n"), /TILES 2 2/);
 });
@@ -120,7 +148,7 @@ test("the head may follow into the cell that the tail leaves", () => {
 
 test("snake frames are fast", (t) => {
   const { state } = frame(snake, "", 0, 1);
-  timed(t, "snake.bas", 20, () => frame(snake, state, RIGHT, 0));
+  timed(t, "snake.bas", snake, 20, (play) => play(state, RIGHT, 0));
 });
 
 // ---- Minesweeper ----
@@ -192,7 +220,7 @@ test("a mine loses, every other cell wins, and a new game resets", () => {
 });
 
 test("minesweeper frames are fast", (t) => {
-  timed(t, "minesweeper.bas", 20, (i) => frame(mines, "", OPEN, 4, 4, i * 131));
+  timed(t, "minesweeper.bas", mines, 20, (play, i) => play("", OPEN, 4, 4, i * 131));
 });
 
 // ---- Dungeon ----
@@ -253,7 +281,7 @@ test("the way out can be reached and is found once", () => {
 
 test("dungeon frames are fast", (t) => {
   let { state } = frame(dungeon, "", 0, 0);
-  timed(t, "raycaster3d.bas", 33, () => ({ state } = frame(dungeon, state, 9, 0)));
+  timed(t, "raycaster3d.bas", dungeon, 33, (play) => ({ state } = play(state, 9, 0)));
 });
 
 test("the runaway macro stops at its budget", () => {

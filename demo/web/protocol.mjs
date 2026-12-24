@@ -1,24 +1,10 @@
 // How the desktop talks to a game that is written in Visual Basic.
 //
-// A game is a pure function, `Frame(state, ...)`. The desktop appends one procedure to the
-// source, which calls Frame with literal arguments, and runs it. The game's own text stays as it
-// is, so a diagnostic names the right line. The result is the new state, a line with `---`, and
-// drawing commands.
+// A game is a function, `Frame(state, ...)`. The desktop compiles the source once and calls Frame
+// in that session for each picture. The result is the new state, a line with `---`, and drawing
+// commands. The desktop hands the state back with the next call.
 
-export const ENTRY = "DesktopCall";
-
-/** A VBA literal for a string or a whole number. */
-export function literal(value) {
-  if (typeof value === "number") return String(Math.trunc(value));
-  if (/[\r\n]/.test(value)) throw new RangeError("the state must be one line");
-  return `"${value.replaceAll('"', '""')}"`;
-}
-
-/** The source with a call of `Frame(...args)` at its end. */
-export function frameSource(source, args) {
-  const call = args.map(literal).join(", ");
-  return `${source.trimEnd()}\n\nPublic Function ${ENTRY}() As String\n    ${ENTRY} = Frame(${call})\nEnd Function\n`;
-}
+export const ENTRY = "Frame";
 
 /**
  * Splits the result of Frame. `values` holds the one-line commands by lowercase name, and `grid`

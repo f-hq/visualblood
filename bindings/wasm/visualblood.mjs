@@ -13,9 +13,50 @@ export const STATUS = Object.freeze({
   INTERNAL: 70,
 });
 
-const VERSION = 3;
+const VERSION = 4;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+
+/** Each argument as its length in four bytes, the lowest first, and then its UTF-8 text. */
+function packArgs(args) {
+  const texts = args.map((arg) => encoder.encode(String(arg)));
+  const packed = new Uint8Array(texts.reduce((size, text) => size + 4 + text.length, 0));
+  const view = new DataView(packed.buffer);
+  let at = 0;
+  for (const text of texts) {
+    view.setUint32(at, text.length, true);
+    packed.set(text, at + 4);
+    at += 4 + text.length;
+  }
+  return packed;
+}
+
+/** A compiled program that is in progress. `VisualBlood.openSession` makes one. */
+export class Session {
+  #call;
+  #close;
+
+  constructor(call, close) {
+    this.#call = call;
+    this.#close = close;
+  }
+
+  /**
+   * Runs a public procedure, `Proc` or `Module.Proc`, and returns `{ status, output, diagnostics }`.
+   *
+   * There is one argument for each parameter, which must be ByVal. Arguments go in as text and the
+   * engine converts them, so a Variant parameter gets a String. After `STATUS.VBA_ERROR` the
+   * session goes on. After `STATUS.LIMIT` or `STATUS.INTERNAL` every later call fails.
+   */
+  call(entry, ...args) {
+    return this.#call(entry, args);
+  }
+
+  /** Ends the session. Returns false when it was closed before. */
+  close() {
+    return this.#close();
+  }
+}
 
 export class VisualBlood {
   #exports;
@@ -43,7 +84,7 @@ export class VisualBlood {
 
   /** Checks a module without running it. */
   check(source, maxInstructions = 0) {
-    return this.#call([source], maxInstructions, this.#exports.vb_wasm_check);
+    return this.#call([source], this.#exports.vb_wasm_check, BigInt(maxInstructions));
   }
 
   /**
@@ -56,8 +97,24 @@ export class VisualBlood {
   run(source, options = {}) {
     const { maxInstructions = 0, entry = "" } = typeof options === "object" ? options : { maxInstructions: options };
     return entry.length === 0
-      ? this.#call([source], maxInstructions, this.#exports.vb_wasm_run)
-      : this.#call([source, entry], maxInstructions, this.#exports.vb_wasm_run_entry);
+      ? this.#call([source], this.#exports.vb_wasm_run, BigInt(maxInstructions))
+      : this.#call([source, entry], this.#exports.vb_wasm_run_entry, BigInt(maxInstructions));
+  }
+
+  /**
+   * Compiles a module once and keeps it, with its module-level variables, for any number of calls.
+   *
+   * The result is that of a check, with a `Session` in `session`, or null there after a failure.
+   * The budget holds for each call. Close a session that is no longer needed: its memory lives in
+   * the instance, where JavaScript cannot collect it.
+   */
+  openSession(source, { maxInstructions = 0 } = {}) {
+    const result = this.#call([source], this.#exports.vb_wasm_session_open, BigInt(maxInstructions));
+    if (result.status !== STATUS.OK) return { ...result, session: null };
+    const handle = this.#exports.vb_wasm_session_handle();
+    const call = (entry, args) => this.#call([entry, packArgs(args)], (...inputs) => this.#exports.vb_wasm_session_call(handle, ...inputs));
+    const close = () => this.#exports.vb_wasm_session_close(handle) === 1;
+    return { ...result, session: new Session(call, close) };
   }
 
   // Any call may grow memory, and growth detaches every older view. Never keep the result.
@@ -70,9 +127,8 @@ export class VisualBlood {
   }
 
   // If a call traps, the exception passes through and the instance must not be used again.
-  #call(inputs, maxInstructions, fn) {
+  #call(inputs, fn, ...rest) {
     const e = this.#exports;
-    const budget = BigInt(maxInstructions);
     const blocks = []; // Pointer and length of each input, as `fn` takes them.
     const release = () => {
       for (let i = 0; i < blocks.length; i += 2) e.vb_free(blocks[i], blocks[i + 1]);
@@ -87,7 +143,7 @@ export class VisualBlood {
       this.#view(ptr, bytes.length).set(bytes);
       blocks.push(ptr, bytes.length);
     }
-    const status = fn(...blocks, budget) >>> 0;
+    const status = fn(...blocks, ...rest) >>> 0;
     release();
     return {
       status,

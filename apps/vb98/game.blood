@@ -4,6 +4,9 @@ namespace vb98
 /// A frame needs far less. This only stops an edited game that never ends.
 priv const FRAME_BUDGET: u64 = 20_000_000
 
+/// How many frame times the readout looks back.
+priv const KEPT_TIMES: u64 = 31
+
 /// What a game asked to have drawn, and its one-line commands such as `SCORE 3`.
 pub struct Picture {
     pub width: u64 = 0,
@@ -21,8 +24,15 @@ pub fn Picture.at(p: Picture, x: u64, y: u64) -> u8 {
     p.cells[y * p.width + x]
 }
 
+/// What a game did last, for the page to time.
+@derive(Copy, Eq)
+priv enum Work { Nothing, Compile, Frame }
+
 /// A game is a VBA function, `Frame(state, ...)`. It returns the next state, a line with `---`,
-/// and drawing commands.
+/// and drawing commands. Its source is compiled once, and one session runs all of its frames.
+///
+/// `ask` only notes a call. `work` makes it, so that the page can time the engine alone: a module
+/// without imports has no clock.
 pub struct Game {
     pub source: str,
     /// Text that the game handed back after its last frame. Empty starts a new game.
@@ -30,25 +40,137 @@ pub struct Game {
     pub picture: Picture = Picture {},
     /// Why the game stopped, or empty.
     pub failure: str = "",
+    priv session: Option<engine.Session> = .None,
+    /// Arguments after the state, for each call that waits.
+    priv waiting: Vec<Vec<engine.VbaValue>> = [],
+    priv untimed: Work = .Nothing,
+    pub compile_us: u32 = 0u32,
+    /// Times of the last frames in microseconds, and when they ran in milliseconds.
+    pub times: Vec<u32> = [],
+    priv stamps: Vec<u64> = [],
 }
 
 pub fn Game.new(source: str) -> Game {
     Game { source: source.clone() }
 }
 
-/// Runs one frame. `args` are the arguments after the state, as VBA source text.
-pub fn Game.frame(mut g: Game, args: str) {
+/// Goes back to the start. The program stays compiled, unless it has failed.
+pub fn Game.restart(mut g: Game) {
+    if g.failure != "" {
+        g.session = .None
+    }
+    g.state = ""
+    g.failure = ""
+    g.waiting.clear()
+}
+
+/// Asks for one frame. `args` follow the state.
+pub fn Game.ask(mut g: Game, args: [i32]) {
     if g.failure != "" {
         return
     }
-    // The call goes after the program, so that a diagnostic names the program's own line.
-    let quoted = g.state.replace("\"", "\"\"")
-    let source = "${g.source}\nPublic Function DesktopCall() As String\n    DesktopCall = Frame(\"$quoted\", $args)\nEnd Function\n"
-    let limits = engine.Limits { max_instructions: FRAME_BUDGET, ..engine.Limits.default() }
-    match engine.run_buffer("Module1.bas", std.bytes.of_str(source), .Some("DesktopCall"), engine.Profile.default(), limits) {
-        .Completed { output, value } => g.read(shown(output, value)),
-        .Failed { diagnostics } => g.failure = describe(diagnostics),
+    let values: Vec<engine.VbaValue> = []
+    for n in args {
+        values.push(.Long(n))
     }
+    g.waiting.push(move values)
+}
+
+pub fn Game.has_work(g: Game) -> bool {
+    !g.waiting.is_empty()
+}
+
+/// Compiles the program, or runs the next frame that waits. Returns false when nothing waits.
+pub fn Game.work(mut g: Game) -> bool {
+    if !g.has_work() {
+        return false
+    }
+    if g.session.is_none() {
+        g.untimed = .Compile
+        match open_session(g.source) {
+            .Ok(session) => g.session = .Some(move session),
+            .Err(diagnostics) => g.fail(diagnostics),
+        }
+        return true
+    }
+    g.untimed = .Frame
+    let args: Vec<engine.VbaValue> = [.Str(g.state.clone())]
+    for value in g.waiting.remove(0) ?? [] {
+        args.push(value.clone())
+    }
+    let .Some(session) = std.mem.take(mut g.session) else { return false }
+    let outcome = session.call_entry("Frame", move args)
+    g.session = .Some(move session)
+    match move outcome {
+        .Completed { output, value } => g.read(shown(output, value)),
+        .Failed { diagnostics } => g.fail(diagnostics),
+    }
+    true
+}
+
+priv fn open_session(source: str) -> Result<engine.Session, Vec<engine.Diagnostic>> {
+    let limits = engine.Limits { max_instructions: FRAME_BUDGET, ..engine.Limits.default() }
+    let module = engine.ModuleSource { label: "Module1.bas", kind: .Standard, bytes: std.bytes.of_str(source).clone() }
+    let program = match engine.compile_project([move module], engine.Profile.default(), limits) {
+        .Ok(p) => move p,
+        .Err(diagnostics) => return .Err(move diagnostics),
+    }
+    match engine.Session.open(move program, limits) {
+        .Ok(session) => .Ok(move session),
+        .Err(diagnostic) => .Err([move diagnostic]),
+    }
+}
+
+priv fn Game.fail(mut g: Game, diagnostics: [engine.Diagnostic]) {
+    g.failure = describe(diagnostics)
+    g.waiting.clear()
+}
+
+/// Notes how long the last `work` took, as the page measured it.
+pub fn Game.time(mut g: Game, us: u32, now_ms: u64) {
+    if g.untimed == .Compile {
+        g.compile_us = us
+    } else if g.untimed == .Frame {
+        // A pause does not count as a slow frame.
+        if g.stamps.len() > 0 && now_ms > g.stamps[g.stamps.len() - 1] + 250 {
+            g.stamps.clear()
+        }
+        g.stamps.push(now_ms)
+        g.times.push(us)
+        if g.times.len() > KEPT_TIMES {
+            let _ = g.times.remove(0) ?? 0u32
+        }
+        if g.stamps.len() > KEPT_TIMES {
+            let _ = g.stamps.remove(0) ?? 0
+        }
+    }
+    g.untimed = .Nothing
+}
+
+/// Frames in a second while the game runs without a pause, or 0.
+pub fn Game.rate(g: Game) -> u64 {
+    if g.stamps.len() < 8 {
+        return 0
+    }
+    let span = std.num.max(g.stamps[g.stamps.len() - 1] - g.stamps[0], 1)
+    ((g.stamps.len() - 1) * 1000 + span / 2) / span
+}
+
+/// The measured times in words, or empty before the first frame.
+pub fn Game.timing(g: Game) -> str {
+    if g.times.is_empty() {
+        return ""
+    }
+    let sorted = g.times.clone()
+    sorted.sort()
+    "VBA frame ${milliseconds_text(g.times[g.times.len() - 1])} ms, median ${milliseconds_text(sorted[sorted.len() / 2])} ms"
+}
+
+/// Microseconds as milliseconds with two decimals.
+pub fn milliseconds_text(us: u32) -> str {
+    let hundredths = (us.to_u64() + 5) / 10
+    let rest = hundredths % 100
+    "${hundredths / 100}.${rest / 10}${rest % 10}"
 }
 
 /// What the program printed, then the value that a Function returned.

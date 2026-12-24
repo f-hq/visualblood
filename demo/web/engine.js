@@ -25,7 +25,24 @@ export class Engine {
    * `{ status, output, diagnostics, elapsed, memoryBytes }`. `ended` is set instead of `status`
    * when the worker stopped first: "terminated", "deadline" or "crash".
    */
-  async call(type, source, { entry = "", budget = 1_000_000n, deadline = 5000 } = {}) {
+  call(type, source, { entry = "", budget = 1_000_000n, deadline = 5000 } = {}) {
+    return this.#request({ type, source, entry, budget: BigInt(budget) }, deadline);
+  }
+
+  /**
+   * Compiles a source once and keeps it in the worker for `invoke`. It replaces the program that
+   * was there. The budget holds for each call. The result is as for `call`.
+   */
+  open(source, { budget = 1_000_000n, deadline = 5000 } = {}) {
+    return this.#request({ type: "open", source, budget: BigInt(budget) }, deadline);
+  }
+
+  /** Runs a public procedure of the open program. A worker that ended has taken the program along. */
+  invoke(entry, args, { deadline = 5000 } = {}) {
+    return this.#request({ type: "invoke", entry, args }, deadline);
+  }
+
+  async #request(message, deadline) {
     if (this.busy) throw new Error("the engine is busy");
     const id = this.#nextId++;
     const result = new Promise((resolve) => {
@@ -35,7 +52,7 @@ export class Engine {
     if (this.#pending?.id === id) {
       this.#pending.started = performance.now();
       this.#pending.timer = setTimeout(() => this.#end("deadline"), deadline);
-      this.#worker.postMessage({ type, id, source, budget: BigInt(budget), entry });
+      this.#worker.postMessage({ ...message, id });
     }
     return result;
   }

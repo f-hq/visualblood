@@ -99,6 +99,25 @@ function paint(frame) {
   }
 }
 
+/** An event of this module alone: make the next VBA call that waits, and draw nothing. */
+const EV_WORK = 98;
+
+/**
+ * Sends one event and makes the VBA calls that it led to. The module imports nothing, so it has no
+ * clock. Each call is therefore a step of its own, and the next step tells the module how long it
+ * took. The games show these times.
+ */
+function step(kind, mods, a, b) {
+  const frame = ui.step(performance.now(), kind, mods, a, b);
+  let micros = 0;
+  for (let calls = 0; ; calls++) {
+    const start = performance.now();
+    const { selection } = ui.step(start, EV_WORK, 0, micros);
+    if (selection[0] === 0) return calls === 0 ? frame : ui.step(performance.now());
+    micros = Math.round((performance.now() - start) * 1000);
+  }
+}
+
 /** Sends one event, or only the time, and paints what the module answers. */
 function send(kind = 0, mods = 0, a = 0, b = 0) {
   if (!ui || ui.dead) return null;
@@ -108,7 +127,7 @@ function send(kind = 0, mods = 0, a = 0, b = 0) {
   try {
     if (kind === EV.key) byPointer = false;
     const start = performance.now();
-    frame = ui.step(start, kind, mods, a, b);
+    frame = step(kind, mods, a, b);
     times.push(performance.now() - start);
     frame.pointerFocus = byPointer;
     last = frame;

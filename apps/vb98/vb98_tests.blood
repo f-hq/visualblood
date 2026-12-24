@@ -17,6 +17,12 @@ fn Rig.open(w: f32, h: f32) -> Rig {
 fn Rig.step(mut r: Rig, kind: u32, mods: u32, a: i32, b: i32) {
     r.now = r.now + 1_000_000
     r.header = .Some(r.surface.step_with(mut r.desktop, r.now, kind, mods, a, b, draw, update))
+    // The page does the same after each event. Here every call takes 1.25 ms.
+    if r.desktop.work(0u32, r.now / 1_000_000) {
+        while r.desktop.work(1250u32, r.now / 1_000_000) {}
+        r.surface.win.invalidate()
+        r.header = .Some(r.surface.step_with(mut r.desktop, r.now, 0u32, 0u32, 0i32, 0i32, draw, update))
+    }
 }
 
 /// Lets time pass until every timer that is due has run.
@@ -304,10 +310,12 @@ test "a window follows the pointer and stays on the desk" {
 
 test "a game that breaks its protocol says so" {
     let g = Game.new("Public Function Frame(ByVal s As String, ByVal k As Long) As String\nFrame = \"x\"\nEnd Function")
-    g.frame("0")
+    g.ask([0i32])
+    while g.work() {}
     assert g.failure.starts_with("Frame must return")
     let bad = Game.new("Public Function Frame(ByVal s As String, ByVal k As Long) As String\nFrame = 1 = = 2\nEnd Function")
-    bad.frame("0")
+    bad.ask([0i32])
+    while bad.work() {}
     assert bad.failure.contains("Module1.bas:2:")
 }
 
@@ -327,4 +335,44 @@ test "the wallpaper keeps all of its dots on a wide desk" {
         assert far > w - 25.0
         assert low < 800.0
     }
+}
+
+test "a game is compiled once, keeps its module variables and shows its times" {
+    let g = Game.new("Private n As Long\nPublic Function Frame(ByVal s As String, ByVal k As Long) As String\nn = n + 1\nFrame = n & vbLf & \"---\" & vbLf & \"TILES 1 1\" & vbLf & \"a\" & vbLf\nEnd Function")
+    assert !g.work()
+    g.ask([0i32])
+    assert g.work()
+    g.time(900u32, 1000)
+    assert g.compile_us == 900u32 && g.state == "" && g.timing() == ""
+    assert g.work()
+    g.time(1254u32, 1000)
+    assert !g.work()
+    assert g.state == "1"
+    for i in 0..40 {
+        g.ask([0i32])
+        assert g.work()
+        g.time(2000u32, 1020 + i * 20)
+    }
+    // A counter in the module goes on, so no frame has compiled the program again.
+    assert g.state == "41"
+    assert g.compile_us == 900u32
+    assert g.timing() == "VBA frame 2.00 ms, median 2.00 ms"
+    assert g.rate() == 50
+    g.restart()
+    g.ask([0i32])
+    assert g.work()
+    assert g.state == "42"
+}
+
+test "a game that never ends stops, and a restart compiles it again" {
+    let g = Game.new("Public Function Frame(ByVal s As String, ByVal k As Long) As String\nDo While k = 1\nLoop\nFrame = \"s\" & vbLf & \"---\" & vbLf & \"TILES 1 1\" & vbLf & \"a\" & vbLf\nEnd Function")
+    g.ask([1i32])
+    while g.work() {}
+    assert g.failure.contains("VB5002")
+    g.ask([0i32])
+    assert !g.work()
+    g.restart()
+    g.ask([0i32])
+    while g.work() {}
+    assert g.failure == "" && g.state == "s"
 }
