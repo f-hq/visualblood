@@ -22,8 +22,8 @@ Keep Microsoft Office measurements separate from predictions.
   - **P13**: The profiles `vba71`, `vba6`, `vb6` and `vbscript` for `win64` and `win32` ([profile.blood](../pkg/engine/profile.blood)), with conditional compilation ([conditional.blood](../pkg/engine/conditional.blood)), LongLong and `Declare`. VBScript is in [script.blood](../pkg/engine/script.blood), and `.vbp` projects are in [formats/vbp](../formats/vbp/vbp.blood) and [vb6.blood](../apps/cli/vb6.blood). `run_conformance.py --profile all` replays Excel and VBScript.
 - **Toolchain & host verified:** `blood 0.0.21 (#584b0f4c, store vintage #84dcf744)` on `aarch64-unknown-linux-gnu` with Clang `23.1.8` / LLD `23.1.8`.
 - **CLI verified:** `vb check tests/examples/hello.bas` exits `0` with no output; `vb run tests/examples/hello.bas` prints `Hello, Visual Blood`; `vb run tests/examples/fibonacci.bas` prints `55`; `vb run --max-instructions 50000000 bench/cases/fib_recursive/fib_batch.bas` prints `676500` (default budget halts with exit `5`, `VB5002`).
-- **Tests:** 316 Blood tests pass with 0 lint findings: the language in [language_tests.blood](../pkg/engine/language_tests.blood), projects in [project_tests.blood](../pkg/engine/project_tests.blood), and collections, loops and events in [library_object_tests.blood](../pkg/engine/library_object_tests.blood). Runs of 118,800 random and mutated programs in all dialects through the optimized `vb` gave no crash and no internal defect.
-- **Entry arguments:** `vb run --arg TEXT` and `--arg-file FILE` pass texts, in order, to the `ByVal` String or Variant parameters of the entry. The CLI reads the file, so the engine still has no IO. `--max-storage-bytes N` raises the 32 MiB default.
+- **Tests:** 325 Blood tests pass with 0 lint findings: the language in [language_tests.blood](../pkg/engine/language_tests.blood), projects in [project_tests.blood](../pkg/engine/project_tests.blood), and collections, loops and events in [library_object_tests.blood](../pkg/engine/library_object_tests.blood). Runs of 118,800 random and mutated programs in all dialects through the optimized `vb` gave no crash and no internal defect.
+- **Entry arguments:** `vb run --arg TEXT` and `--arg-file FILE` pass texts, in order, to the `ByVal` String or Variant parameters of the entry. The CLI maps or reads the file, so the engine still has no IO, and a large file is [never copied](ENGINE.md#lent-texts). `--max-storage-bytes N` raises the 32 MiB default.
 - **vbgrep:** [vbgrep.bas](../bench/cases/vbgrep/vbgrep.bas) counts the lines of a 50 MB log that hold a fixed text. [run_vbgrep_bench.py](../tools/bench/run_vbgrep_bench.py) compares it with Python, GNU grep and ripgrep. See the numbers below.
 - **WebAssembly:** `make check-wasm` builds and tests `visualblood.wasm`, and `make check-blood-ui` tests the desktop in Chrome. Neither module has imports. The desktop at `/` is `vb98.wasm` alone: windows, icons, menus, wallpaper and games are drawn in Blood ([desk.blood](../apps/vb98/desk.blood), [chrome.blood](../apps/vb98/chrome.blood), [view.blood](../apps/vb98/view.blood), [paint.blood](../apps/vb98/paint.blood)). [shell.js](../demo/web/shell.js) copies each frame to the canvas and passes input on. [font.mjs](../demo/web/font.mjs) has the pixel fonts of the page: whole pixels and no smoothing at any screen resolution. Headings from 16 points on use a font of the system, cut to whole pixels. The HTML desktop is gone. `visualblood.wasm` stays as the module for other pages.
 - **Native desktop:** [apps/vb98-native](../apps/vb98-native/main.blood) runs the same desktop in a window of its own, with no HTML and no JavaScript. [build-vb98-native.sh](../tools/build-vb98-native.sh) builds it here and on Windows, and `make check-vb98-native` is part of `make check-all`. `vb98.exe` drew the desktop on the graphics card of the test machine without a window. Next: open it at the machine and try the mouse and the keys.
@@ -99,16 +99,20 @@ Record any missing Windows build or Office access explicitly. The comparison wit
 
 ### vbgrep on Linux
 
-Measured at revision `8006f20` with 10 ABBA pairs on one arm64 machine. Times are medians of whole processes, startup included, with the log in the page cache.
+Measured at revision `75f1925` with 20 ABBA pairs on one arm64 machine. Times are medians of whole processes, startup included, with the log in the page cache.
 All four programs count 502 matching lines in 50,347,177 bytes. A ratio above 1 favors `vbgrep.bas`.
 
-| Rival | vbgrep.bas | Rival time | Ratio (95% interval) |
-|---|---:|---:|---:|
-| `vbgrep.py`, CPython 3.12.3 | 21.2 ms | 60.7 ms | 2.86 (2.77 to 3.14) |
-| GNU grep 3.11 `-F -c` | 20.5 ms | 6.3 ms | 0.31 (0.29 to 0.34) |
-| ripgrep 14.1.0 `-F -c` | 20.9 ms | 4.2 ms | 0.20 (0.17 to 0.22) |
+| Rival | vbgrep.bas | Rival time | Ratio (95% interval) | Ratio before |
+|---|---:|---:|---:|---:|
+| `vbgrep.py`, CPython 3.12.3 | 5.4 ms | 66.3 ms | 12.42 (9.93 to 13.48) | 3.04 |
+| GNU grep 3.11 `-F -c` | 4.4 ms | 6.7 ms | 1.50 (1.48 to 1.54) | 0.34 |
+| ripgrep 14.1.0 `-F -c` | 4.6 ms | 5.3 ms | 1.18 (1.15 to 1.22) | 0.20 at `8006f20` |
 
-The machine was busy, with a load of 38 on 20 CPUs. Repeat the run on a quiet machine before you publish a number:
+Before, `vb` took 19.6 ms. Of that, 12 ms went into reading the file into memory, 3 ms into giving the memory back, 4 ms into the UTF-8 check and the search, and 0.7 ms into the start and the compilation. The map costs 0.7 ms, and one pass now checks and searches. `vb` keeps 50 MB of the page cache mapped, like ripgrep, and grep needs 1.8 MB.
+On the Windows reference machine the same program went from 37.8 to 27.6 ms, of which 8 ms are the start of the process.
+A log with letters outside of ASCII takes about 18 ms (before: 49 ms), because every position needs a count of UTF-16 units.
+
+The machine was not idle, with a load of 13 on 20 CPUs. Repeat the run on a quiet machine before you publish a number:
 
 ```sh
 python3 tools/bench/run_vbgrep_bench.py --pairs 20

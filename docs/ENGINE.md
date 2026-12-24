@@ -80,6 +80,17 @@ The VM never calls the host. It stops with a typed request, the `HostSession` as
 Names that reach the system, such as `Shell`, `CreateObject` or `Kill`, compile in a program for a host and go to it as global names. The host denies them when they run.
 A handle goes back to the host when the last variable lets go of it. An uncaught error, a stop and `close` give back all that are left. The codes below `VB4005` are only used here: an uncaught VBA error with a number from 1 to 4 gets `VB4999`.
 
+### Lent texts
+
+`run_entry` takes its texts as owned strings. `run_entry_lent` takes borrowed bytes instead, and the program reads them where they are ([lent.blood](../pkg/engine/lent.blood)). `vb run --arg-file` maps a regular file of 256 KiB or more and lends the map, so a 50 MB log is never copied. Pipes, devices and small files are read as before.
+
+- A String slot of the VM can stand for a lent text. A `ByVal` parameter and an assignment share it. VBA never changes a text in place, so a write only replaces the text of one slot. A Variant, a field, an array element or a printed line gets a copy.
+- Storage and instructions count as if each slot had its own copy. Every limit stops the same program at the same place.
+- The bytes need not be checked in advance. `InStr` finds the needle and learns in the same pass whether the text is ASCII ([scan.blood](../pkg/engine/scan.blood)). In ASCII text a byte offset is also the position in UTF-16 units.
+- After the run the engine checks the rest. A text that is not UTF-8 gives no outcome, only its index. The program cannot have shown anything before that, because its output is part of the outcome.
+
+While a program runs, another program must not shorten a mapped file. The system then stops `vb` with a bus error, as it does with any program that maps files.
+
 ## Target profile
 
 The profile describes the program being interpreted. Keep it separate from the platform that runs Blood.
