@@ -1,5 +1,6 @@
 #!/bin/sh
-# Verify pinned Blood compiler version, typecheck, lint, test, and build CLI.
+# Verify pinned Blood compiler version, typecheck, lint, test, build CLI, and
+# replay the recorded Excel observations.
 set -eu
 
 PINNED_VERSION="0.0.21"
@@ -25,3 +26,14 @@ blood test
 mkdir -p target
 blood build cli.main -o target/vb
 ./target/vb --version
+
+PROFILE="vba71-win64-excel-en-SG"
+./target/vb run tests/probes/VbaProbes.bas --entry VbaProbes.ProbeReport > target/probes.txt
+python3 tools/diff/compare.py \
+    --reference "tests/probes/observations/$PROFILE.json" \
+    --candidate target/probes.txt \
+    --source tests/probes/VbaProbes.bas \
+    --profile "$PROFILE" \
+    --format scorecard
+python3 tools/diff/test_run_conformance.py
+python3 tools/diff/run_conformance.py --profile "$PROFILE"

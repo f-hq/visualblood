@@ -66,7 +66,7 @@ test "late syntax error exits 3 with no program output" {
 
 test "valid but unsupported source exits 6" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
-        expect_cli("Sub Main()\nOn Error Resume Next\nEnd Sub\n", ["check", "m.bas"], 6u8, "", "VB2911")?
+        expect_cli("Sub Main()\nOpen x\nEnd Sub\n", ["check", "m.bas"], 6u8, "", "VB2911")?
     }
 }
 
@@ -103,5 +103,48 @@ test "max-instructions without a value exits 2" {
 test "unknown run option exits 2" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         expect_cli(HELLO, ["run", "--fast", "m.bas"], 2u8, "", "unknown option '--fast'")?
+    }
+}
+
+priv const ENTRIES: str = "Attribute VB_Name = \"Mod1\"\nFunction Text() As String\nText = \"a\" & vbCrLf\nEnd Function\nFunction Number() As Integer\nDebug.Print \"printed\"\nNumber = 7\nEnd Function\nFunction Nothing1()\nNothing1 = Null\nEnd Function\nSub Quiet()\nEnd Sub\nPrivate Sub Hidden()\nEnd Sub\nSub Args(ByVal n As Long)\nEnd Sub\n"
+
+test "entry prints a returned string without a second newline" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli(ENTRIES, ["run", "m.bas", "--entry", "mod1.TEXT"], 0u8, "a\r\n", "")?
+    }
+}
+
+test "entry prints program output before the returned value" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli(ENTRIES, ["run", "--entry", "Number", "m.bas"], 0u8, "printed\n7\n", "")?
+    }
+}
+
+test "entry shows Null and prints nothing for a Sub" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli(ENTRIES, ["run", "--entry", "Quiet", "m.bas"], 0u8, "", "")?
+        expect_cli(ENTRIES, ["run", "--entry", "Nothing1", "m.bas"], 0u8, "Null\n", "")?
+    }
+}
+
+test "entry rejects names it may not run" {
+    let cases: [(str, str)] = [
+        ("Hidden", "is Private"),
+        ("Args", "has parameters"),
+        ("Absent", "no procedure 'Absent'"),
+        ("Other.Quiet", "not in module 'Mod1'"),
+        ("A.Mod1.Quiet", "not in module 'Mod1'"),
+    ]
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["run", "--entry", case.0.clone(), "m.bas"]
+            expect_cli(ENTRIES, args.view_of(), 3u8, "", case.1)?
+        }
+    }
+}
+
+test "without VB_Name the file name qualifies an entry" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli("Function F()\nF = 1.5\nEnd Function", ["run", "--entry", "M.F", "m.bas"], 0u8, "1.5\n", "")?
     }
 }

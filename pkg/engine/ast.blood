@@ -5,14 +5,6 @@
 /// keeps the source span it came from.
 namespace engine
 
-/// Declared types the engine can execute today.
-@derive(Copy, Eq, Show)
-pub enum TypeName {
-    Long,
-    Boolean,
-    String,
-}
-
 @derive(Copy, Eq, Show)
 pub enum UnaryOp {
     Neg,
@@ -21,7 +13,11 @@ pub enum UnaryOp {
 
 @derive(Copy, Eq, Show)
 pub enum BinaryOp {
+    Pow,
     Mul,
+    Div,
+    IntDiv,
+    Mod,
     Add,
     Sub,
     Concat,
@@ -33,19 +29,35 @@ pub enum BinaryOp {
     Ge,
     And,
     Or,
+    Xor,
+    Eqv,
+    Imp,
+}
+
+/// Readable properties of the intrinsic `Err` object.
+@derive(Copy, Eq, Show)
+pub enum ErrField {
+    Number,
+    Description,
+    Source,
 }
 
 @derive(Eq, Show)
 pub enum ExprKind {
     /// `is_integer` marks a 16-bit Integer literal; otherwise it is a Long.
     IntLit { val: i32, is_integer: bool },
+    DblLit { val: f64 },
     StrLit { val: str },
     BoolLit { val: bool },
+    EmptyLit,
+    NullLit,
+    ErrField { field: ErrField },
     Name { name: str },
     /// Kept as a node because parentheses change argument passing.
     Paren { inner: u32 },
     Unary { op: UnaryOp, operand: u32 },
     Binary { op: BinaryOp, lhs: u32, rhs: u32 },
+    /// A call or an array element. Only the binder can tell them apart.
     Call { name: str, args: Vec<u32> },
 }
 
@@ -57,10 +69,37 @@ pub struct Expr {
     pub height: u32,
 }
 
+@derive(Copy, Eq, Show)
+pub enum DeclShape {
+    Scalar,
+    DynamicArray,
+    /// Bounds as expressions. A missing lower bound is `Option Base`.
+    FixedArray { lower: Option<u32>, upper: u32 },
+}
+
 @derive(Eq, Show)
 pub struct VarDecl {
     pub name: str,
-    pub ty: TypeName,
+    pub ty: VbaArrayElemKind,
+    pub shape: DeclShape,
+    pub span: Span,
+}
+
+@derive(Eq, Show)
+pub struct ParamDecl {
+    pub name: str,
+    pub ty: VbaArrayElemKind,
+    pub by_ref: bool,
+    pub span: Span,
+}
+
+@derive(Eq, Show)
+pub struct RedimItem {
+    pub name: str,
+    /// Type of an `As` clause, if there is one.
+    pub ty: Option<VbaArrayElemKind>,
+    pub lower: Option<u32>,
+    pub upper: u32,
     pub span: Span,
 }
 
@@ -69,6 +108,31 @@ pub enum ExitTarget {
     Sub,
     Function,
     For,
+    Do,
+}
+
+/// `While cond` or `Until cond` on a Do loop.
+@derive(Copy, Eq, Show)
+pub struct LoopCond {
+    pub cond: u32,
+    pub is_until: bool,
+}
+
+@derive(Eq, Show)
+pub enum OnErrorAction {
+    ResumeNext,
+    /// `On Error GoTo 0`.
+    Disable,
+    /// `On Error GoTo -1`.
+    ClearActive,
+    GoTo { label: str },
+}
+
+@derive(Eq, Show)
+pub enum ResumeTarget {
+    Retry,
+    Next,
+    Label { label: str },
 }
 
 @derive(Eq, Show)
@@ -94,12 +158,21 @@ pub struct CaseArm {
 @derive(Eq, Show)
 pub enum StmtKind {
     Dim { decls: Vec<VarDecl> },
+    ReDim { preserve: bool, items: Vec<RedimItem> },
     Assign { name: str, value: u32 },
+    AssignElem { name: str, index: u32, value: u32 },
     DebugPrint { value: Option<u32> },
     If { arms: Vec<IfArm>, else_body: Vec<u32> },
-    For { var_name: str, from: u32, to: u32, step: Option<u32>, body: Vec<u32> },
+    For { var_name: str, from: u32, to: u32, step: Option<u32>, body: Vec<u32>, end_line: u32 },
+    Do { head: Option<LoopCond>, tail: Option<LoopCond>, body: Vec<u32>, end_line: u32 },
     Select { selector: u32, arms: Vec<CaseArm>, else_body: Vec<u32> },
     Exit { target: ExitTarget },
+    Label { name: str },
+    GoTo { label: str },
+    OnError { action: OnErrorAction },
+    Resume { target: ResumeTarget },
+    ErrClear,
+    ErrRaise { number: u32, source: Option<u32>, description: Option<u32> },
     Call { name: str, args: Vec<u32> },
 }
 
@@ -114,14 +187,13 @@ pub struct ProcDecl {
     pub name: str,
     pub is_public: bool,
     pub is_function: bool,
-    pub params: Vec<VarDecl>,
+    pub params: Vec<ParamDecl>,
     /// Always present on a Function, never on a Sub.
-    pub return_type: Option<TypeName>,
+    pub return_type: Option<VbaArrayElemKind>,
     pub body: Vec<u32>,
-    /// Every statement of this procedure, nested ones included, has an index in
-    /// `Module.stmts[stmts_start..stmts_end]`.
-    pub stmts_start: u64,
-    pub stmts_end: u64,
+    /// Whether control can enter a block other than at its top, through a label,
+    /// `GoTo`, `On Error` or `Resume`.
+    pub has_jumps: bool,
     pub span: Span,
     pub end_span: Span,
 }
@@ -131,6 +203,8 @@ pub struct Module {
     /// Value of `Attribute VB_Name`, or empty when the source has none.
     pub vb_name: str,
     pub option_explicit: bool,
+    /// Default lower array bound, 0 or 1.
+    pub option_base: i32,
     pub exprs: Vec<Expr>,
     pub stmts: Vec<Stmt>,
     pub procs: Vec<ProcDecl>,

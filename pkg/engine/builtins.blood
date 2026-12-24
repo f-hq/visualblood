@@ -1,0 +1,222 @@
+/// Library functions callable from VBA source: names, signatures and dispatch to
+/// the implementations in `value.blood` and `stdlib.blood`.
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub enum Builtin {
+    VarType,
+    IsNull,
+    IsEmpty,
+    IsError,
+    CVErr,
+    Len,
+    Left,
+    Right,
+    Mid,
+    InStr,
+    Trim,
+    LTrim,
+    RTrim,
+    UCase,
+    LCase,
+    Space,
+    Replace,
+    Int,
+    Fix,
+    Abs,
+    Sgn,
+    Sqr,
+}
+
+/// What a library name stands for.
+@derive(Copy, Eq, Show)
+pub enum LibraryName {
+    /// `CInt` and friends, which are plain conversions.
+    Convert { to: VbaArrayElemKind },
+    Bound { upper: bool },
+    Function { id: Builtin, result: VbaArrayElemKind },
+}
+
+/// Fewest and most arguments a function takes.
+pub fn builtin_arity(id: Builtin) -> (u64, u64) {
+    match id {
+        .Left | .Right => (2, 2),
+        .Mid | .InStr => (2, 3),
+        .Replace => (3, 3),
+        _ => (1, 1),
+    }
+}
+
+priv fn function_name(id: Builtin, result: VbaArrayElemKind) -> Option<LibraryName> {
+    .Some(.Function { id, result })
+}
+
+/// Looks up a lowercased function name. The result type is the declared one from
+/// the VBA type library: `Left` returns a Variant and `Left$` a String.
+pub fn find_library_name(key: str) -> Option<LibraryName> {
+    if key.ends_with("$") {
+        return match find_library_name(key[0..key.len() - 1].clone()) {
+            .Some(.Function { id, result: .Variant }) => match id {
+                .Left | .Right | .Mid | .Trim | .LTrim | .RTrim | .UCase | .LCase | .Space => {
+                    function_name(id, .Str)
+                },
+                _ => .None,
+            },
+            _ => .None,
+        }
+    }
+    match key {
+        "cint" => .Some(.Convert { to: .Integer }),
+        "clng" => .Some(.Convert { to: .Long }),
+        "cdbl" => .Some(.Convert { to: .Double }),
+        "cstr" => .Some(.Convert { to: .Str }),
+        "cbool" => .Some(.Convert { to: .Bool }),
+        "cvar" => .Some(.Convert { to: .Variant }),
+        "lbound" => .Some(.Bound { upper: false }),
+        "ubound" => .Some(.Bound { upper: true }),
+        "vartype" => function_name(.VarType, .Long),
+        "isnull" => function_name(.IsNull, .Bool),
+        "isempty" => function_name(.IsEmpty, .Bool),
+        "iserror" => function_name(.IsError, .Bool),
+        "cverr" => function_name(.CVErr, .Variant),
+        "len" => function_name(.Len, .Variant),
+        "left" => function_name(.Left, .Variant),
+        "right" => function_name(.Right, .Variant),
+        "mid" => function_name(.Mid, .Variant),
+        "instr" => function_name(.InStr, .Variant),
+        "trim" => function_name(.Trim, .Variant),
+        "ltrim" => function_name(.LTrim, .Variant),
+        "rtrim" => function_name(.RTrim, .Variant),
+        "ucase" => function_name(.UCase, .Variant),
+        "lcase" => function_name(.LCase, .Variant),
+        "space" => function_name(.Space, .Variant),
+        "replace" => function_name(.Replace, .Str),
+        "int" => function_name(.Int, .Variant),
+        "fix" => function_name(.Fix, .Variant),
+        "abs" => function_name(.Abs, .Variant),
+        "sgn" => function_name(.Sgn, .Variant),
+        "sqr" => function_name(.Sqr, .Double),
+        _ => .None,
+    }
+}
+
+/// Looks up a lowercased library constant.
+pub fn find_library_constant(key: str) -> Option<VbaValue> {
+    match key {
+        "vbcrlf" | "vbnewline" => .Some(.Str(VB_CRLF.clone())),
+        "vbcr" => .Some(.Str(VB_CR.clone())),
+        "vblf" => .Some(.Str(VB_LF.clone())),
+        "vbtab" => .Some(.Str(VB_TAB.clone())),
+        "vbnullstring" => .Some(.Str(VB_NULL_STRING.clone())),
+        "vbobjecterror" => .Some(.Long(-2147221504i32)),
+        _ => .None,
+    }
+}
+
+/// `Int` and `Fix` keep whole numbers as they are and turn text into a Double.
+priv fn round_whole(v: VbaValue, toward_zero: bool) -> Result<VbaValue, VbaRuntimeErr> {
+    match v {
+        .Null => return .Ok(.Null),
+        .Integer(n) => return .Ok(.Integer(n)),
+        .Long(n) => return .Ok(.Long(n)),
+        .Empty | .Bool(_) => return match vba_cint(v) {
+            .Ok(n) => .Ok(.Integer(n)),
+            .Err(e) => .Err(e),
+        },
+        _ => {},
+    }
+    match vba_cdbl(v) {
+        .Ok(x) => .Ok(.Double(if toward_zero { vba_fix(x) } else { vba_int(x) })),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Upper bound of the text a call builds, so the caller can refuse it first.
+pub fn builtin_text_bound(id: Builtin, args: [VbaValue]) -> u64 {
+    if id == .Space {
+        return match vba_clng(args[0]) {
+            .Ok(n) => std.num.max(n, 0i32).to_u64(),
+            .Err(_) => 0,
+        }
+    }
+    let total: u64 = 0
+    for a in args {
+        if a is .Str(s) {
+            total = total + s.len()
+        }
+    }
+    if id == .Replace {
+        if args[0] is .Str(s) && args[1] is .Str(find) && args[2] is .Str(repl) {
+            if find.len() > 0 && repl.len() > find.len() {
+                let hits: u64 = 0
+                let from: u64 = 0
+                while from < s.len() {
+                    from = try {
+                        std.text.find_from(s, find, from)? + find.len()
+                    } catch {
+                        std.NotFound { .. } => break,
+                    }
+                    hits = hits + 1
+                }
+                return total + hits * (repl.len() - find.len())
+            }
+        }
+    }
+    total
+}
+
+/// Runs a library function. The argument count is already checked.
+pub fn call_builtin(id: Builtin, args: [VbaValue]) -> Result<VbaValue, VbaRuntimeErr> {
+    try {
+        .Ok(eval_builtin(id, args)?)
+    } catch {
+        VbaRuntimeErr { number, message } => .Err(VbaRuntimeErr { number, message }),
+    }
+}
+
+priv fn eval_builtin(id: Builtin, args: [VbaValue]) -> VbaValue fails { VbaRuntimeErr } {
+    let first = args[0]
+    match id {
+        .VarType => return .Long(vba_var_type(first)),
+        .IsNull => return .Bool(vba_is_null(first)),
+        .IsEmpty => return .Bool(vba_is_empty(first)),
+        .IsError => return .Bool(first is .ErrVal(_)),
+        .CVErr => return .ErrVal(vba_clng(first)?),
+        .Int => return round_whole(first, false)?,
+        .Fix => return round_whole(first, true)?,
+        .Abs => return vba_abs(first)?,
+        .Sgn => return .Integer(vba_sgn(vba_cdbl(first)?)),
+        .Sqr => return .Double(vba_sqr(vba_cdbl(first)?)?),
+        .Space => return .Str(vba_space(vba_clng(first)?)?),
+        .Replace => return .Str(vba_replace(vba_cstr(first)?, vba_cstr(args[1])?, vba_cstr(args[2])?)),
+        _ => {},
+    }
+    // The remaining functions pass Null through.
+    for a in args {
+        if a is .Null {
+            return .Null
+        }
+    }
+    if id == .InStr {
+        if args.len == 2 {
+            return .Long(vba_instr(1i32, vba_cstr(first)?, vba_cstr(args[1])?)?)
+        }
+        return .Long(vba_instr(vba_clng(first)?, vba_cstr(args[1])?, vba_cstr(args[2])?)?)
+    }
+    let text = vba_cstr(first)?
+    match id {
+        .Len => .Long(vba_len(text)),
+        .Left => .Str(vba_left(text, vba_clng(args[1])?)?),
+        .Right => .Str(vba_right(text, vba_clng(args[1])?)?),
+        .Mid => {
+            let start = vba_clng(args[1])?
+            let length: Option<i32> = if args.len > 2 { .Some(vba_clng(args[2])?) } else { .None }
+            .Str(vba_mid(text, start, length)?)
+        },
+        .Trim => .Str(vba_trim(text)),
+        .LTrim => .Str(vba_ltrim(text)),
+        .RTrim => .Str(vba_rtrim(text)),
+        .UCase => .Str(vba_ucase(text)),
+        _ => .Str(vba_lcase(text)),
+    }
+}

@@ -75,6 +75,7 @@ priv fn check_jump_target(
 priv fn is_terminator(instr: Instr) -> bool {
     match instr {
         .Jump { .. } | .ReturnVoid | .ReturnLong { .. } | .ReturnBool { .. } | .ReturnStr { .. } => true,
+        .ReturnDouble { .. } | .ReturnVar { .. } | .ResumeRetry | .ResumeNext | .ResumeLabel { .. } => true,
         _ => false,
     }
 }
@@ -84,6 +85,9 @@ priv fn bank_size_for(proc: ProcCode, kind: RegKind) -> u16 {
         .Long => proc.num_long_regs,
         .Bool => proc.num_bool_regs,
         .Str => proc.num_str_regs,
+        .Double => proc.num_double_regs,
+        .Var => proc.num_var_regs,
+        .Ref => proc.num_ref_regs,
     }
 }
 
@@ -92,43 +96,133 @@ priv fn kind_label(kind: RegKind) -> str {
         .Long => "Long",
         .Bool => "Bool",
         .Str => "Str",
+        .Double => "Double",
+        .Var => "Var",
+        .Ref => "Ref",
     }
 }
 
 priv fn check_param_banks(module_name: str, proc: ProcCode, mut diags: Vec<Diagnostic>) {
-    let long_params = 0u64
-    let bool_params = 0u64
-    let str_params = 0u64
-    for pk in proc.param_kinds {
-        match pk {
-            .Long => long_params = long_params + 1,
-            .Bool => bool_params = bool_params + 1,
-            .Str => str_params = str_params + 1,
+    let banks: [RegKind] = [.Long, .Bool, .Str, .Double, .Var, .Ref]
+    for bank in banks {
+        let needed = 0u64
+        for pk in proc.param_kinds {
+            if pk == bank {
+                needed = needed + 1
+            }
+        }
+        let size = bank_size_for(proc, bank)
+        if needed > size.to_u64() {
+            diags.push(verify_diag(
+                module_name,
+                1u32,
+                "VB3012",
+                "procedure '${proc.name}': needs $needed ${kind_label(bank)} param regs, bank has $size",
+            ))
         }
     }
-    if long_params > proc.num_long_regs.to_u64() {
+}
+
+/// Checks a register of `proc` in the bank for `kind`.
+priv fn check_in_bank(
+    module_name: str,
+    proc: ProcCode,
+    line: u32,
+    kind: RegKind,
+    reg: u16,
+    mut diags: Vec<Diagnostic>,
+) {
+    check_reg(module_name, proc.name, line, kind_label(kind), reg, bank_size_for(proc, kind), mut diags)
+}
+
+/// Checks an array index and, when `ty` is given, that it is the element type.
+priv fn check_array(
+    module_name: str,
+    proc: ProcCode,
+    line: u32,
+    array: u16,
+    ty: Option<VbaArrayElemKind>,
+    mut diags: Vec<Diagnostic>,
+) {
+    if array.to_u64() >= proc.arrays.len() {
         diags.push(verify_diag(
             module_name,
-            1u32,
-            "VB3012",
-            "procedure '${proc.name}': needs $long_params Long param regs, bank has ${proc.num_long_regs}",
+            line,
+            "VB3013",
+            "procedure '${proc.name}': array $array out of bounds (array count ${proc.arrays.len()})",
+        ))
+        return
+    }
+    if ty is .Some(wanted) {
+        if proc.arrays[array.to_u64()].ty != wanted {
+            diags.push(verify_diag(
+                module_name,
+                line,
+                "VB3014",
+                "procedure '${proc.name}': array $array does not hold $wanted elements",
+            ))
+        }
+    }
+}
+
+priv fn check_return(
+    module_name: str,
+    proc: ProcCode,
+    line: u32,
+    name: str,
+    allowed: bool,
+    kind: RegKind,
+    src: u16,
+    mut diags: Vec<Diagnostic>,
+) {
+    if !allowed {
+        diags.push(verify_diag(
+            module_name,
+            line,
+            "VB3010",
+            "procedure '${proc.name}': $name does not match declared return kind ${proc.return_kind}",
         ))
     }
-    if bool_params > proc.num_bool_regs.to_u64() {
+    check_in_bank(module_name, proc, line, kind, src, mut diags)
+}
+
+priv fn is_comparison(op: BinaryOp) -> bool {
+    match op {
+        .Lt | .Le | .Eq | .Ne | .Gt | .Ge => true,
+        _ => false,
+    }
+}
+
+priv fn check_op(module_name: str, proc: ProcCode, line: u32, op: BinaryOp, allowed: bool, mut diags: Vec<Diagnostic>) {
+    if !allowed {
         diags.push(verify_diag(
             module_name,
-            1u32,
-            "VB3012",
-            "procedure '${proc.name}': needs $bool_params Bool param regs, bank has ${proc.num_bool_regs}",
+            line,
+            "VB3015",
+            "procedure '${proc.name}': operator $op is not valid for this instruction",
         ))
     }
-    if str_params > proc.num_str_regs.to_u64() {
-        diags.push(verify_diag(
-            module_name,
-            1u32,
-            "VB3012",
-            "procedure '${proc.name}': needs $str_params Str param regs, bank has ${proc.num_str_regs}",
-        ))
+}
+
+/// Resuming needs statement starts, which must begin at 0 and ascend in range.
+priv fn check_stmt_starts(module_name: str, proc: ProcCode, mut diags: Vec<Diagnostic>) {
+    let ok = true
+    for i in 0..proc.stmt_starts.len() {
+        let at = proc.stmt_starts[i]
+        let floor_ok = if i == 0 { at == 0u32 } else { at > proc.stmt_starts[i - 1] }
+        if !floor_ok || at.to_u64() >= proc.code.len() {
+            ok = false
+        }
+    }
+    if proc.stmt_starts.is_empty() {
+        for instr in proc.code {
+            if instr is .SetHandler { .. } {
+                ok = false
+            }
+        }
+    }
+    if !ok {
+        diags.push(verify_diag(module_name, 1u32, "VB3016", "procedure '${proc.name}': bad statement starts"))
     }
 }
 
@@ -196,9 +290,11 @@ priv fn check_call(
                 "VB3010",
                 "procedure '${caller.name}': call to void procedure '${callee.name}' cannot assign dst register $dst",
             )),
-            .Long => check_reg(mod_name, caller.name, line, "Long", dst, caller.num_long_regs, mut diags),
-            .Bool => check_reg(mod_name, caller.name, line, "Bool", dst, caller.num_bool_regs, mut diags),
-            .Str => check_reg(mod_name, caller.name, line, "Str", dst, caller.num_str_regs, mut diags),
+            .Integer | .Long => check_in_bank(mod_name, caller, line, .Long, dst, mut diags),
+            .Bool => check_in_bank(mod_name, caller, line, .Bool, dst, mut diags),
+            .Str => check_in_bank(mod_name, caller, line, .Str, dst, mut diags),
+            .Double => check_in_bank(mod_name, caller, line, .Double, dst, mut diags),
+            .Var => check_in_bank(mod_name, caller, line, .Var, dst, mut diags),
         }
     }
 }
@@ -246,7 +342,10 @@ priv fn check_instr(
         | .SubLong { dst, lhs, rhs }
         | .MulLong { dst, lhs, rhs }
         | .AndLong { dst, lhs, rhs }
-        | .OrLong { dst, lhs, rhs } => {
+        | .OrLong { dst, lhs, rhs }
+        | .DivLong { dst, lhs, rhs }
+        | .ModLong { dst, lhs, rhs }
+        | .XorLong { dst, lhs, rhs } => {
             check_reg(mod_name, name, line, "Long", dst, nl, mut diags)
             check_reg(mod_name, name, line, "Long", lhs, nl, mut diags)
             check_reg(mod_name, name, line, "Long", rhs, nl, mut diags)
@@ -280,7 +379,8 @@ priv fn check_instr(
             check_reg(mod_name, name, line, "Str", lhs, ns, mut diags)
             check_reg(mod_name, name, line, "Str", rhs, ns, mut diags)
         },
-        .CmpStrEq { dst, lhs, rhs } => {
+        .CmpStr { op, dst, lhs, rhs } => {
+            check_op(mod_name, proc, line, op, is_comparison(op), mut diags)
             check_reg(mod_name, name, line, "Bool", dst, nb, mut diags)
             check_reg(mod_name, name, line, "Str", lhs, ns, mut diags)
             check_reg(mod_name, name, line, "Str", rhs, ns, mut diags)
@@ -322,38 +422,180 @@ priv fn check_instr(
             }
         },
         .ReturnLong { src } => {
-            if proc.return_kind != .Long {
-                diags.push(verify_diag(
-                    mod_name,
-                    line,
-                    "VB3010",
-                    "procedure '$name': ReturnLong does not match declared return kind ${proc.return_kind}",
-                ))
-            }
-            check_reg(mod_name, name, line, "Long", src, nl, mut diags)
+            let ok = proc.return_kind == .Long || proc.return_kind == .Integer
+            check_return(mod_name, proc, line, "ReturnLong", ok, .Long, src, mut diags)
         },
         .ReturnBool { src } => {
-            if proc.return_kind != .Bool {
-                diags.push(verify_diag(
-                    mod_name,
-                    line,
-                    "VB3010",
-                    "procedure '$name': ReturnBool does not match declared return kind ${proc.return_kind}",
-                ))
-            }
-            check_reg(mod_name, name, line, "Bool", src, nb, mut diags)
+            check_return(mod_name, proc, line, "ReturnBool", proc.return_kind == .Bool, .Bool, src, mut diags)
         },
         .ReturnStr { src } => {
-            if proc.return_kind != .Str {
+            check_return(mod_name, proc, line, "ReturnStr", proc.return_kind == .Str, .Str, src, mut diags)
+        },
+        .ReturnDouble { src } => {
+            check_return(mod_name, proc, line, "ReturnDouble", proc.return_kind == .Double, .Double, src, mut diags)
+        },
+        .ReturnVar { src } => {
+            check_return(mod_name, proc, line, "ReturnVar", proc.return_kind == .Var, .Var, src, mut diags)
+        },
+        .ConstDouble { dst, .. } => check_in_bank(mod_name, proc, line, .Double, dst, mut diags),
+        .MoveDouble { dst, src } | .NegDouble { dst, src } => {
+            check_in_bank(mod_name, proc, line, .Double, dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Double, src, mut diags)
+        },
+        .LongToDouble { dst, src } => {
+            check_in_bank(mod_name, proc, line, .Double, dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Long, src, mut diags)
+        },
+        .BinaryDouble { op, dst, lhs, rhs } => {
+            let ok = op == .Add || op == .Sub || op == .Mul || op == .Div || op == .Pow
+            check_op(mod_name, proc, line, op, ok, mut diags)
+            check_in_bank(mod_name, proc, line, .Double, dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Double, lhs, mut diags)
+            check_in_bank(mod_name, proc, line, .Double, rhs, mut diags)
+        },
+        .CmpDouble { op, dst, lhs, rhs } => {
+            check_op(mod_name, proc, line, op, is_comparison(op), mut diags)
+            check_in_bank(mod_name, proc, line, .Bool, dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Double, lhs, mut diags)
+            check_in_bank(mod_name, proc, line, .Double, rhs, mut diags)
+        },
+        .ConstEmpty { dst } | .ConstNull { dst } => check_in_bank(mod_name, proc, line, .Var, dst, mut diags),
+        .MoveVar { dst, src } | .NotVar { dst, src } => {
+            check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, src, mut diags)
+        },
+        .ToVar { dst, src, ty } => {
+            check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
+            check_in_bank(mod_name, proc, line, bank_of(ty), src, mut diags)
+        },
+        .FromVar { dst, src, ty } => {
+            check_in_bank(mod_name, proc, line, bank_of(ty), dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, src, mut diags)
+        },
+        .BinaryVar { op, dst, lhs, rhs } => {
+            check_op(mod_name, proc, line, op, !is_comparison(op), mut diags)
+            check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, lhs, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, rhs, mut diags)
+        },
+        .CompareVar { op, dst, lhs, rhs, .. } => {
+            check_op(mod_name, proc, line, op, is_comparison(op), mut diags)
+            check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, lhs, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, rhs, mut diags)
+        },
+        .TruthVar { dst, src } => {
+            check_in_bank(mod_name, proc, line, .Bool, dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Var, src, mut diags)
+        },
+        .CallBuiltin { id, dst, arg_start, arg_count } => {
+            check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
+            check_builtin_args(mod_name, proc, line, id, arg_start.to_u64(), arg_count.to_u64(), mut diags)
+        },
+        .RefLocal { dst, src, ty } => {
+            check_in_bank(mod_name, proc, line, .Ref, dst, mut diags)
+            check_in_bank(mod_name, proc, line, bank_of(ty), src, mut diags)
+        },
+        .RefElem { dst, array, index } => {
+            check_in_bank(mod_name, proc, line, .Ref, dst, mut diags)
+            check_array(mod_name, proc, line, array, .None, mut diags)
+            check_in_bank(mod_name, proc, line, .Long, index, mut diags)
+        },
+        .LoadRef { dst, src, ty } => {
+            check_in_bank(mod_name, proc, line, bank_of(ty), dst, mut diags)
+            check_in_bank(mod_name, proc, line, .Ref, src, mut diags)
+        },
+        .StoreRef { dst, src, ty } => {
+            check_in_bank(mod_name, proc, line, .Ref, dst, mut diags)
+            check_in_bank(mod_name, proc, line, bank_of(ty), src, mut diags)
+        },
+        .LoadElem { dst, array, index, ty } => {
+            check_in_bank(mod_name, proc, line, bank_of(ty), dst, mut diags)
+            check_array(mod_name, proc, line, array, .Some(ty), mut diags)
+            check_in_bank(mod_name, proc, line, .Long, index, mut diags)
+        },
+        .StoreElem { array, index, src, ty } => {
+            check_array(mod_name, proc, line, array, .Some(ty), mut diags)
+            check_in_bank(mod_name, proc, line, .Long, index, mut diags)
+            check_in_bank(mod_name, proc, line, bank_of(ty), src, mut diags)
+        },
+        .ArrayBound { dst, array, .. } => {
+            check_in_bank(mod_name, proc, line, .Long, dst, mut diags)
+            check_array(mod_name, proc, line, array, .None, mut diags)
+        },
+        .RedimArray { array, lower, upper, .. } => {
+            check_array(mod_name, proc, line, array, .None, mut diags)
+            check_in_bank(mod_name, proc, line, .Long, lower, mut diags)
+            check_in_bank(mod_name, proc, line, .Long, upper, mut diags)
+            if array.to_u64() < proc.arrays.len() && proc.arrays[array.to_u64()].is_fixed {
                 diags.push(verify_diag(
                     mod_name,
                     line,
-                    "VB3010",
-                    "procedure '$name': ReturnStr does not match declared return kind ${proc.return_kind}",
+                    "VB3014",
+                    "procedure '$name': fixed array $array cannot be resized",
                 ))
             }
-            check_reg(mod_name, name, line, "Str", src, ns, mut diags)
         },
+        .SetHandler { mode } => {
+            if mode is .GoToLabel { target_ip } {
+                check_jump_target(mod_name, name, line, target_ip, code_len, mut diags)
+            }
+        },
+        .ResumeLabel { target } => check_jump_target(mod_name, name, line, target, code_len, mut diags),
+        .EndHandler | .ResumeRetry | .ResumeNext | .ErrClear => {},
+        .ErrNumber { dst } => check_in_bank(mod_name, proc, line, .Long, dst, mut diags),
+        .ErrText { dst, .. } => check_in_bank(mod_name, proc, line, .Str, dst, mut diags),
+        .ErrRaise { number, source, description } => {
+            check_in_bank(mod_name, proc, line, .Long, number, mut diags)
+            check_in_bank(mod_name, proc, line, .Str, source, mut diags)
+            check_in_bank(mod_name, proc, line, .Str, description, mut diags)
+        },
+        .PrintVar { src } => check_in_bank(mod_name, proc, line, .Var, src, mut diags),
+    }
+}
+
+priv fn check_builtin_args(
+    module_name: str,
+    proc: ProcCode,
+    line: u32,
+    id: Builtin,
+    start: u64,
+    count: u64,
+    mut diags: Vec<Diagnostic>,
+) {
+    if start + count > proc.call_arg_regs.len() {
+        diags.push(verify_diag(
+            module_name,
+            line,
+            "VB3008",
+            "procedure '${proc.name}': argument slice of $id exceeds call_arg_regs length ${proc.call_arg_regs.len()}",
+        ))
+        return
+    }
+    let bounds = builtin_arity(id)
+    if count < bounds.0 || count > bounds.1 {
+        diags.push(verify_diag(
+            module_name,
+            line,
+            "VB3009",
+            "procedure '${proc.name}': $id got $count arguments, expected ${bounds.0} to ${bounds.1}",
+        ))
+    }
+    for i in 0..count {
+        check_in_bank(module_name, proc, line, .Var, proc.call_arg_regs[start + i], mut diags)
+    }
+}
+
+priv fn check_array_decls(module_name: str, proc: ProcCode, mut diags: Vec<Diagnostic>) {
+    for decl in proc.arrays {
+        if decl.is_fixed && decl.lower > decl.upper {
+            diags.push(verify_diag(
+                module_name,
+                1u32,
+                "VB3014",
+                "procedure '${proc.name}': fixed array has bounds ${decl.lower} to ${decl.upper}",
+            ))
+        }
     }
 }
 
@@ -394,6 +636,8 @@ pub fn verify_program(move prog: Program) -> Result<VerifiedProgram, Vec<Diagnos
             ))
         }
         check_param_banks(prog.module_name, proc, mut diags)
+        check_array_decls(prog.module_name, proc, mut diags)
+        check_stmt_starts(prog.module_name, proc, mut diags)
         let code_len = proc.code.len()
         for pc in 0..code_len {
             let line = if pc < proc.stmt_lines.len() { proc.stmt_lines[pc] } else { 1u32 }

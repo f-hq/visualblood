@@ -36,6 +36,10 @@ priv fn op_name(shown: str) -> str {
 priv fn show_expr(m: Module, id: u32) -> str {
     match m.exprs[id.to_u64()].kind {
         .IntLit { val, .. } => "$val",
+        .DblLit { val } => "$val",
+        .EmptyLit => "Empty",
+        .NullLit => "Null",
+        .ErrField { field } => "$field",
         .StrLit { val } => "'$val'",
         .BoolLit { val } => "$val",
         .Name { name } => name.clone(),
@@ -72,8 +76,8 @@ test "parses module header and signatures" {
     assert f.params.len() == 2
     assert f.params[0].name == "a"
     assert f.params[0].ty == .Long
-    assert f.params[1].ty == .String
-    assert f.return_type == .Some(.Boolean)
+    assert f.params[1].ty == .Str
+    assert f.return_type == .Some(.Bool)
     assert m.procs[1].is_public
     assert m.procs[1].return_type == .None
     assert m.procs[2].is_public
@@ -112,9 +116,14 @@ test "literals follow VBA typing" {
     assert decode_int_literal("&O17") == .Value { val: 15i32, is_integer: true }
     assert decode_int_literal("40000%") == .TooLarge
     assert decode_int_literal("&H1FFFFFFFF") == .TooLarge
-    assert decode_int_literal("2147483648") == .Unsupported
-    assert decode_int_literal("99999999999999999999999999") == .Unsupported
-    assert decode_int_literal("5#") == .Unsupported
+    assert decode_int_literal("2147483648") == .Double { val: 2147483648.0 }
+    assert decode_int_literal("100000000000000000000") == .Double { val: 1e20 }
+    assert decode_int_literal("5#") == .Double { val: 5.0 }
+    assert decode_int_literal("5@") == .Unsupported
+    assert decode_float_literal("2.5") == .Double { val: 2.5 }
+    assert decode_float_literal(".5") == .Double { val: 0.5 }
+    assert decode_float_literal("1D3") == .Double { val: 1000.0 }
+    assert decode_float_literal("1e999") == .TooLarge
     assert decode_string_literal("\"a\"\"b\"") == "a\"b"
     assert decode_string_literal("\"\"") == ""
 }
@@ -171,24 +180,19 @@ test "a bad block header does not orphan its terminator" {
 
 test "well-formed unsupported source has its own codes" {
     let cases: [(str, str)] = [
-        ("Dim x", "VB2901@2:6"),
-        ("Dim x, y As Long", "VB2901@2:6"),
-        ("Dim x As Double", "VB2901@2:10"),
-        ("Dim x(3) As Long", "VB2903@2:5"),
+        ("Dim x As Date", "VB2901@2:10"),
+        ("Dim x(3, 4) As Long", "VB2903@2:8"),
         ("Dim x& ", "VB2902@2:5"),
-        ("x = 7 \\ 2", "VB2904@2:7"),
-        ("x = 7 Mod 2", "VB2904@2:7"),
-        ("x = 1.5", "VB2901@2:5"),
+        ("x = a Like b", "VB2904@2:7"),
+        ("x = 1.5!", "VB2901@2:5"),
         ("a.b = 1", "VB2905@2:1"),
-        ("a(1) = 2", "VB2903@2:1"),
+        ("a(1, 2) = 2", "VB2903@2:1"),
+        ("Err.Number = 1", "VB2905@2:1"),
         ("x = Nothing", "VB2906@2:5"),
         ("Foo 1, , 2", "VB2907@2:8"),
         ("Foo a:=1", "VB2907@2:5"),
-        ("retry:", "VB2909@2:1"),
-        ("10 x = 1", "VB2909@2:1"),
-        ("On Error Resume Next", "VB2911@2:1"),
+        ("On x GoTo 1, 2", "VB2911@2:1"),
         ("End", "VB2911@2:1"),
-        ("Do While a\nx = 1\nDo\nLoop\nLoop", "VB2911@2:1"),
         ("For Each a In b\nFor i = 1 To 2\nNext\nNext", "VB2911@2:1"),
         ("With a\n.b = 1\nEnd With", "VB2911@2:1"),
         ("Debug.Print 1; 2", "VB2912@2:14"),
@@ -198,9 +202,22 @@ test "well-formed unsupported source has its own codes" {
         assert parse_codes(in_sub(case.0)) == case.1
     }
     assert parse_codes("Dim x As Long\nPublic y As Long\nConst Z = 1") == "VB2915@1:1 VB2915@2:1 VB2915@3:1"
-    assert parse_codes("Private Type T\na As Long\nEnd Type\nSub A(b As Long)\nEnd Sub") == "VB2915@1:1 VB2914@4:7"
-    assert parse_codes("Function F()\nEnd Function") == "VB2901@1:13"
+    assert parse_codes("Private Type T\na As Long\nEnd Type\nSub A(b() As Long)\nEnd Sub") == "VB2915@1:1 VB2903@4:7"
     assert parse_codes("Option Compare Text") == "VB2913@1:1"
+}
+
+test "loops, labels and handlers parse" {
+    let ok = "Do\nLoop\nDo While a\nLoop\nDo\nLoop Until a\nWhile a\nWend\nretry: x = 1\n10 x = 2\nIf a Then 10\nGoTo retry\nOn Error GoTo 0\nOn Error GoTo -1\nOn Error Resume Next\nResume\nResume Next\nResume retry\nErr.Clear\nErr.Raise 5, , \"m\"\nReDim Preserve q(1 To n), r(3) As Long\nq(1) = 2"
+    let m = parse_ok(in_sub(ok))
+    assert m.procs[0].has_jumps
+    assert !parse_ok(in_sub("Do\nLoop")).procs[0].has_jumps
+    assert parse_codes(in_sub("Do\nx = 1")) == "VB2003@2:1"
+    assert parse_codes(in_sub("Loop")) == "VB2003@2:1"
+    assert parse_codes(in_sub("While a\nLoop")) == "VB2003@2:1 VB2003@3:1"
+    assert parse_codes(in_sub("Do While a\nLoop Until b")) == "VB2007@3:1"
+    assert parse_codes(in_sub("On Error GoTo")) == "VB2001@2:14"
+    assert parse_codes(in_sub("On Error Resume")) == "VB2001@2:16"
+    assert parse_codes("Option Base 2") == "VB2001@1:13"
 }
 
 test "nesting past the limit is a policy stop" {
@@ -242,7 +259,8 @@ test "property: check_buffer terminates on shuffled VBA words" (seed: u64, mut t
     let words: [str] = [
         "Sub ", "End ", "If ", "Then ", "Else ", "ElseIf ", "For ", "Next ", "To ", "Select ", "Case ", "Function ", "\n",
         "\n", ":", "(", ")", ",", "= ", "x ", "1 ", "\"s\" ", "Dim ", "As ", "Long ", "Do ", "Loop ", "Exit ", "Not ", "- ",
-        "Property ", "Get ", "Type ", "Attribute ", ". ", "Call ", "Debug.Print ", "Private ",
+        "Property ", "Get ", "Type ", "Attribute ", ". ", "Call ", "Debug.Print ", "Private ", "GoTo ", "On Error ",
+        "Resume ", "ReDim ", "While ", "Wend ", "Until ", "Err.", "Raise ", "Null ", "Mid$(", "\\ ", "1.5 ", "a(1) ",
     ]
     let text = "Sub Main()\n"
     let picks = t.bytes(128)
@@ -258,4 +276,40 @@ test "property: check_buffer terminates on shuffled VBA words" (seed: u64, mut t
             assert diagnostics[0].kind != .InternalDefect
         },
     }
+}
+
+test "property: whole random programs run to a defined end" (seed: u64, mut t: std.Tape) {
+    // Every line is well-formed, so most programs compile and reach the VM.
+    let lines: [str] = [
+        "n = n + 1", "d = n / 3", "v = v & n", "v = v + d", "s = s & v", "b = v > n", "a(n) = d", "v = a(2)", "q(n) = s",
+        "ReDim q(n)", "ReDim Preserve q(0 To n + 1)", "Bump n", "Bump (n)", "Bump a(1)", "Vary v", "Vary n", "Vary s",
+        "n = Twice(n) + n", "On Error Resume Next", "On Error GoTo 0", "On Error GoTo L1", "Err.Raise n", "Err.Clear",
+        "n = Err.Number", "If n > 3 Then Exit Sub", "If b Then GoTo L2", "v = Null", "v = Empty", "n = n \\ d", "v = n Mod v",
+        "Debug.Print v", "Debug.Print s", "For i = 1 To 3\nn = n + i\nNext", "Do While n < 5\nn = n + 2\nLoop",
+        "Select Case v\nCase 1 To 3\nn = 0\nCase \"x\", Is > d\nv = d\nCase Else\nd = v\nEnd Select", "Resume Next",
+        "For d = 2 To 0 Step -0.5\nIf d = n Then Exit For\nNext", "v = Mid(s, n, 2)", "n = Len(s) * 1000", "s = Left$(v, n)",
+        "v = Not v", "v = -v", "b = Not b", "v = v ^ 2", "n = UBound(q)", "Resume L2",
+    ]
+    let text = "Sub Bump(x As Long)\nx = x + 1\nEnd Sub\nSub Vary(x)\nx = x & 1\nEnd Sub\nFunction Twice(x As Long) As Long\nx = x + 1\nTwice = x * 2\nEnd Function\nSub Main()\nDim n As Long, i As Long, d As Double, s As String, b As Boolean, v, a(1 To 4) As Long, q()\n"
+    let picks = t.bytes(24)
+    let mid = picks.len() / 2
+    for i in 0..picks.len() {
+        if i == mid {
+            text.push("L1:\n")
+        }
+        text.push(lines[picks[i].to_u64() % lines.len])
+        text.push("\n")
+    }
+    text.push("L2:\nEnd Sub\n")
+    let raw = std.bytes.of_str(text)
+    let limits = Limits { max_instructions: 3_000, max_storage_bytes: 100_000, ..Limits.default() }
+    let ended_as = match run_buffer("t.bas", raw.view_of(), .None, Profile.default(), limits) {
+        .Completed { .. } => "ok",
+        .Failed { diagnostics } => match diagnostics[0].kind {
+            .VbaError => "ok",
+            .PolicyStop => "ok",
+            _ => "${diagnostics[0].format()} in\n$text",
+        },
+    }
+    assert ended_as == "ok"
 }

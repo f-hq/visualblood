@@ -6,8 +6,8 @@ priv const FIB: str = "Option Explicit\n\nPrivate Function Fibonacci(ByVal n As 
 /// Program output on success, or `code@line:col` for every diagnostic.
 priv fn run_at(text: str, limits: Limits) -> str {
     let raw = std.bytes.of_str(text)
-    match run_buffer("t.bas", raw.view_of(), Profile.default(), limits) {
-        .Completed { output } => move output,
+    match run_buffer("t.bas", raw.view_of(), .None, Profile.default(), limits) {
+        .Completed { output, .. } => move output,
         .Failed { diagnostics } => {
             let parts: Vec<str> = []
             for d in diagnostics {
@@ -28,7 +28,7 @@ priv fn run_body(body: str) -> str {
 }
 
 /// Runs one Long function of a module with Long arguments.
-priv fn call_long(text: str, name: str, args: [i32], limits: Limits) -> Result<VmValue, str> {
+priv fn call_long(text: str, name: str, args: [i32], limits: Limits) -> Result<Option<VbaValue>, str> {
     let raw = std.bytes.of_str(text)
     let .Ok(vp) = compile_buffer("t.bas", raw.view_of(), Profile.default(), limits) else {
         return .Err("does not compile")
@@ -61,7 +61,7 @@ test "one compiled program runs twice in fresh state" {
     }
     for _ in 0..2u64 {
         match run_main(vp, Limits.default()) {
-            .Completed { output } => assert output == "x1\n",
+            .Completed { output, .. } => assert output == "x1\n",
             .Failed { .. } => assert false,
         }
     }
@@ -96,12 +96,13 @@ test "declaration errors" {
 test "name errors" {
     assert run_body("x = 1\nx = 2\nDebug.Print y") == "VB2103@3:1 VB2103@5:13"
     assert run_body("x = 1\nDim x As Long") == "VB2103@3:1"
-    assert run_text("Sub Main()\nx = 1\nEnd Sub") == "VB2901@2:1"
+    // Without Option Explicit an unknown name is a new Variant.
+    assert run_text("Sub Main()\nx = y + 1\nDebug.Print x & VarType(z)\nEnd Sub") == "10\n"
     assert run_body("Call Missing") == "VB2102@3:1"
     assert run_body("Dim n As Long\nn = n(1)") == "VB2109@4:5"
     assert run_body("Debug.Print Main") == "VB2107@3:13"
     assert run_body("Main = 1") == "VB2108@3:1"
-    assert run_body("Debug.Print Len(\"a\")") == "VB2920@3:13"
+    assert run_body("Debug.Print Chr(65)") == "VB2920@3:13"
     assert run_body("MsgBox \"a\"") == "VB2920@3:1"
 }
 
@@ -121,7 +122,7 @@ test "exit statements must match their surroundings" {
 test "fibonacci computes the specified values" {
     let cases: [(i32, i32)] = [(0i32, 0i32), (1i32, 1i32), (2i32, 1i32), (10i32, 55i32)]
     for case in cases {
-        assert call_long(FIB, "fibonacci", [case.0], Limits.default()) == .Ok(.Long(case.1))
+        assert call_long(FIB, "fibonacci", [case.0], Limits.default()) == .Ok(.Some(.Long(case.1)))
     }
     assert run_text(FIB) == "55\n"
     assert run_text(FIB.replace("\n", "\r\n")) == "55\n"
@@ -130,7 +131,7 @@ test "fibonacci computes the specified values" {
 test "recursion stops at the frame limit" {
     let text = "Function Down(ByVal n As Long) As Long\nIf n > 0 Then Down = Down(n - 1) + 1\nEnd Function"
     let limits = Limits { max_call_frames: 10u32, ..Limits.default() }
-    assert call_long(text, "Down", [9i32], limits) == .Ok(.Long(9i32))
+    assert call_long(text, "Down", [9i32], limits) == .Ok(.Some(.Long(9i32)))
     assert call_long(text, "Down", [10i32], limits) == .Err("VB5001")
 }
 
@@ -195,7 +196,7 @@ test "zero-step loop exhausts the instruction budget" {
 }
 
 test "a loop past the Long maximum overflows" {
-    assert run_body("Dim i As Long\nFor i = 2147483646 To 2147483647\nNext") == "VB4006@4:1"
+    assert run_body("Dim i As Long\nFor i = 2147483646 To 2147483647\nNext") == "VB4006@5:1"
 }
 
 test "Select Case matches values, lists, ranges and comparisons" {
@@ -241,15 +242,16 @@ test "And and Or evaluate both operands" {
 
 test "string operators" {
     assert run_body("Debug.Print \"a\" & 1 & True\nDebug.Print \"a\" + \"b\"\nDebug.Print \"a\" = \"A\"\nDebug.Print \"a\" <> \"b\"") == "a1True\nab\nFalse\nTrue\n"
-    assert run_body("Dim n As Long\nn = \"5\"") == "VB2921@4:5"
-    assert run_body("Debug.Print \"a\" < \"b\"") == "VB2922@3:13"
+    assert run_body("Dim n As Long\nn = \"5\"\nDebug.Print n + 1") == "6\n"
+    assert run_body("Dim n As Long\nn = \"five\"") == "VB4013@4:1"
+    assert run_body("Debug.Print \"a\" < \"b\"\nDebug.Print \"b\" <= \"B\"") == "True\nFalse\n"
     assert run_body("Dim s As String\ns = \"x\"\ns = s & s & s\nDebug.Print s") == "xxx\n"
 }
 
 test "string growth is bounded across live frames" {
     let doubling = "Sub Main()\nDim s As String\nDim i As Long\ns = \"x\"\nFor i = 1 To 1000\ns = s & s\nNext\nEnd Sub"
     assert run_text(doubling) == "VB5004@6:1"
-    let limits = Limits { max_string_bytes: 100, ..Limits.default() }
+    let limits = Limits { max_storage_bytes: 1_200, ..Limits.default() }
     let hold = "Sub Hold(ByVal s As String, ByVal n As Long)\nIf n > 0 Then Hold s, n - 1\nEnd Sub\nSub Main()\nDim i As Long\nFor i = 1 To 50\nHold \"0123456789\", COUNT\nNext\nDebug.Print \"ok\"\nEnd Sub"
     // Frames that returned give their storage back, so repeated calls still fit.
     assert run_at(hold.replace("COUNT", "3"), limits) == "ok\n"
@@ -290,7 +292,7 @@ test "verifier bounds every operand of the added instructions" {
         (.AndBool { dst: 1u16, lhs: 1u16, rhs: 1u16 }, "3 VB3004"),
         (.OrBool { dst: 1u16, lhs: 1u16, rhs: 1u16 }, "3 VB3004"),
         (.ConcatStr { dst: 1u16, lhs: 1u16, rhs: 1u16 }, "3 VB3004"),
-        (.CmpStrEq { dst: 1u16, lhs: 1u16, rhs: 1u16 }, "3 VB3004"),
+        (.CmpStr { op: .Eq, dst: 1u16, lhs: 1u16, rhs: 1u16 }, "3 VB3004"),
         (.BoolToLong { dst: 1u16, src: 1u16 }, "2 VB3004"),
         (.LongToBool { dst: 1u16, src: 1u16 }, "2 VB3004"),
         (.LongToStr { dst: 1u16, src: 1u16 }, "2 VB3004"),

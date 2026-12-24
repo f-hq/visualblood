@@ -53,16 +53,24 @@ priv fn eval_i64_op(op: ArithOp, a: i64, b: i64) -> i64 {
     }
 }
 
+/// A Double operation that leaves the finite range raises Error 6.
+priv fn checked_f64(r: f64) -> Result<f64, VbaRuntimeErr> {
+    if std.f64.is_finite(r) {
+        .Ok(r)
+    } else {
+        .Err(VbaRuntimeErr.overflow())
+    }
+}
+
 priv fn eval_f64_op(op: ArithOp, a: f64, b: f64) -> Result<VbaValue, VbaRuntimeErr> {
     let r = match op {
         .Add => a + b,
         .Sub => a - b,
         .Mul => a * b,
     }
-    if std.f64.is_infinite(r) {
-        .Err(VbaRuntimeErr.overflow())
-    } else {
-        .Ok(.Double(r))
+    match checked_f64(r) {
+        .Ok(x) => .Ok(.Double(x)),
+        .Err(e) => .Err(e),
     }
 }
 
@@ -208,4 +216,244 @@ pub fn vba_bitwise_not(v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
         },
         .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
     }
+}
+
+/// Declared Double arithmetic: `+`, `-`, `*`, `/` and `^`.
+pub fn vba_f64_binary(op: BinaryOp, a: f64, b: f64) -> Result<f64, VbaRuntimeErr> {
+    match op {
+        .Add => checked_f64(a + b),
+        .Sub => checked_f64(a - b),
+        .Mul => checked_f64(a * b),
+        .Div => {
+            if b == 0.0 {
+                // VBA reports 0 / 0 as Overflow and any other x / 0 as Error 11.
+                return .Err(if a == 0.0 { VbaRuntimeErr.overflow() } else { VbaRuntimeErr.division_by_zero() })
+            }
+            checked_f64(a / b)
+        },
+        .Pow => {
+            if (a < 0.0 && std.f64.trunc(b) != b) || (a == 0.0 && b < 0.0) {
+                return .Err(VbaRuntimeErr.invalid_procedure_call())
+            }
+            checked_f64(std.f64.pow(a, b))
+        },
+        _ => .Err(VbaRuntimeErr.type_mismatch()),
+    }
+}
+
+/// Integer division `\\`, truncating toward zero.
+pub fn vba_int_div_i32(a: i32, b: i32) -> Result<i32, VbaRuntimeErr> {
+    if b == 0i32 {
+        return .Err(VbaRuntimeErr.division_by_zero())
+    }
+    i64_to_i32_checked(a.to_i64() / b.to_i64())
+}
+
+/// `Mod`, whose result has the sign of the dividend.
+pub fn vba_mod_i32(a: i32, b: i32) -> Result<i32, VbaRuntimeErr> {
+    if b == 0i32 {
+        return .Err(VbaRuntimeErr.division_by_zero())
+    }
+    .Ok((a.to_i64() % b.to_i64()).to_i32())
+}
+
+/// Whether a value takes part in whole-number operators as a 16-bit Integer.
+priv fn is_integer_class(v: VbaValue) -> bool {
+    match v {
+        .Empty | .Integer(_) | .Bool(_) => true,
+        _ => false,
+    }
+}
+
+priv fn eval_whole(op: BinaryOp, a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    let x = match vba_clng(a) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    let y = match vba_clng(b) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    let result: Result<i32, VbaRuntimeErr> = match op {
+        .IntDiv => vba_int_div_i32(x, y),
+        .Mod => vba_mod_i32(x, y),
+        .And => .Ok(x & y),
+        .Or => .Ok(x | y),
+        .Xor => .Ok(x ^ y),
+        .Eqv => .Ok(-1i32 - (x ^ y)),
+        .Imp => .Ok((-1i32 - x) | y),
+        _ => .Err(VbaRuntimeErr.type_mismatch()),
+    }
+    let n = match result {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    if op != .IntDiv && op != .Mod && a is .Bool(_) && b is .Bool(_) {
+        return .Ok(.Bool(n != 0i32))
+    }
+    if !is_integer_class(a) || !is_integer_class(b) {
+        return .Ok(.Long(n))
+    }
+    match i64_to_i16_checked(n.to_i64()) {
+        .Ok(small) => .Ok(.Integer(small)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Logical operators with a Null operand. The result is Null unless the other
+/// operand alone decides it, as in `Null And False`.
+priv fn eval_logic_null(op: BinaryOp, a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    if a is .Null && b is .Null {
+        return .Ok(.Null)
+    }
+    let known_is_left = b is .Null
+    let known = if known_is_left { a.clone() } else { b.clone() }
+    let bits = match vba_clng(known) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    let decided = match op {
+        .And => bits == 0i32,
+        .Or => bits == -1i32,
+        .Imp => if known_is_left { bits == 0i32 } else { bits == -1i32 },
+        _ => false,
+    }
+    if !decided {
+        return .Ok(.Null)
+    }
+    if op == .Imp {
+        return if known is .Bool(_) { .Ok(.Bool(true)) } else { .Ok(.Integer(-1i16)) }
+    }
+    .Ok(move known)
+}
+
+/// Applies any non-comparison operator to two Variants.
+pub fn vba_variant_binary(op: BinaryOp, a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    match op {
+        .Add => return vba_variant_add(a, b),
+        .Sub => return vba_variant_sub(a, b),
+        .Mul => return vba_variant_mul(a, b),
+        .Concat => return vba_variant_concat(a, b),
+        _ => {},
+    }
+    if a is .ErrVal(_) || b is .ErrVal(_) {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    let is_logic = op == .And || op == .Or || op == .Xor || op == .Eqv || op == .Imp
+    if a is .Null || b is .Null {
+        return if is_logic { eval_logic_null(op, a, b) } else { .Ok(.Null) }
+    }
+    if op != .Div && op != .Pow {
+        return eval_whole(op, a, b)
+    }
+    let x = match vba_cdbl(a) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    let y = match vba_cdbl(b) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    match vba_f64_binary(op, x, y) {
+        .Ok(r) => .Ok(.Double(r)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// How a comparison with a Variant operand treats text. The declared type of the
+/// other operand decides it.
+@derive(Copy, Eq, Show)
+pub enum CompareMode {
+    /// Both operands are Variants: a number sorts before any text.
+    Dynamic,
+    /// The other operand is a declared number: text must convert to a number.
+    Numeric,
+    /// The other operand is a declared String: both sides compare as text.
+    Text,
+}
+
+/// Orders two strings by UTF-16 code unit (`Option Compare Binary`).
+/// Returns -1, 0 or 1.
+pub fn vba_compare_text(a: str, b: str) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y {
+            // UTF-8 order equals UTF-16 order except that a surrogate pair
+            // (lead byte F0 and up) sorts below U+E000..U+FFFF (EE and EF).
+            let swapped = (x >= 0xF0u8 && (y == 0xEEu8 || y == 0xEFu8)) || (y >= 0xF0u8 && (x == 0xEEu8 || x == 0xEFu8))
+            return if (x < y) != swapped { -1i32 } else { 1i32 }
+        }
+    }
+    if a.len() == b.len() {
+        0i32
+    } else if a.len() < b.len() {
+        -1i32
+    } else {
+        1i32
+    }
+}
+
+pub fn vba_compare_f64(a: f64, b: f64) -> i32 {
+    if a < b {
+        -1i32
+    } else if a > b {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// Whether an ordering of -1, 0 or 1 satisfies a comparison operator.
+pub fn order_satisfies(op: BinaryOp, order: i32) -> bool {
+    match op {
+        .Lt => order < 0i32,
+        .Le => order <= 0i32,
+        .Eq => order == 0i32,
+        .Ne => order != 0i32,
+        .Gt => order > 0i32,
+        .Ge => order >= 0i32,
+        _ => false,
+    }
+}
+
+/// Compares two values of which at least one is a Variant. Null gives Null.
+pub fn vba_variant_compare(op: BinaryOp, mode: CompareMode, a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    if a is .ErrVal(_) || b is .ErrVal(_) {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    if a is .Null || b is .Null {
+        return .Ok(.Null)
+    }
+    let a_text = a is .Str(_)
+    let b_text = b is .Str(_)
+    let as_text = match mode {
+        .Text => true,
+        .Numeric => false,
+        .Dynamic => (a_text || b_text) && (a_text || a is .Empty) && (b_text || b is .Empty),
+    }
+    if as_text {
+        let x = match vba_cstr(a) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        let y = match vba_cstr(b) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Bool(order_satisfies(op, vba_compare_text(x, y))))
+    }
+    if mode == .Dynamic && a_text != b_text {
+        return .Ok(.Bool(order_satisfies(op, if a_text { 1i32 } else { -1i32 })))
+    }
+    let x = match vba_cdbl(a) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    let y = match vba_cdbl(b) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(.Bool(order_satisfies(op, vba_compare_f64(x, y))))
 }

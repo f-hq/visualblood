@@ -26,9 +26,9 @@ Leave an unchecked row open when only part of its evidence exists. No date or co
 | [x] P03 | P02 | Bound and verified bytecode runs hello through the CLI ([compiler.blood](../pkg/engine/compiler.blood), [compiler_tests.blood](../pkg/engine/compiler_tests.blood), [cli_tests.blood](../apps/cli/cli_tests.blood)) |
 | [x] P04 | P03 | Procedures and branches run recursive Fibonacci and catch invalid calls ([compiler_tests.blood](../pkg/engine/compiler_tests.blood)) |
 | [ ] R02 | P04 and a matched Windows environment | [Speed comparison](PERFORMANCE.md) records paired Office VBA and Visual Blood timings for verified input |
-| [ ] P05 | P04 | Typed arithmetic and conversions pass the specified edge cases |
-| [ ] P06 | P05 | References, error handlers and arrays run the full probe module |
-| [ ] P07 | P06 and R01 | Replayed Microsoft results match for the named profile, with a reproducible report |
+| [x] P05 | P04 | Typed arithmetic and conversions pass the specified edge cases ([ops.blood](../pkg/engine/ops.blood), [language_tests.blood](../pkg/engine/language_tests.blood)) |
+| [x] P06 | P05 | References, error handlers and arrays run the full probe module ([vm.blood](../pkg/engine/vm.blood), [language_tests.blood](../pkg/engine/language_tests.blood)) |
+| [x] P07 | P06 and R01 | Replayed Microsoft results match for the named profile, with a reproducible report ([run_conformance.py](../tools/diff/run_conformance.py), [check-blood.sh](../tools/check-blood.sh)) |
 | [ ] P08 | P06 | Multiple modules and classes pass object identity and event tests |
 | [ ] P09 | P08 | In-memory host receives checked calls and denies undeclared operations |
 | [ ] P10 | P09 | Word example produces the same text and formatting as the reviewed Word run |

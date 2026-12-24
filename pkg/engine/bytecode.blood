@@ -1,6 +1,7 @@
 /// Typed register bytecode IR for the Visual Blood engine.
-/// Unboxed register banks (`Long`, `Bool`, `Str`) keep numeric loops tight while
-/// keeping `Instr` compact and `Copy`. Ready to grow with floats and `Variant` in P05.
+/// Unboxed register banks keep numeric loops tight while `Instr` stays compact and
+/// `Copy`. Integer values share the Long bank. A Variant has a bank of its own, and
+/// a ByRef parameter is a register in the Ref bank that names the caller's storage.
 namespace engine
 
 @derive(Copy, Eq, Show)
@@ -8,14 +9,43 @@ pub enum RegKind {
     Long,
     Bool,
     Str,
+    Double,
+    Var,
+    Ref,
 }
 
 @derive(Copy, Eq, Show)
 pub enum ReturnKind {
     Void,
+    /// A Long-bank value that the caller sees as a 16-bit Integer.
+    Integer,
     Long,
     Bool,
     Str,
+    Double,
+    Var,
+}
+
+/// Bank that holds values of a declared type.
+pub fn bank_of(ty: VbaArrayElemKind) -> RegKind {
+    match ty {
+        .Integer | .Long => .Long,
+        .Bool => .Bool,
+        .Str => .Str,
+        .Double => .Double,
+        .Variant => .Var,
+    }
+}
+
+pub fn return_kind_of(ty: VbaArrayElemKind) -> ReturnKind {
+    match ty {
+        .Integer => .Integer,
+        .Long => .Long,
+        .Bool => .Bool,
+        .Str => .Str,
+        .Double => .Double,
+        .Variant => .Var,
+    }
 }
 
 /// Compact typed-register instruction.
@@ -48,7 +78,59 @@ pub enum Instr {
     AndBool { dst: u16, lhs: u16, rhs: u16 },
     OrBool { dst: u16, lhs: u16, rhs: u16 },
     ConcatStr { dst: u16, lhs: u16, rhs: u16 },
-    CmpStrEq { dst: u16, lhs: u16, rhs: u16 },
+    CmpStr { op: BinaryOp, dst: u16, lhs: u16, rhs: u16 },
+    DivLong { dst: u16, lhs: u16, rhs: u16 },
+    ModLong { dst: u16, lhs: u16, rhs: u16 },
+    XorLong { dst: u16, lhs: u16, rhs: u16 },
+
+    ConstDouble { dst: u16, val: f64 },
+    MoveDouble { dst: u16, src: u16 },
+    NegDouble { dst: u16, src: u16 },
+    LongToDouble { dst: u16, src: u16 },
+    BinaryDouble { op: BinaryOp, dst: u16, lhs: u16, rhs: u16 },
+    CmpDouble { op: BinaryOp, dst: u16, lhs: u16, rhs: u16 },
+
+    ConstEmpty { dst: u16 },
+    ConstNull { dst: u16 },
+    MoveVar { dst: u16, src: u16 },
+    /// Wraps a register of declared type `ty` in a Variant.
+    ToVar { dst: u16, src: u16, ty: VbaArrayElemKind },
+    /// Converts a Variant to declared type `ty`, or raises the VBA conversion error.
+    FromVar { dst: u16, src: u16, ty: VbaArrayElemKind },
+    BinaryVar { op: BinaryOp, dst: u16, lhs: u16, rhs: u16 },
+    /// Leaves a Variant, because comparing Null gives Null.
+    CompareVar { op: BinaryOp, mode: CompareMode, dst: u16, lhs: u16, rhs: u16 },
+    NotVar { dst: u16, src: u16 },
+    /// Condition value of a Variant. Null counts as False.
+    TruthVar { dst: u16, src: u16 },
+    /// Arguments are Var registers listed in `call_arg_regs`.
+    CallBuiltin { id: Builtin, dst: u16, arg_start: u32, arg_count: u16 },
+
+    /// Points a Ref register at a register of declared type `ty` in this frame.
+    RefLocal { dst: u16, src: u16, ty: VbaArrayElemKind },
+    RefElem { dst: u16, array: u16, index: u16 },
+    /// Reads or writes through a Ref register as declared type `ty`.
+    LoadRef { dst: u16, src: u16, ty: VbaArrayElemKind },
+    StoreRef { dst: u16, src: u16, ty: VbaArrayElemKind },
+
+    /// `ty` is the element type of the array.
+    LoadElem { dst: u16, array: u16, index: u16, ty: VbaArrayElemKind },
+    StoreElem { array: u16, index: u16, src: u16, ty: VbaArrayElemKind },
+    ArrayBound { dst: u16, array: u16, is_upper: bool },
+    RedimArray { array: u16, lower: u16, upper: u16, preserve: bool },
+
+    /// Sets the frame's error mode. Like every `On Error`, it clears `Err`.
+    SetHandler { mode: ErrorHandlerMode },
+    /// `On Error GoTo -1`: leaves the active handler.
+    EndHandler,
+    ResumeRetry,
+    ResumeNext,
+    ResumeLabel { target: u32 },
+    ErrNumber { dst: u16 },
+    /// Reads `Err.Source` or `Err.Description`.
+    ErrText { dst: u16, is_source: bool },
+    ErrClear,
+    ErrRaise { number: u16, source: u16, description: u16 },
     /// True converts to -1 and False to 0.
     BoolToLong { dst: u16, src: u16 },
     LongToBool { dst: u16, src: u16 },
@@ -59,10 +141,22 @@ pub enum Instr {
     Call { proc_id: u32, arg_start: u32, arg_count: u16, has_dst: bool, dst: u16 },
     PrintStr { src: u16 },
     PrintLong { src: u16 },
+    PrintVar { src: u16 },
     ReturnVoid,
     ReturnLong { src: u16 },
     ReturnBool { src: u16 },
     ReturnStr { src: u16 },
+    ReturnDouble { src: u16 },
+    ReturnVar { src: u16 },
+}
+
+/// An array of a procedure. A fixed one is allocated with its frame.
+@derive(Copy, Eq, Show)
+pub struct ArrayDecl {
+    pub ty: VbaArrayElemKind,
+    pub is_fixed: bool,
+    pub lower: i32,
+    pub upper: i32,
 }
 
 /// Compiled bytecode body for a single procedure.
@@ -77,12 +171,22 @@ pub struct ProcCode {
     pub code: Vec<Instr>,
     pub stmt_lines: Vec<u32>,
     pub call_arg_regs: Vec<u16>,
+    pub num_double_regs: u16 = 0u16,
+    pub num_var_regs: u16 = 0u16,
+    pub num_ref_regs: u16 = 0u16,
+    pub arrays: Vec<ArrayDecl> = [],
+    /// Ascending code offsets where statements begin. After an error, `Resume`
+    /// goes back to the start at or before it and `Resume Next` to the one after.
+    pub stmt_starts: Vec<u32> = [],
+    pub is_public: bool = true,
 }
 
 /// Immutable compiled program owned by the engine.
 @derive(Eq, Show)
 pub struct Program {
     pub module_name: str,
+    /// Value of `Attribute VB_Name`, or empty.
+    pub vb_name: str = "",
     pub string_consts: Vec<str>,
     pub procs: Vec<ProcCode>,
     /// Public parameterless `Sub Main`, if the module has one.

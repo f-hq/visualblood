@@ -4,23 +4,35 @@ namespace cli
 
 pub const VERSION: str = "visualblood 0.1.0-dev"
 
-priv const USAGE: str = "usage: vb check <file.bas>\n       vb run [--max-instructions N] <file.bas>\n       vb --version\n       vb --help\n"
+priv const USAGE: str = "usage: vb check <file.bas>\n       vb run [--entry NAME] [--max-instructions N] <file.bas>\n       vb --version\n       vb --help\n"
 
 priv enum Command {
     Help,
     Version,
     Check { path: str },
-    Run { path: str, limits: engine.Limits },
+    Run { path: str, entry: Option<str>, limits: engine.Limits },
     BadArgs { message: str },
 }
 
-/// Parses the arguments after `run`. The option may stand before or after the path.
+/// Parses the arguments after `run`. Options may stand before or after the path.
 priv fn parse_run_args(args: [str]) -> Command {
     let path: Option<str> = .None
+    let entry: Option<str> = .None
     let max_instructions: Option<u64> = .None
     let i: u64 = 0
     while i < args.len {
         let arg = args[i]
+        if arg == "--entry" {
+            if entry.is_some() {
+                return .BadArgs { message: "--entry given more than once" }
+            }
+            if i + 1 >= args.len {
+                return .BadArgs { message: "--entry needs a procedure name" }
+            }
+            entry = .Some(args[i + 1].clone())
+            i = i + 2
+            continue
+        }
         if arg == "--max-instructions" {
             if max_instructions.is_some() {
                 return .BadArgs { message: "--max-instructions given more than once" }
@@ -55,6 +67,7 @@ priv fn parse_run_args(args: [str]) -> Command {
     let defaults = engine.Limits.default()
     .Run {
         path: move source,
+        entry: move entry,
         limits: engine.Limits { max_instructions: max_instructions ?? defaults.max_instructions, ..defaults },
     }
 }
@@ -94,6 +107,20 @@ priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
+/// Text for stdout: what the program printed, then the value a Function returned.
+/// The value gets a newline unless it already ends with one.
+priv fn render_run(output: str, value: Option<engine.VbaValue>) -> str {
+    let text = output.clone()
+    if value is .Some(v) {
+        let shown = engine.vba_display(v)
+        text.push(shown)
+        if !shown.ends_with("\n") {
+            text.push("\n")
+        }
+    }
+    text
+}
+
 priv fn print_diagnostics(diagnostics: [engine.Diagnostic]) needs { std.sys.Stdio } {
     for d in diagnostics {
         std.sys.Stdio.eprintln(d.format())
@@ -127,7 +154,7 @@ pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 },
             }
         },
-        .Run { path, limits } => {
+        .Run { path, entry, limits } => {
             let raw: Vec<u8> = try {
                 std.sys.Fs.read(path)?
             } catch {
@@ -136,8 +163,8 @@ pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                     return 3u8
                 },
             }
-            match engine.run_buffer(path, raw.view_of(), profile, limits) {
-                .Completed { output } => write_stdout(output),
+            match engine.run_buffer(path, raw.view_of(), entry, profile, limits) {
+                .Completed { output, value } => write_stdout(render_run(output, value)),
                 .Failed { diagnostics } => {
                     print_diagnostics(diagnostics.view_of())
                     engine.exit_code_for_diagnostics(diagnostics.view_of())

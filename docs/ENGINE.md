@@ -36,9 +36,13 @@ An internal error ends the session. Return the best available source location an
 | `vb check file.bas` | Decode, parse, bind and verify without invoking procedures |
 | `vb run file.bas` | Run one public parameterless Main in a fresh standalone session |
 | `vb run --max-instructions N file.bas` | Replace the default budget of 1,000,000 instructions (implemented) |
-| `vb run file.bas --entry Module1.ProbeReport` | Invoke an explicit public procedure and expose its typed return through the engine API |
+| `vb run file.bas --entry Module1.ProbeReport` | Run one public parameterless procedure, with or without the module name (implemented). See the output rule below |
 | `vb run file.bas --dialect vba71 --target win64 --locale en-US` | Select target rules independently of the process that runs the CLI |
 | `vb inspect document.docm` | List modules and extraction diagnostics without starting the VM |
+
+With `--entry`, stdout holds what the program printed and then the value a Function returned.
+The value is shown as `CStr` shows it, and Null as `Null`. It gets a newline unless it already ends with one. A Sub adds nothing.
+Without an `Attribute VB_Name` line, the file name without its extension is the module name. The engine API returns the typed value in `RunOutcome.Completed`.
 
 Keep stdout for program output. The CLI can offer a separate structured report with an explicit destination.
 In the CLI, use exit 0 for success, 2 for invalid arguments, 3 for input or compile failures, 4 for unhandled VBA errors, 5 for a policy stop, 6 for a missing feature and 70 for an internal defect.

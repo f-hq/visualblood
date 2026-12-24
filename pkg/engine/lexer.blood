@@ -153,6 +153,7 @@ priv fn is_ident_type_suffix(b: u8) -> bool {
 
 priv fn push_diag(
     mut diags: Vec<Diagnostic>,
+    mut cursor: LineCursor,
     sf: SourceFile,
     code: str,
     message: str,
@@ -168,12 +169,13 @@ priv fn push_diag(
         kind: .InvalidSource,
         code: code.clone(),
         message: message.clone(),
-        span: sf.span_at(start, end),
+        span: sf.span_after(mut cursor, start, end),
     })
 }
 
 priv fn push_token(
     mut tokens: Vec<Token>,
+    mut cursor: LineCursor,
     sf: SourceFile,
     kind: TokenKind,
     move lexeme: str,
@@ -184,7 +186,7 @@ priv fn push_token(
     tokens.push(Token {
         kind,
         lexeme: move lexeme,
-        span: sf.span_at(start, end),
+        span: sf.span_after(mut cursor, start, end),
         has_leading_space,
     })
 }
@@ -263,6 +265,7 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
     let n = sf.len()
     let tokens: Vec<Token> = []
     let diags: Vec<Diagnostic> = []
+    let cursor = LineCursor.new()
 
     let pos: u64 = 0
     let saw_space = false
@@ -284,7 +287,7 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
             let is_crlf = pos + 1 < n && sf.text.byte(pos + 1) == 0x0Au8
             let end = if is_crlf { pos + 2 } else { pos + 1 }
             let lex = if is_crlf { "\r\n" } else { "\r" }
-            push_token(mut tokens, sf, .Newline, lex, start, end, saw_space)
+            push_token(mut tokens, mut cursor, sf, .Newline, lex, start, end, saw_space)
             pos = end
             saw_space = false
             at_stmt_start = true
@@ -293,7 +296,7 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
         if b == 0x0Au8 {
             let start = pos
             let end = pos + 1
-            push_token(mut tokens, sf, .Newline, "\n", start, end, saw_space)
+            push_token(mut tokens, mut cursor, sf, .Newline, "\n", start, end, saw_space)
             pos = end
             saw_space = false
             at_stmt_start = true
@@ -312,7 +315,7 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
                     .None => {},
                 }
             }
-            push_diag(mut diags, sf, "VB1003", "invalid or stray line continuation '_'", pos, pos + 1)
+            push_diag(mut diags, mut cursor, sf, "VB1003", "invalid or stray line continuation '_'", pos, pos + 1)
             pos = pos + 1
             saw_space = false
             at_stmt_start = false
@@ -351,10 +354,10 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
                 }
             }
             if !closed {
-                push_diag(mut diags, sf, "VB1001", "unterminated string literal", start, pos)
+                push_diag(mut diags, mut cursor, sf, "VB1001", "unterminated string literal", start, pos)
             }
             let lex = sf.text[start..pos].clone()
-            push_token(mut tokens, sf, .StringLit, move lex, start, pos, lead)
+            push_token(mut tokens, mut cursor, sf, .StringLit, move lex, start, pos, lead)
             saw_space = false
             at_stmt_start = false
             continue
@@ -398,7 +401,7 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
                 }
             }
             let lex = sf.text[start..pos].clone()
-            push_token(mut tokens, sf, .Ident, move lex, start, pos, lead)
+            push_token(mut tokens, mut cursor, sf, .Ident, move lex, start, pos, lead)
             saw_space = false
             at_stmt_start = false
             continue
@@ -440,7 +443,7 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
             }
             let kind: TokenKind = if is_float { .FloatLit } else { .IntLit }
             let lex = sf.text[start..pos].clone()
-            push_token(mut tokens, sf, kind, move lex, start, pos, lead)
+            push_token(mut tokens, mut cursor, sf, kind, move lex, start, pos, lead)
             saw_space = false
             at_stmt_start = false
             continue
@@ -466,12 +469,12 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
                         }
                     }
                     if pos == dstart || has_bad_tail {
-                        push_diag(mut diags, sf, "VB1002", "malformed hexadecimal literal", start, pos)
+                        push_diag(mut diags, mut cursor, sf, "VB1002", "malformed hexadecimal literal", start, pos)
                     } else if pos < n && (sf.text.byte(pos) == 0x26u8 || sf.text.byte(pos) == 0x25u8) {
                         pos = pos + 1
                     }
                     let lex = sf.text[start..pos].clone()
-                    push_token(mut tokens, sf, .IntLit, move lex, start, pos, lead)
+                    push_token(mut tokens, mut cursor, sf, .IntLit, move lex, start, pos, lead)
                     saw_space = false
                     at_stmt_start = false
                     continue
@@ -490,18 +493,18 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
                         }
                     }
                     if pos == dstart || has_bad_tail {
-                        push_diag(mut diags, sf, "VB1002", "malformed octal literal", start, pos)
+                        push_diag(mut diags, mut cursor, sf, "VB1002", "malformed octal literal", start, pos)
                     } else if pos < n && (sf.text.byte(pos) == 0x26u8 || sf.text.byte(pos) == 0x25u8) {
                         pos = pos + 1
                     }
                     let lex = sf.text[start..pos].clone()
-                    push_token(mut tokens, sf, .IntLit, move lex, start, pos, lead)
+                    push_token(mut tokens, mut cursor, sf, .IntLit, move lex, start, pos, lead)
                     saw_space = false
                     at_stmt_start = false
                     continue
                 }
             }
-            push_token(mut tokens, sf, .Amp, "&", start, start + 1, lead)
+            push_token(mut tokens, mut cursor, sf, .Amp, "&", start, start + 1, lead)
             pos = start + 1
             saw_space = false
             at_stmt_start = false
@@ -525,12 +528,12 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
                     pos = pos + 1
                 }
                 let lex = sf.text[start..pos].clone()
-                push_token(mut tokens, sf, .FloatLit, move lex, start, pos, lead)
+                push_token(mut tokens, mut cursor, sf, .FloatLit, move lex, start, pos, lead)
                 saw_space = false
                 at_stmt_start = false
                 continue
             }
-            push_token(mut tokens, sf, .Dot, ".", start, start + 1, lead)
+            push_token(mut tokens, mut cursor, sf, .Dot, ".", start, start + 1, lead)
             pos = start + 1
             saw_space = false
             at_stmt_start = false
@@ -542,12 +545,12 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
             let start = pos
             let lead = saw_space
             if pos + 1 < n && sf.text.byte(pos + 1) == 0x3Du8 {
-                push_token(mut tokens, sf, .ColonEq, ":=", start, start + 2, lead)
+                push_token(mut tokens, mut cursor, sf, .ColonEq, ":=", start, start + 2, lead)
                 pos = start + 2
                 saw_space = false
                 at_stmt_start = false
             } else {
-                push_token(mut tokens, sf, .Colon, ":", start, start + 1, lead)
+                push_token(mut tokens, mut cursor, sf, .Colon, ":", start, start + 1, lead)
                 pos = start + 1
                 saw_space = false
                 at_stmt_start = true
@@ -560,13 +563,13 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
             let start = pos
             let lead = saw_space
             if pos + 1 < n && sf.text.byte(pos + 1) == 0x3Eu8 {
-                push_token(mut tokens, sf, .Ne, "<>", start, start + 2, lead)
+                push_token(mut tokens, mut cursor, sf, .Ne, "<>", start, start + 2, lead)
                 pos = start + 2
             } else if pos + 1 < n && sf.text.byte(pos + 1) == 0x3Du8 {
-                push_token(mut tokens, sf, .Le, "<=", start, start + 2, lead)
+                push_token(mut tokens, mut cursor, sf, .Le, "<=", start, start + 2, lead)
                 pos = start + 2
             } else {
-                push_token(mut tokens, sf, .Lt, "<", start, start + 1, lead)
+                push_token(mut tokens, mut cursor, sf, .Lt, "<", start, start + 1, lead)
                 pos = start + 1
             }
             saw_space = false
@@ -577,10 +580,10 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
             let start = pos
             let lead = saw_space
             if pos + 1 < n && sf.text.byte(pos + 1) == 0x3Du8 {
-                push_token(mut tokens, sf, .Ge, ">=", start, start + 2, lead)
+                push_token(mut tokens, mut cursor, sf, .Ge, ">=", start, start + 2, lead)
                 pos = start + 2
             } else {
-                push_token(mut tokens, sf, .Gt, ">", start, start + 1, lead)
+                push_token(mut tokens, mut cursor, sf, .Gt, ">", start, start + 1, lead)
                 pos = start + 1
             }
             saw_space = false
@@ -588,7 +591,7 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
             continue
         }
         if b == 0x3Du8 {
-            push_token(mut tokens, sf, .Eq, "=", pos, pos + 1, saw_space)
+            push_token(mut tokens, mut cursor, sf, .Eq, "=", pos, pos + 1, saw_space)
             pos = pos + 1
             saw_space = false
             at_stmt_start = false
@@ -598,70 +601,70 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
         // Single-character punctuation and arithmetic operators
         let lead = saw_space
         if b == 0x28u8 {
-            push_token(mut tokens, sf, .LParen, "(", pos, pos + 1, lead)
+            push_token(mut tokens, mut cursor, sf, .LParen, "(", pos, pos + 1, lead)
             pos = pos + 1
             saw_space = false
             at_stmt_start = false
             continue
         }
         if b == 0x29u8 {
-            push_token(mut tokens, sf, .RParen, ")", pos, pos + 1, lead)
+            push_token(mut tokens, mut cursor, sf, .RParen, ")", pos, pos + 1, lead)
             pos = pos + 1
             saw_space = false
             at_stmt_start = false
             continue
         }
         if b == 0x2Cu8 {
-            push_token(mut tokens, sf, .Comma, ",", pos, pos + 1, lead)
+            push_token(mut tokens, mut cursor, sf, .Comma, ",", pos, pos + 1, lead)
             pos = pos + 1
             saw_space = false
             at_stmt_start = false
             continue
         }
         if b == 0x3Bu8 {
-            push_token(mut tokens, sf, .Semicolon, ";", pos, pos + 1, lead)
+            push_token(mut tokens, mut cursor, sf, .Semicolon, ";", pos, pos + 1, lead)
             pos = pos + 1
             saw_space = false
             at_stmt_start = false
             continue
         }
         if b == 0x2Bu8 {
-            push_token(mut tokens, sf, .Plus, "+", pos, pos + 1, lead)
+            push_token(mut tokens, mut cursor, sf, .Plus, "+", pos, pos + 1, lead)
             pos = pos + 1
             saw_space = false
             at_stmt_start = false
             continue
         }
         if b == 0x2Du8 {
-            push_token(mut tokens, sf, .Minus, "-", pos, pos + 1, lead)
+            push_token(mut tokens, mut cursor, sf, .Minus, "-", pos, pos + 1, lead)
             pos = pos + 1
             saw_space = false
             at_stmt_start = false
             continue
         }
         if b == 0x2Au8 {
-            push_token(mut tokens, sf, .Star, "*", pos, pos + 1, lead)
+            push_token(mut tokens, mut cursor, sf, .Star, "*", pos, pos + 1, lead)
             pos = pos + 1
             saw_space = false
             at_stmt_start = false
             continue
         }
         if b == 0x2Fu8 {
-            push_token(mut tokens, sf, .Slash, "/", pos, pos + 1, lead)
+            push_token(mut tokens, mut cursor, sf, .Slash, "/", pos, pos + 1, lead)
             pos = pos + 1
             saw_space = false
             at_stmt_start = false
             continue
         }
         if b == 0x5Cu8 {
-            push_token(mut tokens, sf, .Backslash, "\\", pos, pos + 1, lead)
+            push_token(mut tokens, mut cursor, sf, .Backslash, "\\", pos, pos + 1, lead)
             pos = pos + 1
             saw_space = false
             at_stmt_start = false
             continue
         }
         if b == 0x5Eu8 {
-            push_token(mut tokens, sf, .Caret, "^", pos, pos + 1, lead)
+            push_token(mut tokens, mut cursor, sf, .Caret, "^", pos, pos + 1, lead)
             pos = pos + 1
             saw_space = false
             at_stmt_start = false
@@ -671,7 +674,7 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
         // Standalone VBA type suffix characters (other than '&', handled above)
         if b == 0x25u8 || b == 0x21u8 || b == 0x23u8 || b == 0x40u8 || b == 0x24u8 {
             let lex = sf.text[pos..pos + 1].clone()
-            push_token(mut tokens, sf, .TypeSuffix, move lex, pos, pos + 1, lead)
+            push_token(mut tokens, mut cursor, sf, .TypeSuffix, move lex, pos, pos + 1, lead)
             pos = pos + 1
             saw_space = false
             at_stmt_start = false
@@ -680,13 +683,13 @@ pub fn lex_source(module_id: u32, module_name: str, text: str) -> LexOutput {
 
         // Unrecognized character: emit bounded diagnostic and advance one full UTF-8 scalar
         let end = next_char_end(sf.text, pos, n)
-        push_diag(mut diags, sf, "VB1003", "unexpected character", pos, end)
+        push_diag(mut diags, mut cursor, sf, "VB1003", "unexpected character", pos, end)
         pos = end
         saw_space = false
         at_stmt_start = false
     }
 
-    push_token(mut tokens, sf, .Eof, "", n, n, saw_space)
+    push_token(mut tokens, mut cursor, sf, .Eof, "", n, n, saw_space)
     LexOutput {
         tokens: move tokens,
         diagnostics: move diags,

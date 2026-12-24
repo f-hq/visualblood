@@ -150,6 +150,42 @@ pub fn SourceFile.span_at(sf: SourceFile, start: u64, end: u64) -> Span {
     }
 }
 
+/// Position of the last span, so that spans taken in source order never rescan
+/// a line from its start.
+@derive(Copy, Eq, Show)
+pub struct LineCursor {
+    offset: u64,
+    line_index: u64,
+    col: u32,
+}
+
+pub fn LineCursor.new() -> LineCursor {
+    LineCursor { offset: 0, line_index: 0, col: 1u32 }
+}
+
+/// Same result as `span_at`, reading only the text between the cursor and `start`.
+pub fn SourceFile.span_after(sf: SourceFile, mut cursor: LineCursor, start: u64, end: u64) -> Span {
+    let n = sf.text.len()
+    let s = std.num.min(start, n)
+    if s < cursor.offset {
+        return sf.span_at(start, end)
+    }
+    while cursor.line_index + 1 < sf.line_starts.len() && sf.line_starts[cursor.line_index + 1] <= s {
+        cursor.line_index = cursor.line_index + 1
+        cursor.offset = sf.line_starts[cursor.line_index]
+        cursor.col = 1u32
+    }
+    cursor.col = cursor.col + count_scalar_cols(sf.text, cursor.offset, s)
+    cursor.offset = s
+    Span {
+        module_id: sf.module_id,
+        start: s,
+        end: std.num.clamp(end, s, n),
+        line: cursor.line_index.to_u32() + 1u32,
+        col: cursor.col,
+    }
+}
+
 /// Borrows a slice of the BOM-stripped source text without copying.
 pub fn SourceFile.slice_view(sf: SourceFile, start: u64, end: u64) -> view str {
     let n = sf.text.len()

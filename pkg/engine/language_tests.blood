@@ -1,0 +1,309 @@
+/// End-to-end tests for values, conversions, references, arrays and errors.
+/// `run_body` and `run_text` come from `compiler_tests.blood`.
+namespace engine
+
+/// Prints `VarType|text` for each expression, separated by spaces.
+priv fn typed(exprs: [str]) -> str {
+    let body = "Dim r As String\n"
+    for e in exprs {
+        body.push("r = r & VarType($e) & \"|\" & ($e) & \" \"\n")
+    }
+    body.push("Debug.Print r")
+    run_body(body)
+}
+
+test "operators give the declared result types" {
+    assert typed(["1 + 1", "1 + 1&", "1 + 1.5", "\"1\" + 2", "\"1\" + \"2\"", "True + True"]) == "2|2 3|2 5|2.5 5|3 8|12 2|-2 \n"
+    assert typed(["7 / 2", "6 / 2", "2 ^ 3", "7 \\ 2", "7& \\ 2", "5.6 \\ 2", "-7 Mod 3", "7.5 Mod 2"]) == "5|3.5 5|3 5|8 2|3 3|3 3|3 2|-1 3|0 \n"
+    assert typed(["5 Xor 3", "True Xor True", "5 Eqv 5", "True Imp False", "1 Imp 0", "5 And 3&", "Not 2.5"]) == "2|6 11|False 2|-1 11|False 2|-2 3|1 3|-3 \n"
+    assert typed(["-True", "-(1.5)", "-\"3\"", "1 & 2", "1 = 1"]) == "2|1 5|-1.5 5|-3 8|12 11|True \n"
+}
+
+test "Variant arithmetic widens where declared arithmetic overflows" {
+    assert run_body("Dim v\nv = 32767\nv = v + 1\nDebug.Print VarType(v) & \"|\" & v") == "3|32768\n"
+    assert run_body("Dim v\nv = 2147483647\nv = v + 1\nDebug.Print VarType(v) & \"|\" & v") == "5|2147483648\n"
+    assert run_body("Dim i As Integer\ni = 32767\ni = i + 1") == "VB4006@5:1"
+    assert run_body("Dim i As Integer\nDim n As Long\ni = 200\nn = i * i\n") == "VB4006@6:1"
+    assert run_body("Dim i As Integer\ni = 40000") == "VB4006@4:1"
+}
+
+test "division errors" {
+    assert run_body("Debug.Print 1 / 0") == "VB4011@3:1"
+    assert run_body("Debug.Print 0 / 0") == "VB4006@3:1"
+    assert run_body("Debug.Print 1 \\ 0") == "VB4011@3:1"
+    assert run_body("Debug.Print 1 Mod 0.4") == "VB4011@3:1"
+    assert run_body("Dim v\nv = 0\nDebug.Print 1 \\ v") == "VB4011@5:1"
+    assert run_body("Debug.Print (-8) ^ 0.5") == "VB4005@3:1"
+    assert run_body("Debug.Print 10 ^ 400") == "VB4006@3:1"
+}
+
+test "Null propagates and Empty converts" {
+    assert run_body("Dim v\nDebug.Print IsNull(Null + 1) & IsNull(Null = Null) & IsNull(-Null) & IsNull(Not Null)") == "TrueTrueTrueTrue\n"
+    assert run_body("Dim v\nDebug.Print v = 0\nDebug.Print v = \"\"\nDebug.Print v & \"x\"\nDebug.Print v") == "True\nTrue\nx\n\n"
+    assert run_body("Debug.Print Null\nIf Null Then Debug.Print 1 Else Debug.Print 2") == "Null\n2\n"
+    assert run_body("Dim s As String\ns = Null") == "VB4094@4:1"
+    assert run_body("Dim a, b, c, d\na = Null Or True\nb = Null Or False\nc = Null Imp True\nd = False Imp Null\nDebug.Print a & IsNull(b) & c & d") == "TrueTrueTrueTrue\n"
+}
+
+test "comparison depends on declared types" {
+    // Two Variants: a number sorts below any text.
+    assert run_body("Dim a, b\na = 10\nb = \"9\"\nDebug.Print a < b") == "True\n"
+    // A declared number converts the text.
+    assert run_body("Dim a As Long, b\na = 10\nb = \"9\"\nDebug.Print a < b") == "False\n"
+    assert run_body("Dim a As Long, b\nb = \"x\"\nDebug.Print a < b") == "VB4013@5:1"
+    // A declared String compares as text.
+    assert run_body("Dim a As String, b\na = \"10\"\nb = 9\nDebug.Print a < b") == "True\n"
+    assert run_body("Debug.Print \"10\" = 10\nDebug.Print 1.5 > 1") == "True\nTrue\n"
+}
+
+test "text orders by UTF-16 code unit" {
+    assert vba_compare_text("a", "b") == -1i32
+    assert vba_compare_text("ab", "a") == 1i32
+    assert vba_compare_text("", "") == 0i32
+    assert vba_compare_text("\u{1F600}", "\u{FF21}") == -1i32
+    assert vba_compare_text("\u{E000}", "\u{1F600}") == 1i32
+    assert vba_compare_text("\u{D7FF}", "\u{1F600}") == -1i32
+}
+
+test "Doubles show at most 15 significant digits" {
+    let cases: [(f64, str)] = [
+        (0.1 + 0.2, "0.3"),
+        (1.0 / 3.0, "0.333333333333333"),
+        (2.0 / 3.0, "0.666666666666667"),
+        (1.0 / 30.0, "3.33333333333333E-02"),
+        (0.0001, "0.0001"),
+        (100000.0, "100000"),
+        (123456789012345.0, "123456789012345"),
+        (999999999999999.0, "999999999999999"),
+        (1e15, "1E+15"),
+        (1.5e300, "1.5E+300"),
+        (1.5e-7, "0.00000015"),
+        (0.9999999999999999, "1"),
+        (-1234.5, "-1234.5"),
+        (0.0, "0"),
+    ]
+    for case in cases {
+        assert vba_display(.Double(case.0)) == case.1
+    }
+}
+
+test "conversion functions" {
+    assert typed(["CInt(2.5)", "CLng(\" 7 \")", "CDbl(\"1e2\")", "CStr(1.5)", "CBool(\"true\")", "CInt(True)"]) == "2|2 3|7 5|100 8|1.5 11|True 2|-1 \n"
+    assert run_body("Debug.Print CInt(40000)") == "VB4006@3:1"
+    assert run_body("Debug.Print CLng(\"x\")") == "VB4013@3:1"
+    assert run_body("Debug.Print CStr(Null)") == "VB4094@3:1"
+}
+
+test "library functions" {
+    assert run_body("Debug.Print Left$(\"abcd\", 2) & Right(\"abcd\", 1) & Mid(\"abcd\", 2) & Mid$(\"abcd\", 2, 1)") == "abdbcdb\n"
+    assert run_body("Debug.Print InStr(\"abcabc\", \"c\") & InStr(4, \"abcabc\", \"c\") & Len(\"abc\") & Len(12 & \"\")") == "3632\n"
+    assert run_body("Debug.Print \"[\" & Trim$(\" a \") & LTrim(\" a\") & RTrim(\"a \") & Space$(2) & \"]\"") == "[aaa  ]\n"
+    assert run_body("Debug.Print UCase(\"ab\") & LCase$(\"CD\") & Replace(\"a.b.c\", \".\", \"--\")") == "ABcda--b--c\n"
+    assert typed(["Int(-2.5)", "Fix(-2.5)", "Int(7)", "Abs(-3)", "Sgn(-0.5)", "Sqr(9)"]) == "5|-3 5|-2 2|7 2|3 2|-1 5|3 \n"
+    assert run_body("Debug.Print IsNull(Left(Null, 1)) & IsNull(Len(Null)) & IsEmpty(Empty) & IsError(CVErr(5))") == "TrueTrueTrueTrue\n"
+    assert run_body("Debug.Print Left$(Null, 1)") == "VB4094@3:1"
+    assert run_body("Debug.Print Left(\"a\", -1)") == "VB4005@3:1"
+    assert run_body("Debug.Print Sqr(-1)") == "VB4005@3:1"
+    assert run_body("Debug.Print Left(\"a\")") == "VB2105@3:13"
+    assert run_body("Debug.Print Trim(\"a\", 1)") == "VB2106@3:13"
+    assert run_body("Dim n As Long\nDebug.Print Len(n)") == "VB2920@4:13"
+}
+
+test "a user procedure hides a library name" {
+    assert run_text("Function Left(ByVal n As Long) As Long\nLeft = n * 2\nEnd Function\nSub Main()\nDebug.Print Left(4)\nEnd Sub") == "8\n"
+}
+
+priv const REFS: str = "Option Explicit\nSub Inc(n As Long)\nn = n + 1\nEnd Sub\nSub IncTwice(ByRef n As Long)\nInc n\nCall Inc(n)\nEnd Sub\nFunction Take(n As Long) As Long\nTake = n\nn = 0\nEnd Function\nSub Vary(v)\nv = v & \"5\"\nEnd Sub\nSub Upper(s As String)\ns = UCase(s)\nEnd Sub\nSub Main()\nDim n As Long, i As Integer, v, s As String, a(1 To 3) As Long\n"
+
+priv fn run_refs(body: str) -> str {
+    run_text("$REFS$body\nEnd Sub\n")
+}
+
+test "ByRef reaches the caller's variable through any depth" {
+    assert run_refs("n = 1\nInc n\nInc (n)\nCall Inc((n))\nIncTwice n\nDebug.Print n") == "4\n"
+    assert run_refs("Inc a(2)\nIncTwice a(2)\nInc (a(2))\nDebug.Print a(1) & a(2)") == "03\n"
+    assert run_refs("Inc 5\nInc n + 1\nInc i + 1\nDebug.Print n & i") == "00\n"
+    assert run_refs("s = \"ab\"\nUpper s\nDebug.Print s") == "AB\n"
+}
+
+test "a Variant parameter writes back in the variable's own type" {
+    assert run_refs("n = 1\nVary n\nDebug.Print n + 1") == "16\n"
+    assert run_refs("v = 1\nVary v\nDebug.Print VarType(v) & v") == "815\n"
+    assert run_refs("i = 4000\nVary i") == "VB4006@14:1"
+    assert run_refs("s = \"x\"\nVary s\nDebug.Print s") == "x5\n"
+}
+
+test "ByRef needs the exact declared type" {
+    assert run_refs("Inc i") == "VB2116@21:5"
+    assert run_refs("Inc v") == "VB2116@21:5"
+    assert run_refs("Inc a(1) + 0") == ""
+    assert run_refs("Inc s") == "VB2116@21:5"
+}
+
+test "an operand is read before a later call changes it" {
+    assert run_refs("n = 5\nDebug.Print n + Take(n)\nDebug.Print n") == "10\n0\n"
+    assert run_refs("n = 5\nDebug.Print n & Take(n) & n") == "550\n"
+    assert run_refs("n = 2\na(2) = 7\na(3) = 9\nDebug.Print a(n) + Take(n)") == "9\n"
+}
+
+test "arrays keep bounds, types and defaults" {
+    let decl = "Dim a(-2 To 3) As Integer, b(2) As String, c() As Double\n"
+    assert run_body("${decl}a(-2) = 7.5\nb(0) = 5\nDebug.Print a(-2) & a(3) & b(0) & b(2) & LBound(a) & UBound(a) & UBound(b)") == "805-232\n"
+    assert run_body("${decl}Debug.Print a(4)") == "VB4009@4:1"
+    assert run_body("${decl}a(-3) = 1") == "VB4009@4:1"
+    assert run_body("${decl}a(0) = 40000") == "VB4006@4:1"
+    assert run_body("${decl}Debug.Print UBound(c)") == "VB4009@4:1"
+    assert run_body("${decl}c(0) = 1") == "VB4009@4:1"
+    assert run_body("${decl}Debug.Print a(1.5) & a(\"2\")") == "00\n"
+}
+
+test "ReDim resizes only dynamic arrays" {
+    let decl = "Dim a() As Long, n As Long\n"
+    assert run_body("${decl}n = 2\nReDim a(1 To n)\na(1) = 5\nReDim Preserve a(1 To 4)\nDebug.Print a(1) & a(4) & UBound(a)\nReDim a(1)\nDebug.Print a(1) & LBound(a)") == "504\n00\n"
+    assert run_body("${decl}ReDim a(1 To 3)\nReDim Preserve a(0 To 3)") == "VB4009@5:1"
+    assert run_body("${decl}ReDim a(5 To 1)") == "VB4009@4:1"
+    assert run_body("Dim a(3) As Long\nReDim a(4)") == "VB2113@4:7"
+    assert run_body("${decl}ReDim a(1) As String") == "VB2113@4:7"
+    assert run_body("ReDim z(2) As Integer\nz(1) = 3\nDebug.Print VarType(z(1))") == "2\n"
+    assert run_text("Option Base 1\nSub Main()\nDim a(3) As Long, b()\nReDim b(2)\nDebug.Print LBound(a) & LBound(b)\nEnd Sub") == "11\n"
+    assert run_body("Dim n As Long\nDim a(n) As Long") == "VB2117@4:5"
+    assert run_body("Dim a(3 To 1) As Long") == "VB2118@3:5"
+}
+
+test "array misuse is rejected" {
+    let decl = "Dim a(3) As Long, n As Long, v\n"
+    assert run_body("${decl}n = a") == "VB2903@4:5"
+    assert run_body("${decl}a = n") == "VB2903@4:1"
+    assert run_body("${decl}n(1) = 2") == "VB2109@4:1"
+    assert run_body("${decl}Debug.Print v(1)") == "VB2903@4:13"
+    assert run_body("${decl}Debug.Print LBound(n)") == "VB2109@4:13"
+}
+
+test "a huge array is refused before it is allocated" {
+    assert run_body("Dim a() As Long\nReDim a(2000000000)") == "VB5004@4:1"
+    assert run_body("Dim a(2000000000) As Long") == "VB5004@1:1"
+    assert run_body("Debug.Print Len(Space(2000000000))") == "VB5004@3:1"
+}
+
+test "Resume Next continues at the next statement" {
+    let head = "Dim n As Long\nOn Error Resume Next\n"
+    assert run_body("${head}n = 1 / 0: Debug.Print \"same line\"\nDebug.Print n & Err.Number & Err.Description") == "same line\n011Division by zero\n"
+    // A failed condition falls into the block, as VBA does.
+    assert run_body("${head}If 1 / 0 Then\nDebug.Print \"in\"\nElse\nDebug.Print \"else\"\nEnd If\nDebug.Print \"after\"") == "in\nafter\n"
+    assert run_body("${head}If n = 0 Then\nn = 1 / 0\nElse\nDebug.Print \"else\"\nEnd If\nDebug.Print \"after\"") == "after\n"
+    assert run_body("${head}For n = 1 To 3\nn = 1 / 0\nNext\nDebug.Print n") == "4\n"
+    assert run_body("${head}Do\nn = n + 1\nLoop Until 1 / 0\nDebug.Print n") == "1\n"
+}
+
+test "a For loop whose header failed raises Error 92 at Next" {
+    assert run_body("Dim n As Long, k As Long\nOn Error Resume Next\nFor n = 1 To 1 / 0\nk = k + 1\nNext\nDebug.Print k & \"|\" & Err.Number") == "1|92\n"
+    assert run_body("Dim n As Long\nGoTo inside\nFor n = 1 To 2\ninside:\nNext") == "VB4092@7:1"
+}
+
+test "On Error GoTo handles, resumes and retries" {
+    let text = "Dim n As Long, d As Long\nOn Error GoTo Fix\nn = 10 / d\nDebug.Print n\nExit Sub\nFix:\nDebug.Print Err.Number\nd = 5\nResume"
+    assert run_body(text) == "11\n2\n"
+    let label = "Dim n As Long\nOn Error GoTo 100\nn = 1 / 0\nDebug.Print \"skipped\"\nDone:\nDebug.Print Err.Number\nExit Sub\n100 Resume Done"
+    assert run_body(label) == "0\n"
+    assert run_body("Resume Next") == "VB4020@3:1"
+}
+
+test "an error inside a handler leaves the procedure" {
+    let text = "Sub Inner()\nOn Error GoTo H\nErr.Raise 5\nExit Sub\nH:\nErr.Raise 1001, \"src\", \"custom\"\nEnd Sub\nSub Main()\nOn Error Resume Next\nInner\nDebug.Print Err.Number & Err.Source & Err.Description\nEnd Sub"
+    assert run_text(text) == "1001srccustom\n"
+    assert run_text(text.replace("On Error Resume Next\n", "")) == "VB4999@6:1"
+}
+
+test "errors unwind to the nearest caller with a handler" {
+    let text = "Function Deep(ByVal n As Long) As Long\nIf n = 0 Then Deep = 1 / n Else Deep = Deep(n - 1)\nEnd Function\nSub Main()\nDim x As Long\nx = 7\nOn Error Resume Next\nx = Deep(5)\nDebug.Print x & Err.Number\nx = 3\nDebug.Print x\nEnd Sub"
+    assert run_text(text) == "711\n3\n"
+    assert run_text(text.replace("On Error Resume Next\n", "")) == "VB4011@2:1"
+}
+
+test "Err is cleared by On Error, Resume and leaving a handler" {
+    let head = "On Error Resume Next\nErr.Raise 13\n"
+    assert run_body("${head}Debug.Print Err\nOn Error GoTo 0\nDebug.Print Err.Number") == "13\n0\n"
+    assert run_body("${head}Err.Clear\nDebug.Print Err.Number & Err.Description") == "0\n"
+    assert run_text("Sub H()\nOn Error GoTo L\nErr.Raise 9\nL:\nEnd Sub\nSub Main()\nH\nDebug.Print Err.Number\nEnd Sub") == "0\n"
+    assert run_body("On Error GoTo H\nErr.Raise 1\nH:\nOn Error GoTo -1\nOn Error GoTo K\nErr.Raise 2\nK:\nDebug.Print Err.Number") == "2\n"
+}
+
+test "no handler ever sees a policy stop" {
+    let limits = Limits { max_instructions: 500, ..Limits.default() }
+    assert run_at("Sub Main()\nOn Error Resume Next\nDo\nErr.Raise 5\nLoop\nEnd Sub", limits).starts_with("VB5002")
+    assert run_text("Sub R()\nOn Error Resume Next\nR\nEnd Sub\nSub Main()\nOn Error GoTo H\nR\nH:\nEnd Sub") == "VB5001@3:1"
+    assert run_text("Sub Main()\nDim a()\nOn Error Resume Next\nReDim a(2000000000)\nEnd Sub") == "VB5004@4:1"
+}
+
+test "labels are checked per procedure" {
+    assert run_body("GoTo Away") == "VB2115@3:6"
+    assert run_body("L:\nl:") == "VB2114@4:1"
+    assert run_text("Sub A()\nL:\nEnd Sub\nSub Main()\nGoTo L\nEnd Sub") == "VB2115@5:6"
+    assert run_body("Dim n As Long\nagain: n = n + 1\nIf n < 3 Then GoTo again\nDebug.Print n") == "3\n"
+}
+
+test "Do and While loops" {
+    let d = "Dim n As Long\n"
+    assert run_body("${d}Do Until n = 3\nn = n + 1\nLoop\nDebug.Print n") == "3\n"
+    assert run_body("${d}Do\nn = n + 1\nLoop While n < 3\nDebug.Print n") == "3\n"
+    assert run_body("${d}Do While False\nn = 9\nLoop\nDebug.Print n") == "0\n"
+    assert run_body("${d}While n < 3\nn = n + 1\nWend\nDebug.Print n") == "3\n"
+    assert run_body("Dim i As Long, j As Long\nDo\nFor i = 1 To 9\nIf i = 4 Then Exit Do\nNext\nLoop\nDebug.Print i\nFor i = 1 To 2\nDo\nExit For\nLoop\nNext\nDebug.Print i") == "4\n1\n"
+    assert run_body("Exit Do") == "VB2110@3:1"
+}
+
+test "For counters of every numeric type" {
+    assert run_body("Dim d As Double, s As String\nFor d = 0 To 1 Step 0.25\ns = s & d & \",\"\nNext\nDebug.Print s & d") == "0,0.25,0.5,0.75,1,1.25\n"
+    assert run_body("Dim i As Integer\nFor i = 32766 To 32767\nNext") == "VB4006@5:1"
+    assert run_body("Dim i As Integer\nFor i = 1 To 40000\nNext") == "VB4006@4:1"
+    assert run_body("Dim v\nFor v = 32767 To 32768\nNext\nDebug.Print VarType(v) & v") == "332769\n"
+    assert run_text("Sub Count(n As Long)\nFor n = 1 To 3\nNext\nEnd Sub\nSub Main()\nDim k As Long\nCount k\nDebug.Print k\nEnd Sub") == "4\n"
+}
+
+test "loop state survives a handler that sits before the loop" {
+    let text = "Dim i As Long, s As String\nGoTo Start\nH:\ns = s & (1 + 2 * 3 - Len(\"abc\")) & (4 > 3)\nResume Next\nStart:\nOn Error GoTo H\nFor i = 1 To 3\nErr.Raise 5\ns = s & i\nNext\nDebug.Print s"
+    assert run_body(text) == "4True14True24True3\n"
+}
+
+test "Select Case on Variants, Doubles and Null" {
+    let f = "Function F(ByVal v) As String\nSelect Case v\nCase \"x\", \"y\"\nF = \"b\"\nCase 1 To 1.5\nF = \"a\"\nCase Else\nF = \"c\"\nEnd Select\nEnd Function\nSub Main()\n"
+    assert run_text("${f}Debug.Print F(1.25) & F(\"y\") & F(2) & F(Null)\nEnd Sub") == "abcc\n"
+}
+
+test "one very long line lexes in linear time" {
+    let line = "x = 1"
+    for _ in 0..200_000u64 {
+        line.push(": x=1")
+    }
+    let out = lex_source(0u32, "t.bas", line)
+    let last = out.tokens[out.tokens.len() - 1].span
+    assert last.line == 1u32
+    assert last.col.to_u64() == line.len() + 1
+}
+
+test "cursor spans equal spans computed from scratch" {
+    let sf = SourceFile.new(0u32, "t.bas", "aé\r\n\r\n\u{1F600}b\rc\n\n")
+    let cursor = LineCursor.new()
+    for at in 0..=sf.len() {
+        assert sf.span_after(mut cursor, at, at + 2) == sf.span_at(at, at + 2)
+    }
+    assert sf.span_after(mut cursor, 0, 1) == sf.span_at(0, 1)
+}
+
+test "verifier rejects misuse of the added banks" {
+    let bad: [(Instr, str)] = [
+        (.BinaryDouble { op: .Lt, dst: 0u16, lhs: 0u16, rhs: 0u16 }, "4 VB3015"),
+        (.BinaryVar { op: .Eq, dst: 0u16, lhs: 0u16, rhs: 0u16 }, "4 VB3015"),
+        (.CompareVar { op: .Add, mode: .Dynamic, dst: 0u16, lhs: 0u16, rhs: 0u16 }, "4 VB3015"),
+        (.ToVar { dst: 0u16, src: 0u16, ty: .Double }, "2 VB3004"),
+        (.LoadElem { dst: 0u16, array: 0u16, index: 0u16, ty: .Long }, "1 VB3013"),
+        (.RefElem { dst: 0u16, array: 0u16, index: 0u16 }, "2 VB3004"),
+        (.SetHandler { mode: .GoToLabel { target_ip: 9u32 } }, "2 VB3016"),
+        (.ResumeLabel { target: 9u32 }, "1 VB3006"),
+        (.CallBuiltin { id: .Len, dst: 0u16, arg_start: 0u32, arg_count: 1u16 }, "2 VB3004"),
+        (.ReturnDouble { src: 0u16 }, "2 VB3010"),
+    ]
+    for case in bad {
+        assert verify_code(case.0) == case.1
+    }
+}

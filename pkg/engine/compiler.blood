@@ -9,50 +9,35 @@ namespace engine
 
 priv const MAX_BIND_DIAGNOSTICS: u64 = 32
 priv const MAX_BANK_REGS: u32 = 65_535u32
+priv const ERR_LOOP_NOT_INITIALIZED: i32 = 92i32
 
-/// VBA library names. Using one is valid, but none is implemented yet.
-priv const INTRINSIC_NAMES: str = " abs array asc ascw atn beep cbool cbyte ccur cdate cdbl cdec chr chrw cint clng clnglng clngptr cos createobject csng cstr curdir cvar cverr dateadd datediff datepart dateserial datevalue day dir doevents environ err error exp fix format getobject hex hour iif inputbox instr instrrev int isarray isdate isempty iserror ismissing isnull isnumeric isobject join lbound lcase left len log ltrim mid minute month msgbox now oct qbcolor randomize replace rgb right rnd round rtrim second sgn shell sin space split sqr str strcomp strconv strreverse tan time timer timeserial timevalue trim typename ubound ucase val vartype vbcr vbcrlf vblf vbnewline vbnullstring vbtab weekday year "
+/// VBA library names that are valid but not implemented yet.
+priv const UNSUPPORTED_LIBRARY_NAMES: str = " array asc ascw atn beep cbyte ccur cdate cdec chr chr$ chrw clnglng clngptr cos createobject csng curdir date$ dateadd datediff datepart dateserial datevalue day dir doevents environ erl error exp format format$ getobject hex hex$ hour iif inputbox instrrev isarray isdate ismissing isnumeric isobject join log minute month msgbox now oct qbcolor randomize rgb rnd round second shell sin split str str$ strcomp strconv string$ strreverse tan time timer timeserial timevalue typename val weekday year "
 
-/// Static type of a value. Integer shares the Long bank and arises only from
-/// literals, Booleans and operations on them.
-@derive(Copy, Eq, Show)
-priv enum ValueType {
-    Integer,
-    Long,
-    Bool,
-    Str,
-}
-
-/// A register together with the static type of what it holds.
+/// A register together with the declared type of what it holds.
 @derive(Copy, Eq, Show)
 priv struct Value {
-    ty: ValueType,
+    ty: VbaArrayElemKind,
     reg: u16,
 }
 
-priv fn reg_kind_of(ty: TypeName) -> RegKind {
-    match ty {
-        .Long => .Long,
-        .Boolean => .Bool,
-        .String => .Str,
-    }
-}
-
-priv fn value_of(kind: RegKind, reg: u16) -> Value {
-    let ty: ValueType = match kind {
-        .Long => .Long,
-        .Bool => .Bool,
-        .Str => .Str,
-    }
-    Value { ty, reg }
-}
-
 priv fn Value.kind(v: Value) -> RegKind {
-    match v.ty {
-        .Integer | .Long => .Long,
-        .Bool => .Bool,
-        .Str => .Str,
-    }
+    bank_of(v.ty)
+}
+
+/// Where a variable lives.
+@derive(Copy, Eq, Show)
+priv enum Place {
+    Reg { reg: u16 },
+    /// A ByRef parameter: a Ref register that names storage of a caller.
+    Ref { reg: u16 },
+    Array { index: u16, is_fixed: bool },
+}
+
+@derive(Copy, Eq, Show)
+priv struct Variable {
+    ty: VbaArrayElemKind,
+    place: Place,
 }
 
 /// Register allocator for one bank. Registers below `base` belong to variables
@@ -64,21 +49,82 @@ priv struct Bank {
     max: u32,
 }
 
+priv const EMPTY_BANK: Bank = Bank { base: 0u32, next: 0u32, max: 0u32 }
+
+priv struct Banks {
+    longs: Bank,
+    bools: Bank,
+    strs: Bank,
+    doubles: Bank,
+    vars: Bank,
+    refs: Bank,
+}
+
+priv fn Banks.new() -> Banks {
+    Banks {
+        longs: EMPTY_BANK,
+        bools: EMPTY_BANK,
+        strs: EMPTY_BANK,
+        doubles: EMPTY_BANK,
+        vars: EMPTY_BANK,
+        refs: EMPTY_BANK,
+    }
+}
+
+priv fn Banks.get(b: Banks, kind: RegKind) -> Bank {
+    match kind {
+        .Long => b.longs,
+        .Bool => b.bools,
+        .Str => b.strs,
+        .Double => b.doubles,
+        .Var => b.vars,
+        .Ref => b.refs,
+    }
+}
+
+priv fn Banks.set(mut b: Banks, kind: RegKind, bank: Bank) {
+    match kind {
+        .Long => b.longs = bank,
+        .Bool => b.bools = bank,
+        .Str => b.strs = bank,
+        .Double => b.doubles = bank,
+        .Var => b.vars = bank,
+        .Ref => b.refs = bank,
+    }
+}
+
+priv const ALL_KINDS: [RegKind; 6] = [.Long, .Bool, .Str, .Double, .Var, .Ref]
+
+@derive(Copy)
+priv struct ParamSig {
+    ty: VbaArrayElemKind,
+    by_ref: bool,
+}
+
 priv struct ProcSig {
     name: str,
     is_function: bool,
-    params: Vec<RegKind>,
-    result: RegKind,
+    params: Vec<ParamSig>,
+    result: VbaArrayElemKind,
 }
 
 priv struct LoopScope {
+    /// Counter of a For loop, or empty for a Do loop.
     var_name: str,
     exits: Vec<u32>,
+}
+
+/// A jump whose label may still be ahead.
+priv struct LabelUse {
+    at: u32,
+    label: str,
+    span: Span,
 }
 
 priv struct Compiler {
     module_name: str,
     option_explicit: bool,
+    option_base: i32,
     sigs: Vec<ProcSig>,
     sig_ids: Map<str, u32>,
     string_consts: Vec<str>,
@@ -87,20 +133,20 @@ priv struct Compiler {
 
     // State of the procedure being compiled.
     proc_id: u32,
-    result: Option<Value>,
-    vars: Map<str, Value>,
-    /// Registers of all locals in source order, and how many are declared so far.
-    local_slots: Vec<Value>,
-    locals_declared: u64,
+    has_jumps: bool,
+    result: Option<Variable>,
+    vars: Map<str, Variable>,
     unknown: Set<str>,
     loops: Vec<LoopScope>,
-    longs: Bank,
-    bools: Bank,
-    strs: Bank,
+    labels: Map<str, u32>,
+    label_uses: Vec<LabelUse>,
+    banks: Banks,
     line: u32,
     code: Vec<Instr>,
     stmt_lines: Vec<u32>,
+    stmt_starts: Vec<u32>,
     call_arg_regs: Vec<u16>,
+    arrays: Vec<ArrayDecl>,
 }
 
 // ---- Diagnostics --------------------------------------------------------
@@ -130,7 +176,7 @@ priv fn Compiler.unsupported(mut c: Compiler, code: str, message: str, span: Spa
 /// Reports an unresolved name once per procedure.
 priv fn Compiler.report_unknown(mut c: Compiler, name: str, is_call: bool, span: Span) {
     let key = ascii_lower(name)
-    if word_in(INTRINSIC_NAMES, key) {
+    if word_in(UNSUPPORTED_LIBRARY_NAMES, key) {
         c.unsupported("VB2920", "library name '$name' is not supported yet", span)
         return
     }
@@ -139,34 +185,16 @@ priv fn Compiler.report_unknown(mut c: Compiler, name: str, is_call: bool, span:
     }
     if is_call {
         c.invalid("VB2102", "procedure '$name' is not defined", span)
-    } else if c.option_explicit {
-        c.invalid("VB2103", "variable '$name' is not declared (Option Explicit)", span)
     } else {
-        c.unsupported("VB2901", "variable '$name' is not declared, and implicit Variant is not supported yet", span)
+        c.invalid("VB2103", "variable '$name' is not declared (Option Explicit)", span)
     }
 }
 
 // ---- Registers and code -------------------------------------------------
 
-priv fn Compiler.bank(c: Compiler, kind: RegKind) -> Bank {
-    match kind {
-        .Long => c.longs,
-        .Bool => c.bools,
-        .Str => c.strs,
-    }
-}
-
-priv fn Compiler.set_bank(mut c: Compiler, kind: RegKind, bank: Bank) {
-    match kind {
-        .Long => c.longs = bank,
-        .Bool => c.bools = bank,
-        .Str => c.strs = bank,
-    }
-}
-
 /// Allocates a temporary register.
 priv fn Compiler.temp(mut c: Compiler, kind: RegKind) -> u16 {
-    let bank = c.bank(kind)
+    let bank = c.banks.get(kind)
     if bank.next >= MAX_BANK_REGS {
         let span = Span { line: c.line, ..Span {} }
         c.report(.PolicyStop, "VB0005", "procedure needs too many registers", span)
@@ -174,22 +202,50 @@ priv fn Compiler.temp(mut c: Compiler, kind: RegKind) -> u16 {
     }
     let reg = bank.next.to_u16()
     let next = bank.next + 1u32
-    c.set_bank(kind, Bank { next, max: std.num.max(bank.max, next), ..bank })
+    c.banks.set(kind, Bank { next, max: std.num.max(bank.max, next), ..bank })
     reg
 }
 
-/// Keeps every live temporary to the procedure end. A block that calls this sets
-/// those registers each time it is entered, so earlier reuse is harmless.
+priv fn Compiler.temp_of(mut c: Compiler, ty: VbaArrayElemKind) -> Value {
+    Value { ty, reg: c.temp(bank_of(ty)) }
+}
+
+/// Makes the next allocations use registers that no earlier code has touched.
+/// Anything that stays live across statements needs this: code before it can run
+/// again through a loop or a jump and would overwrite a shared register.
+priv fn Compiler.use_fresh_registers(mut c: Compiler) {
+    for kind in ALL_KINDS {
+        let bank = c.banks.get(kind)
+        c.banks.set(kind, Bank { next: bank.max, ..bank })
+    }
+}
+
+/// Reserves every live temporary to the procedure end.
 priv fn Compiler.keep_temps(mut c: Compiler) {
-    c.longs.base = c.longs.next
-    c.bools.base = c.bools.next
-    c.strs.base = c.strs.next
+    for kind in ALL_KINDS {
+        let bank = c.banks.get(kind)
+        c.banks.set(kind, Bank { base: bank.next, ..bank })
+    }
 }
 
 priv fn Compiler.release_temps(mut c: Compiler) {
-    c.longs.next = c.longs.base
-    c.bools.next = c.bools.base
-    c.strs.next = c.strs.base
+    for kind in ALL_KINDS {
+        let bank = c.banks.get(kind)
+        c.banks.set(kind, Bank { next: bank.base, ..bank })
+    }
+}
+
+/// Allocates a register that lasts to the procedure end.
+priv fn Compiler.new_slot(mut c: Compiler, kind: RegKind) -> u16 {
+    c.use_fresh_registers()
+    let reg = c.temp(kind)
+    c.keep_temps()
+    reg
+}
+
+/// Whether a value sits in a register that later statements can still read.
+priv fn Compiler.is_kept(c: Compiler, v: Value) -> bool {
+    v.reg.to_u32() < c.banks.get(v.kind()).base
 }
 
 /// Uses the wanted register when it is in the right bank, else a temporary.
@@ -211,6 +267,15 @@ priv fn Compiler.here(c: Compiler) -> u32 {
     c.code.len().to_u32()
 }
 
+/// Starts a new statement for `Resume` and `Resume Next`.
+priv fn Compiler.mark_stmt(mut c: Compiler) {
+    let at = c.here()
+    let count = c.stmt_starts.len()
+    if count == 0 || c.stmt_starts[count - 1] != at {
+        c.stmt_starts.push(at)
+    }
+}
+
 /// Emits a jump whose target is filled in later by `patch`.
 priv fn Compiler.emit_jump(mut c: Compiler) -> u32 {
     let at = c.here()
@@ -224,15 +289,26 @@ priv fn Compiler.emit_jump_if_false(mut c: Compiler, cond: u16) -> u32 {
     at
 }
 
+priv fn Compiler.patch_to(mut c: Compiler, at: u32, target: u32) {
+    let i = at.to_u64()
+    let instr = c.code[i]
+    c.code[i] = match instr {
+        .JumpIfFalse { cond, .. } => .JumpIfFalse { cond, target },
+        .SetHandler { .. } => .SetHandler { mode: .GoToLabel { target_ip: target } },
+        .ResumeLabel { .. } => .ResumeLabel { target },
+        _ => .Jump { target },
+    }
+}
+
 /// Points the jump at `at` to the next instruction.
 priv fn Compiler.patch(mut c: Compiler, at: u32) {
     let target = c.here()
-    let i = at.to_u64()
-    let instr = c.code[i]
-    if instr is .JumpIfFalse { cond, .. } {
-        c.code[i] = .JumpIfFalse { cond, target }
-    } else {
-        c.code[i] = .Jump { target }
+    c.patch_to(at, target)
+}
+
+priv fn Compiler.patch_all(mut c: Compiler, jumps: [u32]) {
+    for at in jumps {
+        c.patch(at)
     }
 }
 
@@ -240,11 +316,21 @@ priv fn Compiler.emit_move(mut c: Compiler, dst: Value, src: Value) {
     if dst.reg == src.reg {
         return
     }
-    match dst.kind() {
-        .Long => c.emit(.MoveLong { dst: dst.reg, src: src.reg }),
-        .Bool => c.emit(.MoveBool { dst: dst.reg, src: src.reg }),
-        .Str => c.emit(.MoveStr { dst: dst.reg, src: src.reg }),
+    let d = dst.reg
+    let s = src.reg
+    match dst.ty {
+        .Integer | .Long => c.emit(.MoveLong { dst: d, src: s }),
+        .Bool => c.emit(.MoveBool { dst: d, src: s }),
+        .Str => c.emit(.MoveStr { dst: d, src: s }),
+        .Double => c.emit(.MoveDouble { dst: d, src: s }),
+        .Variant => c.emit(.MoveVar { dst: d, src: s }),
     }
+}
+
+priv fn Compiler.copy_to_temp(mut c: Compiler, v: Value) -> Value {
+    let copy = c.temp_of(v.ty)
+    c.emit_move(copy, v)
+    copy
 }
 
 priv fn Compiler.string_const(mut c: Compiler, text: str) -> u32 {
@@ -257,109 +343,91 @@ priv fn Compiler.string_const(mut c: Compiler, text: str) -> u32 {
     id
 }
 
+priv fn Compiler.emit_str(mut c: Compiler, text: str, want: Option<Value>) -> Value {
+    let const_id = c.string_const(text)
+    let dst = c.dest(.Str, want)
+    c.emit(.ConstStr { dst, const_id })
+    Value { ty: .Str, reg: dst }
+}
+
+priv fn Compiler.emit_whole(mut c: Compiler, val: i32, is_integer: bool, want: Option<Value>) -> Value {
+    let dst = c.dest(.Long, want)
+    c.emit(.ConstLong { dst, val })
+    Value { ty: if is_integer { .Integer } else { .Long }, reg: dst }
+}
+
 // ---- Conversions --------------------------------------------------------
 
 /// Converts a value to a declared type with VBA's implicit rules. The result may
-/// be the source register itself when no conversion is needed.
-priv fn Compiler.convert(mut c: Compiler, v: Value, to: RegKind, want: Option<Value>, span: Span) -> Option<Value> {
-    if v.kind() == to {
-        return .Some(v)
+/// be the source register itself when the bits already fit.
+priv fn Compiler.convert(mut c: Compiler, v: Value, to: VbaArrayElemKind, want: Option<Value>) -> Value {
+    if v.ty == to {
+        return v
     }
-    if v.ty == .Str {
-        c.unsupported("VB2921", "implicit conversion from String is not supported yet", span)
-        return .None
+    let src = v.reg
+    if v.kind() == .Long && bank_of(to) == .Long {
+        if to == .Integer {
+            c.emit(.CheckInteger { src })
+        }
+        return Value { ty: to, reg: src }
     }
-    let dst = c.dest(to, want)
-    match (v.kind(), to) {
-        (.Bool, .Long) => c.emit(.BoolToLong { dst, src: v.reg }),
-        (.Long, .Bool) => c.emit(.LongToBool { dst, src: v.reg }),
-        (.Long, .Str) => c.emit(.LongToStr { dst, src: v.reg }),
-        (.Bool, .Str) => c.emit(.BoolToStr { dst, src: v.reg }),
-        _ => {},
+    let direct = match (v.kind(), to) {
+        (.Bool, .Integer) | (.Bool, .Long) | (.Bool, .Str) | (.Long, .Bool) | (.Long, .Str) | (.Long, .Double) => true,
+        _ => to == .Variant || v.ty == .Variant,
     }
-    .Some(value_of(to, dst))
+    if !direct {
+        // The other pairs share the Variant conversion rules.
+        let boxed = c.convert(v, .Variant, .None)
+        return c.convert(boxed, to, want)
+    }
+    let dst = c.dest(bank_of(to), want)
+    if to == .Variant {
+        c.emit(.ToVar { dst, src, ty: v.ty })
+    } else if v.ty == .Variant {
+        c.emit(.FromVar { dst, src, ty: to })
+    } else if to == .Bool {
+        c.emit(.LongToBool { dst, src })
+    } else if to == .Double {
+        c.emit(.LongToDouble { dst, src })
+    } else if to == .Str {
+        c.emit(if v.ty == .Bool { .BoolToStr { dst, src } } else { .LongToStr { dst, src } })
+    } else {
+        c.emit(.BoolToLong { dst, src })
+    }
+    Value { ty: to, reg: dst }
 }
 
-/// Converts an operand for arithmetic, where a Boolean counts as an Integer.
-priv fn Compiler.numeric(mut c: Compiler, v: Value, span: Span) -> Option<Value> {
-    let .Some(n) = c.convert(v, .Long, .None, span) else { return .None }
-    .Some(if v.ty == .Bool { Value { ty: .Integer, reg: n.reg } } else { n })
+/// Condition value of an expression. Unlike a conversion to Boolean, Null in a
+/// Variant counts as False.
+priv fn Compiler.truth(mut c: Compiler, v: Value, want: Option<Value>) -> Value {
+    if v.ty != .Variant {
+        return c.convert(v, .Bool, want)
+    }
+    let dst = c.dest(.Bool, want)
+    c.emit(.TruthVar { dst, src: v.reg })
+    Value { ty: .Bool, reg: dst }
 }
 
 /// Binds an expression and leaves its value, converted, in exactly `dst`.
 priv fn Compiler.bind_into(mut c: Compiler, m: Module, id: u32, dst: Value) {
     let .Some(v) = c.bind_expr(m, id, .Some(dst)) else { return }
-    let span = m.exprs[id.to_u64()].span
-    let .Some(converted) = c.convert(v, dst.kind(), .Some(dst), span) else { return }
+    c.move_into(v, dst)
+}
+
+priv fn Compiler.move_into(mut c: Compiler, v: Value, dst: Value) {
+    let converted = c.convert(v, dst.ty, .Some(dst))
     c.emit_move(dst, converted)
 }
 
-priv fn Compiler.bind_as(mut c: Compiler, m: Module, id: u32, kind: RegKind) -> Option<Value> {
+priv fn Compiler.bind_as(mut c: Compiler, m: Module, id: u32, ty: VbaArrayElemKind) -> Option<Value> {
     let .Some(v) = c.bind_expr(m, id, .None) else { return .None }
-    c.convert(v, kind, .None, m.exprs[id.to_u64()].span)
+    .Some(c.convert(v, ty, .None))
 }
 
-// ---- Expressions --------------------------------------------------------
+// ---- Variables ----------------------------------------------------------
 
-/// Binds an expression and returns where its value lives. A variable yields its
-/// own register: arguments are ByVal, so no call can change it before use.
-/// `want` is a destination hint that only the last instruction may write.
-priv fn Compiler.bind_expr(mut c: Compiler, m: Module, id: u32, want: Option<Value>) -> Option<Value> {
-    let expr = m.exprs[id.to_u64()]
-    match expr.kind {
-        .IntLit { val, is_integer } => {
-            let dst = c.dest(.Long, want)
-            c.emit(.ConstLong { dst, val })
-            .Some(Value { ty: if is_integer { .Integer } else { .Long }, reg: dst })
-        },
-        .StrLit { val } => {
-            let const_id = c.string_const(val)
-            let dst = c.dest(.Str, want)
-            c.emit(.ConstStr { dst, const_id })
-            .Some(value_of(.Str, dst))
-        },
-        .BoolLit { val } => {
-            let dst = c.dest(.Bool, want)
-            c.emit(.ConstBool { dst, val })
-            .Some(value_of(.Bool, dst))
-        },
-        .Paren { inner } => c.bind_expr(m, inner, want),
-        .Name { name } => c.bind_name(m, name, want, expr.span),
-        .Call { name, args } => {
-            if c.vars.contains(ascii_lower(name)) {
-                c.invalid("VB2109", "'$name' is a variable, not a function or array", expr.span)
-                return .None
-            }
-            c.bind_function_call(m, name, args.view_of(), want, expr.span)
-        },
-        .Unary { op, operand } => c.bind_unary(m, op, operand, want),
-        .Binary { op, lhs, rhs } => {
-            let .Some(a) = c.bind_expr(m, lhs, .None) else {
-                // Still bind the other side, so its errors are reported too.
-                let _ = c.bind_expr(m, rhs, .None)
-                return .None
-            }
-            let .Some(b) = c.bind_expr(m, rhs, .None) else { return .None }
-            c.apply_binary(op, a, b, want, expr.span)
-        },
-    }
-}
-
-/// A bare name is a variable, then the result slot of the running function, then
-/// a call without arguments.
-priv fn Compiler.bind_name(mut c: Compiler, m: Module, name: str, want: Option<Value>, span: Span) -> Option<Value> {
-    if c.assignable(name) is .Some(v) {
-        return .Some(v)
-    }
-    if c.sig_ids.contains(ascii_lower(name)) {
-        return c.bind_function_call(m, name, [], want, span)
-    }
-    c.report_unknown(name, false, span)
-    .None
-}
-
-/// Register of a variable, or of the result slot when `name` is the running function.
-priv fn Compiler.assignable(c: Compiler, name: str) -> Option<Value> {
+/// A variable, or the result slot when `name` is the running function.
+priv fn Compiler.find_variable(c: Compiler, name: str) -> Option<Variable> {
     if c.vars.lookup(ascii_lower(name)) is .Some(v) {
         return .Some(v)
     }
@@ -369,132 +437,497 @@ priv fn Compiler.assignable(c: Compiler, name: str) -> Option<Value> {
     .None
 }
 
+/// Like `find_variable`, but declares an unknown name as a Variant when the
+/// module has no `Option Explicit`.
+priv fn Compiler.find_or_declare(mut c: Compiler, name: str) -> Option<Variable> {
+    if c.find_variable(name) is .Some(v) {
+        return .Some(v)
+    }
+    let key = ascii_lower(name)
+    if c.option_explicit || c.sig_ids.contains(key) || word_in(UNSUPPORTED_LIBRARY_NAMES, key) {
+        return .None
+    }
+    let v = Variable { ty: .Variant, place: .Reg { reg: c.new_slot(.Var) } }
+    c.vars.insert(move key, v)
+    .Some(v)
+}
+
+/// Reads a scalar variable. A plain local yields its own register.
+priv fn Compiler.read_variable(mut c: Compiler, v: Variable, name: str, want: Option<Value>, span: Span) -> Option<Value> {
+    match v.place {
+        .Reg { reg } => .Some(Value { ty: v.ty, reg }),
+        .Ref { reg } => {
+            let dst = c.dest(bank_of(v.ty), want)
+            c.emit(.LoadRef { dst, src: reg, ty: v.ty })
+            .Some(Value { ty: v.ty, reg: dst })
+        },
+        .Array { .. } => {
+            c.unsupported("VB2903", "using the whole array '$name' as a value is not supported yet", span)
+            .None
+        },
+    }
+}
+
+/// Stores a value in a scalar variable. The caller has rejected arrays.
+priv fn Compiler.write_variable(mut c: Compiler, dst: Variable, v: Value) {
+    match dst.place {
+        .Reg { reg } => c.move_into(v, Value { ty: dst.ty, reg }),
+        .Ref { reg } => {
+            let converted = c.convert(v, dst.ty, .None)
+            c.emit(.StoreRef { dst: reg, src: converted.reg, ty: dst.ty })
+        },
+        .Array { .. } => {},
+    }
+}
+
+/// Whether evaluating an expression can run user code, which may change this
+/// procedure's variables through ByRef.
+priv fn Compiler.may_call(c: Compiler, m: Module, id: u32) -> bool {
+    match m.exprs[id.to_u64()].kind {
+        .Paren { inner } => c.may_call(m, inner),
+        .Unary { operand, .. } => c.may_call(m, operand),
+        .Binary { lhs, rhs, .. } => c.may_call(m, lhs) || c.may_call(m, rhs),
+        .Name { name } => c.find_variable(name).is_none() && c.sig_ids.contains(ascii_lower(name)),
+        .Call { name, args } => {
+            (!c.vars.contains(ascii_lower(name)) && c.sig_ids.contains(ascii_lower(name))) || c.any_may_call(m, args.view_of())
+        },
+        _ => false,
+    }
+}
+
+priv fn Compiler.any_may_call(c: Compiler, m: Module, ids: [u32]) -> bool {
+    for id in ids {
+        if c.may_call(m, id) {
+            return true
+        }
+    }
+    false
+}
+
+/// Protects an operand that is already evaluated from later calls.
+priv fn Compiler.hold(mut c: Compiler, v: Value, m: Module, later: [u32]) -> Value {
+    if c.is_kept(v) && c.any_may_call(m, later) { c.copy_to_temp(v) } else { v }
+}
+
+// ---- Expressions --------------------------------------------------------
+
+/// Binds an expression and returns where its value lives.
+/// `want` is a destination hint that only the last instruction may write.
+priv fn Compiler.bind_expr(mut c: Compiler, m: Module, id: u32, want: Option<Value>) -> Option<Value> {
+    let expr = m.exprs[id.to_u64()]
+    match expr.kind {
+        .IntLit { val, is_integer } => .Some(c.emit_whole(val, is_integer, want)),
+        .DblLit { val } => {
+            let dst = c.dest(.Double, want)
+            c.emit(.ConstDouble { dst, val })
+            .Some(Value { ty: .Double, reg: dst })
+        },
+        .StrLit { val } => .Some(c.emit_str(val, want)),
+        .BoolLit { val } => {
+            let dst = c.dest(.Bool, want)
+            c.emit(.ConstBool { dst, val })
+            .Some(Value { ty: .Bool, reg: dst })
+        },
+        .EmptyLit => {
+            let dst = c.dest(.Var, want)
+            c.emit(.ConstEmpty { dst })
+            .Some(Value { ty: .Variant, reg: dst })
+        },
+        .NullLit => {
+            let dst = c.dest(.Var, want)
+            c.emit(.ConstNull { dst })
+            .Some(Value { ty: .Variant, reg: dst })
+        },
+        .ErrField { field } => .Some(c.bind_err_field(field, want)),
+        .Paren { inner } => c.bind_expr(m, inner, want),
+        .Name { name } => c.bind_name(m, name, want, expr.span),
+        .Call { name, args } => c.bind_call_expr(m, name, args.view_of(), want, expr.span),
+        .Unary { op, operand } => c.bind_unary(m, op, operand, want),
+        .Binary { op, lhs, rhs } => {
+            let .Some(a) = c.bind_expr(m, lhs, .None) else {
+                // Still bind the other side, so its errors are reported too.
+                let _ = c.bind_expr(m, rhs, .None)
+                return .None
+            }
+            let held = c.hold(a, m, [rhs])
+            let .Some(b) = c.bind_expr(m, rhs, .None) else { return .None }
+            .Some(c.apply_binary(op, held, b, want))
+        },
+    }
+}
+
+priv fn Compiler.bind_err_field(mut c: Compiler, field: ErrField, want: Option<Value>) -> Value {
+    if field == .Number {
+        let dst = c.dest(.Long, want)
+        c.emit(.ErrNumber { dst })
+        return Value { ty: .Long, reg: dst }
+    }
+    let dst = c.dest(.Str, want)
+    c.emit(.ErrText { dst, is_source: field == .Source })
+    Value { ty: .Str, reg: dst }
+}
+
+/// Resolution order: variable or own result, procedure, library constant, `Err`.
+priv fn Compiler.bind_name(mut c: Compiler, m: Module, name: str, want: Option<Value>, span: Span) -> Option<Value> {
+    if c.find_variable(name) is .Some(v) {
+        return c.read_variable(v, name, want, span)
+    }
+    let key = ascii_lower(name)
+    if c.sig_ids.contains(key) {
+        return c.bind_function_call(m, name, [], want, span)
+    }
+    if find_library_constant(key) is .Some(constant) {
+        return match constant {
+            .Str(s) => .Some(c.emit_str(s, want)),
+            .Long(n) => .Some(c.emit_whole(n, false, want)),
+            _ => .None,
+        }
+    }
+    if key == "err" {
+        return .Some(c.bind_err_field(.Number, want))
+    }
+    if find_library_name(key).is_some() {
+        c.invalid("VB2105", "'$name' needs arguments", span)
+        return .None
+    }
+    if c.find_or_declare(name) is .Some(v) {
+        return c.read_variable(v, name, want, span)
+    }
+    c.report_unknown(name, false, span)
+    .None
+}
+
+/// Binds `name(args)`: an array element, a function call or a library call.
+priv fn Compiler.bind_call_expr(
+    mut c: Compiler,
+    m: Module,
+    name: str,
+    args: [u32],
+    want: Option<Value>,
+    span: Span,
+) -> Option<Value> {
+    let key = ascii_lower(name)
+    if c.vars.lookup(key) is .Some(v) {
+        let .Some(array) = c.array_of(v, name, span) else { return .None }
+        let .Some(index) = c.bind_index(m, args, span) else { return .None }
+        let dst = c.dest(bank_of(v.ty), want)
+        c.emit(.LoadElem { dst, array, index: index.reg, ty: v.ty })
+        return .Some(Value { ty: v.ty, reg: dst })
+    }
+    if !c.sig_ids.contains(key) {
+        if find_library_name(key) is .Some(target) {
+            return c.bind_library_call(m, target, name, args, want, span)
+        }
+    }
+    c.bind_function_call(m, name, args, want, span)
+}
+
+/// Array index of a variable, or a diagnostic when it is not an array.
+priv fn Compiler.array_of(mut c: Compiler, v: Variable, name: str, span: Span) -> Option<u16> {
+    if v.place is .Array { index, .. } {
+        return .Some(index)
+    }
+    if v.ty == .Variant {
+        c.unsupported("VB2903", "indexing the Variant '$name' is not supported yet", span)
+    } else {
+        c.invalid("VB2109", "'$name' is a variable, not a function or array", span)
+    }
+    .None
+}
+
+priv fn Compiler.bind_index(mut c: Compiler, m: Module, args: [u32], span: Span) -> Option<Value> {
+    if args.len != 1 {
+        c.unsupported("VB2903", "arrays with several dimensions are not supported yet", span)
+        return .None
+    }
+    c.bind_as(m, args[0], .Long)
+}
+
+priv fn Compiler.bind_library_call(
+    mut c: Compiler,
+    m: Module,
+    target: LibraryName,
+    name: str,
+    args: [u32],
+    want: Option<Value>,
+    span: Span,
+) -> Option<Value> {
+    match target {
+        .Convert { to } => {
+            if !c.check_arg_count(name, args.len, 1, 1, span) {
+                return .None
+            }
+            let .Some(v) = c.bind_expr(m, args[0], .None) else { return .None }
+            .Some(c.convert(v, to, want))
+        },
+        .Bound { upper } => {
+            if args.len == 2 {
+                c.unsupported("VB2903", "arrays with several dimensions are not supported yet", span)
+                return .None
+            }
+            if !c.check_arg_count(name, args.len, 1, 2, span) {
+                return .None
+            }
+            if m.exprs[args[0].to_u64()].kind is .Name { name: array_name } {
+                if c.vars.lookup(ascii_lower(array_name)) is .Some(v) {
+                    let .Some(array) = c.array_of(v, array_name, span) else { return .None }
+                    let dst = c.dest(.Long, want)
+                    c.emit(.ArrayBound { dst, array, is_upper: upper })
+                    return .Some(Value { ty: .Long, reg: dst })
+                }
+            }
+            c.invalid("VB2109", "'$name' needs the name of an array", span)
+            .None
+        },
+        .Function { id, result } => {
+            let arity = builtin_arity(id)
+            if !c.check_arg_count(name, args.len, arity.0, arity.1, span) {
+                return .None
+            }
+            let values: Vec<Value> = []
+            let any_variant = false
+            for i in 0..args.len {
+                let .Some(v) = c.bind_expr(m, args[i], .None) else { return .None }
+                any_variant = any_variant || v.ty == .Variant
+                values.push(c.hold(v, m, args[i + 1..args.len]))
+            }
+            if id == .Len && !any_variant && values[0].ty != .Str {
+                // For a declared number VBA returns its storage size instead.
+                c.unsupported("VB2920", "'Len' of a declared number is not supported yet", span)
+                return .None
+            }
+            let start = c.call_arg_regs.len().to_u32()
+            for v in values {
+                let boxed = c.convert(v, .Variant, .None)
+                c.call_arg_regs.push(boxed.reg)
+            }
+            // `Len` of text is a Long. Only a Variant argument can make it Null.
+            let ty: VbaArrayElemKind = if id == .Len && !any_variant { .Long } else { result }
+            let raw = c.dest(.Var, if ty == .Variant { want } else { .None })
+            c.emit(.CallBuiltin { id, dst: raw, arg_start: start, arg_count: args.len.to_u16() })
+            .Some(c.convert(Value { ty: .Variant, reg: raw }, ty, want))
+        },
+    }
+}
+
 priv fn Compiler.bind_unary(mut c: Compiler, m: Module, op: UnaryOp, operand: u32, want: Option<Value>) -> Option<Value> {
-    let span = m.exprs[operand.to_u64()].span
     if op == .Neg {
         // A literal is never the most negative value, so negating it cannot overflow.
         if m.exprs[operand.to_u64()].kind is .IntLit { val, is_integer } {
-            let dst = c.dest(.Long, want)
-            c.emit(.ConstLong { dst, val: 0i32 - val })
-            return .Some(Value { ty: if is_integer { .Integer } else { .Long }, reg: dst })
+            return .Some(c.emit_whole(0i32 - val, is_integer, want))
         }
     }
     let .Some(raw) = c.bind_expr(m, operand, .None) else { return .None }
-    if op == .Not && raw.ty == .Bool {
+    if op == .Not {
+        return .Some(c.apply_not(raw, want))
+    }
+    match raw.ty {
+        .Variant => {
+            let zero = c.emit_whole(0i32, true, .None)
+            .Some(c.apply_binary(.Sub, zero, raw, want))
+        },
+        .Double | .Str => {
+            let v = c.convert(raw, .Double, .None)
+            let dst = c.dest(.Double, want)
+            c.emit(.NegDouble { dst, src: v.reg })
+            .Some(Value { ty: .Double, reg: dst })
+        },
+        _ => {
+            let v = if raw.ty == .Bool { c.convert(raw, .Integer, .None) } else { raw }
+            let dst = c.arith_dest(v.ty, want)
+            c.emit(.NegLong { dst, src: v.reg })
+            .Some(c.check_integer(Value { ty: v.ty, reg: dst }))
+        },
+    }
+}
+
+priv fn Compiler.apply_not(mut c: Compiler, raw: Value, want: Option<Value>) -> Value {
+    if raw.ty == .Bool {
         let dst = c.dest(.Bool, want)
         c.emit(.NotBool { dst, src: raw.reg })
-        return .Some(value_of(.Bool, dst))
+        return Value { ty: .Bool, reg: dst }
     }
-    let .Some(v) = c.numeric(raw, span) else { return .None }
-    if op == .Not {
-        let dst = c.dest(.Long, want)
-        c.emit(.NotLong { dst, src: v.reg })
-        return .Some(Value { ty: v.ty, reg: dst })
+    if raw.ty == .Variant {
+        let dst = c.dest(.Var, want)
+        c.emit(.NotVar { dst, src: raw.reg })
+        return Value { ty: .Variant, reg: dst }
     }
-    let dst = c.arith_dest(v.ty, want)
-    c.emit(.NegLong { dst, src: v.reg })
-    c.check_integer(Value { ty: v.ty, reg: dst })
+    let v = if raw.ty == .Integer { raw } else { c.convert(raw, .Long, .None) }
+    let dst = c.dest(.Long, want)
+    c.emit(.NotLong { dst, src: v.reg })
+    Value { ty: v.ty, reg: dst }
 }
 
 /// An Integer result is range-checked after it is computed, so it goes to a
 /// temporary first and a failed check leaves the destination untouched.
-priv fn Compiler.arith_dest(mut c: Compiler, ty: ValueType, want: Option<Value>) -> u16 {
+priv fn Compiler.arith_dest(mut c: Compiler, ty: VbaArrayElemKind, want: Option<Value>) -> u16 {
     if ty == .Integer { c.temp(.Long) } else { c.dest(.Long, want) }
 }
 
-priv fn Compiler.check_integer(mut c: Compiler, v: Value) -> Option<Value> {
+priv fn Compiler.check_integer(mut c: Compiler, v: Value) -> Value {
     if v.ty == .Integer {
         c.emit(.CheckInteger { src: v.reg })
     }
-    .Some(v)
+    v
 }
 
-priv fn Compiler.apply_binary(
+/// Declared result type of an operator on declared operand types.
+priv fn binary_type(op: BinaryOp, a: VbaArrayElemKind, b: VbaArrayElemKind) -> VbaArrayElemKind {
+    if a == .Variant || b == .Variant {
+        return .Variant
+    }
+    let wide = a == .Double || b == .Double || a == .Str || b == .Str
+    match op {
+        .Concat => .Str,
+        .Div | .Pow => .Double,
+        .Add | .Sub | .Mul => {
+            if op == .Add && a == .Str && b == .Str {
+                .Str
+            } else if wide {
+                .Double
+            } else if a == .Long || b == .Long {
+                .Long
+            } else {
+                .Integer
+            }
+        },
+        _ => {
+            if a == .Bool && b == .Bool && op != .IntDiv && op != .Mod {
+                .Bool
+            } else if wide || a == .Long || b == .Long {
+                .Long
+            } else {
+                .Integer
+            }
+        },
+    }
+}
+
+priv fn Compiler.apply_binary(mut c: Compiler, op: BinaryOp, a: Value, b: Value, want: Option<Value>) -> Value {
+    if is_comparison(op) {
+        return c.compare(op, a, b, want)
+    }
+    let ty = binary_type(op, a.ty, b.ty)
+    match ty {
+        .Variant => {
+            let lhs = c.convert(a, .Variant, .None).reg
+            let rhs = c.convert(b, .Variant, .None).reg
+            let dst = c.dest(.Var, want)
+            c.emit(.BinaryVar { op, dst, lhs, rhs })
+            Value { ty, reg: dst }
+        },
+        .Str => {
+            let lhs = c.convert(a, .Str, .None).reg
+            let rhs = c.convert(b, .Str, .None).reg
+            let dst = c.dest(.Str, want)
+            c.emit(.ConcatStr { dst, lhs, rhs })
+            Value { ty, reg: dst }
+        },
+        .Double => {
+            let lhs = c.convert(a, .Double, .None).reg
+            let rhs = c.convert(b, .Double, .None).reg
+            let dst = c.dest(.Double, want)
+            c.emit(.BinaryDouble { op, dst, lhs, rhs })
+            Value { ty, reg: dst }
+        },
+        .Bool => c.apply_bool_logic(op, a, b, want),
+        _ => c.apply_whole(op, ty, a, b, want),
+    }
+}
+
+priv fn Compiler.apply_bool_logic(mut c: Compiler, op: BinaryOp, a: Value, b: Value, want: Option<Value>) -> Value {
+    if op != .And && op != .Or {
+        let bits = c.apply_whole(op, .Integer, a, b, .None)
+        return c.convert(bits, .Bool, want)
+    }
+    let dst = c.dest(.Bool, want)
+    if op == .And {
+        c.emit(.AndBool { dst, lhs: a.reg, rhs: b.reg })
+    } else {
+        c.emit(.OrBool { dst, lhs: a.reg, rhs: b.reg })
+    }
+    Value { ty: .Bool, reg: dst }
+}
+
+/// Whole-number operators. Fractional operands round to Long first.
+priv fn Compiler.apply_whole(
     mut c: Compiler,
     op: BinaryOp,
+    ty: VbaArrayElemKind,
     a: Value,
     b: Value,
     want: Option<Value>,
-    span: Span,
-) -> Option<Value> {
+) -> Value {
+    let lhs = c.convert(a, .Long, .None).reg
+    let rhs = c.convert(b, .Long, .None).reg
     match op {
-        .Lt | .Le | .Eq | .Ne | .Gt | .Ge => return c.compare(op, a, b, want, span),
-        .Concat => return c.concat(a, b, want, span),
-        .Add => {
-            if a.ty == .Str && b.ty == .Str {
-                return c.concat(a, b, want, span)
+        .Add | .Sub | .Mul | .IntDiv => {
+            let dst = c.arith_dest(ty, want)
+            match op {
+                .Add => c.emit(.AddLong { dst, lhs, rhs }),
+                .Sub => c.emit(.SubLong { dst, lhs, rhs }),
+                .Mul => c.emit(.MulLong { dst, lhs, rhs }),
+                _ => c.emit(.DivLong { dst, lhs, rhs }),
             }
+            return c.check_integer(Value { ty, reg: dst })
         },
-        .And | .Or => {
-            if a.ty == .Bool && b.ty == .Bool {
-                let dst = c.dest(.Bool, want)
-                if op == .And {
-                    c.emit(.AndBool { dst, lhs: a.reg, rhs: b.reg })
-                } else {
-                    c.emit(.OrBool { dst, lhs: a.reg, rhs: b.reg })
-                }
-                return .Some(value_of(.Bool, dst))
-            }
+        .Imp => {
+            let inverted = c.temp(.Long)
+            c.emit(.NotLong { dst: inverted, src: lhs })
+            let dst = c.dest(.Long, want)
+            c.emit(.OrLong { dst, lhs: inverted, rhs })
+            return Value { ty, reg: dst }
+        },
+        .Eqv => {
+            let mixed = c.temp(.Long)
+            c.emit(.XorLong { dst: mixed, lhs, rhs })
+            let dst = c.dest(.Long, want)
+            c.emit(.NotLong { dst, src: mixed })
+            return Value { ty, reg: dst }
         },
         _ => {},
     }
-    let .Some(x) = c.numeric(a, span) else { return .None }
-    let .Some(y) = c.numeric(b, span) else { return .None }
-    let lhs = x.reg
-    let rhs = y.reg
-    let ty: ValueType = if x.ty == .Integer && y.ty == .Integer { .Integer } else { .Long }
-    if op == .And || op == .Or {
-        let dst = c.dest(.Long, want)
-        if op == .And {
-            c.emit(.AndLong { dst, lhs, rhs })
+    let dst = c.dest(.Long, want)
+    match op {
+        .Mod => c.emit(.ModLong { dst, lhs, rhs }),
+        .And => c.emit(.AndLong { dst, lhs, rhs }),
+        .Or => c.emit(.OrLong { dst, lhs, rhs }),
+        _ => c.emit(.XorLong { dst, lhs, rhs }),
+    }
+    Value { ty, reg: dst }
+}
+
+/// Emits a comparison. The result is a Boolean, or a Variant when an operand is
+/// one, because comparing Null gives Null.
+priv fn Compiler.compare(mut c: Compiler, op: BinaryOp, a: Value, b: Value, want: Option<Value>) -> Value {
+    if a.ty == .Variant || b.ty == .Variant {
+        let mode: CompareMode = if a.ty == .Str || b.ty == .Str {
+            .Text
+        } else if a.ty == .Variant && b.ty == .Variant {
+            .Dynamic
         } else {
-            c.emit(.OrLong { dst, lhs, rhs })
+            .Numeric
         }
-        return .Some(Value { ty, reg: dst })
+        let lhs = c.convert(a, .Variant, .None).reg
+        let rhs = c.convert(b, .Variant, .None).reg
+        let dst = c.dest(.Var, want)
+        c.emit(.CompareVar { op, mode, dst, lhs, rhs })
+        return Value { ty: .Variant, reg: dst }
     }
-    let dst = c.arith_dest(ty, want)
-    if op == .Add {
-        c.emit(.AddLong { dst, lhs, rhs })
-    } else if op == .Sub {
-        c.emit(.SubLong { dst, lhs, rhs })
-    } else {
-        c.emit(.MulLong { dst, lhs, rhs })
-    }
-    c.check_integer(Value { ty, reg: dst })
-}
-
-priv fn Compiler.concat(mut c: Compiler, a: Value, b: Value, want: Option<Value>, span: Span) -> Option<Value> {
-    let .Some(x) = c.convert(a, .Str, .None, span) else { return .None }
-    let .Some(y) = c.convert(b, .Str, .None, span) else { return .None }
-    let dst = c.dest(.Str, want)
-    c.emit(.ConcatStr { dst, lhs: x.reg, rhs: y.reg })
-    .Some(value_of(.Str, dst))
-}
-
-priv fn Compiler.compare(
-    mut c: Compiler,
-    op: BinaryOp,
-    a: Value,
-    b: Value,
-    want: Option<Value>,
-    span: Span,
-) -> Option<Value> {
     if a.ty == .Str && b.ty == .Str {
-        if op != .Eq && op != .Ne {
-            c.unsupported("VB2922", "ordering comparison of strings is not supported yet", span)
-            return .None
-        }
         let dst = c.dest(.Bool, want)
-        c.emit(.CmpStrEq { dst, lhs: a.reg, rhs: b.reg })
-        if op == .Ne {
-            c.emit(.NotBool { dst, src: dst })
-        }
-        return .Some(value_of(.Bool, dst))
+        c.emit(.CmpStr { op, dst, lhs: a.reg, rhs: b.reg })
+        return Value { ty: .Bool, reg: dst }
     }
-    let .Some(x) = c.numeric(a, span) else { return .None }
-    let .Some(y) = c.numeric(b, span) else { return .None }
-    let lhs = x.reg
-    let rhs = y.reg
+    if a.ty == .Double || b.ty == .Double || a.ty == .Str || b.ty == .Str {
+        let lhs = c.convert(a, .Double, .None).reg
+        let rhs = c.convert(b, .Double, .None).reg
+        let dst = c.dest(.Bool, want)
+        c.emit(.CmpDouble { op, dst, lhs, rhs })
+        return Value { ty: .Bool, reg: dst }
+    }
+    let lhs = c.convert(a, .Long, .None).reg
+    let rhs = c.convert(b, .Long, .None).reg
     let dst = c.dest(.Bool, want)
     match op {
         .Lt => c.emit(.CmpLongLt { dst, lhs, rhs }),
@@ -504,10 +937,20 @@ priv fn Compiler.compare(
         .Ge => c.emit(.CmpLongGe { dst, lhs, rhs }),
         _ => c.emit(.CmpLongEq { dst, lhs, rhs }),
     }
-    .Some(value_of(.Bool, dst))
+    Value { ty: .Bool, reg: dst }
 }
 
 // ---- Calls --------------------------------------------------------------
+
+priv fn Compiler.check_arg_count(mut c: Compiler, name: str, got: u64, min: u64, max: u64, span: Span) -> bool {
+    if got >= min && got <= max {
+        return true
+    }
+    let wanted = if min == max { "$min" } else { "$min to $max" }
+    let code = if got < min { "VB2105" } else { "VB2106" }
+    c.invalid(code, "call to '$name' has $got arguments, expected $wanted", span)
+    false
+}
 
 priv fn Compiler.bind_function_call(
     mut c: Compiler,
@@ -523,10 +966,10 @@ priv fn Compiler.bind_function_call(
         return .None
     }
     let .Some(arg_start) = c.bind_args(m, callee, args) else { return .None }
-    let kind = c.sigs[callee.to_u64()].result
-    let dst = c.dest(kind, want)
+    let ty = c.sigs[callee.to_u64()].result
+    let dst = c.dest(bank_of(ty), want)
     c.emit(.Call { proc_id: callee, arg_start, arg_count: args.len.to_u16(), has_dst: true, dst })
-    .Some(value_of(kind, dst))
+    .Some(Value { ty, reg: dst })
 }
 
 /// Resolves a procedure name and checks the argument count.
@@ -539,12 +982,7 @@ priv fn Compiler.bind_callee(mut c: Compiler, m: Module, name: str, args: [u32],
         return .None
     }
     let wanted = c.sigs[callee.to_u64()].params.len()
-    if args.len < wanted {
-        c.invalid("VB2105", "call to '$name' has ${args.len} arguments, expected $wanted", span)
-        return .None
-    }
-    if args.len > wanted {
-        c.invalid("VB2106", "call to '$name' has ${args.len} arguments, expected $wanted", span)
+    if !c.check_arg_count(name, args.len, wanted, wanted, span) {
         return .None
     }
     .Some(callee)
@@ -555,9 +993,16 @@ priv fn Compiler.bind_args(mut c: Compiler, m: Module, callee: u32, args: [u32])
     let regs: Vec<u16> = Vec.with_capacity(args.len)
     let failed = false
     for i in 0..args.len {
-        let kind = c.sigs[callee.to_u64()].params[i]
-        match c.bind_as(m, args[i], kind) {
-            .Some(v) => regs.push(v.reg),
+        let param = c.sigs[callee.to_u64()].params[i]
+        if param.by_ref {
+            match c.bind_ref_arg(m, args[i], param.ty) {
+                .Some(reg) => regs.push(reg),
+                .None => failed = true,
+            }
+            continue
+        }
+        match c.bind_as(m, args[i], param.ty) {
+            .Some(v) => regs.push(c.hold(v, m, args[i + 1..args.len]).reg),
             .None => failed = true,
         }
     }
@@ -572,12 +1017,70 @@ priv fn Compiler.bind_args(mut c: Compiler, m: Module, callee: u32, args: [u32])
     .Some(start)
 }
 
+/// Binds a ByRef argument to a Ref register. A bare variable or array element is
+/// passed itself. Any other expression, `(n)` included, gets a temporary.
+priv fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, ty: VbaArrayElemKind) -> Option<u16> {
+    let expr = m.exprs[id.to_u64()]
+    match expr.kind {
+        .Name { name } => {
+            let is_library = find_library_constant(ascii_lower(name)).is_some() || ascii_eq_ignore_case(name, "err")
+            let found = if is_library { c.find_variable(name) } else { c.find_or_declare(name) }
+            if found is .Some(v) {
+                if v.place is .Array { .. } {
+                    c.unsupported("VB2903", "passing a whole array is not supported yet", expr.span)
+                    return .None
+                }
+                if !c.check_ref_type(v.ty, ty, name, expr.span) {
+                    return .None
+                }
+                return match v.place {
+                    .Ref { reg } => .Some(reg),
+                    .Reg { reg } => .Some(c.ref_to(Value { ty: v.ty, reg })),
+                    .Array { .. } => .None,
+                }
+            }
+        },
+        .Call { name, args } => {
+            if c.vars.lookup(ascii_lower(name)) is .Some(v) {
+                let .Some(array) = c.array_of(v, name, expr.span) else { return .None }
+                let .Some(index) = c.bind_index(m, args.view_of(), expr.span) else { return .None }
+                if !c.check_ref_type(v.ty, ty, name, expr.span) {
+                    return .None
+                }
+                let dst = c.temp(.Ref)
+                c.emit(.RefElem { dst, array, index: index.reg })
+                return .Some(dst)
+            }
+        },
+        _ => {},
+    }
+    let .Some(v) = c.bind_as(m, id, ty) else { return .None }
+    let held = if c.is_kept(v) { c.copy_to_temp(v) } else { v }
+    .Some(c.ref_to(held))
+}
+
+priv fn Compiler.ref_to(mut c: Compiler, v: Value) -> u16 {
+    let dst = c.temp(.Ref)
+    c.emit(.RefLocal { dst, src: v.reg, ty: v.ty })
+    dst
+}
+
+/// A ByRef variable must have the parameter's exact type, unless that is Variant.
+priv fn Compiler.check_ref_type(mut c: Compiler, got: VbaArrayElemKind, wanted: VbaArrayElemKind, name: str, span: Span) -> bool {
+    if got == wanted || wanted == .Variant {
+        return true
+    }
+    c.invalid("VB2116", "ByRef argument type mismatch: '$name' has another type than the parameter", span)
+    false
+}
+
 // ---- Statements ---------------------------------------------------------
 
 priv fn Compiler.bind_block(mut c: Compiler, m: Module, body: [u32]) {
     for id in body {
         let stmt = m.stmts[id.to_u64()]
         c.line = stmt.span.line
+        c.mark_stmt()
         c.bind_stmt(m, stmt)
         c.release_temps()
     }
@@ -588,92 +1091,227 @@ priv fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
     match stmt.kind {
         .Dim { decls } => {
             for d in decls {
-                let slot = c.local_slots[c.locals_declared]
-                c.locals_declared = c.locals_declared + 1
-                c.declare(d, slot, "variable")
+                c.declare_local(m, d)
+            }
+        },
+        .ReDim { preserve, items } => {
+            for item in items {
+                c.bind_redim(m, item, preserve)
             }
         },
         .Assign { name, value } => c.bind_assign(m, name, value, span),
+        .AssignElem { name, index, value } => c.bind_elem_assign(m, name, index, value, span),
         .DebugPrint { value } => c.bind_print(m, value),
         .If { arms, else_body } => c.bind_if(m, arms.view_of(), else_body.view_of()),
-        .For { var_name, from, to, step, body } => {
-            c.bind_for(m, var_name, from, to, step, body.view_of(), span)
+        .For { var_name, from, to, step, body, end_line } => {
+            c.bind_for(m, var_name, from, to, step, body.view_of(), end_line, span)
         },
+        .Do { head, tail, body, end_line } => c.bind_do(m, head, tail, body.view_of(), end_line),
         .Select { selector, arms, else_body } => {
             c.bind_select(m, selector, arms.view_of(), else_body.view_of())
         },
         .Exit { target } => c.bind_exit(target, span),
+        .Label { name } => {
+            let at = c.here()
+            if c.labels.contains(ascii_lower(name)) {
+                c.invalid("VB2114", "duplicate label '$name'", span)
+            } else {
+                c.labels.insert(ascii_lower(name), at)
+            }
+        },
+        .GoTo { label } => c.emit_label_jump(.Jump { target: 0u32 }, label, span),
+        .OnError { action } => match action {
+            .ResumeNext => c.emit(.SetHandler { mode: .ResumeNext }),
+            .Disable => c.emit(.SetHandler { mode: .Disabled }),
+            .ClearActive => c.emit(.EndHandler),
+            .GoTo { label } => {
+                c.emit_label_jump(.SetHandler { mode: .GoToLabel { target_ip: 0u32 } }, label, span)
+            },
+        },
+        .Resume { target } => match target {
+            .Retry => c.emit(.ResumeRetry),
+            .Next => c.emit(.ResumeNext),
+            .Label { label } => c.emit_label_jump(.ResumeLabel { target: 0u32 }, label, span),
+        },
+        .ErrClear => c.emit(.ErrClear),
+        .ErrRaise { number, source, description } => c.bind_err_raise(m, number, source, description),
         .Call { name, args } => c.bind_call_stmt(m, name, args.view_of(), span),
     }
 }
 
-/// Allocates a register that lasts to the procedure end.
-priv fn Compiler.new_slot(mut c: Compiler, ty: TypeName) -> Value {
-    let kind = reg_kind_of(ty)
-    let reg = c.temp(kind)
-    c.keep_temps()
-    value_of(kind, reg)
+priv fn Compiler.emit_label_jump(mut c: Compiler, instr: Instr, label: str, span: Span) {
+    c.label_uses.push(LabelUse { at: c.here(), label: label.clone(), span })
+    c.emit(instr)
 }
 
-/// Reserves a register for every local before the body is compiled. A local
-/// declared inside a loop keeps its value across iterations, so no temporary of
-/// an earlier statement in that loop may share its register.
-priv fn Compiler.reserve_locals(mut c: Compiler, m: Module, proc: ProcDecl) {
-    c.local_slots.clear()
-    c.locals_declared = 0
-    for i in proc.stmts_start..proc.stmts_end {
-        if m.stmts[i].kind is .Dim { decls } {
-            for d in decls {
-                let slot = c.new_slot(d.ty)
-                c.local_slots.push(slot)
-            }
+priv fn Compiler.resolve_labels(mut c: Compiler) {
+    for use_site in std.mem.take(mut c.label_uses) {
+        match c.labels.lookup(ascii_lower(use_site.label)) {
+            .Some(target) => c.patch_to(use_site.at, target),
+            .None => c.invalid("VB2115", "label '${use_site.label}' is not defined", use_site.span),
         }
     }
 }
 
-/// Makes a parameter or local visible from here to the procedure end.
-priv fn Compiler.declare(mut c: Compiler, d: VarDecl, slot: Value, what: str) {
-    let key = ascii_lower(d.name)
-    if c.vars.contains(key) || c.assignable(d.name).is_some() {
-        c.invalid("VB2104", "duplicate declaration of $what '${d.name}'", d.span)
+/// Makes a parameter or local visible from here to the procedure end. VBA scopes
+/// locals to the whole procedure, and a `Dim` in a loop does not reset them.
+priv fn Compiler.declare(mut c: Compiler, name: str, v: Variable, what: str, span: Span) {
+    if c.find_variable(name).is_some() {
+        c.invalid("VB2104", "duplicate declaration of $what '$name'", span)
         return
     }
-    c.vars.insert(move key, slot)
+    c.vars.insert(ascii_lower(name), v)
+}
+
+priv fn Compiler.add_array(mut c: Compiler, ty: VbaArrayElemKind, is_fixed: bool, lower: i32, upper: i32) -> Variable {
+    let index = c.arrays.len()
+    if index < 65_535 {
+        c.arrays.push(ArrayDecl { ty, is_fixed, lower, upper })
+    }
+    Variable { ty, place: .Array { index: index.to_u16(), is_fixed } }
+}
+
+priv fn Compiler.declare_local(mut c: Compiler, m: Module, d: VarDecl) {
+    let v = match d.shape {
+        .Scalar => Variable { ty: d.ty, place: .Reg { reg: c.new_slot(bank_of(d.ty)) } },
+        .DynamicArray => c.add_array(d.ty, false, 0i32, -1i32),
+        .FixedArray { lower, upper } => {
+            let lo: Option<i32> = if lower is .Some(id) { constant_bound(m, id) } else { .Some(c.option_base) }
+            let .Some(first) = lo else {
+                c.invalid("VB2117", "array bounds of '${d.name}' must be constant", d.span)
+                return
+            }
+            let .Some(last) = constant_bound(m, upper) else {
+                c.invalid("VB2117", "array bounds of '${d.name}' must be constant", d.span)
+                return
+            }
+            if last < first {
+                c.invalid("VB2118", "array '${d.name}' has no elements", d.span)
+                return
+            }
+            c.add_array(d.ty, true, first, last)
+        },
+    }
+    c.declare(d.name, v, "variable", d.span)
+}
+
+/// Value of a literal bound such as `3` or `-2`.
+priv fn constant_bound(m: Module, id: u32) -> Option<i32> {
+    match m.exprs[id.to_u64()].kind {
+        .IntLit { val, .. } => .Some(val),
+        .Unary { op: .Neg, operand } => match m.exprs[operand.to_u64()].kind {
+            .IntLit { val, .. } => .Some(0i32 - val),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// `ReDim` resizes a dynamic array, or declares one when the name is new. That is
+/// allowed even under Option Explicit.
+priv fn Compiler.bind_redim(mut c: Compiler, m: Module, item: RedimItem, preserve: bool) {
+    if c.find_variable(item.name).is_none() {
+        let v = c.add_array(item.ty ?? .Variant, false, 0i32, -1i32)
+        c.declare(item.name, v, "array", item.span)
+    }
+    let .Some(v) = c.find_variable(item.name) else { return }
+    let .Some(array) = c.array_of(v, item.name, item.span) else { return }
+    if v.place is .Array { is_fixed: true, .. } {
+        c.invalid("VB2113", "array '${item.name}' has fixed bounds", item.span)
+        return
+    }
+    if item.ty is .Some(ty) {
+        if ty != v.ty {
+            c.invalid("VB2113", "ReDim cannot change the element type of '${item.name}'", item.span)
+            return
+        }
+    }
+    let lower: Option<Value> = if item.lower is .Some(id) {
+        c.bind_as(m, id, .Long)
+    } else {
+        .Some(c.emit_whole(c.option_base, false, .None))
+    }
+    let .Some(lo) = lower else { return }
+    let held = c.hold(lo, m, [item.upper])
+    let .Some(hi) = c.bind_as(m, item.upper, .Long) else { return }
+    c.emit(.RedimArray { array, lower: held.reg, upper: hi.reg, preserve })
 }
 
 priv fn Compiler.bind_assign(mut c: Compiler, m: Module, name: str, value: u32, span: Span) {
-    if c.assignable(name) is .Some(dst) {
-        c.bind_into(m, value, dst)
+    let .Some(dst) = c.find_or_declare(name) else {
+        if c.sig_ids.contains(ascii_lower(name)) {
+            c.invalid("VB2108", "cannot assign to procedure '$name' here", span)
+        } else {
+            c.report_unknown(name, false, span)
+        }
+        let _ = c.bind_expr(m, value, .None)
         return
     }
-    if c.sig_ids.contains(ascii_lower(name)) {
-        c.invalid("VB2108", "cannot assign to procedure '$name' here", span)
-    } else {
-        c.report_unknown(name, false, span)
+    match dst.place {
+        .Reg { reg } => c.bind_into(m, value, Value { ty: dst.ty, reg }),
+        .Ref { .. } => {
+            let .Some(v) = c.bind_expr(m, value, .None) else { return }
+            c.write_variable(dst, v)
+        },
+        .Array { .. } => c.unsupported("VB2903", "assigning a whole array is not supported yet", span),
     }
-    let _ = c.bind_expr(m, value, .None)
+}
+
+priv fn Compiler.bind_elem_assign(mut c: Compiler, m: Module, name: str, index: u32, value: u32, span: Span) {
+    let .Some(v) = c.find_variable(name) else {
+        c.report_unknown(name, true, span)
+        return
+    }
+    let .Some(array) = c.array_of(v, name, span) else { return }
+    let .Some(raw) = c.bind_as(m, value, v.ty) else { return }
+    let src = c.hold(raw, m, [index])
+    let .Some(at) = c.bind_as(m, index, .Long) else { return }
+    c.emit(.StoreElem { array, index: at.reg, src: src.reg, ty: v.ty })
+}
+
+priv fn Compiler.bind_err_raise(mut c: Compiler, m: Module, number: u32, source: Option<u32>, description: Option<u32>) {
+    let n = c.temp_of(.Long)
+    c.bind_into(m, number, n)
+    let texts: [u16; 2] = [0u16, 0u16]
+    let parts: [Option<u32>; 2] = [source, description]
+    for i in 0..2u64 {
+        let text = c.temp_of(.Str)
+        if parts[i] is .Some(id) {
+            c.bind_into(m, id, text)
+        } else {
+            let _ = c.emit_str("", .Some(text))
+        }
+        texts[i] = text.reg
+    }
+    c.emit(.ErrRaise { number: n.reg, source: texts[0], description: texts[1] })
 }
 
 priv fn Compiler.bind_print(mut c: Compiler, m: Module, value: Option<u32>) {
     let .Some(id) = value else {
-        let const_id = c.string_const("")
-        let dst = c.temp(.Str)
-        c.emit(.ConstStr { dst, const_id })
-        c.emit(.PrintStr { src: dst })
+        let empty = c.emit_str("", .None)
+        c.emit(.PrintStr { src: empty.reg })
         return
     }
     let .Some(v) = c.bind_expr(m, id, .None) else { return }
-    if v.kind() == .Long {
-        c.emit(.PrintLong { src: v.reg })
-        return
+    match v.ty {
+        .Integer | .Long => c.emit(.PrintLong { src: v.reg }),
+        .Variant => c.emit(.PrintVar { src: v.reg }),
+        _ => {
+            let text = c.convert(v, .Str, .None)
+            c.emit(.PrintStr { src: text.reg })
+        },
     }
-    let .Some(text) = c.convert(v, .Str, .None, m.exprs[id.to_u64()].span) else { return }
-    c.emit(.PrintStr { src: text.reg })
 }
 
 priv fn Compiler.bind_call_stmt(mut c: Compiler, m: Module, name: str, args: [u32], span: Span) {
-    if c.vars.contains(ascii_lower(name)) {
+    let key = ascii_lower(name)
+    if c.vars.contains(key) {
         c.invalid("VB2109", "'$name' is a variable, not a procedure", span)
+        return
+    }
+    if !c.sig_ids.contains(key) && find_library_name(key).is_some() {
+        // The result is discarded, but the call can still raise an error.
+        let _ = c.bind_call_expr(m, name, args, .None, span)
         return
     }
     let .Some(callee) = c.bind_callee(m, name, args, span) else { return }
@@ -681,18 +1319,26 @@ priv fn Compiler.bind_call_stmt(mut c: Compiler, m: Module, name: str, args: [u3
     c.emit(.Call { proc_id: callee, arg_start, arg_count: args.len.to_u16(), has_dst: false, dst: 0u16 })
 }
 
+/// Jumps out of the innermost loop of one kind.
+priv fn Compiler.bind_exit_loop(mut c: Compiler, is_for: bool, span: Span) {
+    let i = c.loops.len()
+    while i > 0 {
+        i = i - 1
+        if c.loops[i].var_name.is_empty() != is_for {
+            let at = c.emit_jump()
+            c.loops[i].exits.push(at)
+            return
+        }
+    }
+    let word = if is_for { "For" } else { "Do" }
+    c.invalid("VB2110", "'Exit $word' is not inside a $word loop", span)
+}
+
 priv fn Compiler.bind_exit(mut c: Compiler, target: ExitTarget, span: Span) {
     let in_function = c.sigs[c.proc_id.to_u64()].is_function
     match target {
-        .For => {
-            if c.loops.len() == 0 {
-                c.invalid("VB2110", "'Exit For' is not inside a For loop", span)
-                return
-            }
-            let at = c.emit_jump()
-            let last = c.loops.len() - 1
-            c.loops[last].exits.push(at)
-        },
+        .For => c.bind_exit_loop(true, span),
+        .Do => c.bind_exit_loop(false, span),
         .Sub => {
             if in_function {
                 c.invalid("VB2110", "'Exit Sub' is not allowed in a Function", span)
@@ -709,56 +1355,83 @@ priv fn Compiler.bind_exit(mut c: Compiler, target: ExitTarget, span: Span) {
 }
 
 priv fn Compiler.emit_return(mut c: Compiler) {
-    let .Some(v) = c.result else {
+    let .Some(Variable { ty, place: .Reg { reg: src } }) = c.result else {
         c.emit(.ReturnVoid)
         return
     }
-    match v.kind() {
-        .Long => c.emit(.ReturnLong { src: v.reg }),
-        .Bool => c.emit(.ReturnBool { src: v.reg }),
-        .Str => c.emit(.ReturnStr { src: v.reg }),
+    match ty {
+        .Integer | .Long => c.emit(.ReturnLong { src }),
+        .Bool => c.emit(.ReturnBool { src }),
+        .Str => c.emit(.ReturnStr { src }),
+        .Double => c.emit(.ReturnDouble { src }),
+        .Variant => c.emit(.ReturnVar { src }),
     }
 }
 
+/// Emits a condition. A failed one still yields a register, so that the block
+/// around it is bound for its own errors.
+priv fn Compiler.bind_condition(mut c: Compiler, m: Module, id: u32) -> u16 {
+    c.line = m.exprs[id.to_u64()].span.line
+    match c.bind_expr(m, id, .None) {
+        .Some(v) => c.truth(v, .None).reg,
+        .None => 0u16,
+    }
+}
+
+/// When a condition fails under `On Error Resume Next`, VBA goes on with the next
+/// statement, which is the first one inside the block. The layout keeps that order.
 priv fn Compiler.bind_if(mut c: Compiler, m: Module, arms: [IfArm], else_body: [u32]) {
     let done: Vec<u32> = []
     for i in 0..arms.len {
         let arm = arms[i]
-        // After a failed condition the body is still bound for its own errors.
-        c.line = m.exprs[arm.cond.to_u64()].span.line
-        let cond = match c.bind_as(m, arm.cond, .Bool) {
-            .Some(v) => v.reg,
-            .None => 0u16,
-        }
+        c.mark_stmt()
+        let cond = c.bind_condition(m, arm.cond)
         let skip = c.emit_jump_if_false(cond)
         c.release_temps()
         c.bind_block(m, arm.body.view_of())
         if i + 1 < arms.len || else_body.len > 0 {
+            c.mark_stmt()
             done.push(c.emit_jump())
         }
         c.patch(skip)
     }
     c.bind_block(m, else_body)
-    for at in done {
-        c.patch(at)
-    }
+    c.patch_all(done.view_of())
 }
 
-/// Value of a literal step, whose sign can be resolved at compile time.
-priv fn literal_step(m: Module, step: Option<u32>) -> Option<i32> {
-    let .Some(id) = step else { return .Some(1i32) }
-    match m.exprs[id.to_u64()].kind {
-        .IntLit { val, .. } => .Some(val),
-        .Unary { op: .Neg, operand } => match m.exprs[operand.to_u64()].kind {
-            .IntLit { val, .. } => .Some(0i32 - val),
-            _ => .None,
-        },
-        _ => .None,
+/// Direction of a literal step: `.Some(true)` counts up. Zero counts as up, so
+/// such a loop runs until the budget stops it.
+priv fn literal_direction(m: Module, step: Option<u32>) -> Option<bool> {
+    let .Some(id) = step else { return .Some(true) }
+    if constant_bound(m, id) is .Some(n) {
+        return .Some(n >= 0i32)
     }
+    .None
 }
 
-/// The start, limit and step are evaluated once, in that order. A zero step
-/// counts as non-negative, so such a loop runs until the budget stops it.
+/// Type and place of a For counter, or a stand-in after a diagnostic.
+priv fn Compiler.bind_counter(mut c: Compiler, name: str, span: Span) -> Variable {
+    for scope in c.loops {
+        if ascii_eq_ignore_case(scope.var_name, name) {
+            c.invalid("VB2112", "For variable '$name' is already in use by an outer loop", span)
+            break
+        }
+    }
+    if c.find_or_declare(name) is .Some(v) {
+        if v.place is .Array { .. } || v.ty == .Str {
+            c.invalid("VB2111", "For variable '$name' must be numeric", span)
+        } else if v.ty == .Bool {
+            c.unsupported("VB2923", "a Boolean For variable is not supported yet", span)
+        } else {
+            return v
+        }
+    } else {
+        c.report_unknown(name, false, span)
+    }
+    Variable { ty: .Long, place: .Reg { reg: 0u16 } }
+}
+
+/// The start, limit and step are evaluated once, in that order.
 priv fn Compiler.bind_for(
     mut c: Compiler,
     m: Module,
@@ -767,89 +1440,156 @@ priv fn Compiler.bind_for(
     to: u32,
     step: Option<u32>,
     body: [u32],
+    end_line: u32,
     span: Span,
 ) {
-    let counter = value_of(.Long, 0u16)
-    if c.assignable(var_name) is .Some(v) {
-        if v.kind() == .Long {
-            counter = v
-        } else if v.kind() == .Str {
-            c.invalid("VB2111", "For variable '$var_name' must be numeric", span)
-        } else {
-            c.unsupported("VB2923", "a Boolean For variable is not supported yet", span)
-        }
-    } else {
-        c.report_unknown(var_name, false, span)
-    }
-    for scope in c.loops {
-        if ascii_eq_ignore_case(scope.var_name, var_name) {
-            c.invalid("VB2112", "For variable '$var_name' is already in use by an outer loop", span)
-            break
-        }
-    }
+    let counter = c.bind_counter(var_name, span)
+    let ty = counter.ty
+    c.use_fresh_registers()
+    let ready = c.temp_of(.Bool)
+    let start = c.temp_of(ty)
+    let limit = c.temp_of(ty)
+    let step_by = c.temp_of(ty)
+    let ascending = c.temp_of(.Bool)
+    let more = c.temp_of(.Bool)
+    c.keep_temps()
 
-    let start = value_of(.Long, c.temp(.Long))
-    let limit = value_of(.Long, c.temp(.Long))
-    let step_by = value_of(.Long, c.temp(.Long))
+    if c.has_jumps {
+        c.emit(.ConstBool { dst: ready.reg, val: false })
+    }
     c.bind_into(m, from, start)
     c.bind_into(m, to, limit)
     if step is .Some(id) {
         c.bind_into(m, id, step_by)
     } else {
-        c.emit(.ConstLong { dst: step_by.reg, val: 1i32 })
+        let one = c.emit_whole(1i32, true, .Some(step_by))
+        c.move_into(one, step_by)
     }
-    c.emit_move(counter, start)
-
-    let known_step = literal_step(m, step)
-    let ascending = c.temp(.Bool)
-    if known_step.is_none() {
-        let zero = c.temp(.Long)
-        c.emit(.ConstLong { dst: zero, val: 0i32 })
-        c.emit(.CmpLongGe { dst: ascending, lhs: step_by.reg, rhs: zero })
+    c.write_variable(counter, start)
+    let direction = literal_direction(m, step)
+    if direction.is_none() {
+        let zero = c.emit_whole(0i32, true, .None)
+        let up = c.compare(.Ge, step_by, zero, .Some(ascending))
+        let truth = c.truth(up, .Some(ascending))
+        c.emit_move(ascending, truth)
     }
-    let more = c.temp(.Bool)
-    c.keep_temps()
+    if c.has_jumps {
+        c.emit(.ConstBool { dst: ready.reg, val: true })
+    }
 
     let top = c.here()
-    let up: Instr = .CmpLongLe { dst: more, lhs: counter.reg, rhs: limit.reg }
-    let down: Instr = .CmpLongGe { dst: more, lhs: counter.reg, rhs: limit.reg }
-    if known_step is .Some(n) {
-        c.emit(if n >= 0i32 { up } else { down })
+    c.release_temps()
+    if direction is .Some(is_up) {
+        c.emit_limit_test(counter, if is_up { .Le } else { .Ge }, limit, more, span)
     } else {
-        let to_down = c.emit_jump_if_false(ascending)
-        c.emit(up)
+        let to_down = c.emit_jump_if_false(ascending.reg)
+        c.emit_limit_test(counter, .Le, limit, more, span)
         let to_check = c.emit_jump()
         c.patch(to_down)
-        c.emit(down)
+        c.emit_limit_test(counter, .Ge, limit, more, span)
         c.patch(to_check)
     }
-    let exit = c.emit_jump_if_false(more)
+    let exit = c.emit_jump_if_false(more.reg)
+    c.release_temps()
 
-    c.loops.push(LoopScope { var_name: var_name.clone(), exits: [] })
+    c.loops.push(LoopScope { var_name: var_name.clone(), exits: [exit] })
     c.bind_block(m, body)
-    c.line = span.line
-    c.emit(.AddLong { dst: counter.reg, lhs: counter.reg, rhs: step_by.reg })
+    c.line = end_line
+    c.mark_stmt()
+    if c.has_jumps {
+        // A jump or a failed header can reach the body without a valid limit.
+        let bad = c.temp_of(.Bool)
+        c.emit(.NotBool { dst: bad.reg, src: ready.reg })
+        let skip = c.emit_jump_if_false(bad.reg)
+        let number = c.emit_whole(ERR_LOOP_NOT_INITIALIZED, false, .None)
+        let empty = c.emit_str("", .None)
+        c.emit(.ErrRaise { number: number.reg, source: empty.reg, description: empty.reg })
+        c.patch(skip)
+    }
+    if c.read_variable(counter, var_name, .None, span) is .Some(current) {
+        let hint: Option<Value> = if counter.place is .Reg { reg } { .Some(Value { ty, reg }) } else { .None }
+        let sum = c.apply_binary(.Add, current, step_by, hint)
+        c.write_variable(counter, sum)
+    }
     c.emit(.Jump { target: top })
-    c.patch(exit)
+    c.close_loop()
+}
+
+priv fn Compiler.emit_limit_test(mut c: Compiler, counter: Variable, op: BinaryOp, limit: Value, more: Value, span: Span) {
+    let .Some(current) = c.read_variable(counter, "", .None, span) else { return }
+    let order = c.compare(op, current, limit, .Some(more))
+    let truth = c.truth(order, .Some(more))
+    c.emit_move(more, truth)
+}
+
+/// Points every exit of the innermost loop here.
+priv fn Compiler.close_loop(mut c: Compiler) {
     let last = c.loops.len() - 1
     let exits = c.loops[last].exits.clone()
     c.loops.truncate(last)
-    for at in exits {
-        c.patch(at)
+    c.patch_all(exits.view_of())
+    c.mark_stmt()
+}
+
+priv fn Compiler.bind_do(
+    mut c: Compiler,
+    m: Module,
+    head: Option<LoopCond>,
+    tail: Option<LoopCond>,
+    body: [u32],
+    end_line: u32,
+) {
+    let top = c.here()
+    c.loops.push(LoopScope { var_name: "", exits: [] })
+    if head is .Some(loop_cond) {
+        c.emit_loop_exit(m, loop_cond)
     }
+    c.bind_block(m, body)
+    c.line = end_line
+    c.mark_stmt()
+    if tail is .Some(loop_cond) {
+        c.emit_loop_exit(m, loop_cond)
+    }
+    c.line = end_line
+    c.emit(.Jump { target: top })
+    c.close_loop()
+}
+
+/// Leaves the innermost loop when its condition says so.
+priv fn Compiler.emit_loop_exit(mut c: Compiler, m: Module, loop_cond: LoopCond) {
+    let cond = c.bind_condition(m, loop_cond.cond)
+    let last = c.loops.len() - 1
+    if loop_cond.is_until {
+        let stay = c.emit_jump_if_false(cond)
+        let leave = c.emit_jump()
+        c.loops[last].exits.push(leave)
+        c.patch(stay)
+    } else {
+        let leave = c.emit_jump_if_false(cond)
+        c.loops[last].exits.push(leave)
+    }
+    c.release_temps()
 }
 
 /// The selector is evaluated once. Case tests run in order until one matches.
 priv fn Compiler.bind_select(mut c: Compiler, m: Module, selector: u32, arms: [CaseArm], else_body: [u32]) {
-    // After a failed selector the cases are still bound against a stand-in.
+    c.use_fresh_registers()
+    // After a failed selector the cases are still bound for their own errors.
     let subject = c.bind_expr(m, selector, .None)
+    if subject is .Some(v) {
+        if c.is_kept(v) {
+            // Later statements may change the variable, but not the selector.
+            subject = .Some(c.copy_to_temp(v))
+        }
+    }
     c.keep_temps()
     let done: Vec<u32> = []
     for arm in arms {
         let matched: Vec<u32> = []
+        c.mark_stmt()
         for case_test in arm.tests {
             let cond = match c.bind_case_test(m, subject, case_test) {
-                .Some(v) => v.reg,
+                .Some(v) => c.truth(v, .None).reg,
                 .None => 0u16,
             }
             let miss = c.emit_jump_if_false(cond)
@@ -858,37 +1598,33 @@ priv fn Compiler.bind_select(mut c: Compiler, m: Module, selector: u32, arms: [C
             c.release_temps()
         }
         let next_arm = c.emit_jump()
-        for at in matched {
-            c.patch(at)
-        }
+        c.patch_all(matched.view_of())
         c.bind_block(m, arm.body.view_of())
+        c.mark_stmt()
         done.push(c.emit_jump())
         c.patch(next_arm)
     }
     c.bind_block(m, else_body)
-    for at in done {
-        c.patch(at)
-    }
+    c.patch_all(done.view_of())
 }
 
 priv fn Compiler.bind_case_test(mut c: Compiler, m: Module, subject: Option<Value>, case_test: CaseTest) -> Option<Value> {
     match case_test {
         .Compare { op, rhs } => {
-            let span = m.exprs[rhs.to_u64()].span
-            c.line = span.line
+            c.line = m.exprs[rhs.to_u64()].span.line
             let .Some(b) = c.bind_expr(m, rhs, .None) else { return .None }
             let .Some(a) = subject else { return .None }
-            c.compare(op, a, b, .None, span)
+            .Some(c.compare(op, a, b, .None))
         },
         .Range { low, high } => {
-            let span = m.exprs[low.to_u64()].span
-            c.line = span.line
-            let .Some(lo) = c.bind_expr(m, low, .None) else { return .None }
+            c.line = m.exprs[low.to_u64()].span.line
+            let .Some(first) = c.bind_expr(m, low, .None) else { return .None }
+            let lo = c.hold(first, m, [high])
             let .Some(hi) = c.bind_expr(m, high, .None) else { return .None }
             let .Some(a) = subject else { return .None }
-            let .Some(above) = c.compare(.Ge, a, lo, .None, span) else { return .None }
-            let .Some(below) = c.compare(.Le, a, hi, .None, span) else { return .None }
-            c.apply_binary(.And, above, below, .None, span)
+            let above = c.compare(.Ge, a, lo, .None)
+            let below = c.compare(.Le, a, hi, .None)
+            .Some(c.apply_binary(.And, above, below, .None))
         },
     }
 }
@@ -903,15 +1639,15 @@ priv fn Compiler.collect_signatures(mut c: Compiler, m: Module) {
         } else {
             c.sig_ids.insert(move key, c.sigs.len().to_u32())
         }
-        let params: Vec<RegKind> = []
+        let params: Vec<ParamSig> = []
         for param in proc.params {
-            params.push(reg_kind_of(param.ty))
+            params.push(ParamSig { ty: param.ty, by_ref: param.by_ref })
         }
         c.sigs.push(ProcSig {
             name: proc.name.clone(),
             is_function: proc.is_function,
             params: move params,
-            result: reg_kind_of(proc.return_type ?? .Long),
+            result: proc.return_type ?? .Variant,
         })
     }
 }
@@ -919,76 +1655,83 @@ priv fn Compiler.collect_signatures(mut c: Compiler, m: Module) {
 priv fn Compiler.compile_proc(mut c: Compiler, m: Module, proc_id: u32) -> ProcCode {
     let proc = m.procs[proc_id.to_u64()]
     c.proc_id = proc_id
+    c.has_jumps = proc.has_jumps
     c.result = .None
     c.vars = Map.new()
     c.unknown = Set.new()
-    c.longs = Bank { base: 0u32, next: 0u32, max: 0u32 }
-    c.bools = c.longs
-    c.strs = c.longs
+    c.labels = Map.new()
+    c.banks = Banks.new()
     c.line = proc.span.line
 
     // The VM passes arguments in the first registers of each bank.
+    let param_kinds: Vec<RegKind> = []
     for param in proc.params {
         if ascii_eq_ignore_case(param.name, proc.name) && proc.is_function {
             c.invalid("VB2104", "parameter '${param.name}' has the name of its function", param.span)
         }
-        let slot = c.new_slot(param.ty)
-        c.declare(param, slot, "parameter")
+        let kind: RegKind = if param.by_ref { .Ref } else { bank_of(param.ty) }
+        param_kinds.push(kind)
+        let reg = c.new_slot(kind)
+        let place: Place = if param.by_ref { .Ref { reg } } else { .Reg { reg } }
+        c.declare(param.name, Variable { ty: param.ty, place }, "parameter", param.span)
     }
     let return_kind: ReturnKind = .Void
     if proc.is_function {
-        let kind = c.sigs[proc_id.to_u64()].result
-        c.result = .Some(value_of(kind, c.temp(kind)))
-        c.keep_temps()
-        return_kind = match kind {
-            .Long => .Long,
-            .Bool => .Bool,
-            .Str => .Str,
-        }
+        let ty = c.sigs[proc_id.to_u64()].result
+        c.result = .Some(Variable { ty, place: .Reg { reg: c.new_slot(bank_of(ty)) } })
+        return_kind = return_kind_of(ty)
     }
-    c.reserve_locals(m, proc)
     c.bind_block(m, proc.body.view_of())
     c.line = proc.end_span.line
+    c.mark_stmt()
     c.emit_return()
+    c.resolve_labels()
 
     ProcCode {
         name: proc.name.clone(),
-        param_kinds: c.sigs[proc_id.to_u64()].params.clone(),
+        param_kinds: move param_kinds,
         return_kind,
-        num_long_regs: c.longs.max.to_u16(),
-        num_bool_regs: c.bools.max.to_u16(),
-        num_str_regs: c.strs.max.to_u16(),
+        num_long_regs: c.banks.longs.max.to_u16(),
+        num_bool_regs: c.banks.bools.max.to_u16(),
+        num_str_regs: c.banks.strs.max.to_u16(),
+        num_double_regs: c.banks.doubles.max.to_u16(),
+        num_var_regs: c.banks.vars.max.to_u16(),
+        num_ref_regs: c.banks.refs.max.to_u16(),
         code: std.mem.take(mut c.code),
         stmt_lines: std.mem.take(mut c.stmt_lines),
+        stmt_starts: std.mem.take(mut c.stmt_starts),
         call_arg_regs: std.mem.take(mut c.call_arg_regs),
+        arrays: std.mem.take(mut c.arrays),
+        is_public: proc.is_public,
     }
 }
 
 /// Binds a module that parsed without diagnostics and returns verified code.
 pub fn compile_module(module_name: str, m: Module, _profile: Profile) -> Result<VerifiedProgram, Vec<Diagnostic>> {
-    let empty = Bank { base: 0u32, next: 0u32, max: 0u32 }
     let c = Compiler {
         module_name: module_name.clone(),
         option_explicit: m.option_explicit,
+        option_base: m.option_base,
         sigs: [],
         sig_ids: Map.new(),
         string_consts: [],
         string_ids: Map.new(),
         diags: [],
         proc_id: 0u32,
+        has_jumps: false,
         result: .None,
         vars: Map.new(),
-        local_slots: [],
-        locals_declared: 0,
         unknown: Set.new(),
         loops: [],
-        longs: empty,
-        bools: empty,
-        strs: empty,
+        labels: Map.new(),
+        label_uses: [],
+        banks: Banks.new(),
         line: 1u32,
         code: [],
         stmt_lines: [],
+        stmt_starts: [],
         call_arg_regs: [],
+        arrays: [],
     }
     c.collect_signatures(m)
     let procs: Vec<ProcCode> = []
@@ -1007,6 +1750,7 @@ pub fn compile_module(module_name: str, m: Module, _profile: Profile) -> Result<
     }
     verify_program(Program {
         module_name: module_name.clone(),
+        vb_name: m.vb_name.clone(),
         string_consts: move string_consts,
         procs: move procs,
         entry_proc,

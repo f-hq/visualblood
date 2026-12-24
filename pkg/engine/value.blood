@@ -333,15 +333,129 @@ pub fn vba_cbool(v: VbaValue) -> Result<bool, VbaRuntimeErr> {
     }
 }
 
+/// Significant digits VBA shows for a Double.
+priv const DOUBLE_DIGITS: u64 = 15
+
+/// Decimal digits and position of a positive finite number, equal to
+/// `0.<digits> * 10^point`, without leading or trailing zeros.
+priv struct DecimalForm {
+    digits: Vec<u8>,
+    point: i64,
+}
+
+/// Reads the shortest decimal text of `x` and rounds it to `DOUBLE_DIGITS`.
+priv fn decimal_form(x: f64) -> DecimalForm {
+    let raw = "$x"
+    let digits: Vec<u8> = []
+    let point: i64 = 0
+    let seen_dot = false
+    let i: u64 = 0
+    while i < raw.len() && raw.byte(i) != 0x65u8 {
+        let b = raw.byte(i)
+        if b == 0x2Eu8 {
+            seen_dot = true
+        } else {
+            // Leading zeros only move the decimal point.
+            if b != 0x30u8 || digits.len() > 0 {
+                digits.push(b - 0x30u8)
+                if !seen_dot {
+                    point = point + 1
+                }
+            } else if seen_dot {
+                point = point - 1
+            }
+        }
+        i = i + 1
+    }
+    if i < raw.len() {
+        let negative = raw.byte(i + 1) == 0x2Du8
+        let exponent: i64 = 0
+        for k in i + 1..raw.len() {
+            if is_ascii_digit(raw.byte(k)) {
+                exponent = exponent * 10 + (raw.byte(k) - 0x30u8).to_i64()
+            }
+        }
+        point = if negative { point - exponent } else { point + exponent }
+    }
+    if digits.len() > DOUBLE_DIGITS {
+        let round_up = digits[DOUBLE_DIGITS] >= 5u8
+        digits.truncate(DOUBLE_DIGITS)
+        let at = DOUBLE_DIGITS
+        while round_up && at > 0 {
+            at = at - 1
+            if digits[at] == 9u8 {
+                digits[at] = 0u8
+            } else {
+                digits[at] = digits[at] + 1u8
+                round_up = false
+            }
+        }
+        if round_up {
+            // Every digit was 9, so all are 0 now and the value is a power of ten.
+            digits[0] = 1u8
+            point = point + 1
+        }
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == 0u8 {
+        digits.truncate(digits.len() - 1)
+    }
+    DecimalForm { digits: move digits, point }
+}
+
+priv fn push_digits(mut out: str, digits: [u8]) {
+    for d in digits {
+        out.push("$d")
+    }
+}
+
+/// Formats a Double as VBA does: up to 15 significant digits, and an exponent
+/// when plain notation would need more than 15 digits on either side of the point.
 priv fn format_vba_f64(x: f64) -> str {
     if x == 0.0 {
         return "0"
     }
-    let raw = "$x"
-    try {
-        std.text.strip_suffix(raw, ".0")?
-    } catch {
-        std.NotFound { .. } => raw,
+    let form = decimal_form(std.f64.abs(x))
+    let count = form.digits.len().to_i64()
+    let out = if x < 0.0 { "-" } else { "" }
+    let all = form.digits.view_of()
+    let limit = DOUBLE_DIGITS.to_i64()
+    if form.point > limit || (form.point <= 0 && count - form.point > limit) {
+        push_digits(mut out, all[0..1])
+        if count > 1 {
+            out.push(".")
+            push_digits(mut out, all[1..all.len])
+        }
+        let exponent = form.point - 1
+        let size = if exponent < 0 { 0 - exponent } else { exponent }
+        out.push(if exponent < 0 { "E-" } else { "E+" })
+        if size < 10 {
+            out.push("0")
+        }
+        out.push("$size")
+        return out
+    }
+    if form.point <= 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (0 - form.point).to_u64()))
+        push_digits(mut out, all)
+    } else if count <= form.point {
+        push_digits(mut out, all)
+        out.push(std.text.repeat("0", (form.point - count).to_u64()))
+    } else {
+        let whole = form.point.to_u64()
+        push_digits(mut out, all[0..whole])
+        out.push(".")
+        push_digits(mut out, all[whole..all.len])
+    }
+    out
+}
+
+/// Text of a value as `Debug.Print` and the CLI show it. Unlike `CStr`, it
+/// accepts Null.
+pub fn vba_display(v: VbaValue) -> str {
+    match vba_cstr(v) {
+        .Ok(s) => s,
+        .Err(_) => "Null",
     }
 }
 
