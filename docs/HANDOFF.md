@@ -8,6 +8,9 @@ The first substantial program is [recursive Fibonacci](../tests/examples/fibonac
 
 ## Starting state
 
+Use `osolmaz/visualblood-private` as the only development repository. The previous repository stays private.
+The [public export procedure](PUBLIC_SYNC.md) creates a local preview without sharing the development history.
+
 This handoff starts with a design, examples and [twelve probes](../tests/probes/VbaProbes.bas).
 There is no Blood workspace, executable, language implementation or verified Microsoft result yet.
 The repository check compares labels and files. It cannot establish whether a macro works.
@@ -18,7 +21,10 @@ Read [the plan](PLAN.md) for the sequence. [Engine design](ENGINE.md) defines th
 ## First assignment
 
 Work in this repository. Implement P00 through P03 in order. Leave one coherent commit per working step.
-Track the independent Office capture under R01. If the reference machine is unavailable, continue with local cases marked as predictions.
+Start R01 alongside P00. The owner reports Office is activated. A read-only check found 64-bit Word and Excel 16.0.20729.20116 and VBA 7.01.1164. The observed Windows locale was `en-SG`.
+Open a separate attended Excel test session for two captures of the reviewed module. Keep the Word rendering configuration and existing documents untouched.
+Preserve `en-SG` as its own profile. Do not label it `en-US`. No macro execution has been verified.
+If capture is unavailable, continue local work and label predicted results clearly.
 
 1. Check the tree and run the existing checks below. Read the pinned Blood release's package and CLI help before creating files. Record any difference from the proposed commands.
 2. Add the smallest workspace that builds a CLI with an in-memory engine test. Keep the filename and CLI parsing out of the engine. Wire the pinned compiler into the same local and CI check.

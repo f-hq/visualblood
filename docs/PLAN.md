@@ -10,6 +10,7 @@ The first application milestone edits an in-memory document through Word's objec
 
 The first input is a text module with a public, parameterless `Sub Main`.
 The first execution target is a native command-line program. The first emulated environment is 64-bit Windows VBA 7.1 with an explicit English (US) locale.
+The first available Office capture can use the separate English (Singapore) profile documented in [the test guide](TESTING.md).
 An interpreter built on a Mac can target those language rules. Actual calls into Windows remain unavailable there.
 
 The roadmap below describes intended work. Each unchecked row requires both an implementation and a test.

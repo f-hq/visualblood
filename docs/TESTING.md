@@ -8,7 +8,9 @@ Keep missing evidence visible in every compatibility report.
 
 ## First reference capture
 
-The first target is VBA 7.1 in 64-bit Excel on Windows with English (US) regional settings.
+Start with VBA 7.1 in 64-bit Excel on Windows and record the actual regional settings.
+The available machine reported English (Singapore). Capture this profile separately from the planned English (US) profile.
+Keep the existing machine settings unchanged. Use the matching profile for each comparison.
 Excel provides a convenient way to call a function and collect the return string.
 Repeat the language-only cases in Word before describing them as verified on both hosts.
 

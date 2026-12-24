@@ -1,5 +1,9 @@
 # Visual Blood contributor guide
 
+Work in `osolmaz/visualblood-private`. The earlier repository contains private history and must stay private.
+Read [the export procedure](docs/PUBLIC_SYNC.md) before changing public files. Keep the public preview local unless publication is explicitly authorized.
+Run `make public-check` after committing on a clean checkout. Supply a reviewed `Public-Subject` trailer on each commit that changes the public tree.
+
 Start with [the handoff](docs/HANDOFF.md) and the first unfinished item in [the implementation plan](docs/PLAN.md).
 The handoff records the last verified result. Examples in the plan describe future behavior.
 
