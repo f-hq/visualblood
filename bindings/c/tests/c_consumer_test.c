@@ -1,6 +1,7 @@
 /*
  * Standalone C11 consumer of visualblood.h. It uses nothing else from Visual Blood.
- * Usage: c_consumer_test hello.bas fibonacci.bas workbook.xlsm vbaProject.bin
+ * Usage: c_consumer_test hello.bas fibonacci.bas workbook.xlsm vbaProject.bin VbaProbes.bas rows
+ * The last file holds the text that Excel returned for VbaProbes.ProbeReport.
  */
 #include "visualblood.h"
 
@@ -8,6 +9,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#ifdef __SANITIZE_ADDRESS__
+#define HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define HAS_ASAN 1
+#endif
+#endif
+#ifdef HAS_ASAN
+#include <sanitizer/allocator_interface.h>
+#endif
 
 static int failures = 0;
 static int checks = 0;
@@ -55,6 +68,14 @@ static int output_is(const vb_result *r, const char *want) {
     return text_is(vb_result_output_ptr(r), vb_result_output_len(r), want);
 }
 
+static int value_is(const vb_result *r, int32_t type, const char *want) {
+    return vb_result_value_type(r) == type && text_is(vb_result_value_ptr(r), vb_result_value_len(r), want);
+}
+
+static int has_no_value(const vb_result *r) {
+    return vb_result_value_type(r) == VB_NO_VALUE && vb_result_value_ptr(r) == NULL && vb_result_value_len(r) == 0;
+}
+
 static int diag_has(const vb_result *r, const char *want) {
     const char *at = (const char *)vb_result_diag_ptr(r);
     size_t len = vb_result_diag_len(r), n = strlen(want);
@@ -71,7 +92,7 @@ static void expect_failure(vb_result *r, uint32_t status, const char *diag) {
     CHECK(r != NULL);
     CHECK(vb_result_status(r) == status);
     CHECK(diag_has(r, diag));
-    CHECK(vb_result_output_len(r) == 0);
+    CHECK(vb_result_output_len(r) == 0 && has_no_value(r));
     CHECK(vb_result_module_count(r) == 0);
     if (vb_result_status(r) != status || !diag_has(r, diag)) {
         fprintf(stderr, "  wanted %u \"%s\", got %u \"%.*s\"\n", status, diag, vb_result_status(r),
@@ -160,6 +181,7 @@ static void test_release(void) {
     CHECK(vb_result_status(NULL) == VB_STATUS_INTERNAL);
     CHECK(vb_result_output_ptr(NULL) == NULL && vb_result_output_len(NULL) == 0);
     CHECK(vb_result_diag_ptr(NULL) == NULL && vb_result_diag_len(NULL) == 0);
+    CHECK(has_no_value(NULL));
     CHECK(vb_result_module_count(NULL) == 0);
     CHECK(vb_result_module_name_ptr(NULL, 0) == NULL && vb_result_module_name_len(NULL, 0) == 0);
 }
@@ -224,17 +246,415 @@ static void test_threads(buffer fib) {
     pthread_attr_destroy(&attr);
 }
 
+/* ---- Entries ---- */
+
+static vb_result *run_entry(const char *source, const char *entry, const vb_limits *limits) {
+    return vb_run_entry(bytes(source), strlen(source), bytes(entry), strlen(entry), limits);
+}
+
+static void test_entries(buffer probes, buffer rows) {
+    static const char *const names[] = {"VbaProbes.ProbeReport", "probereport"};
+    for (size_t i = 0; i < 2; i++) {
+        vb_result *r = vb_run_entry(probes.data, probes.len, bytes(names[i]), strlen(names[i]), NULL);
+        CHECK(vb_result_status(r) == VB_STATUS_OK && vb_result_output_len(r) == 0);
+        CHECK(vb_result_value_type(r) == 8 && vb_result_value_len(r) == rows.len);
+        CHECK(vb_result_value_len(r) == rows.len && memcmp(vb_result_value_ptr(r), rows.data, rows.len) == 0);
+        vb_result_free(&r);
+    }
+    size_t lines = 0;
+    for (size_t i = 0; i < rows.len; i++) {
+        lines += rows.data[i] == '\n';
+    }
+    CHECK(lines == 12);
+
+    const char *source = "Function N() As Long\nDebug.Print \"text\"\nN = 7\nEnd Function\n"
+                         "Function Blank() As String\nEnd Function\nFunction Nil()\nNil = Null\nEnd Function\n"
+                         "Sub Main()\nDebug.Print 1\nEnd Sub\nPrivate Sub Hidden()\nEnd Sub\n"
+                         "Sub Args(ByVal n As Long)\nEnd Sub\n";
+    vb_result *r = run_entry(source, "N", NULL);
+    CHECK(output_is(r, "text\n") && value_is(r, 3, "7"));
+    vb_result_free(&r);
+    r = run_entry(source, "module.Blank", NULL);
+    CHECK(value_is(r, 8, ""));
+    vb_result_free(&r);
+    r = run_entry(source, "Nil", NULL);
+    CHECK(value_is(r, 1, "Null"));
+    vb_result_free(&r);
+    r = vb_run_entry(bytes(source), strlen(source), NULL, 0, NULL);
+    CHECK(output_is(r, "1\n") && has_no_value(r));
+    vb_result_free(&r);
+
+    char long_name[2049];
+    memset(long_name, 'x', sizeof long_name);
+    const uint8_t invalid[] = {0xC3, 0x28};
+    size_t len = strlen(source);
+    expect_failure(run_entry(source, "Hidden", NULL), VB_STATUS_INVALID, "is Private");
+    expect_failure(run_entry(source, "Args", NULL), VB_STATUS_INVALID, "has parameters");
+    expect_failure(run_entry(source, "Missing", NULL), VB_STATUS_INVALID, "no procedure 'Missing'");
+    expect_failure(vb_run_entry(bytes(source), len, NULL, 3, NULL), VB_STATUS_INVALID, "entry pointer is NULL");
+    expect_failure(vb_run_entry(bytes(source), len, invalid, 2, NULL), VB_STATUS_INVALID, "entry is not valid UTF-8");
+    expect_failure(vb_run_entry(bytes(source), len, bytes(long_name), 2049, NULL), VB_STATUS_LIMIT, "entry length");
+    expect_failure(vb_run_entry(bytes(source), len, bytes("N"), SIZE_MAX, NULL), VB_STATUS_INVALID, "overflows");
+    expect_failure(vb_run_entry(NULL, 0, bytes("N"), 1, NULL), VB_STATUS_INVALID, "source pointer is NULL");
+}
+
+/* ---- Sessions ---- */
+
+static const char COUNTER[] =
+    "Private count As Long\nPrivate notes As String\n"
+    "Public Function Add(ByVal n As Long) As Long\ncount = count + n\nAdd = count\nEnd Function\n"
+    "Public Function Note(ByVal s As String) As String\nnotes = notes & s & \"|\"\nNote = notes\nEnd Function\n"
+    "Public Function Same(ByVal s As String) As String\nSame = s\nEnd Function\n"
+    "Public Sub Fail(ByVal n As Long)\ncount = count + 1\nDebug.Print 1 \\ n\nEnd Sub\n"
+    "Public Sub Spin()\nDo\nLoop\nEnd Sub\n"
+    "Public Sub Main()\nDebug.Print count\nEnd Sub\n";
+
+static vb_session *open_session(const char *source, const vb_limits *limits) {
+    vb_session *s = NULL;
+    vb_result *r = vb_session_open(bytes(source), strlen(source), limits, &s);
+    CHECK(vb_result_status(r) == VB_STATUS_OK && has_no_value(r) && s != NULL);
+    vb_result_free(&r);
+    return s;
+}
+
+static vb_result *call(vb_session *s, const char *entry) {
+    return vb_session_call(s, bytes(entry), strlen(entry), NULL, 0);
+}
+
+static vb_result *call1(vb_session *s, const char *entry, const char *arg) {
+    vb_text text = {bytes(arg), strlen(arg)};
+    return vb_session_call(s, bytes(entry), strlen(entry), &text, 1);
+}
+
+static void expect_value(vb_result *r, int32_t type, const char *want) {
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    CHECK(value_is(r, type, want));
+    vb_result_free(&r);
+}
+
+static void test_session_state(void) {
+    vb_session *one = open_session(COUNTER, NULL), *two = open_session(COUNTER, NULL);
+    CHECK(one != two);
+    expect_value(call1(one, "Add", "5"), 3, "5");
+    expect_value(call1(one, "module.add", "7"), 3, "12");
+    expect_value(call1(two, "Add", "1"), 3, "1");
+    vb_result *kept = call(one, "Main");
+    vb_session_close(&two);
+    CHECK(two == NULL);
+
+    /* Text of any content arrives whole, and an empty argument needs no pointer. */
+    const uint8_t odd[] = "a\"b\r\n\0\xF0\x9F\xA9\xB8";
+    vb_text text = {odd, sizeof odd - 1};
+    vb_result *r = vb_session_call(one, bytes("Same"), 4, &text, 1);
+    CHECK(vb_result_value_len(r) == sizeof odd - 1 && memcmp(vb_result_value_ptr(r), odd, sizeof odd - 1) == 0);
+    vb_result_free(&r);
+    text = (vb_text){NULL, 0};
+    r = vb_session_call(one, bytes("Same"), 4, &text, 1);
+    CHECK(value_is(r, 8, ""));
+    vb_result_free(&r);
+    expect_value(call1(one, "Note", "x"), 8, "x|");
+    expect_value(call1(one, "Note", "y"), 8, "x|y|");
+
+    /* A VBA error keeps the session and what the call had done before it. */
+    expect_failure(call1(one, "Fail", "0"), VB_STATUS_VBA_ERROR, "[run/");
+    expect_value(call1(one, "Add", "0"), 3, "13");
+    vb_session_close(&one);
+    CHECK(output_is(kept, "12\n") && has_no_value(kept)); /* A result outlives its session. */
+    vb_result_free(&kept);
+}
+
+static void test_session_stop(void) {
+    vb_session *s = open_session(COUNTER, &(vb_limits){.max_instructions = 5000});
+    for (int i = 0; i < 2000; i++) { /* The budget is for each call and not for all of them. */
+        vb_result *r = call1(s, "Add", "1");
+        CHECK(vb_result_status(r) == VB_STATUS_OK);
+        vb_result_free(&r);
+    }
+    expect_failure(call(s, "Spin"), VB_STATUS_LIMIT, "VB5002");
+    expect_failure(call1(s, "Add", "1"), VB_STATUS_LIMIT, "VB5005");
+    expect_failure(call(s, "Main"), VB_STATUS_LIMIT, "VB5005");
+    vb_session_close(&s);
+}
+
+static void test_session_arguments(void) {
+    vb_session *s = open_session(COUNTER, &(vb_limits){.max_string_bytes = 100000});
+    const uint8_t invalid[] = {0xC3, 0x28};
+    vb_text many[61] = {0};
+    vb_text text = {invalid, 2};
+    expect_failure(call(s, "Add"), VB_STATUS_INVALID, "has parameters");
+    expect_failure(call1(s, "Add", "many"), VB_STATUS_INVALID, "argument 1 of entry 'Add' does not fit");
+    expect_failure(vb_session_call(s, bytes("Add"), 3, many, 2), VB_STATUS_INVALID, "got 2 arguments");
+    expect_failure(vb_session_call(s, bytes("Add"), 3, many, 61), VB_STATUS_LIMIT, "argument count 61");
+    expect_failure(vb_session_call(s, bytes("Add"), 3, many, SIZE_MAX), VB_STATUS_LIMIT, "argument count");
+    expect_failure(vb_session_call(s, bytes("Add"), 3, NULL, 1), VB_STATUS_INVALID, "argument table pointer is NULL");
+    expect_failure(vb_session_call(s, bytes("Same"), 4, &text, 1), VB_STATUS_INVALID, "argument 1 is not valid UTF-8");
+    text = (vb_text){NULL, 2};
+    expect_failure(vb_session_call(s, bytes("Same"), 4, &text, 1), VB_STATUS_INVALID, "argument 1 pointer is NULL");
+    text = (vb_text){invalid, UINT64_MAX};
+    expect_failure(vb_session_call(s, bytes("Same"), 4, &text, 1), VB_STATUS_INVALID, "overflows");
+    text = (vb_text){invalid, 100001}; /* Refused before any read. */
+    expect_failure(vb_session_call(s, bytes("Same"), 4, &text, 1), VB_STATUS_LIMIT, "exceeds the limit of 100000");
+    expect_failure(vb_session_call(s, invalid, 2, NULL, 0), VB_STATUS_INVALID, "entry is not valid UTF-8");
+    expect_failure(vb_session_call(s, NULL, 2, NULL, 0), VB_STATUS_INVALID, "entry pointer is NULL");
+    expect_failure(vb_session_call(s, bytes("Add"), SIZE_MAX, NULL, 0), VB_STATUS_INVALID, "overflows");
+    /* None of these has changed or ended the session. */
+    expect_value(call1(s, "Add", "4"), 3, "4");
+    vb_session_close(&s);
+}
+
+static void test_session_handles(void) {
+    int dummy = 0;
+    vb_session *s = (vb_session *)&dummy;
+    expect_failure(vb_session_open(bytes("Sub Main()\nx = = 1\nEnd Sub\n"), 27, NULL, &s), VB_STATUS_INVALID, "module:2:5: [parse/VB2001]");
+    CHECK(s == NULL);
+    s = (vb_session *)&dummy;
+    expect_failure(vb_session_open(NULL, 0, NULL, &s), VB_STATUS_INVALID, "source pointer is NULL");
+    CHECK(s == NULL);
+    expect_failure(vb_session_open(bytes(COUNTER), sizeof COUNTER - 1, NULL, NULL), VB_STATUS_INVALID, "session output pointer is NULL");
+    expect_failure(call(NULL, "Main"), VB_STATUS_INVALID, "session is NULL");
+    vb_session_close(NULL);
+    vb_session_close(&s);
+
+    s = open_session(COUNTER, NULL);
+    vb_session *copy = s;
+    vb_session_close(&s);
+    CHECK(s == NULL);
+    vb_session_close(&s);
+    expect_failure(call(copy, "Main"), VB_STATUS_INVALID, "session is closed");
+    s = open_session(COUNTER, NULL); /* It may take the place of the closed one. */
+    vb_session_close(&copy);
+    CHECK(copy == NULL);
+    expect_value(call1(s, "Add", "2"), 3, "2");
+    vb_session_close(&s);
+    vb_session *invented = (vb_session *)&dummy;
+    expect_failure(call(invented, "Main"), VB_STATUS_INVALID, "never open");
+    vb_session_close(&invented);
+}
+
+/* ---- Projects ---- */
+
+static vb_module_source module(const char *name, uint32_t kind, const char *src) {
+    return (vb_module_source){bytes(name), strlen(name), bytes(src), strlen(src), kind, 0};
+}
+
+static const char ACCOUNT_CLS[] =
+    "VERSION 1.0 CLASS\r\nBEGIN\r\n  MultiUse = -1  'True\r\nEND\r\n"
+    "Attribute VB_Name = \"Account\"\r\nAttribute VB_GlobalNameSpace = False\r\n"
+    "Attribute VB_Creatable = False\r\nAttribute VB_PredeclaredId = False\r\nAttribute VB_Exposed = False\r\n"
+    "Option Explicit\r\nPrivate mBalance As Long\r\nPublic Backup As Account\r\n"
+    "Private Sub Class_Initialize()\r\nmBalance = START_BALANCE\r\nLiving = Living + 1\r\nEnd Sub\r\n"
+    "Private Sub Class_Terminate()\r\nLiving = Living - 1\r\nEnd Sub\r\n"
+    "Public Property Get Balance() As Long\r\nBalance = mBalance\r\nEnd Property\r\n"
+    "Public Property Let Balance(ByVal n As Long)\r\nmBalance = n\r\nEnd Property\r\n"
+    "Public Property Set Reserve(ByVal other As Account)\r\nSet Backup = other\r\nEnd Property\r\n"
+    "Public Sub Deposit(ByVal n As Long)\r\nmBalance = mBalance + n\r\nEnd Sub\r\n";
+
+static const char BANK_BAS[] =
+    "Attribute VB_Name = \"Bank\"\nOption Explicit\n"
+    "Public Const START_BALANCE As Long = 100\nPublic Living As Long\nPrivate current As Account\n"
+    "Public Sub OpenAccount()\nSet current = New Account\nEnd Sub\n"
+    "Public Function Deposit(ByVal n As Long) As Long\ncurrent.Deposit n\nDeposit = current.Balance\nEnd Function\n"
+    "Public Function Reset(ByVal n As Long) As Long\ncurrent.Balance = n\nReset = current.Balance\nEnd Function\n"
+    "Public Sub AddReserve()\nSet current.Reserve = New Account\nEnd Sub\n"
+    "Public Function Reserve() As Long\nReserve = current.Backup.Balance\nEnd Function\n"
+    "Public Function Alive() As Long\nAlive = Living\nEnd Function\n"
+    "Public Sub CloseAccount()\nSet current = Nothing\nEnd Sub\n";
+
+static vb_session *open_bank(void) {
+    vb_module_source modules[] = {module("src/Bank.bas", VB_MODULE_STANDARD, BANK_BAS), module("Account.cls", VB_MODULE_CLASS, ACCOUNT_CLS)};
+    vb_session *s = NULL;
+    vb_result *r = vb_session_open_project(modules, 2, NULL, &s);
+    CHECK(vb_result_status(r) == VB_STATUS_OK && s != NULL);
+    if (s == NULL) {
+        fprintf(stderr, "%.*s\n", (int)vb_result_diag_len(r), (const char *)vb_result_diag_ptr(r));
+    }
+    vb_result_free(&r);
+    return s;
+}
+
+static void expect_done(vb_result *r) {
+    CHECK(vb_result_status(r) == VB_STATUS_OK && has_no_value(r));
+    vb_result_free(&r);
+}
+
+static void test_project(void) {
+    vb_session *s = open_bank();
+    expect_failure(call1(s, "Deposit", "1"), VB_STATUS_VBA_ERROR, "Bank.bas:");
+    expect_done(call(s, "Bank.OpenAccount"));
+    expect_value(call(s, "Alive"), 3, "1");
+    expect_value(call1(s, "Deposit", "20"), 3, "120");
+    expect_value(call1(s, "Bank.Deposit", "5"), 3, "125");
+    expect_value(call1(s, "Reset", "7"), 3, "7");
+    expect_done(call(s, "AddReserve"));
+    expect_value(call(s, "Reserve"), 3, "100");
+    expect_value(call(s, "Alive"), 3, "2");
+    expect_done(call(s, "CloseAccount")); /* This ends the reserve too. */
+    expect_value(call(s, "Alive"), 3, "0");
+    expect_failure(call1(s, "Account.Deposit", "1"), VB_STATUS_INVALID, "names no standard module");
+    expect_done(call(s, "OpenAccount"));
+    vb_session_close(&s); /* An account is still alive in the program. */
+}
+
+static void expect_no_project(const vb_module_source *modules, size_t count, const vb_limits *limits, uint32_t status, const char *diag) {
+    int dummy = 0;
+    vb_session *s = (vb_session *)&dummy;
+    expect_failure(vb_session_open_project(modules, count, limits, &s), status, diag);
+    CHECK(s == NULL);
+}
+
+static void test_bad_projects(void) {
+    vb_module_source m[2] = {module("A.bas", VB_MODULE_STANDARD, "Sub A()\nEnd Sub\n"), module("B.cls", VB_MODULE_CLASS, "x = = 1\n")};
+    const uint8_t invalid[] = {0xC3, 0x28};
+    expect_no_project(m, 2, NULL, VB_STATUS_INVALID, "B.cls:1:");
+    expect_no_project(NULL, 0, NULL, VB_STATUS_INVALID, "VB2133");
+    expect_no_project(NULL, 2, NULL, VB_STATUS_INVALID, "module table pointer is NULL");
+    expect_no_project(m, 4097, NULL, VB_STATUS_LIMIT, "module count 4097");
+    expect_no_project(m, SIZE_MAX, NULL, VB_STATUS_LIMIT, "module count");
+    /* The limit holds for both sources together. */
+    expect_no_project(m, 2, &(vb_limits){.max_source_bytes = m[0].src_len + 1}, VB_STATUS_LIMIT, "source of module 2");
+    m[1].kind = 7;
+    expect_no_project(m, 2, NULL, VB_STATUS_INVALID, "module 2 has the unknown kind 7");
+    m[1].kind = VB_MODULE_STANDARD;
+    m[1].src = NULL;
+    expect_no_project(m, 2, NULL, VB_STATUS_INVALID, "source of module 2 pointer is NULL");
+    m[1].src = bytes("");
+    m[1].src_len = UINT64_MAX;
+    expect_no_project(m, 2, NULL, VB_STATUS_INVALID, "overflows");
+    m[1].src_len = 0;
+    m[1].name = invalid;
+    m[1].name_len = 2;
+    expect_no_project(m, 2, NULL, VB_STATUS_INVALID, "module name is not valid UTF-8");
+    expect_failure(vb_session_open_project(m, 1, NULL, NULL), VB_STATUS_INVALID, "session output pointer is NULL");
+}
+
+/* ---- Memory and threads ---- */
+
+/* Bytes on the heap where a sanitizer counts them, else the resident memory. */
+static size_t memory_in_use(void) {
+#ifdef HAS_ASAN
+    return __sanitizer_get_current_allocated_bytes();
+#else
+    unsigned long total = 0, resident = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f == NULL || fscanf(f, "%lu %lu", &total, &resident) != 2) {
+        resident = 0;
+    }
+    if (f != NULL) {
+        fclose(f);
+    }
+    return (size_t)resident * (size_t)sysconf(_SC_PAGESIZE);
+#endif
+}
+
+static void test_flat_memory(void) {
+    vb_session *s = open_bank();
+    long bad = 0;
+    size_t before = 0;
+    for (int i = 0; i < 55000; i++) {
+        if (i == 5000) {
+            before = memory_in_use();
+        }
+        vb_result *r = i % 5 == 0   ? call(s, "OpenAccount")
+                       : i % 5 == 1 ? call1(s, "Deposit", "3")
+                       : i % 5 == 2 ? call(s, "AddReserve")
+                       : i % 5 == 3 ? call(s, "Alive")
+                                    : call1(s, "Deposit", "not a number");
+        bad += vb_result_status(r) != (i % 5 == 4 ? VB_STATUS_INVALID : VB_STATUS_OK);
+        vb_result_free(&r);
+    }
+    size_t after = memory_in_use();
+    CHECK(bad == 0 && before > 0);
+    CHECK(after <= before + (256u << 10));
+    expect_value(call(s, "Alive"), 3, "2");
+    vb_session_close(&s);
+
+    for (int i = 0; i < 2200; i++) { /* Sessions themselves leave nothing behind either. */
+        if (i == 200) {
+            before = memory_in_use();
+        }
+        s = open_bank();
+        expect_done(call(s, "OpenAccount"));
+        vb_session_close(&s);
+    }
+    after = memory_in_use();
+    CHECK(after <= before + (256u << 10));
+}
+
+typedef struct {
+    vb_session *shared;
+    int index;
+    long own_bad;
+    long done;
+    long busy;
+} session_job;
+
+/* Each thread has a session of its own, and all of them compete for one more. It counts instead of
+ * using CHECK, whose counters belong to the main thread. */
+static void *session_worker(void *arg) {
+    session_job *job = arg;
+    vb_session *own = NULL;
+    vb_result *r = vb_session_open(bytes(COUNTER), sizeof COUNTER - 1, NULL, &own);
+    job->own_bad += vb_result_status(r) != VB_STATUS_OK;
+    vb_result_free(&r);
+    for (long i = 1; i <= 2000; i++) {
+        char step[16], want[32];
+        snprintf(step, sizeof step, "%d", job->index);
+        snprintf(want, sizeof want, "%ld", i * job->index);
+        r = call1(own, "Add", step);
+        job->own_bad += !value_is(r, 3, want);
+        vb_result_free(&r);
+        r = call1(job->shared, "Add", "1");
+        if (vb_result_status(r) == VB_STATUS_OK) {
+            job->done++;
+        } else if (diag_has(r, "in use by another call")) {
+            job->busy++;
+        }
+        vb_result_free(&r);
+    }
+    vb_session_close(&own);
+    return NULL;
+}
+
+static void *closer(void *arg) {
+    vb_session_close(arg);
+    return NULL;
+}
+
+static void test_session_threads(void) {
+    pthread_t threads[8];
+    session_job jobs[8];
+    vb_session *shared = open_session(COUNTER, NULL);
+    long done = 0, busy = 0;
+    for (int i = 0; i < 8; i++) {
+        jobs[i] = (session_job){shared, i + 1, 0, 0, 0};
+        CHECK(pthread_create(&threads[i], NULL, session_worker, &jobs[i]) == 0);
+    }
+    for (int i = 0; i < 8; i++) {
+        CHECK(pthread_join(threads[i], NULL) == 0 && jobs[i].own_bad == 0);
+        done += jobs[i].done;
+        busy += jobs[i].busy;
+    }
+    CHECK(done + busy == 8 * 2000 && done > 0);
+    /* Each call that was let in has counted exactly once. */
+    char want[32];
+    snprintf(want, sizeof want, "%ld", done);
+    expect_value(call1(shared, "Add", "0"), 3, want);
+    /* A thread that did not open the session may end it. */
+    CHECK(pthread_create(&threads[0], NULL, closer, &shared) == 0 && pthread_join(threads[0], NULL) == 0);
+    CHECK(shared == NULL);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 5) {
-        fprintf(stderr, "usage: %s hello.bas fibonacci.bas workbook.xlsm vbaProject.bin\n", argv[0]);
+    if (argc != 7) {
+        fprintf(stderr, "usage: %s hello.bas fibonacci.bas workbook.xlsm vbaProject.bin VbaProbes.bas rows\n", argv[0]);
         return 2;
     }
     if (vb_abi_version() != VB_ABI_VERSION) {
         fprintf(stderr, "ABI version mismatch\n");
         return 1;
     }
-    buffer files[4];
-    for (int i = 0; i < 4; i++) {
+    buffer files[6];
+    for (int i = 0; i < 6; i++) {
         files[i] = read_file(argv[i + 1]);
     }
     test_programs(files[0], files[1]);
@@ -244,7 +664,16 @@ int main(int argc, char **argv) {
     test_release();
     test_office(files[2], files[3]);
     test_threads(files[1]);
-    for (int i = 0; i < 4; i++) {
+    test_entries(files[4], files[5]);
+    test_session_state();
+    test_session_stop();
+    test_session_arguments();
+    test_session_handles();
+    test_project();
+    test_bad_projects();
+    test_flat_memory();
+    test_session_threads();
+    for (int i = 0; i < 6; i++) {
         free(files[i].data);
     }
     printf("C consumer: %d checks, %d failed\n", checks, failures);

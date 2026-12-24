@@ -4,6 +4,9 @@
  */
 #define vb_cabi_ResultHeader vb_result
 #define vb_cabi_RunLimits vb_limits
+#define vb_cabi_SourceModule vb_module_source
+#define vb_cabi_TextArg vb_text
+#define vb_cabi_SessionTag vb_session
 #include "visualblood_generated.h"
 #include "visualblood.h"
 

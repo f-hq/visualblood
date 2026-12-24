@@ -1,8 +1,9 @@
 /*
- * Visual Blood C interface, ABI version 1.
+ * Visual Blood C interface, ABI version 2.
  *
- * Checks and runs VBA source, and lists the VBA modules of an Office file. The library does no
- * file, network or console access. It returns everything that a program prints.
+ * Checks and runs VBA source, keeps a project running in a session, and lists the VBA modules of
+ * an Office file. The library does no file, network or console access. It returns everything that
+ * a program prints.
  *
  * Calling convention
  *   Every function uses the platform C calling convention. The interface needs a 64-bit target.
@@ -12,9 +13,11 @@
  * Ownership
  *   Inputs belong to the caller. The library reads them during the call and keeps no pointer to
  *   them. Do not change an input buffer from another thread during the call.
- *   Each vb_check_utf8, vb_run_utf8 and vb_inspect_office_bytes call returns one new result that
- *   the caller owns. Release it with vb_result_free. The pointers that the vb_result_* functions
- *   return stay valid until that release. Never pass them to free().
+ *   Each function that returns a `vb_result *` returns one new result that the caller owns.
+ *   Release it with vb_result_free. The pointers that the vb_result_* functions return stay valid
+ *   until that release. Never pass them to free().
+ *   The caller also owns each session that it opens, and ends it with vb_session_close. Results
+ *   do not depend on their session and may outlive it.
  *
  * Text
  *   All text is UTF-8 with an explicit length. It has no terminating NUL and may contain NUL.
@@ -22,8 +25,10 @@
  * Threads
  *   Calls are independent and may run at the same time. A result never changes, so many threads
  *   may read it, and any one thread may release it after they finish. A run occupies its thread
- *   until it ends or reaches a limit; there is no way to cancel it. Allow at least 1 MiB of
- *   stack. Do not unload the shared library while a thread that called it is alive.
+ *   until it ends or reaches a limit; there is no way to cancel it. Allow at least 1 MiB of stack.
+ *   A session may move from thread to thread, but only one call at a time may use it. A second
+ *   call at the same time fails and does nothing. Do not close a session during a call.
+ *   Do not unload the shared library while a thread that called it is alive.
  */
 #ifndef VISUALBLOOD_H
 #define VISUALBLOOD_H
@@ -36,7 +41,7 @@ extern "C" {
 #endif
 
 /* Changes when a function, a structure or the meaning of a status changes incompatibly. */
-#define VB_ABI_VERSION 1u
+#define VB_ABI_VERSION 2u
 
 /* Status of a result. The `vb` program uses the same numbers as exit codes. */
 #define VB_STATUS_OK 0u          /* Success. */
@@ -49,12 +54,39 @@ extern "C" {
 /* An immutable result. */
 typedef struct vb_result vb_result;
 
-/* Limits for one check or run. A field that is 0 uses the default in its comment. */
+/* A running project. The value is a handle and not an address: never read through it. */
+typedef struct vb_session vb_session;
+
+/* Values of vb_module_source.kind. */
+#define VB_MODULE_STANDARD 0u /* A standard module, as in a .bas file. */
+#define VB_MODULE_CLASS 1u    /* A class module, as in a .cls file. */
+
+/*
+ * One module of a project. `name` appears in diagnostics and may be a file name. The module is
+ * called what its `Attribute VB_Name` says, or else `name` without folder and extension.
+ */
+typedef struct vb_module_source {
+    const uint8_t *name;
+    uint64_t name_len;
+    const uint8_t *src; /* Must not be NULL, even when `src_len` is 0. */
+    uint64_t src_len;
+    uint32_t kind;
+    uint32_t reserved; /* Set it to 0. */
+} vb_module_source;
+
+/* A piece of UTF-8 text. `data` may be NULL when `len` is 0. */
+typedef struct vb_text {
+    const uint8_t *data;
+    uint64_t len;
+} vb_text;
+
+/* Limits for one check, one run, or each call of a session. A field that is 0 uses the default in
+ * its comment. */
 typedef struct vb_limits {
     uint64_t max_source_bytes; /* 1 MiB */
     uint64_t max_instructions; /* 1,000,000 */
     uint64_t max_output_bytes; /* 64 KiB */
-    uint64_t max_string_bytes; /* 32 MiB of live string data */
+    uint64_t max_string_bytes; /* 32 MiB of live data. A session counts all that it keeps. */
     uint64_t max_call_frames;  /* 256 */
 } vb_limits;
 
@@ -83,6 +115,56 @@ vb_result *vb_run_utf8(const uint8_t *name, size_t name_len,
                        const vb_limits *limits);
 
 /*
+ * Checks one VBA module and runs one public procedure without parameters in fresh state.
+ *
+ * `entry` is `Proc` or `Module.Proc`. An `entry_len` of 0 selects `Main`. The module is called
+ * what its `Attribute VB_Name` says, or else "module". The rest is the same as for vb_run_utf8.
+ */
+vb_result *vb_run_entry(const uint8_t *src, size_t src_len,
+                        const uint8_t *entry, size_t entry_len,
+                        const vb_limits *limits);
+
+/*
+ * Compiles one standard module and opens a session with it. No program text runs yet.
+ *
+ * On success `*out_session` is the new session. On any failure it is NULL and the result says why.
+ * Release the result in both cases. The limits hold for each call of the session.
+ */
+vb_result *vb_session_open(const uint8_t *src, size_t src_len,
+                           const vb_limits *limits, vb_session **out_session);
+
+/*
+ * The same for a project of 1 to 4096 standard and class modules. The source limit holds for all
+ * of them together.
+ */
+vb_result *vb_session_open_project(const vb_module_source *modules, size_t module_count,
+                                   const vb_limits *limits, vb_session **out_session);
+
+/*
+ * Runs a public procedure of a standard module. Module-level variables, and the objects that they
+ * hold, keep their values from call to call.
+ *
+ * `entry` is as for vb_run_entry. There is one argument for each parameter, at most 60, and each
+ * parameter must be ByVal. Arguments go in as text and are converted to the type of the parameter,
+ * so a Variant parameter gets a String. `args` may be NULL when `arg_count` is 0.
+ *
+ * After VB_STATUS_INVALID nothing has run and the session goes on. After VB_STATUS_VBA_ERROR the
+ * session goes on with the state that the error left. After any other failure of a program every
+ * later call fails with the diagnostic VB5005, and all that is left to do is to close the session.
+ * A call that is refused for the size or number of its arguments does not end the session.
+ */
+vb_result *vb_session_call(vb_session *session,
+                           const uint8_t *entry, size_t entry_len,
+                           const vb_text *args, size_t arg_count);
+
+/*
+ * Ends `*session` and sets it to NULL, so a repeated call on the same variable does nothing.
+ * `session` itself may be NULL. No Class_Terminate runs, as when Excel resets a project. Another
+ * copy of the handle is stale after this: a call with it fails, and closing it does nothing.
+ */
+void vb_session_close(vb_session **session);
+
+/*
  * Lists the VBA modules of a macro-enabled Office package, such as an .xlsm file, or of a bare
  * vbaProject.bin. It never runs a macro and never tries to open a protected project.
  *
@@ -101,6 +183,16 @@ size_t vb_result_output_len(const vb_result *result);
 /* Diagnostics, one per line. The pointer is NULL only when `result` is NULL. */
 const uint8_t *vb_result_diag_ptr(const vb_result *result);
 size_t vb_result_diag_len(const vb_result *result);
+
+/*
+ * The value that a Function returned. The type is the VarType number of VBA, such as 3 for a Long
+ * and 8 for a String. It is VB_NO_VALUE after a Sub, a failure or a check, and the pointer is NULL
+ * then. The text is what Debug.Print would show for the value, without a line end.
+ */
+#define VB_NO_VALUE (-1)
+int32_t vb_result_value_type(const vb_result *result);
+const uint8_t *vb_result_value_ptr(const vb_result *result);
+size_t vb_result_value_len(const vb_result *result);
 
 /* Modules that vb_inspect_office_bytes found, in project order. An index at or past the count
  * gives NULL and 0. */

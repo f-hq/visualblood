@@ -51,6 +51,11 @@ python3 tools/reference/pack_xlsm.py -o "$TMP/workbook.xlsm" \
     tests/examples/hello.bas tests/examples/fibonacci.bas
 python3 -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("xl/vbaProject.bin"))' \
     "$TMP/workbook.xlsm" > "$TMP/vbaProject.bin"
+# What Excel returned for VbaProbes.ProbeReport. Every row ends with CR LF.
+python3 -c 'import json, sys
+result = json.load(open(sys.argv[1]))["result"]
+sys.stdout.buffer.write("".join(row + "\r\n" for row in result["rows"]).encode())' \
+    tests/probes/observations/vba71-win64-excel-en-SG.json > "$TMP/probes.txt"
 
 warnings="-Wall -Wextra -Wpedantic -Werror"
 # shellcheck disable=SC2086
@@ -60,20 +65,24 @@ warnings="-Wall -Wextra -Wpedantic -Werror"
     clang -std=c99 $warnings -x c -fsyntax-only "$C_DIR/include/visualblood.h"
     clang -std=c11 $warnings -D_DEFAULT_SOURCE -I "$C_DIR/include" "$C_DIR/tests/c_consumer_test.c" \
         "$OUT/libvisualblood.so" -Wl,-rpath,"$OUT" -lpthread -o "$TMP/shared"
-    clang -std=c11 $warnings -D_DEFAULT_SOURCE -g -fsanitize=address,undefined -fno-sanitize-recover \
-        -I "$C_DIR/include" "$C_DIR/tests/c_consumer_test.c" \
-        "$OUT/libvisualblood.a" -lm -lpthread -o "$TMP/static"
+    sanitize="-g -fsanitize=address,undefined -fno-sanitize-recover=all"
+    clang -std=c11 $warnings -D_DEFAULT_SOURCE $sanitize -I "$C_DIR/include" "$C_DIR/tests/c_consumer_test.c" \
+        "$OUT/libvisualblood.so" -Wl,-rpath,"$OUT" -lpthread -o "$TMP/shared-sanitized"
+    clang -std=c11 $warnings -D_DEFAULT_SOURCE $sanitize -I "$C_DIR/include" "$C_DIR/tests/c_consumer_test.c" \
+        "$OUT/libvisualblood.a" -lm -lpthread -o "$TMP/static-sanitized"
 }
-for build in shared static; do
+export ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1
+for build in shared shared-sanitized static-sanitized; do
     printf '%s library: ' "$build"
     "$TMP/$build" tests/examples/hello.bas tests/examples/fibonacci.bas \
-        "$TMP/workbook.xlsm" "$TMP/vbaProject.bin"
+        "$TMP/workbook.xlsm" "$TMP/vbaProject.bin" tests/probes/VbaProbes.bas "$TMP/probes.txt"
 done
 
 echo "== Rust wrapper"
 cd "$REPO_ROOT/bindings/rust"
-export VISUALBLOOD_LIB_DIR="$OUT" VISUALBLOOD_TEST_XLSM="$TMP/workbook.xlsm"
+export VISUALBLOOD_LIB_DIR="$OUT" VISUALBLOOD_TEST_XLSM="$TMP/workbook.xlsm" \
+    VISUALBLOOD_TEST_PROBES="$TMP/probes.txt"
 cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings -W clippy::pedantic
 cargo test --locked --quiet
 echo "C ABI check: PASS"

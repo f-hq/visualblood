@@ -4,10 +4,13 @@
 /// data. A result is one `malloc` block: a header, a table of module names, and the text bytes.
 /// It holds no Blood value, so any thread may read or release it.
 ///
+/// A session lives in Blood's shared handle table. A `vb_session *` is such a handle and not an
+/// address, so a call finds out about a closed, busy or invented one without reading memory.
+///
 /// A pointer that may be NULL is an `Option`, because Blood traps on NULL for a plain `Ptr`.
 namespace vb_cabi
 
-pub const ABI_VERSION: u32 = 1u32
+pub const ABI_VERSION: u32 = 2u32
 
 /// The process exit codes of `vb`, which this ABI shares.
 priv const STATUS_OK: u32 = 0u32
@@ -18,6 +21,17 @@ priv const STATUS_INTERNAL: u32 = 70u32
 
 priv const DEFAULT_MODULE_NAME: str = "module"
 priv const MAX_NAME_BYTES: u64 = 1024
+/// An entry is `Proc` or `Module.Proc`, and a VBA name has at most 255 characters.
+priv const MAX_ENTRY_BYTES: u64 = 2048
+priv const MAX_MODULES: u64 = 4096
+/// VBA itself allows 60 parameters.
+priv const MAX_ARGS: u64 = 60
+
+priv const KIND_STANDARD: u32 = 0u32
+priv const KIND_CLASS: u32 = 1u32
+
+/// The value type of a call without a value.
+priv const NO_VALUE: i32 = -1i32
 
 priv extern service CMemory {
     fn alloc(size: u64) -> Option<std.ffi.MutPtr<u8>> = "malloc"
@@ -26,7 +40,8 @@ priv extern service CMemory {
     fn copy_out(to: std.ffi.MutPtr<u8>, @ptr from: [u8], len: u64) = "memcpy"
 }
 
-/// Start of every result block. The name table, the output, the diagnostics and the names follow.
+/// Start of every result block. The name table, the output, the diagnostics, the value and the
+/// names follow.
 @repr(C)
 @derive(Copy)
 pub struct ResultHeader {
@@ -34,6 +49,43 @@ pub struct ResultHeader {
     module_count: u32,
     output_len: u64,
     diag_len: u64,
+    value_len: u64,
+    value_type: i32,
+    reserved: u32,
+}
+
+/// `vb_module_source` in the header.
+@repr(C)
+@derive(Copy)
+pub struct SourceModule {
+    name: std.ffi.Ptr<u8>,
+    name_len: u64,
+    src: std.ffi.Ptr<u8>,
+    src_len: u64,
+    kind: u32,
+    reserved: u32,
+}
+
+/// `vb_text` in the header.
+@repr(C)
+@derive(Copy)
+pub struct TextArg {
+    data: std.ffi.Ptr<u8>,
+    len: u64,
+}
+
+/// Gives `vb_session` a type of its own. No such structure exists: see the top of this file.
+@repr(C)
+@derive(Copy)
+pub struct SessionTag {
+    unused: u64,
+}
+
+/// What a session handle holds.
+struct LiveSession {
+    session: engine.Session,
+    /// Longest argument, so that a caller cannot copy more than the program may hold.
+    max_text: u64,
 }
 
 /// Where one module name is, counted from the start of the block.
@@ -61,6 +113,8 @@ struct Report {
     status: u32,
     output: str = "",
     diagnostics: str = "",
+    value: str = "",
+    value_type: i32 = NO_VALUE,
     modules: Vec<str> = [],
 }
 
@@ -102,6 +156,85 @@ priv fn read_name(data: Option<std.ffi.Ptr<u8>>, len: u64) -> Result<str, Report
     }
 }
 
+/// A pointer out of a caller's structure, where C may have put a null.
+priv fn non_null(p: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> {
+    if p.is_null() { .None } else { .Some(p) }
+}
+
+/// Reads the name of an entry. A length of 0 selects `Main`.
+priv fn read_entry(data: Option<std.ffi.Ptr<u8>>, len: u64) -> Result<str, Report> needs { CMemory } {
+    if len == 0 {
+        return .Ok("Main")
+    }
+    let bytes = read_input(data, len, MAX_ENTRY_BYTES, "entry")?
+    try { .Ok(std.text.from_utf8(bytes)?) } catch {
+        std.Malformed { .. } => .Err(refuse(STATUS_INVALID, "entry is not valid UTF-8")),
+    }
+}
+
+/// Reads the arguments of a call. All of them together must fit into `limit`.
+priv fn read_args(
+    args: Option<std.ffi.Ptr<TextArg>>,
+    count: u64,
+    limit: u64,
+) -> Result<Vec<engine.VbaValue>, Report> needs { CMemory, std.Unsafe } {
+    if count == 0 {
+        return .Ok([])
+    }
+    if count > MAX_ARGS {
+        return .Err(refuse(STATUS_POLICY, "argument count $count exceeds the limit of $MAX_ARGS"))
+    }
+    let .Some(table) = args else {
+        return .Err(refuse(STATUS_INVALID, "argument table pointer is NULL"))
+    }
+    let values: Vec<engine.VbaValue> = []
+    let left = limit
+    for i: u64 in 0u64..count {
+        let arg = table.read_at(i)
+        if arg.len == 0 {
+            values.push(.Str(""))
+            continue
+        }
+        let bytes = read_input(non_null(arg.data), arg.len, left, "argument ${i + 1}")?
+        left = left - arg.len
+        try {
+            values.push(.Str(std.text.from_utf8(bytes)?))
+        } catch {
+            std.Malformed { .. } => return .Err(refuse(STATUS_INVALID, "argument ${i + 1} is not valid UTF-8")),
+        }
+    }
+    .Ok(move values)
+}
+
+/// Reads the modules of a project. All sources together must fit into the source limit.
+priv fn read_modules(
+    modules: Option<std.ffi.Ptr<SourceModule>>,
+    count: u64,
+    limits: engine.Limits,
+) -> Result<Vec<engine.ModuleSource>, Report> needs { CMemory, std.Unsafe } {
+    if count > MAX_MODULES {
+        return .Err(refuse(STATUS_POLICY, "module count $count exceeds the limit of $MAX_MODULES"))
+    }
+    let sources: Vec<engine.ModuleSource> = []
+    let left = limits.max_source_bytes
+    for i: u64 in 0u64..count {
+        let .Some(table) = modules else {
+            return .Err(refuse(STATUS_INVALID, "module table pointer is NULL"))
+        }
+        let m = table.read_at(i)
+        let kind: engine.ModuleKind = match m.kind {
+            KIND_STANDARD => .Standard,
+            KIND_CLASS => .Class,
+            _ => return .Err(refuse(STATUS_INVALID, "module ${i + 1} has the unknown kind ${m.kind}")),
+        }
+        let label = read_name(non_null(m.name), m.name_len)?
+        let bytes = read_input(non_null(m.src), m.src_len, left, "source of module ${i + 1}")?
+        left = left - m.src_len
+        sources.push(engine.ModuleSource { label: move label, kind, bytes: move bytes })
+    }
+    .Ok(move sources)
+}
+
 priv fn or_default(value: u64, fallback: u64) -> u64 {
     if value == 0 { fallback } else { value }
 }
@@ -141,10 +274,33 @@ fn check_source(name: str, source: [u8], limits: engine.Limits) -> Report {
     }
 }
 
-fn run_source(name: str, source: [u8], limits: engine.Limits) -> Report {
-    match engine.run_buffer(name, source, .None, engine.Profile.default(), limits) {
-        .Completed { output, .. } => Report { status: STATUS_OK, output: move output },
+fn report_of(move outcome: engine.RunOutcome) -> Report {
+    match move outcome {
+        .Completed { output, value: .Some(v) } => Report {
+            status: STATUS_OK,
+            output: move output,
+            value: engine.vba_display(v),
+            value_type: engine.vba_var_type(v),
+        },
+        .Completed { output, value: .None } => Report { status: STATUS_OK, output: move output },
         .Failed { diagnostics } => failed(diagnostics),
+    }
+}
+
+/// Runs `entry`, or `Sub Main` without one.
+fn run_source(name: str, source: [u8], entry: Option<str>, limits: engine.Limits) -> Report {
+    report_of(engine.run_buffer(name, source, entry, engine.Profile.default(), limits))
+}
+
+/// Compiles a project and opens a session with it.
+fn open_live(modules: [engine.ModuleSource], limits: engine.Limits) -> Result<LiveSession, Report> {
+    let program = match engine.compile_project(modules, engine.Profile.default(), limits) {
+        .Ok(p) => move p,
+        .Err(diagnostics) => return .Err(failed(diagnostics)),
+    }
+    match engine.Session.open(move program, limits) {
+        .Ok(session) => .Ok(LiveSession { session: move session, max_text: limits.max_storage_bytes }),
+        .Err(diagnostic) => .Err(failed([move diagnostic])),
     }
 }
 
@@ -185,7 +341,7 @@ fn inspect_office(data: [u8]) -> Report {
 priv fn publish(r: Report) -> Option<std.ffi.MutPtr<ResultHeader>> needs { CMemory, std.Unsafe } {
     let header_len = std.mem.size_of<ResultHeader>()
     let text_at = header_len + r.modules.len() * std.mem.size_of<NameSpan>()
-    let total = text_at + r.output.len() + r.diagnostics.len()
+    let total = text_at + r.output.len() + r.diagnostics.len() + r.value.len()
     for name in r.modules {
         total = total + name.len()
     }
@@ -196,9 +352,13 @@ priv fn publish(r: Report) -> Option<std.ffi.MutPtr<ResultHeader>> needs { CMemo
         module_count: r.modules.len().to_u32(),
         output_len: r.output.len(),
         diag_len: r.diagnostics.len(),
+        value_len: r.value.len(),
+        value_type: r.value_type,
+        reserved: 0,
     })
     let at = put_text(block, text_at, r.output)
     at = put_text(block, at, r.diagnostics)
+    at = put_text(block, at, r.value)
     let table = std.ffi.MutPtr.from_raw<NameSpan>(block.raw() + header_len)
     for i: u64 in 0u64..r.modules.len() {
         table.write_at(i, NameSpan { offset: at, len: r.modules[i].len() })
@@ -248,9 +408,151 @@ pub fn vb_run_utf8(
     provide { CMemory, std.Unsafe } {
         let bounds = read_limits(limits)
         publish(match read_module(name, name_len, source, source_len, bounds) {
-            .Ok(m) => run_source(m.name, m.source, bounds),
+            .Ok(m) => run_source(m.name, m.source, .None, bounds),
             .Err(r) => move r,
         })
+    }
+}
+
+@export("vb_run_entry")
+pub fn vb_run_entry(
+    src: Option<std.ffi.Ptr<u8>>,
+    src_len: u64,
+    entry: Option<std.ffi.Ptr<u8>>,
+    entry_len: u64,
+    limits: Option<std.ffi.Ptr<RunLimits>>,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    provide { CMemory, std.Unsafe } {
+        let bounds = read_limits(limits)
+        let proc = match read_entry(entry, entry_len) {
+            .Ok(p) => move p,
+            .Err(r) => return publish(r),
+        }
+        publish(match read_module(.None, 0, src, src_len, bounds) {
+            .Ok(m) => run_source(m.name, m.source, .Some(move proc), bounds),
+            .Err(r) => move r,
+        })
+    }
+}
+
+/// Puts a new session into `slot` and returns the result of the open. Without room for the result
+/// the caller could not see the success, so the session then ends at once.
+priv fn publish_session(
+    slot: std.ffi.MutPtr<std.ffi.MutPtr<SessionTag>>,
+    move opened: Result<LiveSession, Report>,
+) -> Option<std.ffi.MutPtr<ResultHeader>> needs { CMemory, std.Unsafe } {
+    let live = match move opened {
+        .Ok(l) => move l,
+        .Err(r) => return publish(r),
+    }
+    match std.hot.try_box_new_shared<LiveSession>(move live) {
+        .Ok(handle) => {
+            let result = publish(Report { status: STATUS_OK })
+            if result.is_none() {
+                let _ = std.hot.try_box_drop<LiveSession>(handle)
+            } else {
+                slot.write(std.ffi.MutPtr.from_raw(handle))
+            }
+            result
+        },
+        .Err(_) => publish(refuse(STATUS_POLICY, "too many sessions are open")),
+    }
+}
+
+@export("vb_session_open")
+pub fn vb_session_open(
+    src: Option<std.ffi.Ptr<u8>>,
+    src_len: u64,
+    limits: Option<std.ffi.Ptr<RunLimits>>,
+    out_session: Option<std.ffi.MutPtr<std.ffi.MutPtr<SessionTag>>>,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    provide { CMemory, std.Unsafe } {
+        let .Some(slot) = out_session else {
+            return publish(refuse(STATUS_INVALID, "session output pointer is NULL"))
+        }
+        slot.write(std.ffi.MutPtr.null())
+        let bounds = read_limits(limits)
+        publish_session(slot, match read_module(.None, 0, src, src_len, bounds) {
+            .Ok(m) => open_live([engine.ModuleSource { label: m.name.clone(), kind: .Standard, bytes: m.source.clone() }], bounds),
+            .Err(r) => .Err(move r),
+        })
+    }
+}
+
+@export("vb_session_open_project")
+pub fn vb_session_open_project(
+    modules: Option<std.ffi.Ptr<SourceModule>>,
+    module_count: u64,
+    limits: Option<std.ffi.Ptr<RunLimits>>,
+    out_session: Option<std.ffi.MutPtr<std.ffi.MutPtr<SessionTag>>>,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    provide { CMemory, std.Unsafe } {
+        let .Some(slot) = out_session else {
+            return publish(refuse(STATUS_INVALID, "session output pointer is NULL"))
+        }
+        slot.write(std.ffi.MutPtr.null())
+        let bounds = read_limits(limits)
+        publish_session(slot, match read_modules(modules, module_count, bounds) {
+            .Ok(sources) => open_live(sources, bounds),
+            .Err(r) => .Err(move r),
+        })
+    }
+}
+
+priv fn call_live(
+    mut live: LiveSession,
+    entry: Option<std.ffi.Ptr<u8>>,
+    entry_len: u64,
+    args: Option<std.ffi.Ptr<TextArg>>,
+    arg_count: u64,
+) -> Report needs { CMemory, std.Unsafe } {
+    let proc = match read_entry(entry, entry_len) {
+        .Ok(p) => move p,
+        .Err(r) => return move r,
+    }
+    match read_args(args, arg_count, live.max_text) {
+        .Ok(values) => report_of(live.session.call_entry(proc, move values)),
+        .Err(r) => move r,
+    }
+}
+
+@export("vb_session_call")
+pub fn vb_session_call(
+    session: Option<std.ffi.MutPtr<SessionTag>>,
+    entry: Option<std.ffi.Ptr<u8>>,
+    entry_len: u64,
+    args: Option<std.ffi.Ptr<TextArg>>,
+    arg_count: u64,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    provide { CMemory, std.Unsafe } {
+        let .Some(s) = session else {
+            return publish(refuse(STATUS_INVALID, "session is NULL"))
+        }
+        match std.hot.try_box_claim<LiveSession>(s.raw()) {
+            .Claimed { value } => {
+                let live = move value
+                let report = call_live(mut live, entry, entry_len, args, arg_count)
+                std.hot.box_put<LiveSession>(s.raw(), move live)
+                publish(report)
+            },
+            .Busy => publish(refuse(STATUS_INVALID, "session is in use by another call")),
+            .Invalid => publish(refuse(STATUS_INVALID, "session is closed or was never open")),
+        }
+    }
+}
+
+/// Ends the session in `*slot` and stores null there, so a second call does nothing.
+@export("vb_session_close")
+pub fn vb_session_close(session: Option<std.ffi.MutPtr<std.ffi.MutPtr<SessionTag>>>) {
+    provide { std.Unsafe } {
+        if session is .Some(slot) {
+            let s = slot.read()
+            if !s.is_null() {
+                slot.write(std.ffi.MutPtr.null())
+                // A stale handle is no error here: that session has ended already.
+                let _ = std.hot.try_box_drop<LiveSession>(s.raw())
+            }
+        }
     }
 }
 
@@ -286,7 +588,7 @@ priv fn header_of(result: Option<std.ffi.Ptr<ResultHeader>>) -> ResultHeader nee
     if result is .Some(r) {
         r.read()
     } else {
-        ResultHeader { status: STATUS_INTERNAL, module_count: 0, output_len: 0, diag_len: 0 }
+        ResultHeader { status: STATUS_INTERNAL, module_count: 0, output_len: 0, diag_len: 0, value_len: 0, value_type: NO_VALUE, reserved: 0 }
     }
 }
 
@@ -325,6 +627,28 @@ pub fn vb_result_diag_ptr(result: Option<std.ffi.Ptr<ResultHeader>>) -> Option<s
 @export("vb_result_diag_len")
 pub fn vb_result_diag_len(result: Option<std.ffi.Ptr<ResultHeader>>) -> u64 {
     provide { std.Unsafe } { header_of(result).diag_len }
+}
+
+/// The VarType of the value that a Function returned, or -1 without one.
+@export("vb_result_value_type")
+pub fn vb_result_value_type(result: Option<std.ffi.Ptr<ResultHeader>>) -> i32 {
+    provide { std.Unsafe } { header_of(result).value_type }
+}
+
+@export("vb_result_value_ptr")
+pub fn vb_result_value_ptr(result: Option<std.ffi.Ptr<ResultHeader>>) -> Option<std.ffi.Ptr<u8>> {
+    provide { std.Unsafe } {
+        let h = header_of(result)
+        if h.value_type == NO_VALUE {
+            return .None
+        }
+        text_at(result, output_offset(h) + h.output_len + h.diag_len)
+    }
+}
+
+@export("vb_result_value_len")
+pub fn vb_result_value_len(result: Option<std.ffi.Ptr<ResultHeader>>) -> u64 {
+    provide { std.Unsafe } { header_of(result).value_len }
 }
 
 @export("vb_result_module_count")
