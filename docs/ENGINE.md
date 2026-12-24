@@ -40,7 +40,9 @@ An internal error ends the session. Return the best available source location an
 | `vb run file.bas --entry Module1.ProbeReport` | Run one public parameterless procedure, with or without the module name (implemented). See the output rule below |
 | `vb run file.bas --entry Find --arg-file log.txt --arg TEXT` | Pass texts, in this order, to the `ByVal` String or Variant parameters of the entry (implemented). Without `--entry` the entry is `Main` |
 | `vb run --max-storage-bytes N file.bas` | Replace the default of 32 MiB for variables, which also bounds each `--arg-file` (implemented) |
-| `vb run file.bas --dialect vba71 --target win64 --locale en-US` | Select target rules independently of the process that runs the CLI |
+| `vb run file.bas --dialect vba71 --target win64 --locale en-US` | Select the profile, for `check`, `run` and `inspect` (implemented). See [the profiles](#dialects-and-targets) |
+| `vb run script.vbs` | Run a VBScript file (implemented). The name selects the dialect |
+| `vb run app.vbp` | Run the modules of a Visual Basic 6 project from `Sub Main` (implemented). `vb inspect app.vbp` lists the project and opens none of its files |
 | `vb inspect document.docm` | List modules and extraction diagnostics without starting the VM |
 
 With `--entry`, stdout holds what the program printed and then the value a Function returned.
@@ -96,6 +98,41 @@ Resolve version and target once. Build a typed rule table. Keep per-module optio
 Use [Microsoft's conditional compilation rules](https://learn.microsoft.com/en-us/office/client-developer/shared/compatibility-between-the-32-bit-and-64-bit-versions-of-office) for the selected environment.
 VBA7 and Win64 answer different questions. Test 32-bit VBA7 explicitly. Long is 32 bits even when LongPtr resolves to 64 bits.
 Never derive target arithmetic from the native pointer width. Use synthetic pointer-sized numbers in portable tests. Never expose host addresses.
+
+### Dialects and targets
+
+`Profile` ([profile.blood](../pkg/engine/profile.blood)) names the dialect, the target and the locale. There is one lexer, one parser, one compiler and one VM, and they ask the profile where a rule differs.
+The two locales write numbers alike, and the engine has no dates yet. So `--locale` changes nothing so far.
+
+| Rule | `vba71` win64 | `vba71` win32 | `vba6`, `vb6` | `vbscript` |
+|---|---|---|---|---|
+| `LongPtr` | LongLong, VarType 20 | Long, VarType 3 | Refused | No types |
+| `LongLong`, `CLngLng`, `5^` | Yes | Refused | Refused | No |
+| `Declare` | Needs `PtrSafe` | With or without it | Refuses `PtrSafe` | No |
+| `VBA7`, `Win64` in `#If` | 1, 1 | 1, 0 | 0, 0 | No `#If` |
+| Target without `--target` | win64 | | win32, and nothing else | win64 |
+| Files | Modules, Office files | Modules, Office files | Modules, and `.vbp` for `vb6` | One script |
+
+A feature of another profile gets `VB2140`, and VBA syntax in a script `VB2011`. Both are errors of the source.
+These points come from Excel, and the cases in `tests/conformance/profile` check them: the built-in constants are 1 and not True, a name without a value is 0, and `2^3` without a space is an error in 64-bit VBA because `2^` is a LongLong. A LongLong becomes a Long or an Integer only through `CLng` or `CInt`, else the program does not compile.
+A `Declare` compiles. Its call stops the program with `VB4001`, outside of `On Error`.
+
+### VBScript
+
+[script.blood](../pkg/engine/script.blood) holds what a script does in another way. The statements outside of procedures become one procedure, their variables become module-level variables, and each `Class` block becomes a class module.
+
+- Every value is a Variant. Only literals compare as the type they are written in: `n = "5"` is True for the number 5, and `n = s` is False when `s` holds the text.
+- `Dim` counts for its whole procedure. A variable without `Dim` exists from the moment the script gives it a value.
+- An unknown name is an error of the running script: 500 under `Option Explicit`, else 13. A wrong number of arguments is Error 450, and a call on Nothing is Error 424.
+- A plain variable is read when an operator or a call uses it, after the operands behind it have run. `-2 ^ 2` is 4.
+- `WScript.Echo` writes a Boolean as -1 or 0. No other member of `WScript` exists here.
+- A procedure releases its variables from the last to the first. When the script ends, the objects that are left end in the order in which they were made, those in a cycle too.
+- `Err` has the texts of VBScript for all its error numbers up to 1058.
+
+### Visual Basic 6 projects
+
+[formats/vbp](../formats/vbp/vbp.blood) reads the project file. The CLI then reads its modules and classes. A module path must stay inside the folder of the project: absolute paths, drives, network paths, `..` out of the folder and symbolic links are refused before anything is opened.
+Forms, controls and references are listed and not loaded. A project that starts with a form does not run, unless `--entry` names a procedure. `CondComp` gives constants to `#If`. Files that are not UTF-8 are read in code page 1252.
 
 ## From input to bound procedures
 

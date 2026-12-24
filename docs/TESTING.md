@@ -29,6 +29,23 @@ The working tree can use CRLF for Office imports. Hash the canonical bytes and s
 Record the line-ending conversion in the capture. Check the imported bytes against the allowed conversion before execution.
 Store raw files under ignored `tests/captures/`. Review and remove personal paths or document metadata before committing a small observation.
 
+## Capture VBScript
+
+[capture_vbscript.sh](../tools/reference/capture_vbscript.sh) runs every script of `tests/conformance/vbscript/` with `cscript.exe //Nologo` on the machine that `VB_REF_HOST` names. It needs no Office and changes no setting.
+It makes two rounds that must agree byte for byte. A script that ends with an error fails the capture, because `cscript.exe` prints its path then.
+
+```sh
+VB_REF_HOST=<ssh alias> tools/reference/capture_vbscript.sh
+python3 tools/diff/run_conformance.py --profile vbscript-win64-en-SG
+```
+
+Each case is one ASCII script, and its printed lines are its result. `make check` compares them with the observation, next to the Excel cases. An edited script needs a new capture.
+
+## Profiles without a reference
+
+[test_profile_fixtures.py](../tools/diff/test_profile_fixtures.py) runs the fixtures of `tests/fixtures/` for `vba71-win32`, `vba6-win32` and `vb6-win32`. Their expectations come from Microsoft's documentation and not from a capture.
+To confirm them, run [Portable.bas](../tests/fixtures/profiles/Portable.bas) in a 32-bit Office, in Office 2007 or older, and in Visual Basic 6, and compare the printed lines with [expected.json](../tests/fixtures/profiles/expected.json).
+
 ## Probe inventory
 
 The numeric tag follows [VarType](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/vartype-function).

@@ -33,8 +33,8 @@ Leave an unchecked row open when only part of its evidence exists. No date or co
 | [x] P09 | P08 | In-memory host receives checked calls and denies undeclared operations ([host.blood](../pkg/engine/host.blood), [host_session.blood](../pkg/engine/host_session.blood), [mock_word.blood](../pkg/host/mock_word.blood), [word_macro_tests.blood](../pkg/host/word_macro_tests.blood)) |
 | [x] P10 | P09 | Word example produces the same text and formatting as the reviewed Word run ([word-win64-en-SG.json](../tests/host/observations/word-win64-en-SG.json), [check_word_parity.py](../tools/diff/check_word_parity.py): 35 real Word scenarios captured twice identically, `MockWordHost` matches 34/35 plus 1 intentional `VB4002` security stop) |
 | [x] P11 | P06 | Read-only loader extracts known module bytes from synthetic Office files ([formats/ovba/](../formats/ovba/ovba.blood), [ovba_tests.blood](../formats/ovba/ovba_tests.blood)) |
-| [x] P12 | P09 | Native library and browser builds pass the same portable cases ([check_portable_parity.py](../tools/diff/check_portable_parity.py), [check-c-abi.sh](../tools/check-c-abi.sh), [check-wasm.sh](../tools/check-wasm.sh): 456/456 matching runs across CLI, C `.so`, Rust `.a`, and zero-import WASM) |
-| [ ] P13 | P07 | Additional profiles have independent fixtures and reference results |
+| [x] P12 | P09 | Native library and browser builds pass the same portable cases ([check_portable_parity.py](../tools/diff/check_portable_parity.py), [check-c-abi.sh](../tools/check-c-abi.sh), [check-wasm.sh](../tools/check-wasm.sh): matching runs across CLI, C `.so`, Rust `.a`, and zero-import WASM) |
+| [x] P13 | P07 | Additional profiles have independent fixtures and reference results. VBScript matches 15 scripts captured from `cscript.exe` ([observations](../tests/conformance/observations/vbscript-win64-en-SG.json)), and the 64-bit rules of VBA 7.1 match Excel. `vba71-win32`, `vba6` and `vb6` have fixtures ([expected.json](../tests/fixtures/profiles/expected.json), [Ledger.vbp](../tests/fixtures/vb6/Ledger.vbp)) that follow the documentation, because no 32-bit Office, VBA 6 or VB6 was at hand |
 | [ ] P14 | P10 and P11 and P12 | The first release candidate passes the published scope checks |
 
 R01 can start immediately. Continue local implementation during gaps in access to Office.
@@ -57,7 +57,7 @@ A directory below describes the eventual owner of behavior. Keep small related u
 | `pkg/runtime` | Scalar values, checked operations and object storage | Core types and profile rules |
 | `pkg/vm` | Frames, dispatch, accounting, errors and calls | Code, runtime, library and host API |
 | `pkg/stdlib` | Built-in declarations and implementations | Runtime and explicit service interfaces |
-| `pkg/profiles` | Immutable dialect and target rules | Core types only |
+| `pkg/engine/profile.blood` | Dialect and target rules | Core types only |
 | `pkg/host` | Host handles, invocation model and errors | Core types and value representations |
 | `hosts/*` | Standalone, Word, Excel and testing adapters | Host API and application-specific interfaces |
 | `formats/*` | OVBA, VB project and form readers | Bounded byte readers and project model |
@@ -208,6 +208,8 @@ Use the same source across profiles whenever possible. Give each reference envir
 | D | VBScript | Permit top-level statements, enforce Variant rules and test script host output separately from language behavior |
 | E | VB5 and earlier classic VB | Inventory version-specific syntax, encodings, project formats and runtime behavior before promising a profile |
 | F | Forms and external automation | Add the smallest control and event sequence with observations from the corresponding product |
+
+Orders A to D are selectable as `vba71`, `vba6`, `vb6` and `vbscript`. The [engine guide](ENGINE.md) lists what differs. Reference results are missing for A on 32 bits, for B and for C.
 
 The version order describes priorities. Enable individual capabilities independently, including Word, Excel and Windows automation.
 A VB6 source milestone does not imply support for compiled executables. VBA cache execution, VB.NET and QuickBASIC are outside this plan.
