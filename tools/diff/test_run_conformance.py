@@ -47,7 +47,16 @@ class RunConformanceTests(unittest.TestCase):
         path.chmod(0o755)
         return path
 
+    def known(self, **entries: str) -> str:
+        """A known-differences file for cases written as `calls__byref_direct`."""
+        path = self.tmp / "known.json"
+        cases = {name.replace("__", ".").replace("_", "-"): {"vb": vb, "reason": "why"} for name, vb in entries.items()}
+        path.write_text(json.dumps(cases), encoding="utf-8")
+        return str(path)
+
     def run_main(self, vb: Path, *extra: str) -> tuple[int, str, str]:
+        if "--known" not in extra:
+            extra = (*extra, "--known", self.known())
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = rc.main(["--vb", str(vb), *extra])
@@ -69,6 +78,35 @@ class RunConformanceTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("ERROR    calls.byval-copy", out)
         self.assertIn("boom", out)
+
+    def test_known_difference_passes_but_does_not_match(self) -> None:
+        vb = self.stub("if case == 'calls.byref-direct': answer = '3|10'")
+        code, out, _ = self.run_main(vb, "--known", self.known(calls__byref_direct="3|10"))
+        self.assertEqual(code, 0)
+        self.assertIn("KNOWN    calls.byref-direct", out)
+        self.assertIn(f"{self.total - 1}/{self.total} cases match", out)
+        self.assertIn("1 known differences, 0 unexpected", out)
+
+    def test_known_failure_is_identified_by_its_code(self) -> None:
+        vb = self.stub("if case == 'calls.byref-direct': print('m:1:1: [bind/VB2920] x', file=sys.stderr); sys.exit(6)")
+        code, _, _ = self.run_main(vb, "--known", self.known(calls__byref_direct="exit 6 VB2920"))
+        self.assertEqual(code, 0)
+        code, _, _ = self.run_main(vb, "--known", self.known(calls__byref_direct="exit 6 VB2921"))
+        self.assertEqual(code, 1)
+
+    def test_changed_known_difference_fails(self) -> None:
+        vb = self.stub("if case == 'calls.byref-direct': answer = '3|9'")
+        code, out, _ = self.run_main(vb, "--known", self.known(calls__byref_direct="3|10"))
+        self.assertEqual(code, 1)
+        self.assertIn("DIFF     calls.byref-direct", out)
+
+    def test_fixed_or_unknown_entries_fail(self) -> None:
+        code, out, _ = self.run_main(self.stub(), "--known", self.known(calls__byref_direct="3|10"))
+        self.assertEqual(code, 1)
+        self.assertIn("FIXED    calls.byref-direct", out)
+        code, out, _ = self.run_main(self.stub(), "--known", self.known(calls__gone="3|10"))
+        self.assertEqual(code, 1)
+        self.assertIn("STALE    calls.gone", out)
 
     def test_stale_observation_is_refused(self) -> None:
         self.record["source"]["canonical_sha256"] = "0" * 64

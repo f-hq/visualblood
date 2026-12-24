@@ -6,7 +6,13 @@ instruction limit of its manifest. The result is compared, byte for byte, with t
 recorded observation. The corpus digest must match the one Excel was captured
 from, so an edited case cannot pass against an old observation.
 
-Exit status: 0 when every case matches, 1 on any difference, 2 on bad input.
+A difference that is understood but not fixed yet is listed, with its reason and
+the exact wrong result, in `tests/conformance/known-differences.json`. The list
+hides nothing: a listed case is still printed and never counts as a match. A
+listed case that starts to match, or changes to another result, fails the run.
+
+Exit status: 0 when every case matches or is a known difference, 1 on any other
+difference, 2 on bad input.
 """
 
 from __future__ import annotations
@@ -17,6 +23,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -42,10 +49,24 @@ def corpus_digest(corpus: Path) -> str:
     return digest.hexdigest()
 
 
+def load_known(path: Path) -> dict[str, dict[str, str]]:
+    """Read the known differences: case id to `vb` (its result) and `reason`."""
+    known = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(known, dict):
+        raise ValueError(f"{path}: expected an object")
+    for case_id, entry in known.items():
+        if not isinstance(entry, dict) or set(entry) != {"vb", "reason"} or not all(entry.values()):
+            raise ValueError(f"{path}: {case_id} needs non-empty 'vb' and 'reason'")
+    return known
+
+
 def run_case(vb: Path, case: batch_pack.CaseEntry) -> tuple[str, str]:
-    """Return (`VarType|value` text, error text) of one case."""
+    """Return the result of one case and, after a failure, its error text.
+
+    The result is `VarType|value`, or `exit N CODE` when the run failed.
+    """
     if len(case.bas_paths) != 1:
-        return "", "case has several modules, which vb cannot load yet"
+        return "not run", "case has several modules, which vb cannot load yet"
     command = [
         str(vb),
         "run",
@@ -58,9 +79,11 @@ def run_case(vb: Path, case: batch_pack.CaseEntry) -> tuple[str, str]:
     try:
         done = subprocess.run(command, capture_output=True, timeout=CASE_TIMEOUT_SECONDS, check=False)
     except subprocess.TimeoutExpired:
-        return "", f"timed out after {CASE_TIMEOUT_SECONDS} s"
+        return "timeout", f"timed out after {CASE_TIMEOUT_SECONDS} s"
     if done.returncode != 0:
-        return "", f"exit {done.returncode}: {done.stderr.decode('utf-8', 'replace').strip()}"
+        message = done.stderr.decode("utf-8", "replace").strip()
+        code = re.search(r"/(VB\d{4})\]", message)
+        return f"exit {done.returncode} {code[1] if code else 'no code'}", message
     text = done.stdout.decode("utf-8")
     # The CLI adds one newline to a returned value that does not end with one.
     return text.removesuffix("\n"), ""
@@ -72,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--corpus", type=Path, default=REPO_ROOT / "tests" / "conformance")
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--profile", default=DEFAULT_PROFILE)
+    parser.add_argument("--known", type=Path, help="known differences (default: in the corpus)")
     args = parser.parse_args(argv)
     corpus = args.corpus.resolve()
     reference_path = args.reference or corpus / "observations" / f"{args.profile}.json"
@@ -79,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cases = batch_pack.discover_cases(corpus)
         reference = json.loads(reference_path.read_text(encoding="utf-8"))
+        known = load_known(args.known or corpus / "known-differences.json")
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -101,22 +126,34 @@ def main(argv: list[str] | None = None) -> int:
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
         results = list(pool.map(lambda case: run_case(args.vb, case), cases))
 
-    matched = 0
+    matched = known_count = 0
+    unexpected: list[str] = []
     for case, (actual, error) in zip(cases, results):
         wanted = expected.pop(case.case_id, None)
         if wanted is None:
+            unexpected.append(case.case_id)
             print(f"MISSING  {case.case_id}: no Excel observation")
-        elif error:
-            print(f"ERROR    {case.case_id}: expected {wanted!r}, {error}")
-        elif actual != wanted:
-            print(f"DIFF     {case.case_id}: expected {wanted!r}, got {actual!r}")
-        else:
+        elif not error and actual == wanted:
             matched += 1
+            if case.case_id in known:
+                unexpected.append(case.case_id)
+                print(f"FIXED    {case.case_id}: matches now; remove it from the known differences")
+        elif case.case_id in known and known[case.case_id]["vb"] == actual:
+            known_count += 1
+            print(f"KNOWN    {case.case_id}: expected {wanted!r}, got {actual!r}")
+            print(f"         {known[case.case_id]['reason']}")
+        else:
+            unexpected.append(case.case_id)
+            print(f"{'ERROR' if error else 'DIFF':8} {case.case_id}: expected {wanted!r}, got {actual!r} {error}".rstrip())
+    for case_id in known.keys() - {case.case_id for case in cases}:
+        unexpected.append(case_id)
+        print(f"STALE    {case_id}: known difference for a case that does not exist")
     for case_id in expected:
+        unexpected.append(case_id)
         print(f"MISSING  {case_id}: observed in Excel but not in the corpus")
     total = len(cases) + len(expected)
-    print(f"{matched}/{total} cases match {reference['profile']} (Excel build {reference['reference'].get('excel_build', 'unknown')})")
-    return 0 if matched == total else 1
+    print(f"{matched}/{total} cases match {reference['profile']} (Excel build {reference['reference'].get('excel_build', 'unknown')}), {known_count} known differences, {len(unexpected)} unexpected")
+    return 1 if unexpected else 0
 
 
 if __name__ == "__main__":
