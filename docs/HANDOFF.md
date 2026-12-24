@@ -2,7 +2,7 @@
 
 ## TL;DR
 
-`vb` runs VBA projects with classes, collections and events, VBScript files and Visual Basic 6 projects. It matches Microsoft Excel VBA 7.1 on all 12 probe rows and all 134 conformance cases, and `cscript.exe` on all 24 VBScript cases.
+`vb` runs VBA projects with classes, collections and events, VBScript files and Visual Basic 6 projects. It matches Microsoft Excel VBA 7.1 on all 12 probe rows and all 138 conformance cases, and `cscript.exe` on all 24 VBScript cases.
 All items of the [plan](PLAN.md) are done. The first release candidate is a state of the source: `make check-rc1` checks it, and nothing is published. The next step is the [release decision](COMPATIBILITY.md#release-decision) of the owner.
 The Word macro of [HOSTS.md](HOSTS.md) gives the same document in Word and on `MockWordHost`.
 Keep Microsoft Office measurements separate from predictions.
@@ -11,18 +11,18 @@ Keep Microsoft Office measurements separate from predictions.
 
 - **Completed milestones on `main`:**
   - **P00**: Pinned Blood `0.0.21` workspace (`apps/cli`, `pkg/engine`, `pkg/host` with `caps: []`), integrated into `Makefile` and `.github/workflows/check.yml`.
-  - **R01 + 134-case Excel corpus**: Pure-stdlib MS-OVBA `.xlsm` packer ([pack_xlsm.py](../tools/reference/pack_xlsm.py)) verified in two independent 64-bit Excel `16.0.20729.20116` (`VBE7.DLL 7.01.1164`, `en-SG`) runs via a single scoped Trusted Location (global Trust Center & Word untouched). Both composite 12-probe ([vba71-win64-excel-en-SG.json](../tests/probes/observations/vba71-win64-excel-en-SG.json)) and 134 standalone conformance cases ([tests/conformance/observations/vba71-win64-excel-en-SG.json](../tests/conformance/observations/vba71-win64-excel-en-SG.json)) verified byte-for-byte.
+  - **R01 + 138-case Excel corpus**: Pure-stdlib MS-OVBA `.xlsm` packer ([pack_xlsm.py](../tools/reference/pack_xlsm.py)) verified in two independent 64-bit Excel `16.0.20729.20116` (`VBE7.DLL 7.01.1164`, `en-SG`) runs via a single scoped Trusted Location (global Trust Center & Word untouched). Both composite 12-probe ([vba71-win64-excel-en-SG.json](../tests/probes/observations/vba71-win64-excel-en-SG.json)) and 138 standalone conformance cases ([tests/conformance/observations/vba71-win64-excel-en-SG.json](../tests/conformance/observations/vba71-win64-excel-en-SG.json)) verified byte-for-byte.
   - **P01**: Source buffer, BOM, LF/CRLF/CR line index, explicit continuations, and VBA tokenizer ([source.blood](../pkg/engine/source.blood), [lexer.blood](../pkg/engine/lexer.blood)).
   - **P02, P03, P04**: Module parser ([parser.blood](../pkg/engine/parser.blood)), two-pass binder and typed register bytecode compiler ([compiler.blood](../pkg/engine/compiler.blood)), independent static verifier ([verifier.blood](../pkg/engine/verifier.blood)), and typed register VM ([vm.blood](../pkg/engine/vm.blood)) wired to `vb check` and `vb run`. `compile_buffer` and `run_main` are cleanly separated so benchmarks reuse verified programs.
   - **P05**: Integer, Long, Double, String, Boolean and Variant values with declared and Variant arithmetic, conversions and library functions ([value.blood](../pkg/engine/value.blood), [ops.blood](../pkg/engine/ops.blood), [builtins.blood](../pkg/engine/builtins.blood), [stdlib.blood](../pkg/engine/stdlib.blood)).
   - **P06**: `ByRef` and parenthesized temporaries, arrays with `ReDim`, `On Error`, `Resume` and `Err`, labels, `Do` and `While` loops ([compiler.blood](../pkg/engine/compiler.blood), [vm.blood](../pkg/engine/vm.blood), [array.blood](../pkg/engine/array.blood), [err_obj.blood](../pkg/engine/err_obj.blood)).
-  - **P07**: `make check` replays both Excel captures without Office. [compare.py](../tools/diff/compare.py) reports 12/12 probe rows and [run_conformance.py](../tools/diff/run_conformance.py) reports 134/134 cases with 0 known differences. Both refuse a source that differs from the captured one.
+  - **P07**: `make check` replays both Excel captures without Office. [compare.py](../tools/diff/compare.py) reports 12/12 probe rows and [run_conformance.py](../tools/diff/run_conformance.py) reports 138/138 cases with 0 known differences. Both refuse a source that differs from the captured one.
   - **P08**: Projects with several standard and class modules, `Const`, module-level variables, `Property` procedures, `New`, `Set`, `Is`, `TypeOf`, `With`, early and late binding, and object lifetime ([symbols.blood](../pkg/engine/symbols.blood), [members.blood](../pkg/engine/members.blood), [objects.blood](../pkg/engine/objects.blood), [late_binding.blood](../pkg/engine/late_binding.blood)). `Static`, `Collection` and `For Each` ([collection.blood](../pkg/engine/collection.blood)), default members, and events ([events.blood](../pkg/engine/events.blood)). [session.blood](../pkg/engine/session.blood) keeps module-level state between calls. The 34 cases in `const`, `modules`, `classes`, `static`, `collection`, `foreach`, `defaults` and `events` cover it against Excel.
   - **P09**: `Session.open_with_host` runs a program against a `HostBridge` ([host.blood](../pkg/engine/host.blood), [host_session.blood](../pkg/engine/host_session.blood)). `pkg/host` depends on `pkg/engine` and implements the bridge with an in-memory Word document ([mock_word.blood](../pkg/host/mock_word.blood)). [word_macro_tests.blood](../pkg/host/word_macro_tests.blood) runs the macro of HOSTS.md and its failure cases.
   - **P13**: The profiles `vba71`, `vba6`, `vb6` and `vbscript` for `win64` and `win32` ([profile.blood](../pkg/engine/profile.blood)), with conditional compilation ([conditional.blood](../pkg/engine/conditional.blood)), LongLong and `Declare`. VBScript is in [script.blood](../pkg/engine/script.blood), and `.vbp` projects are in [formats/vbp](../formats/vbp/vbp.blood) and [vb6.blood](../apps/cli/vb6.blood). `run_conformance.py --profile all` replays Excel and VBScript.
 - **Toolchain & host verified:** `blood 0.0.21 (#584b0f4c, store vintage #84dcf744)` on `aarch64-unknown-linux-gnu` with Clang `23.1.8` / LLD `23.1.8`.
 - **CLI verified:** `vb check tests/examples/hello.bas` exits `0` with no output; `vb run tests/examples/hello.bas` prints `Hello, Visual Blood`; `vb run tests/examples/fibonacci.bas` prints `55`; `vb run --max-instructions 50000000 bench/cases/fib_recursive/fib_batch.bas` prints `676500` (default budget halts with exit `5`, `VB5002`).
-- **Tests:** 366 Blood tests pass with 0 lint findings: the language in [language_tests.blood](../pkg/engine/language_tests.blood), projects in [project_tests.blood](../pkg/engine/project_tests.blood), and collections, loops and events in [library_object_tests.blood](../pkg/engine/library_object_tests.blood). Runs of 118,800 random and mutated programs in all dialects through the optimized `vb` gave no crash and no internal defect. 37,200 random programs gave the same output before and after arrays became values.
+- **Tests:** 379 Blood tests pass with 0 lint findings: the language in [language_tests.blood](../pkg/engine/language_tests.blood), projects in [project_tests.blood](../pkg/engine/project_tests.blood), and collections, loops and events in [library_object_tests.blood](../pkg/engine/library_object_tests.blood). Runs of 118,800 random and mutated programs in all dialects through the optimized `vb` gave no crash and no internal defect. 37,200 random programs gave the same output before and after arrays became values, and 84,960 before and after the fast calls.
 - **Entry arguments:** `vb run --arg TEXT` and `--arg-file FILE` pass texts, in order, to the `ByVal` String or Variant parameters of the entry. The CLI maps or reads the file, so the engine still has no IO, and a large file is [never copied](ENGINE.md#lent-texts). `--max-storage-bytes N` raises the 32 MiB default.
 - **vbgrep:** [vbgrep.bas](../bench/cases/vbgrep/vbgrep.bas) counts the lines of a 50 MB log that hold a fixed text. [run_vbgrep_bench.py](../tools/bench/run_vbgrep_bench.py) compares it with Python, GNU grep and ripgrep. See the numbers below.
 - **WebAssembly:** `make check-wasm` builds and tests `visualblood.wasm`, and `make check-blood-ui` tests the desktop in Chrome, and in Firefox where it is installed ([browsers.mjs](../demo/web/browsers.mjs) drives both). Neither module has imports. The desktop at `/` is `vb98.wasm` alone: windows, icons, menus, wallpaper and games are drawn in Blood ([desk.blood](../apps/vb98/desk.blood), [chrome.blood](../apps/vb98/chrome.blood), [view.blood](../apps/vb98/view.blood), [paint.blood](../apps/vb98/paint.blood)). [shell.js](../demo/web/shell.js) copies each frame to the canvas and passes input on. [font.mjs](../demo/web/font.mjs) has the pixel fonts of the page: whole pixels and no smoothing at any screen resolution. Headings from 16 points on use a font of the system, cut to whole pixels. The HTML desktop is gone. `visualblood.wasm` stays as the module for other pages.
@@ -34,6 +34,8 @@ Keep Microsoft Office measurements separate from predictions.
 - **P14:** [COMPATIBILITY.md](COMPATIBILITY.md) has the feature matrix and the commands, and [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md) the licenses. `make check-rc1` needs a clean commit.
 - **Library names and letters:** [library.blood](../pkg/engine/library.blood) holds what the type libraries of `VBE7.DLL` and `vbscript.dll` say. All 272 constants of the VBA library have the value and the type that Excel gives them, and VBScript has its own set, mostly Integer. A library function, statement, module or enumeration that the engine does not have stops the program with `VB2920`, also without `Option Explicit`. A declaration of the program hides any of them.
 - **Optional parameters, arrays and more functions:** calls of the program's own procedures take left-out and named arguments ([compile_args.blood](../pkg/engine/compile_args.blood)). Arrays have up to 60 dimensions, are values, and fit in a Variant, a Collection and each other ([array_ops.blood](../pkg/engine/array_ops.blood), [compile_arrays.blood](../pkg/engine/compile_arrays.blood)). `Single` is a type. New in VBA: `IsMissing`, `Array`, `Split`, `Join`, `Chr`, `ChrW`, `Asc`, `AscW`, `InStrRev`, `StrReverse`, `String`, `IIf`, `CSng`, `Round`, `Rnd`, `Randomize`, `Sin`, `Cos`, `Tan`, `Atn`, `Log`, `Exp`, the `Like` operator, `Erase` and the compare argument of `InStr`. VBScript has all of them that `cscript.exe` has. The code is in [characters.blood](../pkg/engine/characters.blood), [text_compare.blood](../pkg/engine/text_compare.blood), [pattern.blood](../pkg/engine/pattern.blood) and [math.blood](../pkg/engine/math.blood), and the tests in [array_tests.blood](../pkg/engine/array_tests.blood) and [functions_tests.blood](../pkg/engine/functions_tests.blood).
+- **Order of calls and `As New` arrays:** in `Rnd() - Rnd()` the right call gets the first number, as in 64-bit Excel, and formulas with several calls of `Rnd` give its numbers. `Dim a(1 To 2) As New Collection` makes the object of an element when it is read. The tests are in [order_tests.blood](../pkg/engine/order_tests.blood).
+- **Fast calls and short texts:** the main loop runs `ByRef` calls, references to elements, short texts and Variants with a number itself ([fast_ops.blood](../pkg/engine/fast_ops.blood)). See the numbers below.
 - **Digits of a number:** a Double shows 15 digits and a Single 7, rounded once from the exact binary value. Excel did that for all 2200 numbers of one capture. Before, the engine rounded twice and showed another last digit for about 1 number in 40.
 - **`UCase` and `LCase`** change the 973 letter pairs that Excel and `cscript.exe` change. [capture_letters.sh](../tools/reference/capture_letters.sh) records the table from both, and [test_letters.py](../tools/diff/test_letters.py) compares every character up to U+FFFF.
 
@@ -56,8 +58,8 @@ Keep Microsoft Office measurements separate from predictions.
 - Excel releases several object variables of one procedure in the order of an internal hash of their names. The engine uses the order of their declarations. Only objects whose `Class_Terminate` has visible effects show the difference.
 - When a Variant holds an object whose default member runs VBA code, Excel computes wrong results: `v + 1` gives the default value alone, and `"z" & v` drops the text. With a public field as the default member the results are right. The engine gives the right result in both cases, and no conformance case covers this.
 - No reference product confirms `vba71-win32`, `vba6` and `vb6`. Their fixtures follow the documentation. See [the test guide](TESTING.md).
-- **Order of calls:** 64-bit Excel runs the calls in the right operand of a floating-point operator first. In `Rnd() - Rnd()` the right call comes first, and so it does in `Sqr(-2 * Log(Rnd)) * Cos(6.28 * Rnd)`. The engine goes from left to right, as VBScript does, so such an expression with two calls of `Rnd` gives another number. One call for each statement gives the numbers of Excel. The rule is known from 48 expressions: a call inside of the right operand of `+ - * / ^` or a comparison that computes a Double or a Single, or inside of an argument that is not the last one, runs before all others, from left to right.
-- **Last bit of `a * b + c`:** 64-bit Excel rounds such an expression of Doubles once, at the end. The engine and VBScript round twice. `0.1 * 3 - 0.3` can therefore differ in its last bits.
+- **80-bit arithmetic:** 64-bit Excel computes a whole expression of Doubles or Singles in registers of 80 bits and rounds it once, when it stores or passes the result. The engine rounds after each operator, as VBScript does. So the last bits differ in expressions such as `a * b + c`, `a + b - c` and `a / b * c`, and `0.1 * 3 - 0.3` is `2.77555756156289E-17` in Excel and `5.55111512312578E-17` here. The rule gave the exact bits of all 1600 results of 40 kinds of expressions. It is no fused multiply-add. Without hardware for it, each operator would cost several times as much, so this is left out.
+- **Order of calls:** the engine runs the calls of an expression in the order of 64-bit Excel ([compile_order.blood](../pkg/engine/compile_order.blood)). Three things still differ. In `F(x, G(x))` with a `ByVal` Double Excel reads `x` after `G`. A method of a class whose arguments hold calls, as in `o.F(D(1) + D(2))`, runs them in another order. 32-bit VBA was not measured and goes from left to right.
 - `Sin`, `Cos` and `Tan` can differ from Excel in the 15th digit. In 300 angles this was 1 for `Sin`, 0 for `Cos` and 7 for `Tan`. From an angle of 1,000,000 on it is about 1 in 75 for `Sin` and `Cos`.
 - A text cannot hold one half of a surrogate pair. `ChrW(&HD83D) & ChrW(&HDE00)` with constants gives the character. A half that stands alone, and `StrReverse` of such a character, stop the program with `VB4005` as not supported yet.
 - When a Double is too large for a Single variable, both raise Error 6. In Excel the variable then holds an infinite value, and the engine leaves it as it was.
@@ -136,6 +138,32 @@ The text functions read their text where it is, and the VM remembers how far a l
 ```sh
 target/vb-opt run bench/cases/text_functions/TextBench.bas --entry MidLoop --arg "The level of a cat. "
 ```
+
+### References and short texts on Linux
+
+Medians of 11 pairs of whole processes (301 pairs for the two short ones) with an optimized `vb`, before and after, on a busy arm64 machine. The programs are the seven of [PERFORMANCE.md](PERFORMANCE.md). They have not been timed on Windows again.
+
+| Program | Before | Now |
+|---|---:|---:|
+| `text_transforms`, 100 rounds | 595 ms | 159 ms |
+| `array_byref`, 4,000 rounds | 933 ms | 221 ms |
+| `fib_recursive` | 105 ms | 103 ms |
+| `long_loop_sum` | 357 ms | 350 ms |
+| `class_collection` | 622 ms | 621 ms |
+| `vbgrep` | 3.51 ms | 3.54 ms |
+| `source_search` | 3.54 ms | 3.58 ms |
+
+| Statement | Before | Now |
+|---|---:|---:|
+| `Bump n`, ByRef Long | 140 ns | 25 ns |
+| `Bump a(i)`, element as ByRef Long | 202 ns | 33 ns |
+| ByRef Double | 147 ns | 25 ns |
+| ByRef String | 121 ns | 30 ns |
+| ByRef Variant | 217 ns | 50 ns |
+| Array parameter, one update | 185 ns | 29 ns |
+| `c = Mid$(t, i, 1)` | 47 ns | 13 ns |
+| `b = t >= "0"` | 35 ns | 6 ns |
+| `n = CLng(t)` for a digit | 60 ns | 2 ns |
 
 ### Arrays and new functions on Linux
 

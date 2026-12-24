@@ -255,6 +255,23 @@ An array is a value: `VbaValue.Arr` with its elements, the bounds of each dimens
 - A `ValuePlace` names a variable and up to 3 offsets into arrays inside of it ([array_ops.blood](../pkg/engine/array_ops.blood)). A reference holds the same path, so `Bump v(1)(2)` changes the element where it is. Every use checks the path again, because the array can have changed.
 - `ReDim Preserve` changes only the last upper bound. All other changes raise Error 9 and keep the array. `ReDim` with bounds that hold no element also raises Error 9, and the old array is gone.
 - Elements that are numbers or Booleans of a declared array are read and written by the main loop itself.
+- An array declared with `As New` makes the object of an element when the element is read or passed on. `For Each`, a copy of the array and `Set` do not make one. `Erase` ends the objects, and the next read makes new ones.
+
+### The main loop and `step`
+
+Two layers run instructions. `run_fast` completes the common ones: numbers, jumps, references to variables and elements, texts below 256 bytes, Variants that hold a number, and calls. Before an error, a limit or a rare case it changes nothing and stops, and `step` runs that one instruction with all rules. So every error has one implementation.
+
+A frame is one of four kinds. A call with only whole numbers is opened in the loop itself. Frames with other numbers and references follow, then frames with texts and Variants. Frames with arrays or with objects of a declared type stay with `step`. The reference bank keeps spare registers, as the number banks do, so a call does not resize it ([fast_ops.blood](../pkg/engine/fast_ops.blood)).
+
+### Order of calls
+
+64-bit VBA computes with the registers of the floating-point unit, which a call does not keep. So some calls run before the rest of the expression, from left to right ([compile_order.blood](../pkg/engine/compile_order.blood)):
+
+- calls in the right operand of a floating-point operator or comparison: `D(1) * D(2) + D(3) * D(4)` runs 2, 3, 4, 1
+- calls in an argument that is not the last parameter, or that goes to a `ByRef` parameter of a declared type
+- an operator with a Variant is no floating-point operator, and `Debug.Print` keeps the plain order
+
+The other calls follow in the usual order. An element of a Double or Single array, or of an array in a Variant, gets its index before the value. VBScript and 32-bit targets go from left to right.
 
 ### Optional parameters
 
