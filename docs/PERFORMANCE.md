@@ -18,6 +18,8 @@ Each row answers a different question. Select one before running the test and re
 | How does VB6 compare? | Visual Blood in VB6 mode and a Microsoft VB6 executable in Windows | Separate VB6 P-code and native-code rows with compiler settings |
 | Can Linux run a VB6 smoke test? | A known VB6 executable under Wine, if validated on this configuration | VB6 under Wine, with Wine version |
 | How fast is modern VB? | Optional Visual Basic .NET build on Linux with a fixed SDK and runtime | VB.NET, with runtime and build flags |
+| Is 1998 Visual Basic faster than Python? | Identical compute loop in Visual Blood (`.bas`) and CPython/Node on the same machine, checksum-verified | Cross-language showcase (clearly labeled separately from Office VBA) |
+| How fast is cold start to `Debug.Print`? | `vb run hello.bas` process startup + RSS vs launching desktop Excel to run the same module | Cold-start and footprint comparison (separate from warm VM speed) |
 
 Microsoft distributes desktop Office for [Windows and Mac](https://support.microsoft.com/en-us/office/lifecycle/lc-account/what-s-the-difference-between-microsoft-365-and-office-2024).
 [Excel for the web cannot run VBA](https://support.microsoft.com/en-us/excel/work-with-vba-macros-in-excel-for-the-web).
@@ -25,7 +27,7 @@ A Linux machine can host a Windows VM or submit reviewed jobs to a separate Wind
 Use a licensed desktop session for Office. The Linux controller sends a case ID, input parameters and build identity. Collect the measurements from inside the guest.
 Do not include VM startup or the controller round trip in an interpreter timing.
 
-[Blood's Windows support](https://github.com/anomalyco/blood/blob/dev/docs/targets.md) is experimental. Prove the Windows binary runs the correct workload before publishing a ratio.
+[Blood's Windows support](https://github.com/anomalyco/blood/blob/dev/docs/targets.md) ships official `windows-x86_64` archives starting in `v0.0.21` (still experimental in `0.x`). Prove the Windows binary runs the correct workload before publishing a ratio.
 If the Windows build is blocked, keep Linux results and independent Office measurements in separate tables.
 A Linux host time divided by a Windows guest time mixes platform effects with engine costs.
 A matched Mac build and desktop Office for Mac can provide another measured profile.

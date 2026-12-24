@@ -102,39 +102,39 @@ Reject duplicate or ambiguous entry points before creating a session. Defer late
 
 ## Bytecode and execution
 
-Start with a typed instruction enum. Leave encoding and serialization out of the initial implementation.
-Use a stack machine so a test can verify each operation's input and output types without register allocation.
+Start with a typed register instruction set modeled on Blood's own `bawk2` interpreter. Leave binary encoding and serialization out of the initial implementation.
+Use typed register banks (`i_regs` for unboxed signed integers/booleans, `f_regs` for unboxed IEEE floats, `s_regs` or unified string pool handles for strings, and `v_regs` for tagged `Variant` / object / array values) so hot numeric VBA loops run unboxed while dynamic Variant code stays exact.
 Represent addresses as checked indices into VM-owned tables. Keep program counters local to a procedure.
 
 | Instruction family | Effect and validation |
 |---|---|
-| Constant, Load, Store | Read one constant or slot, apply the target slot's conversion on store, check every index |
+| Const, Move, LoadLocal, StoreLocal | Load one constant or register/slot, apply the target slot's conversion on store, check every bank and register index |
 | Address, ReadRef, WriteRef | Create or use a managed location with a checked lifetime |
-| Convert, Unary, Binary | Consume operands in source order and return a tagged result or raise a VBA error |
-| Branch, BranchIfFalse | Jump to a verified instruction boundary with a consistent stack shape |
+| Convert, Unary, Binary | Operate on typed unboxed registers or tagged Variants in source order and return a result or raise a VBA error |
+| Jump, JumpIfFalse | Jump to a verified instruction boundary within the procedure |
 | Call, Return | Check arity, reference modes and result type against the bound signature |
 | GetMember, PutMember, Invoke | Pass an object handle and ordered arguments through the host or class interface |
 | SetHandler, Resume, Raise | Use procedure-local error state and source statement metadata |
-| Print, Halt | Send a bounded output event or finish the top-level invocation |
+| Print, Halt | Send a bounded output event through the typed host effect or finish the top-level invocation |
 
 A proposed lowering of `Debug.Print "Hello, Visual Blood"` is below.
 
 ```text
-procedure Main, locals 0, maxStack 1
+procedure Main, locals 0, s_regs 1
   statement 0, source line 4, normal successor 2
-  0  Constant 0       []       -> [String]
-  1  PrintLine        [String] -> []
-  2  ReturnVoid       []       -> caller
-constant 0 = "Hello, Visual Blood"
+  0  ConstStr   s0, k0
+  1  PrintLine  s0
+  2  ReturnVoid
+constant k0 = "Hello, Visual Blood"
 ```
 
-The verifier walks reachable basic blocks, propagates stack shapes and rejects conflicting joins.
-Check out-of-range operands even in unreachable instructions. Reject fall-through past the last instruction, oversized stack claims, illegal handler entries and invalid call targets.
+The verifier walks every instruction and reachable basic block, checks bank-qualified register bounds, constant indices, call targets, jump targets, handler entries and fall-through past the last instruction.
+Check out-of-range operands even in unreachable instructions. Reject illegal handler entries, invalid call targets and invalid bank conversions.
 Keep a test for each rejection. The public API accepts only verified code. Build and verify again if a later optimization changes instructions.
 
-A frame holds its procedure ID, instruction pointer, base operand depth, slot range, result slot, error state and call-site statement.
+A frame holds its procedure ID, instruction pointer, register bank bases, result register, error state and call-site statement.
 Each dispatch decrements an instruction budget. Charge native or host operations separately for work that a single instruction can start.
-Grow frames explicitly. Invalid operand types in verified code indicate an engine defect unless a dynamic operand legitimately requires runtime conversion.
+Grow frames explicitly. Invalid operand types in verified code indicate an engine defect unless a dynamic Variant operand legitimately requires runtime conversion.
 
 ## Values and operations
 

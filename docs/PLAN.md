@@ -73,11 +73,11 @@ New workspace members must have a documented caller. Avoid parallel copies of th
 
 ### P00. Toolchain and workspace
 
-1. Start with the official [Blood v0.0.19 release](https://github.com/anomalyco/blood/releases/tag/v0.0.19) as a candidate. Check its own guide, compiler version and host support. Record the exact binary source and checksum. If it cannot build the sample, retain the diagnostic before selecting another official version.
-2. Generate a disposable sample outside the tracked tree. Verify a library call, typed union match, mutable array and failing test. Inspect the generated manifests. Pin the working version in `workspace.blood` and commit the generated lockfile if present. Never substitute a floating toolchain in CI.
-3. Register `apps/cli` and `pkg/engine` explicitly. Give the engine no ambient IO capabilities. Add a test that compiles a buffer and returns a typed unsupported-feature diagnostic before P03.
+1. Pin the official [Blood v0.0.21 release](https://github.com/anomalyco/blood/releases/tag/v0.0.21), which ships verified archives for Linux x86-64, Linux arm64, macOS arm64 and experimental Windows x86-64. Check its own guide, compiler version and host support. Record the exact binary source and SHA-256 checksum. If a platform or compiler defect blocks progress, retain the diagnostic before selecting another official version.
+2. Generate a disposable sample outside the tracked tree. Verify a library call, typed union match, mutable array and failing test. Inspect the generated manifests. Pin the working version in `workspace.blood` (`toolchain: "0.0.21"`) and commit the generated lockfile if present. Never substitute a floating toolchain in CI.
+3. Register `apps/cli` and `pkg/engine` explicitly. Enforce zero ambient IO in `pkg/engine` via `caps: []` in `package.blood` and model external host/clock/output boundaries as typed Blood effects (`needs` / `provide`). Add a test that compiles a buffer and returns a typed unsupported-feature diagnostic before P03.
 4. Extend `make check` and the existing workflow together. Install the pinned compiler from a verified release in CI, fail on version drift, and run formatting checks supported by that version, type checks, focused tests and a small CLI build. Keep generated files ignored.
-5. Verify a cold build on a supported native target, then repeat with the same toolchain. Record the target triple and any platform limitations. Exercise Linux x64 and Apple Silicon when runners are available. Track Windows and WebAssembly separately using [Blood's target list](https://github.com/anomalyco/blood/blob/dev/docs/targets.md).
+5. Verify a cold build on a supported native target, then repeat with the same toolchain. Record the target triple and any platform limitations. Exercise Linux x64, Linux arm64, Windows x64 and Apple Silicon when runners are available. Track WebAssembly (`wasm32-unknown-unknown`) early using [Blood's target list](https://github.com/anomalyco/blood/blob/dev/docs/targets.md).
 
 ### P01. Source and tokenizer
 
@@ -102,8 +102,8 @@ Include a test with valid output before a late syntax error. The run must produc
 
 ### P03. First program through the VM
 
-Bind `Main` once. Intern literals in a module constant table. Emit a string load, a debug-output instruction and a return.
-Verify operand ranges and stack depth before dispatch. Buffer output through a host interface, then adapt the CLI to stdout.
+Bind `Main` once. Intern literals in a module constant table. Emit typed register bytecode (string constant load, debug-output instruction and return).
+Verify register indices, register types, constant indices, jump targets and frame bounds before dispatch. Buffer output through a typed host effect, then adapt the CLI to stdout.
 Do not special-case a filename or a literal in the evaluator. Test the same compiled program twice with fresh state.
 Use the exact [first assignment checks](HANDOFF.md) and add a malformed bytecode test with an invalid constant index.
 
@@ -125,15 +125,15 @@ Test negative steps, zero iterations, nested exits and a zero-step loop that mus
 ### R02. Runtime speed
 
 Start the [speed suite](PERFORMANCE.md) with two optimized Visual Blood builds on Linux. Verify the checksum and preserve raw samples.
-For the VBA comparison, run the same reviewed batch in desktop Excel and the Windows build of Visual Blood in one Windows guest or installation.
-Keep the stage open if the Windows build or Office session is unavailable. Continue P05 independently.
+For the primary VBA comparison, run the same reviewed batch in desktop Excel and the native Windows `blood v0.0.21` build of Visual Blood on the same Windows host.
+Add secondary parity-checked showcase comparisons (cold-start time and footprint vs Excel, and identical compute loops vs CPython/Node) while keeping each environment and workload clearly labeled.
 Add the later workloads as their language features become available. Report VB6 native and P-code results separately.
 
 ### P05. Values and conversions
 
 Follow [the engine rules](ENGINE.md). Implement declared slots separately from tagged values. Introduce Empty, Null and Boolean first.
 Add Integer and Long arithmetic before floating point. Add UTF-16 strings and concatenation before locale-sensitive formatting.
-Generate operator tests over pairs of small representative operands. Check both subtype and value.
+Generate operator tests over pairs of small representative operands using Blood's seeded shrinking property tests (`std.Tape`). Check both subtype and value.
 Implement `VarType`, `IsNull`, `IsEmpty`, `CStr`, `CInt` and `CLng` through the same conversion functions used by assignments.
 
 Compare the predicted cases for `CInt(2.5)`, `CInt(3.5)`, `CInt(True)` and Null propagation.
@@ -158,9 +158,10 @@ If the reference observations disagree with a prediction, keep the observation a
 
 Use the [reference procedure](TESTING.md). Capture behavior independently of the interpreter.
 Implement a reader for reviewed observations and compare cases by source digest and exact profile.
-Publish a local report per feature group. Include compilation failures and missing evidence in the report.
+Publish a local report per feature group—including the side-by-side "VBA quirks parity" scorecard for the twelve probes. Include compilation failures and missing evidence in the report.
 Require all twelve observations for the initial profile, a successful repeat and an independently tested failure path.
 Replay from a clean checkout without Office installed. A changed input must invalidate the old observation.
+Verify a pure `wasm32-unknown-unknown` build of `pkg/engine` once P06 passes so the portable interpreter stays browser-ready early.
 
 ## Application and portability work
 
@@ -223,7 +224,7 @@ Include a reproducible build recipe and license inventory. Require a separate re
 
 | Decision | Reason | Trigger to revisit |
 |---|---|---|
-| Use in-memory bytecode and one VM | Statement boundaries support error recovery, tracing and accounting | Profile real macro workloads before any JIT design |
+| Use typed register bytecode and one VM | Unboxed integer/float register banks match Blood's `bawk2` design for speed while statement boundaries still support error recovery, tracing, static verification and accounting | Profile real macro workloads before any JIT design |
 | Start with reviewed source | Source allows diagnostics and comparison across Office builds | A documented user requirement for a separate binary reader |
 | Use one compiler with explicit profiles | Multiple parsers would duplicate fixes to shared grammar | A measured conflict that cannot fit a shared rule |
 | Keep host calls explicit | Applications need control over edits and external access | New host requirements with tests for permissions and errors |
