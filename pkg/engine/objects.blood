@@ -369,49 +369,23 @@ fn Vm.exec_object(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Re
             let loc = RefLocation.local(0u32, vm.frames[0].generation, slot)
             vm.refs[b.refs + dst.to_u64()] = VarRef { loc, ty }
         },
-        .RefField { dst, field, ty } => {
-            let _ = vm.object_in(b.vars)?
-            if vm.vars[b.vars] is .Obj(me) {
-                vm.refs[b.refs + dst.to_u64()] = VarRef { loc: RefLocation.local(0u32, 0u32, field), ty, object: me }
-            }
-        },
-        .LoadField { dst, obj, class, field, ty } => {
-            let object = vm.instance_in(b.vars + obj.to_u64(), class)?
-            let v = vm.objects[object].fields[field.to_u64()].clone()
-            return vm.write_slot(ty, b.slot(ty, dst), v)
-        },
-        .StoreField { obj, class, field, src, ty } => {
-            let object = vm.instance_in(b.vars + obj.to_u64(), class)?
-            let v = vm.read_slot(ty, b.slot(ty, src))
-            return vm.store_field(object, field.to_u64(), ty, v)
-        },
+        .RefField { dst, field, ty } => vm.refs[b.refs + dst.to_u64()] = vm.own_field(field, ty)?,
+        .LoadField { dst, obj, class, field, ty } => return vm.write_slot(ty, b.slot(ty, dst), vm.field_of(obj, class, field)?),
+        .StoreField { obj, class, field, src, ty } => return vm.put_field(obj, class, field, vm.read_slot(ty, b.slot(ty, src)), ty),
         .ConstNothing { dst } => return vm.store_var(b.vars + dst.to_u64(), .Obj(NOTHING)),
         .NewObject { dst, class } => return vm.store_var(b.vars + dst.to_u64(), .Obj(vm.new_object(prog, class)?)),
-        .ObjectReady { src } => {
-            let object = vm.object_in(b.vars + src.to_u64())?
-            let class = prog.classes[vm.objects[object].class.to_u64()]
-            vm.objects[object].needs_terminate = class.terminate.is_some()
-        },
+        .ObjectReady { src } => return vm.ready_object(prog, src),
         .RequireObject { src } => {
             let _ = vm.object_in(b.vars + src.to_u64())?
         },
         .CheckObject { src, class } => return vm.check_object(vm.vars[b.vars + src.to_u64()], class),
         .ConstMissing { dst } => return vm.store_var(b.vars + dst.to_u64(), MISSING.clone()),
         .PlainValue { dst, src, how } => return vm.plain_value(prog, linked, dst, src, how),
-        .IsSame { dst, lhs, rhs } => {
-            let l = vm.vars[b.vars + lhs.to_u64()].clone()
-            let r = vm.vars[b.vars + rhs.to_u64()].clone()
-            vm.check_object(l, NO_CLASS)?
-            vm.check_object(r, NO_CLASS)?
-            vm.bools[b.bools + dst.to_u64()] = l == r
-        },
+        .IsSame { dst, lhs, rhs } => vm.bools[b.bools + dst.to_u64()] = vm.is_same_object(lhs, rhs)?,
         .IsNothing { dst, src } => {
             vm.bools[b.bools + dst.to_u64()] = vm.vars[b.vars + src.to_u64()] == .Obj(NOTHING)
         },
-        .IsClass { dst, src, class } => {
-            let object = vm.object_in(b.vars + src.to_u64())?
-            vm.bools[b.bools + dst.to_u64()] = vm.objects[object].class == class
-        },
+        .IsClass { dst, src, class } => vm.bools[b.bools + dst.to_u64()] = vm.has_class(src, class)?,
         .TypeNameOf { dst, src } => {
             let text = vm.type_name(prog, vm.vars[b.vars + src.to_u64()])
             return vm.store_str(b.strs + dst.to_u64(), move text)

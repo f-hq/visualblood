@@ -44,25 +44,29 @@ pub fn run_entry_lent(vp: VerifiedProgram, entry: str, texts: [[u8]], limits: Li
 }
 
 priv fn run_on_texts(vp: VerifiedProgram, entry: str, mut lent: Vec<LentText>, limits: Limits) -> RunOutcome {
-    let id = match vp.resolve_text_entry(entry, lent.len()) {
-        .Ok(found) => found,
-        .Err(message) => return entry_failure(vp, message),
-    }
-    let kinds = vp.program.procs[id.to_u64()].param_kinds.view_of()
-    let args: Vec<VbaValue> = Vec.with_capacity(lent.len())
-    for i in 0..lent.len() {
-        // A Variant owns its text. A String slot gets a loan below.
-        let is_lent = i < kinds.len && kinds[i] == .Str
-        args.push(.Str(if is_lent { "" } else { owned_text(lent[i].bytes) }))
-    }
-    let values = match vp.convert_args(id, move args) {
-        .Ok(converted) => move converted,
+    let (id, values) = match vp.lent_arguments(entry, lent) {
+        .Ok(found) => move found,
         .Err(message) => return entry_failure(vp, message),
     }
     match run_lent(vp, id, move values, mut lent, limits) {
         .Ok(result) => .Completed { output: result.output.clone(), value: result.value.clone() },
         .Err(diag) => .Failed { diagnostics: [move diag] },
     }
+}
+
+/// Finds an entry for lent texts and makes its arguments. A String parameter gets "", as
+/// it stands for the text itself. The error is a message for the user.
+fn VerifiedProgram.lent_arguments(vp: VerifiedProgram, entry: str, lent: [LentText]) -> Result<(u32, Vec<VbaValue>), str> {
+    let id = vp.resolve_text_entry(entry, lent.len)?
+    let kinds = vp.program.procs[id.to_u64()].param_kinds.view_of()
+    let args: Vec<VbaValue> = Vec.with_capacity(lent.len)
+    for i in 0..lent.len {
+        // A Variant owns its text. A String slot gets a loan below.
+        let is_lent = i < kinds.len && kinds[i] == .Str
+        args.push(.Str(if is_lent { "" } else { owned_text(lent[i].bytes) }))
+    }
+    let values = vp.convert_args(id, move args)?
+    .Ok((id, move values))
 }
 
 priv fn run_lent(
@@ -73,6 +77,12 @@ priv fn run_lent(
     limits: Limits,
 ) -> Result<VmResult, Diagnostic> {
     let vm = open_vm(vp, limits)?
+    vm.start_lent(vp, id, move values, lent)?
+    vm.run_to_end(vp, mut lent)
+}
+
+/// `start` whose String parameters stand for the lent texts.
+fn Vm.start_lent(mut vm: Vm, vp: VerifiedProgram, id: u32, move values: Vec<VbaValue>, lent: [LentText]) -> Result<(), Diagnostic> {
     vm.start(vp, id, move values)?
     let slot = vm.frames[vm.top].bases.strs
     let kinds = vp.program.procs[id.to_u64()].param_kinds.view_of()
@@ -84,7 +94,7 @@ priv fn run_lent(
             slot = slot + 1
         }
     }
-    vm.run_to_end(vp, mut lent)
+    .Ok(())
 }
 
 /// A copy of lent bytes. What is not UTF-8 becomes U+FFFD, and the outcome of such a run
@@ -134,13 +144,33 @@ fn Vm.end_loans(mut vm: Vm, from: u64, to: u64) {
 }
 
 /// Gives a slot its own copy of the text it stands for.
-priv fn Vm.own_text(mut vm: Vm, slot: u64, lent: [LentText]) {
+fn Vm.own_text(mut vm: Vm, slot: u64, lent: [LentText]) {
     if vm.loan_at(slot) is .Some(loan) {
         vm.end_loans(slot, slot + 1)
         let text = owned_text(lent[loan.text].bytes)
         vm.live_bytes = vm.live_bytes + text.len()
         vm.strs[slot] = move text
     }
+}
+
+/// Gives every slot its own copy.
+fn Vm.own_all(mut vm: Vm, lent: [LentText]) {
+    while !vm.loans.is_empty() {
+        let slot = vm.loans[0].slot
+        vm.own_text(slot, lent)
+    }
+}
+
+/// Gives the arguments of a library function that reads all of its text their own copies.
+fn Vm.own_arguments(mut vm: Vm, prog: Program, call: BuiltinCall, lent: [LentText]) -> Result<(), Fault> {
+    let start = call.arg_start.to_u64()
+    for i in 0..call.arg_count.to_u64() {
+        let reg = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs[start + i]
+        if vm.place_of(TextSource { bank: call.bank(i), reg })? is .Some(.Text { slot }) {
+            vm.own_text(slot, lent)
+        }
+    }
+    .Ok(())
 }
 
 /// Bytes of the text in a slot, wherever it is.
@@ -194,33 +224,24 @@ priv fn text_reads(instr: Instr) -> TextReads {
 fn Vm.step_lent(mut vm: Vm, prog: Program, linked: Linked, instr: Instr, mut lent: Vec<LentText>) -> Step {
     let b = vm.frames[vm.top].bases
     match instr {
-        .FindText { dst, start, text, needle } => return stepped(vm.find_text(dst, start, text, needle, mut lent)),
-        .CountText { .. } | .CutText { .. } => return stepped(vm.read_text(instr, mut lent)),
+        .FindText { .. } | .CountText { .. } | .CutText { .. } => return stepped(vm.read_text(instr, mut lent)),
         .CallBuiltin { call } => {
-            // The other library functions read all of their text, so they get a copy.
-            let start = call.arg_start.to_u64()
-            for i in 0..call.arg_count.to_u64() {
-                let reg = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs[start + i]
-                match vm.place_of(TextSource { bank: call.bank(i), reg }) {
-                    .Ok(.Some(.Text { slot })) => vm.own_text(slot, lent),
-                    .Ok(_) => {},
-                    .Err(fault) => return .Failed { fault: fault.clone() },
-                }
+            if vm.own_arguments(prog, call, lent) is .Err(fault) {
+                return .Failed { fault: fault.clone() }
             }
             return vm.step(prog, linked, instr)
         },
         .CmpStr { op, dst, lhs, rhs } => {
             let x = vm.text_bytes(b.strs + lhs.to_u64(), lent)
             let y = vm.text_bytes(b.strs + rhs.to_u64(), lent)
-            let read = std.num.min(x.len, y.len)
-            let order = vba_compare_text(x, y)
-            return stepped(vm.finish_compare(op, b.bools + dst.to_u64(), order, read))
+            vm.keep_order(b.bools + dst.to_u64(), compare_bytes(op, x, y))
+            return .Next
         },
         .CmpStrConst { op, dst, lhs, const_id } => {
             let x = vm.text_bytes(b.strs + lhs.to_u64(), lent)
             let y = prog.string_consts[const_id.to_u64()]
-            let read = std.num.min(x.len, y.len())
-            return stepped(vm.finish_compare(op, b.bools + dst.to_u64(), vba_compare_text(x, y), read))
+            vm.keep_order(b.bools + dst.to_u64(), compare_bytes(op, x, y))
+            return .Next
         },
         .MoveStr { dst, src } => {
             if vm.loan_at(b.strs + src.to_u64()) is .Some(loan) {
@@ -249,10 +270,7 @@ fn Vm.step_lent(mut vm: Vm, prog: Program, linked: Linked, instr: Instr, mut len
             vm.own_text(b.strs + first.to_u64(), lent)
             vm.own_text(b.strs + second.to_u64(), lent)
         },
-        .Unknown => while !vm.loans.is_empty() {
-            let slot = vm.loans[0].slot
-            vm.own_text(slot, lent)
-        },
+        .Unknown => vm.own_all(lent),
     }
     vm.step(prog, linked, instr)
 }

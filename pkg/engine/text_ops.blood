@@ -182,9 +182,8 @@ priv fn Vm.loaded_text(vm: Vm, source: TextSource) -> Result<str, Fault> {
 // ---- Instructions on declared Strings -----------------------------------
 
 /// `InStr` on declared Strings.
-fn Vm.find_text(mut vm: Vm, dst: u16, start: u16, text: TextSource, needle: u16, mut lent: Vec<LentText>) -> Result<(), Fault> {
+fn Vm.find_text(mut vm: Vm, from: i32, text: TextSource, needle: u16, mut lent: Vec<LentText>) -> Result<i32, Fault> {
     let b = vm.frames[vm.top].bases
-    let from = vm.longs[b.longs + start.to_u64()]
     let wanted = b.strs + needle.to_u64()
     if text.bank == .Text && !vm.loans.is_empty() {
         // The usual case for a long text that the caller lends.
@@ -194,7 +193,7 @@ fn Vm.find_text(mut vm: Vm, dst: u16, start: u16, text: TextSource, needle: u16,
             let at = vba_instr_from(from, lent[loan.text].bytes, vm.text_bytes(wanted, lent), mut mark)
             lent[loan.text].mark = mark
             vm.charge_bytes(mark.scanned)
-            return vm.finish_find(b.longs + dst.to_u64(), at)
+            return find_result(at)
         }
     }
     let found: Result<i32, VbaRuntimeErr> = match vm.place_of(text)? {
@@ -214,50 +213,41 @@ fn Vm.find_text(mut vm: Vm, dst: u16, start: u16, text: TextSource, needle: u16,
             vba_instr_from(from, loaded, vm.text_bytes(wanted, lent), mut mark)
         },
     }
-    vm.finish_find(b.longs + dst.to_u64(), found)
+    find_result(found)
 }
 
-/// Stores the result of `InStr` in an absolute Long slot.
-priv fn Vm.finish_find(mut vm: Vm, at: u64, found: Result<i32, VbaRuntimeErr>) -> Result<(), Fault> {
+priv fn find_result(found: Result<i32, VbaRuntimeErr>) -> Result<i32, Fault> {
     match found {
-        .Ok(n) => {
-            vm.longs[at] = n
-            .Ok(())
-        },
+        .Ok(n) => .Ok(n),
         .Err(e) => .Err(vba_fault(e)),
     }
 }
 
 /// `Len` of a declared String.
-fn Vm.count_text(mut vm: Vm, dst: u16, text: TextSource, mut lent: Vec<LentText>) -> Result<(), Fault> {
-    let at = vm.frames[vm.top].bases.longs + dst.to_u64()
+fn Vm.count_text(mut vm: Vm, text: TextSource, mut lent: Vec<LentText>) -> Result<i32, Fault> {
     if vm.place_of(text)? is .Some(place) {
         let shared = vm.lent_in(place)
         let mark = if shared is .Some(i) { TextMark { scanned: 0, ..lent[i].mark } } else { vm.mark_of(place) }
         let bytes = if shared is .Some(i) { lent[i].bytes } else { vm.bytes_in(place) }
         let size = bytes.len
-        vm.longs[at] = mark.count(bytes).to_i32()
+        let count = mark.count(bytes).to_i32()
         vm.finish_read(place, shared, mark, size, mut lent)
-    } else {
-        vm.longs[at] = vba_len(vm.loaded_text(text)?)
+        return .Ok(count)
     }
-    .Ok(())
+    .Ok(vba_len(vm.loaded_text(text)?))
 }
 
-/// `Left`, `Right` or `Mid` of a declared String. `count` is a register for `Mid` with a
-/// length.
+/// `Left`, `Right` or `Mid` of a declared String. `length` belongs to `Mid`.
 fn Vm.cut_text(
     mut vm: Vm,
     op: CutOp,
     dst: u16,
     text: TextSource,
-    first: u16,
-    count: Option<u16>,
+    from: i32,
+    length: Option<i32>,
     mut lent: Vec<LentText>,
 ) -> Result<(), Fault> {
     let b = vm.frames[vm.top].bases
-    let from = vm.longs[b.longs + first.to_u64()]
-    let length: Option<i32> = if count is .Some(reg) { .Some(vm.longs[b.longs + reg.to_u64()]) } else { .None }
     if vm.place_of(text)? is .Some(place) {
         let shared = vm.lent_in(place)
         let mark = if shared is .Some(i) { TextMark { scanned: 0, ..lent[i].mark } } else { vm.mark_of(place) }
@@ -437,12 +427,15 @@ priv fn first_twin(places: [Option<TextPlace>], i: u64) -> u64 {
 /// Runs an instruction that reads declared Strings in place. `lent` has the texts that
 /// slots may stand for.
 fn Vm.read_text(mut vm: Vm, instr: Instr, mut lent: Vec<LentText>) -> Result<(), Fault> {
+    let at = vm.frames[vm.top].bases.longs
     match instr {
-        .FindText { dst, start, text, needle } => vm.find_text(dst, start, text, needle, mut lent),
-        .CountText { dst, text } => vm.count_text(dst, text, mut lent),
+        .FindText { dst, start, text, needle } => vm.longs[at + dst.to_u64()] = vm.find_text(vm.longs[at + start.to_u64()], text, needle, mut lent)?,
+        .CountText { dst, text } => vm.longs[at + dst.to_u64()] = vm.count_text(text, mut lent)?,
         .CutText { op, dst, text, first, count, has_count } => {
-            vm.cut_text(op, dst, text, first, if has_count { .Some(count) } else { .None }, mut lent)
+            let length: Option<i32> = if has_count { .Some(vm.longs[at + count.to_u64()]) } else { .None }
+            return vm.cut_text(op, dst, text, vm.longs[at + first.to_u64()], length, mut lent)
         },
-        _ => .Ok(()),
+        _ => {},
     }
+    .Ok(())
 }

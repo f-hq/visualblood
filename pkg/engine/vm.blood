@@ -143,6 +143,8 @@ struct Vm {
     /// `top`, so neither copies a frame.
     top: u64,
     frames: Vec<Frame>,
+    /// Calls of a native program that run without a frame.
+    plain_calls: u64,
     /// These four banks keep spare registers above the current window, so that a
     /// call does not resize them. A window is cleared when it opens.
     longs: Vec<i32>,
@@ -259,7 +261,7 @@ fn Vm.store_str(mut vm: Vm, at: u64, move text: str) -> Result<(), Fault> {
 }
 
 /// `s = s & x` without a copy of `s`. The limits hold as if there were one.
-priv fn Vm.append_str(mut vm: Vm, at: u64, from: u64) -> Result<(), Fault> {
+fn Vm.append_str(mut vm: Vm, at: u64, from: u64) -> Result<(), Fault> {
     let added = vm.strs[from].len()
     vm.reserve(vm.strs[at].len() + added)?
     vm.charge_bytes(added)
@@ -435,6 +437,14 @@ priv fn frame_shape(proc: ProcCode, entry: u32) -> FrameShape {
     }
 }
 
+/// A `DropVars` at the end of a statement. An error in front of it must still do it.
+@derive(Copy, Eq, Show)
+pub struct DropSite {
+    pub at: u32,
+    pub first: u16,
+    pub count: u16,
+}
+
 /// A verified program with the code of all procedures in one array. A call or a
 /// return then only changes the instruction pointer.
 struct Linked {
@@ -442,6 +452,8 @@ struct Linked {
     /// The arguments of all calls. `Call.arg_start` counts from here.
     args: Vec<u16>,
     shapes: Vec<FrameShape>,
+    /// Where statements release their temporaries, by the place in `code`.
+    drops: Vec<DropSite>,
     /// Layout of the module-level frame.
     globals: ProcCode,
 }
@@ -449,6 +461,7 @@ struct Linked {
 priv fn link(prog: Program) -> Linked {
     let code: Vec<Instr> = []
     let args: Vec<u16> = []
+    let drops: Vec<DropSite> = []
     let shapes: Vec<FrameShape> = []
     for proc in prog.procs {
         let entry = code.len().to_u32()
@@ -458,6 +471,9 @@ priv fn link(prog: Program) -> Linked {
         }
         shapes.push(frame_shape(proc, entry))
         for instr in proc.code {
+            if instr is .DropVars { first, count } {
+                drops.push(DropSite { at: code.len().to_u32(), first, count })
+            }
             if instr is .Call { proc_id, arg_start, arg_count, has_dst, dst } {
                 code.push(.Call { proc_id, arg_start: arg_start + first_arg, arg_count, has_dst, dst })
                 continue
@@ -468,7 +484,24 @@ priv fn link(prog: Program) -> Linked {
             })
         }
     }
-    let globals = if prog.globals is .Some(declared) {
+    let globals = globals_of(prog)
+    Linked { code: move code, args: move args, shapes: move shapes, drops: move drops, globals: move globals }
+}
+
+/// The tables of a native program, whose procedures have no code here.
+fn link_tables(prog: Program, move drops: Vec<DropSite>) -> Linked {
+    let shapes: Vec<FrameShape> = []
+    let entry: u32 = 0u32
+    for proc in prog.procs {
+        shapes.push(frame_shape(proc, entry))
+        entry = entry + proc.stmt_lines.len().to_u32()
+    }
+    Linked { code: [], args: [], shapes: move shapes, drops: move drops, globals: globals_of(prog) }
+}
+
+/// Layout of the module-level frame.
+priv fn globals_of(prog: Program) -> ProcCode {
+    if prog.globals is .Some(declared) {
         declared.clone()
     } else {
         ProcCode {
@@ -483,7 +516,6 @@ priv fn link(prog: Program) -> Linked {
             call_arg_regs: [],
         }
     }
-    Linked { code: move code, args: move args, shapes: move shapes, globals: move globals }
 }
 
 /// Layout of a frame. The module-level frame has the id behind the last procedure.
@@ -613,7 +645,7 @@ fn Vm.release_slot(mut vm: Vm, at: u64) {
 /// Opens a frame for `callee_id` on top of the current one. Its parameters still have
 /// their defaults.
 fn Vm.enter(mut vm: Vm, prog: Program, linked: Linked, callee_id: u32, has_dst: bool, dst: u16) -> Result<(), Fault> {
-    if vm.top + 1 > vm.limits.max_call_frames.to_u64() {
+    if vm.top + vm.plain_calls + 1 > vm.limits.max_call_frames.to_u64() {
         return .Err(.Stop {
             kind: .PolicyStop,
             code: "VB5001",
@@ -715,7 +747,7 @@ priv fn stmt_bounds(proc: ProcCode, pc: u32) -> (u32, u32) {
         }
     }
     // The last instruction is a terminator, so it is a safe place to go on.
-    let next = if lo < starts.len { starts[lo] } else { (proc.code.len() - 1).to_u32() }
+    let next = if lo < starts.len { starts[lo] } else { (proc.stmt_lines.len() - 1).to_u32() }
     (if lo > 0 { starts[lo - 1] } else { 0u32 }, next)
 }
 
@@ -749,7 +781,7 @@ fn Vm.pass_error(mut vm: Vm, prog: Program, linked: Linked, move p: PendingError
     let pc = vm.frames[vm.top].ip - 1u32 - entry
     let bounds = stmt_bounds(prog.procs[id], pc)
     if !vm.objects.is_empty() {
-        vm.drop_statement_temps(prog.procs[id], pc, bounds.1)?
+        vm.drop_statement_temps(linked.drops.view_of(), pc + entry, bounds.1 + entry)?
         if !vm.dying.is_empty() {
             vm.pending.push(move p)
             return .Ok(())
@@ -766,12 +798,21 @@ fn Vm.pass_error(mut vm: Vm, prog: Program, linked: Linked, move p: PendingError
 }
 
 /// Does what the rest of a failed statement would have done for its temporaries.
-fn Vm.drop_statement_temps(mut vm: Vm, proc: ProcCode, pc: u32, end: u32) -> Result<(), Fault> {
+fn Vm.drop_statement_temps(mut vm: Vm, drops: [DropSite], from: u32, to: u32) -> Result<(), Fault> {
     let base = vm.frames[vm.top].bases.vars
-    for i in pc.to_u64()..end.to_u64() {
-        if proc.code[i] is .DropVars { first, count } {
-            vm.drop_vars(base + first.to_u64(), count.to_u64())?
+    let lo: u64 = 0
+    let hi = drops.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if drops[mid].at < from {
+            lo = mid + 1
+        } else {
+            hi = mid
         }
+    }
+    while lo < drops.len && drops[lo].at < to {
+        vm.drop_vars(base + drops[lo].first.to_u64(), drops[lo].count.to_u64())?
+        lo = lo + 1
     }
     .Ok(())
 }
@@ -789,10 +830,9 @@ fn Vm.resume_at(mut vm: Vm, move target: Result<u32, VbaRuntimeErr>) -> Result<(
 // ---- Instructions outside the hot loop ----------------------------------
 
 /// Stores the result of a comparison in an absolute Boolean slot and charges for it.
-fn Vm.finish_compare(mut vm: Vm, op: BinaryOp, at: u64, order: i32, read: u64) -> Result<(), Fault> {
-    vm.charge_bytes(read)
-    vm.bools[at] = order_satisfies(op, order)
-    .Ok(())
+fn Vm.keep_order(mut vm: Vm, at: u64, order: Compared) {
+    vm.charge_bytes(order.read)
+    vm.bools[at] = order.holds
 }
 
 /// Executes any instruction that the main loop does not handle itself.
@@ -803,29 +843,10 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             let text = prog.string_consts[const_id.to_u64()].clone()
             return vm.store_str(b.strs + dst.to_u64(), move text)
         },
-        .MoveStr { dst, src } => {
-            let text = vm.strs[b.strs + src.to_u64()].clone()
-            return vm.store_str(b.strs + dst.to_u64(), move text)
-        },
-        .ConcatStr { dst, lhs, rhs } => {
-            let l = b.strs + lhs.to_u64()
-            let r = b.strs + rhs.to_u64()
-            let to = b.strs + dst.to_u64()
-            if to == l && l != r {
-                return vm.append_str(l, r)
-            }
-            let size = vm.strs[l].len() + vm.strs[r].len()
-            vm.reserve(size)?
-            let joined = std.text.with_capacity(size)
-            joined.push(vm.strs[l])
-            joined.push(vm.strs[r])
-            return vm.store_str(to, move joined)
-        },
+        .MoveStr { dst, src } => return vm.copy_text(dst, src),
+        .ConcatStr { dst, lhs, rhs } => return vm.join_text(dst, lhs, rhs),
         .CmpStr { op, dst, lhs, rhs } => {
-            let l = b.strs + lhs.to_u64()
-            let r = b.strs + rhs.to_u64()
-            let read = std.num.min(vm.strs[l].len(), vm.strs[r].len())
-            return vm.finish_compare(op, b.bools + dst.to_u64(), vba_compare_text(vm.strs[l], vm.strs[r]), read)
+            vm.keep_order(b.bools + dst.to_u64(), compare_bytes(op, vm.strs[b.strs + lhs.to_u64()], vm.strs[b.strs + rhs.to_u64()]))
         },
         .LongToStr { dst, src } => {
             let text = "${vm.longs[b.longs + src.to_u64()]}"
@@ -838,88 +859,22 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
         .ConstEmpty { dst } => return vm.store_var(b.vars + dst.to_u64(), .Empty),
         .ConstSingle { dst, val } => return vm.store_var(b.vars + dst.to_u64(), .Single(val)),
         .ConstLongLong { dst, val } => return vm.store_var(b.vars + dst.to_u64(), .LongLong(val)),
-        .BinaryLongLong { op, dst, lhs, rhs } => {
-            let result: Result<i64, VbaRuntimeErr> = match (vm.vars[b.vars + lhs.to_u64()], vm.vars[b.vars + rhs.to_u64()]) {
-                (.LongLong(x), .LongLong(y)) => vba_long_long_binary(op, x, y),
-                _ => .Err(VbaRuntimeErr.type_mismatch()),
-            }
-            return match result {
-                .Ok(n) => vm.store_var(b.vars + dst.to_u64(), .LongLong(n)),
-                .Err(e) => .Err(vba_fault(e)),
-            }
-        },
+        .BinaryLongLong { op, dst, lhs, rhs } => return vm.long_long_op(op, dst, lhs, rhs),
         .DenyNative { name } => {
             return .Err(host_stop(.PolicyStop, "VB4001", "native code in '${prog.string_consts[name.to_u64()]}' is not available"))
         },
         .ConstNull { dst } => return vm.store_var(b.vars + dst.to_u64(), .Null),
-        .MoveVar { dst, src } => {
-            let v = vm.vars[b.vars + src.to_u64()].clone()
-            return vm.store_var(b.vars + dst.to_u64(), move v)
-        },
-        .ToVar { dst, src, ty } => {
-            let v = vm.read_slot(ty, b.slot(ty, src))
-            return vm.store_var(b.vars + dst.to_u64(), move v)
-        },
-        .FromVar { dst, src, ty } => {
-            if ty == .Str && vm.vars[b.vars + src.to_u64()] is .Str(text) {
-                return vm.store_str(b.strs + dst.to_u64(), text.clone())
-            }
-            let v = vm.vars[b.vars + src.to_u64()].clone()
-            return vm.write_slot(ty, b.slot(ty, dst), v)
-        },
-        .BinaryVar { op, dst, lhs, rhs } => {
-            let l = b.vars + lhs.to_u64()
-            let r = b.vars + rhs.to_u64()
-            if op == .Concat || op == .Add {
-                vm.reserve(value_text_bytes(vm.vars[l]) + value_text_bytes(vm.vars[r]))?
-            }
-            return match vba_variant_binary(op, vm.vars[l], vm.vars[r]) {
-                .Ok(v) => vm.store_var(b.vars + dst.to_u64(), v.clone()),
-                .Err(e) => .Err(vba_fault(e)),
-            }
-        },
-        .CompareVar { op, mode, dst, lhs, rhs } => {
-            let l = b.vars + lhs.to_u64()
-            let r = b.vars + rhs.to_u64()
-            vm.charge_bytes(value_text_bytes(vm.vars[l]) + value_text_bytes(vm.vars[r]))
-            return match vba_variant_compare(op, mode, vm.vars[l], vm.vars[r]) {
-                .Ok(v) => vm.store_var(b.vars + dst.to_u64(), v.clone()),
-                .Err(e) => .Err(vba_fault(e)),
-            }
-        },
-        .NotVar { dst, src } => {
-            return match vba_bitwise_not(vm.vars[b.vars + src.to_u64()]) {
-                .Ok(v) => vm.store_var(b.vars + dst.to_u64(), v.clone()),
-                .Err(e) => .Err(vba_fault(e)),
-            }
-        },
-        .TruthVar { dst, src } => {
-            let at = b.vars + src.to_u64()
-            let truth = if vba_is_null(vm.vars[at]) {
-                false
-            } else {
-                match vba_cbool(vm.vars[at]) {
-                    .Ok(x) => x,
-                    .Err(e) => return .Err(vba_fault(e)),
-                }
-            }
-            vm.bools[b.bools + dst.to_u64()] = truth
-        },
+        .MoveVar { dst, src } => return vm.copy_value(dst, src),
+        .ToVar { dst, src, ty } => return vm.box_register(dst, src, ty),
+        .FromVar { dst, src, ty } => return vm.unbox_register(dst, src, ty),
+        .BinaryVar { op, dst, lhs, rhs } => return vm.value_op(op, dst, lhs, rhs),
+        .CompareVar { op, mode, dst, lhs, rhs } => return vm.value_compare(op, mode, dst, lhs, rhs),
+        .NotVar { dst, src } => return vm.value_not(dst, src),
+        .TruthVar { dst, src } => vm.bools[b.bools + dst.to_u64()] = vm.value_is_true(src)?,
         .CmpStrConst { op, dst, lhs, const_id } => {
-            let l = b.strs + lhs.to_u64()
-            let other = prog.string_consts[const_id.to_u64()]
-            let read = std.num.min(vm.strs[l].len(), other.len())
-            return vm.finish_compare(op, b.bools + dst.to_u64(), vba_compare_text(vm.strs[l], other), read)
+            vm.keep_order(b.bools + dst.to_u64(), compare_bytes(op, vm.strs[b.strs + lhs.to_u64()], prog.string_consts[const_id.to_u64()]))
         },
-        .StrToLong { dst, src } => {
-            match parse_vba_number_str(vm.strs[b.strs + src.to_u64()]) {
-                .Ok(x) => match vba_clng(.Double(x)) {
-                    .Ok(n) => vm.longs[b.longs + dst.to_u64()] = n,
-                    .Err(e) => return .Err(vba_fault(e)),
-                },
-                .Err(e) => return .Err(vba_fault(e)),
-            }
-        },
+        .StrToLong { dst, src } => vm.longs[b.longs + dst.to_u64()] = vm.text_to_long(src)?,
         .CallBuiltin { call } => return vm.builtin(prog, call),
         .MathDouble { function, dst, src } => {
             match vba_math(function, vm.doubles[b.doubles + src.to_u64()]) {
@@ -949,14 +904,8 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
         | .HoldsArray { .. } | .LoadItem { .. } | .StoreItem { .. } | .RefItem { .. } => {
             return vm.exec_array(prog, linked, instr)
         },
-        .SetHandler { mode } => {
-            vm.frames[vm.top].errors.set_mode(mode)
-            vm.err.clear()
-        },
-        .EndHandler => {
-            vm.frames[vm.top].errors.in_handler = false
-            vm.err.clear()
-        },
+        .SetHandler { mode } => vm.set_handler(mode),
+        .EndHandler => vm.end_handler(),
         .ResumeRetry => {
             let target = vm.frames[vm.top].errors.resume_retry(mut vm.err)
             return vm.resume_at(move target)
@@ -970,51 +919,17 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             return vm.resume_at(move target)
         },
         .ErrNumber { dst } => vm.longs[b.longs + dst.to_u64()] = vm.err.number,
-        .ErrText { dst, is_source } => {
-            let text = if is_source { vm.err.source.clone() } else { vm.err.description.clone() }
-            return vm.store_str(b.strs + dst.to_u64(), move text)
-        },
+        .ErrText { dst, is_source } => return vm.err_text(dst, is_source),
         .ErrClear => vm.err.clear(),
         .RaiseError { number } => return .Err(vba_fault(VbaRuntimeErr.numbered(number))),
-        .EchoText { dst, src } => {
-            return match echo_text(vm.vars[b.vars + src.to_u64()]) {
-                .Ok(text) => vm.store_str(b.strs + dst.to_u64(), text.clone()),
-                .Err(e) => .Err(vba_fault(e)),
-            }
-        },
-        .ErrRaise { number, source, description } => {
-            let n = vm.longs[b.longs + number.to_u64()]
-            if n == 0i32 {
-                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
-            }
-            let text = vm.strs[b.strs + description.to_u64()].clone()
-            let from = vm.strs[b.strs + source.to_u64()].clone()
-            // As in Excel, what the call leaves out keeps the value that Err still has.
-            let message = if !text.is_empty() {
-                move text
-            } else if !vm.err.description.is_empty() {
-                vm.err.description.clone()
-            } else {
-                vba_default_error_description(n)
-            }
-            vm.raised_source = if from.is_empty() { vm.err.source.clone() } else { move from }
-            return .Err(.Vba { err: VbaRuntimeErr { number: n, message: move message } })
-        },
-        .PrintStr { src } => {
-            let text = vm.strs[b.strs + src.to_u64()].clone()
-            return vm.print_line(text)
-        },
+        .EchoText { dst, src } => return vm.echo(dst, src),
+        .ErrRaise { number, source, description } => return .Err(vm.raise_user(vm.longs[b.longs + number.to_u64()], source, description)),
+        .PrintStr { src } => return vm.print_text(src),
         .PrintLong { src } => {
             let text = "${vm.longs[b.longs + src.to_u64()]}"
             return vm.print_line(text)
         },
-        .PrintVar { src } => {
-            if vm.vars[b.vars + src.to_u64()] is .Arr(_) {
-                return .Err(vba_fault(VbaRuntimeErr.type_mismatch()))
-            }
-            let text = vba_display(vm.vars[b.vars + src.to_u64()])
-            return vm.print_line(text)
-        },
+        .PrintVar { src } => return vm.print_value(src),
         _ => return vm.exec_object(prog, linked, instr),
     }
     .Ok(())
@@ -1963,6 +1878,7 @@ priv fn new_vm(limits: Limits) -> Vm {
         raised_source: "",
         top: 0,
         frames: [],
+        plain_calls: 0,
         longs: [],
         bools: [],
         doubles: [],
@@ -2159,21 +2075,12 @@ fn Vm.advance(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>) -> Resul
                 return .Ok(.Waiting)
             },
             .Failed { fault: .Vba { err: raised } } => {
-                let err = raised.clone()
-                let source = std.mem.take(mut vm.raised_source)
-                if vm.is_script {
-                    if err.message == vba_default_error_description(err.number) {
-                        err.message = script_error_text(err.number)
-                    }
-                    if source.is_empty() {
-                        source = SCRIPT_ERROR_SOURCE.clone()
-                    }
-                }
+                let p = vm.pending_error(raised)
                 if !vm.is_handled() {
                     vm.abandon(prog, linked)
-                    return .Err(uncaught_diag(prog.label_of(id), line, err))
+                    return .Err(uncaught_diag(prog.label_of(id), line, p.err))
                 }
-                vm.pending.push(PendingError { top: vm.top, err: err.clone(), source: move source })
+                vm.pending.push(move p)
             },
             .Failed { fault } => return .Err(vm.stop_diag(prog, id, line, fault)),
         }

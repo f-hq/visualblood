@@ -1,0 +1,286 @@
+/// Single instructions of the VM as functions. The interpreter and the native programs
+/// that `vb build` makes call the same ones, so each rule and each error has one home.
+/// Registers are those of the current frame, and numbers come in and go out as values.
+namespace engine
+
+// ---- Texts --------------------------------------------------------------
+
+fn Vm.copy_text(mut vm: Vm, dst: u16, src: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let text = vm.strs[b.strs + src.to_u64()].clone()
+    vm.store_str(b.strs + dst.to_u64(), move text)
+}
+
+/// `&` on Strings.
+fn Vm.join_text(mut vm: Vm, dst: u16, lhs: u16, rhs: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let l = b.strs + lhs.to_u64()
+    let r = b.strs + rhs.to_u64()
+    let to = b.strs + dst.to_u64()
+    if to == l && l != r {
+        return vm.append_str(l, r)
+    }
+    let size = vm.strs[l].len() + vm.strs[r].len()
+    vm.reserve(size)?
+    let joined = std.text.with_capacity(size)
+    joined.push(vm.strs[l])
+    joined.push(vm.strs[r])
+    vm.store_str(to, move joined)
+}
+
+/// Result of a comparison, and the bytes that it read for the instruction budget.
+@derive(Copy)
+struct Compared {
+    holds: bool,
+    read: u64,
+}
+
+fn compare_bytes(op: BinaryOp, a: [u8], b: [u8]) -> Compared {
+    Compared { holds: order_satisfies(op, vba_compare_text(a, b)), read: std.num.min(a.len, b.len) }
+}
+
+/// `CLng` of a String.
+fn Vm.text_to_long(vm: Vm, src: u16) -> Result<i32, Fault> {
+    let text: view str = vm.strs[vm.frames[vm.top].bases.strs + src.to_u64()]
+    let result: Result<i32, VbaRuntimeErr> = match parse_vba_number_str(text) {
+        .Ok(x) => vba_clng(.Double(x)),
+        .Err(e) => .Err(e.clone()),
+    }
+    match result {
+        .Ok(n) => .Ok(n),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+/// `WScript.Echo` shows a value as this text.
+fn Vm.echo(mut vm: Vm, dst: u16, src: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    match echo_text(vm.vars[b.vars + src.to_u64()]) {
+        .Ok(text) => vm.store_str(b.strs + dst.to_u64(), text.clone()),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+/// `Debug.Print` of a String or a Variant.
+fn Vm.print_text(mut vm: Vm, src: u16) -> Result<(), Fault> {
+    let text = vm.strs[vm.frames[vm.top].bases.strs + src.to_u64()].clone()
+    vm.print_line(text)
+}
+
+fn Vm.print_value(mut vm: Vm, src: u16) -> Result<(), Fault> {
+    let at = vm.frames[vm.top].bases.vars + src.to_u64()
+    if vm.vars[at] is .Arr(_) {
+        return .Err(vba_fault(VbaRuntimeErr.type_mismatch()))
+    }
+    let text = vba_display(vm.vars[at])
+    vm.print_line(text)
+}
+
+// ---- Variants -----------------------------------------------------------
+
+fn Vm.copy_value(mut vm: Vm, dst: u16, src: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let v = vm.vars[b.vars + src.to_u64()].clone()
+    vm.store_var(b.vars + dst.to_u64(), move v)
+}
+
+/// Wraps a register of declared type `ty` in a Variant.
+fn Vm.box_register(mut vm: Vm, dst: u16, src: u16, ty: VbaArrayElemKind) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let v = vm.read_slot(ty, b.slot(ty, src))
+    vm.store_var(b.vars + dst.to_u64(), move v)
+}
+
+/// Converts a Variant to declared type `ty`.
+fn Vm.unbox_register(mut vm: Vm, dst: u16, src: u16, ty: VbaArrayElemKind) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    if ty == .Str && vm.vars[b.vars + src.to_u64()] is .Str(text) {
+        return vm.store_str(b.strs + dst.to_u64(), text.clone())
+    }
+    let v = vm.vars[b.vars + src.to_u64()].clone()
+    vm.write_slot(ty, b.slot(ty, dst), v)
+}
+
+fn Vm.long_long_op(mut vm: Vm, op: BinaryOp, dst: u16, lhs: u16, rhs: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let result: Result<i64, VbaRuntimeErr> = match (vm.vars[b.vars + lhs.to_u64()], vm.vars[b.vars + rhs.to_u64()]) {
+        (.LongLong(x), .LongLong(y)) => vba_long_long_binary(op, x, y),
+        _ => .Err(VbaRuntimeErr.type_mismatch()),
+    }
+    match result {
+        .Ok(n) => vm.store_var(b.vars + dst.to_u64(), .LongLong(n)),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+/// An operator on Variants.
+fn Vm.value_op(mut vm: Vm, op: BinaryOp, dst: u16, lhs: u16, rhs: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let l = b.vars + lhs.to_u64()
+    let r = b.vars + rhs.to_u64()
+    if op == .Concat || op == .Add {
+        vm.reserve(value_text_bytes(vm.vars[l]) + value_text_bytes(vm.vars[r]))?
+    }
+    match vba_variant_binary(op, vm.vars[l], vm.vars[r]) {
+        .Ok(v) => vm.store_var(b.vars + dst.to_u64(), v.clone()),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+/// A comparison of Variants, which gives Null for Null.
+fn Vm.value_compare(mut vm: Vm, op: BinaryOp, mode: CompareMode, dst: u16, lhs: u16, rhs: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let l = b.vars + lhs.to_u64()
+    let r = b.vars + rhs.to_u64()
+    vm.charge_bytes(value_text_bytes(vm.vars[l]) + value_text_bytes(vm.vars[r]))
+    match vba_variant_compare(op, mode, vm.vars[l], vm.vars[r]) {
+        .Ok(v) => vm.store_var(b.vars + dst.to_u64(), v.clone()),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+fn Vm.value_not(mut vm: Vm, dst: u16, src: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    match vba_bitwise_not(vm.vars[b.vars + src.to_u64()]) {
+        .Ok(v) => vm.store_var(b.vars + dst.to_u64(), v.clone()),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+/// Condition value of a Variant. Null counts as False.
+fn Vm.value_is_true(vm: Vm, src: u16) -> Result<bool, Fault> {
+    let at = vm.frames[vm.top].bases.vars + src.to_u64()
+    if vba_is_null(vm.vars[at]) {
+        return .Ok(false)
+    }
+    match vba_cbool(vm.vars[at]) {
+        .Ok(x) => .Ok(x),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+// ---- Arrays -------------------------------------------------------------
+
+fn Vm.put_element(mut vm: Vm, array: ArrayId, indices: [i32], move v: VbaValue) -> Result<(), Fault> {
+    if !(v is .Arr(_)) && vm.slot_of(array) is .Some(slot) {
+        if offset_in(vm.vars[slot], indices) is .Some(at) {
+            return vm.store_in_slot(slot, at, move v)
+        }
+    }
+    let place = vm.element_place(vm.place_at(array)?, indices)?
+    vm.store_element(place, move v)
+}
+
+fn Vm.bound_of(vm: Vm, array: ArrayId, is_upper: bool, dim: i32) -> Result<i32, Fault> {
+    let .Arr(a) = vm.value_in(vm.place_at(array)?) else { return .Err(vba_fault(not_an_array())) }
+    match a.bounds(dim) {
+        .Ok(found) => .Ok(if is_upper { found.upper } else { found.lower }),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+/// `ReDim`. `numbers` has the lower and the upper bound of each dimension.
+fn Vm.redim_to(mut vm: Vm, array: ArrayId, numbers: [i32], preserve: bool, ty: VbaArrayElemKind) -> Result<(), Fault> {
+    let dims: Vec<Bounds> = []
+    for d in 0..numbers.len / 2 {
+        dims.push(Bounds { lower: numbers[2 * d], upper: numbers[2 * d + 1] })
+    }
+    vm.redim(vm.place_at(array)?, dims.view_of(), preserve, ty)
+}
+
+// ---- Objects ------------------------------------------------------------
+
+/// Reference to a field of the object whose method runs.
+fn Vm.own_field(vm: Vm, field: u16, ty: VbaArrayElemKind) -> Result<VarRef, Fault> {
+    let at = vm.frames[vm.top].bases.vars
+    let _ = vm.object_in(at)?
+    let me = if vm.vars[at] is .Obj(r) { r } else { NOTHING }
+    .Ok(VarRef { loc: RefLocation.local(0u32, 0u32, field), ty, object: me })
+}
+
+fn Vm.field_of(vm: Vm, obj: u16, class: u16, field: u16) -> Result<VbaValue, Fault> {
+    let object = vm.instance_in(vm.frames[vm.top].bases.vars + obj.to_u64(), class)?
+    .Ok(vm.objects[object].fields[field.to_u64()].clone())
+}
+
+fn Vm.put_field(mut vm: Vm, obj: u16, class: u16, field: u16, v: VbaValue, ty: VbaArrayElemKind) -> Result<(), Fault> {
+    let object = vm.instance_in(vm.frames[vm.top].bases.vars + obj.to_u64(), class)?
+    vm.store_field(object, field.to_u64(), ty, v)
+}
+
+/// Lets `Class_Terminate` run for an object from now on.
+fn Vm.ready_object(mut vm: Vm, prog: Program, src: u16) -> Result<(), Fault> {
+    let object = vm.object_in(vm.frames[vm.top].bases.vars + src.to_u64())?
+    let class = prog.classes[vm.objects[object].class.to_u64()]
+    vm.objects[object].needs_terminate = class.terminate.is_some()
+    .Ok(())
+}
+
+/// `lhs Is rhs`.
+fn Vm.is_same_object(vm: Vm, lhs: u16, rhs: u16) -> Result<bool, Fault> {
+    let at = vm.frames[vm.top].bases.vars
+    let l = vm.vars[at + lhs.to_u64()].clone()
+    let r = vm.vars[at + rhs.to_u64()].clone()
+    vm.check_object(l, NO_CLASS)?
+    vm.check_object(r, NO_CLASS)?
+    .Ok(l == r)
+}
+
+fn Vm.has_class(vm: Vm, src: u16, class: u16) -> Result<bool, Fault> {
+    let object = vm.object_in(vm.frames[vm.top].bases.vars + src.to_u64())?
+    .Ok(vm.objects[object].class == class)
+}
+
+// ---- Errors -------------------------------------------------------------
+
+/// The error that `Err.Raise` asks for. As in Excel, what the call leaves out keeps the
+/// value that `Err` still has.
+fn Vm.raise_user(mut vm: Vm, n: i32, source: u16, description: u16) -> Fault {
+    if n == 0i32 {
+        return vba_fault(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let at = vm.frames[vm.top].bases.strs
+    let text = vm.strs[at + description.to_u64()].clone()
+    let from = vm.strs[at + source.to_u64()].clone()
+    let message = if !text.is_empty() {
+        move text
+    } else if !vm.err.description.is_empty() {
+        vm.err.description.clone()
+    } else {
+        vba_default_error_description(n)
+    }
+    vm.raised_source = if from.is_empty() { vm.err.source.clone() } else { move from }
+    .Vba { err: VbaRuntimeErr { number: n, message: move message } }
+}
+
+fn Vm.err_text(mut vm: Vm, dst: u16, is_source: bool) -> Result<(), Fault> {
+    let text = if is_source { vm.err.source.clone() } else { vm.err.description.clone() }
+    vm.store_str(vm.frames[vm.top].bases.strs + dst.to_u64(), move text)
+}
+
+/// `On Error`, which clears `Err` like every statement of that kind.
+fn Vm.set_handler(mut vm: Vm, mode: ErrorHandlerMode) {
+    vm.frames[vm.top].errors.set_mode(mode)
+    vm.err.clear()
+}
+
+/// `On Error GoTo -1`.
+fn Vm.end_handler(mut vm: Vm) {
+    vm.frames[vm.top].errors.in_handler = false
+    vm.err.clear()
+}
+
+/// What an error looks like to the program: a script has its own texts.
+fn Vm.pending_error(mut vm: Vm, raised: VbaRuntimeErr) -> PendingError {
+    let err = raised.clone()
+    let source = std.mem.take(mut vm.raised_source)
+    if vm.is_script {
+        if err.message == vba_default_error_description(err.number) {
+            err.message = script_error_text(err.number)
+        }
+        if source.is_empty() {
+            source = SCRIPT_ERROR_SOURCE.clone()
+        }
+    }
+    PendingError { top: vm.top, err: move err, source: move source }
+}

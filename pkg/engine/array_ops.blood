@@ -335,7 +335,7 @@ fn Vm.store_element(mut vm: Vm, place: ValuePlace, move v: VbaValue) -> Result<(
 }
 
 /// Slot of a local or a module-level variable, which most arrays are in.
-priv fn Vm.slot_of(vm: Vm, id: ArrayId) -> Option<u64> {
+fn Vm.slot_of(vm: Vm, id: ArrayId) -> Option<u64> {
     match id.scope {
         .Local => .Some(vm.frames[vm.top].bases.vars + id.index.to_u64()),
         .Global => .Some(id.index.to_u64()),
@@ -344,7 +344,7 @@ priv fn Vm.slot_of(vm: Vm, id: ArrayId) -> Option<u64> {
 }
 
 /// `store_element` for an array in a slot, without the way through a place.
-priv fn Vm.store_in_slot(mut vm: Vm, slot: u64, at: u64, move v: VbaValue) -> Result<(), Fault> {
+fn Vm.store_in_slot(mut vm: Vm, slot: u64, at: u64, move v: VbaValue) -> Result<(), Fault> {
     let kind: VbaArrayElemKind = if vm.vars[slot] is .Arr(a) { a.info.view().elem_kind } else { .Variant }
     let kept: VbaValue = match into_elem_value(kind, move v) {
         .Ok(x) => move x,
@@ -610,35 +610,13 @@ fn Vm.exec_array(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Res
     let b = vm.frames[vm.top].bases
     match instr {
         .LoadElem { dst, array, index, rank, ty } => return vm.load_element(dst, array, index, rank, ty),
-        .StoreElem { array, index, rank, src, ty } => {
-            let v = vm.read_slot(ty, b.slot(ty, src))
-            if !(v is .Arr(_)) && vm.slot_of(array) is .Some(slot) {
-                if offset_in(vm.vars[slot], vm.indices(index, rank)) is .Some(at) {
-                    return vm.store_in_slot(slot, at, move v)
-                }
-            }
-            let place = vm.element_place(vm.place_at(array)?, vm.indices(index, rank))?
-            return vm.store_element(place, move v)
-        },
+        .StoreElem { array, index, rank, src, ty } => return vm.put_element(array, vm.indices(index, rank).to_vec().view_of(), vm.read_slot(ty, b.slot(ty, src))),
         .RefElem { dst, array, index, rank } => {
             let place = vm.element_place(vm.place_at(array)?, vm.indices(index, rank))?
             vm.refs[b.refs + dst.to_u64()] = vm.refer(array, place)
         },
-        .ArrayBound { dst, array, is_upper, dim } => {
-            let .Arr(a) = vm.value_in(vm.place_at(array)?) else { return .Err(vba_fault(not_an_array())) }
-            match a.bounds(vm.longs[b.longs + dim.to_u64()]) {
-                .Ok(found) => vm.longs[b.longs + dst.to_u64()] = if is_upper { found.upper } else { found.lower },
-                .Err(e) => return .Err(vba_fault(e)),
-            }
-        },
-        .RedimArray { array, first, rank, preserve, ty } => {
-            let numbers = vm.indices(first, rank * 2u8)
-            let dims: Vec<Bounds> = []
-            for d in 0..rank.to_u64() {
-                dims.push(Bounds { lower: numbers[2 * d], upper: numbers[2 * d + 1] })
-            }
-            return vm.redim(vm.place_at(array)?, dims.view_of(), preserve, ty)
-        },
+        .ArrayBound { dst, array, is_upper, dim } => vm.longs[b.longs + dst.to_u64()] = vm.bound_of(array, is_upper, vm.longs[b.longs + dim.to_u64()])?,
+        .RedimArray { array, first, rank, preserve, ty } => return vm.redim_to(array, vm.indices(first, rank * 2u8).to_vec().view_of(), preserve, ty),
         .EraseArray { array } => return vm.erase(vm.place_at(array)?),
         .HoldsArray { dst, array } => {
             vm.bools[b.bools + dst.to_u64()] = vm.value_in(vm.place_at(array)?) is .Arr(_)

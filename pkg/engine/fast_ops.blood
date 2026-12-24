@@ -326,7 +326,7 @@ fn quick_number(text: [u8]) -> Option<i32> {
 
 /// Whether a value owns nothing, so that a copy or an overwrite is all there is to do.
 @inline(always)
-priv fn is_simple(v: VbaValue) -> bool {
+fn is_simple(v: VbaValue) -> bool {
     match v {
         .Empty | .Null | .Integer(_) | .Long(_) | .Double(_) | .Bool(_) | .Single(_) | .LongLong(_) => true,
         _ => false,
@@ -342,6 +342,20 @@ fn copy_simple(mut vars: Vec<VbaValue>, dst: u64, src: u64) -> bool {
     let v: VbaValue = vars[src].clone()
     vars[dst] = move v
     true
+}
+
+/// An operator on Variants that own nothing, with a result of that kind.
+fn quick_value_op(op: BinaryOp, mut vars: Vec<VbaValue>, to: u64, l: u64, r: u64) -> bool {
+    if op == .Concat || !is_simple(vars[l]) || !is_simple(vars[r]) || !is_simple(vars[to]) {
+        return false
+    }
+    if vba_variant_binary(op, vars[l], vars[r]) is .Ok(v) {
+        if is_simple(v) {
+            vars[to] = v.clone()
+            return true
+        }
+    }
+    false
 }
 
 /// Runs an instruction on Variants that own nothing, with a result of that kind.
@@ -399,15 +413,7 @@ fn quick_variant(
             let l = b.vars + lhs.to_u64()
             let r = b.vars + rhs.to_u64()
             let to = b.vars + dst.to_u64()
-            if op == .Concat || !is_simple(vars[l]) || !is_simple(vars[r]) || !is_simple(vars[to]) {
-                return false
-            }
-            if vba_variant_binary(op, vars[l], vars[r]) is .Ok(v) {
-                if is_simple(v) {
-                    vars[to] = v.clone()
-                    return true
-                }
-            }
+            return quick_value_op(op, mut vars, to, l, r)
         },
         .CompareVar { op, mode, dst, lhs, rhs } => {
             let l = b.vars + lhs.to_u64()
