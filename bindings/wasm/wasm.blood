@@ -8,8 +8,9 @@
 ///    stays valid until the next one.
 /// 4. `vb_free` gives the buffer back.
 ///
-/// A session keeps a compiled program and its module-level variables. `vb_wasm_session_open`
-/// makes one, `vb_wasm_session_call` runs a procedure in it, and `vb_wasm_session_close` ends it.
+/// A session keeps a compiled program and its module-level variables. `vb_wasm_session_open` makes
+/// one from a single module and `vb_wasm_session_open_project` from several.
+/// `vb_wasm_session_call` runs a procedure in it, and `vb_wasm_session_close` ends it.
 ///
 /// Any call may grow memory, so the host takes a new view of `memory.buffer` after each one.
 /// A trap leaves the instance unusable. `visualblood.mjs` follows these rules.
@@ -18,10 +19,10 @@
 namespace vb_wasm
 
 /// The interface version: 2 added source execution to the version 1 probe, and 3 added
-/// `vb_wasm_run_entry`. Version 4 added sessions.
+/// `vb_wasm_run_entry`. Version 4 added sessions, and 5 projects with several modules.
 @export("vb_wasm_version")
 pub fn vb_wasm_version() -> u32 {
-    4u32
+    5u32
 }
 
 /// The process exit codes of `vb`. A failed program reports the engine's own code.
@@ -38,6 +39,12 @@ priv const MAX_ENTRY_BYTES: u64 = 2_048
 /// many bytes by default.
 priv const MAX_ARGS_BYTES: u64 = 33_554_432
 priv const MAX_ARGS: u64 = 60
+
+/// Most modules of a project and the longest name of one, as in the C interface.
+priv const MAX_MODULES: u64 = 4_096
+priv const MAX_NAME_BYTES: u64 = 1_024
+/// Kind, name length and source length in front of each module.
+priv const MODULE_HEADER_BYTES: u64 = 12
 
 priv extern service CMemory {
     fn alloc(size: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "malloc"
@@ -250,9 +257,9 @@ pub fn vb_wasm_run_entry(
     }
 }
 
-/// Compiles a program and opens a session with it.
-fn open_session(source: [u8], limits: engine.Limits) -> Result<engine.Session, Report> {
-    let program = match engine.compile_buffer(MODULE_NAME, source, engine.Profile.default(), limits) {
+/// Compiles a project and opens a session with it.
+fn open_session(modules: [engine.ModuleSource], limits: engine.Limits) -> Result<engine.Session, Report> {
+    let program = match engine.compile_project(modules, engine.Profile.default(), limits) {
         .Ok(p) => move p,
         .Err(diagnostics) => return .Err(failed(diagnostics)),
     }
@@ -260,6 +267,52 @@ fn open_session(source: [u8], limits: engine.Limits) -> Result<engine.Session, R
         .Ok(session) => .Ok(move session),
         .Err(diagnostic) => .Err(failed([move diagnostic])),
     }
+}
+
+/// The four bytes at `at` as a number, the lowest first.
+priv fn read_u32(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24)
+}
+
+/// Takes the modules of a project apart. Each one is its kind (0 standard, 1 class), the length of
+/// its name and the length of its source in four bytes each, and then the name and the source.
+fn split_modules(bytes: [u8]) -> Result<Vec<engine.ModuleSource>, Report> {
+    let modules: Vec<engine.ModuleSource> = []
+    let at: u64 = 0
+    while at < bytes.len {
+        let number = modules.len() + 1
+        if number > MAX_MODULES {
+            return .Err(refuse(STATUS_POLICY, "a project has at most $MAX_MODULES modules"))
+        }
+        if bytes.len - at < MODULE_HEADER_BYTES {
+            return .Err(refuse(STATUS_INVALID, "the module list is cut off"))
+        }
+        let kind: engine.ModuleKind = match read_u32(bytes, at) {
+            0 => .Standard,
+            1 => .Class,
+            other => return .Err(refuse(STATUS_INVALID, "module $number has the unknown kind $other")),
+        }
+        let name_len = read_u32(bytes, at + 4)
+        let source_len = read_u32(bytes, at + 8)
+        at = at + MODULE_HEADER_BYTES
+        if bytes.len - at < name_len + source_len {
+            return .Err(refuse(STATUS_INVALID, "the module list is cut off"))
+        }
+        if name_len > MAX_NAME_BYTES {
+            return .Err(refuse(STATUS_POLICY, "the name of module $number exceeds the limit of $MAX_NAME_BYTES bytes"))
+        }
+        let label = try { std.text.from_utf8_slice(bytes[at..at + name_len])?.clone() } catch {
+            std.Malformed { .. } => return .Err(refuse(STATUS_INVALID, "the name of module $number is not valid UTF-8")),
+        }
+        at = at + name_len
+        modules.push(engine.ModuleSource {
+            label: if name_len == 0 { MODULE_NAME } else { move label },
+            kind,
+            bytes: bytes[at..at + source_len].to_vec(),
+        })
+        at = at + source_len
+    }
+    .Ok(move modules)
 }
 
 /// Takes the arguments of a call apart. Each one is its length in four bytes, the lowest first,
@@ -274,7 +327,7 @@ fn split_args(bytes: [u8]) -> Result<Vec<engine.VbaValue>, Report> {
         if bytes.len - at < 4 {
             return .Err(refuse(STATUS_INVALID, "the argument list is cut off"))
         }
-        let len = bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24)
+        let len = read_u32(bytes, at)
         at = at + 4
         if bytes.len - at < len {
             return .Err(refuse(STATUS_INVALID, "the argument list is cut off"))
@@ -296,6 +349,19 @@ fn call_session(mut session: engine.Session, entry: str, move args: Vec<engine.V
     }
 }
 
+/// Keeps a new session for the host, or publishes why there is none.
+priv fn publish_session(move opened: Result<engine.Session, Report>) -> u32 needs { CMemory, std.Unsafe } {
+    match move opened {
+        .Ok(session) => {
+            let last = CMemory.last_result()
+            let handle = std.hot.box_new<engine.Session>(move session)
+            last.write(LastResult { session: handle, ..last.read() })
+            STATUS_OK
+        },
+        .Err(r) => publish(r),
+    }
+}
+
 /// Compiles UTF-8 source once, opens a session with it, and returns a status. After a 0
 /// `vb_wasm_session_handle` gives the session. No program text runs yet. The instruction budget
 /// holds for each call of the session.
@@ -308,13 +374,24 @@ pub fn vb_wasm_session_open(source: Option<std.ffi.Ptr<u8>>, len: u32, max_instr
             .Ok(b) => move b,
             .Err(r) => return publish(r),
         }
-        match open_session(bytes, limits) {
-            .Ok(session) => {
-                let last = CMemory.last_result()
-                let handle = std.hot.box_new<engine.Session>(move session)
-                last.write(LastResult { session: handle, ..last.read() })
-                STATUS_OK
-            },
+        publish_session(open_session([engine.ModuleSource { label: MODULE_NAME, kind: .Standard, bytes: move bytes }], limits))
+    }
+}
+
+/// The same for a project of standard and class modules, which `split_modules` reads. The source
+/// limit of the engine holds for all of them together.
+@export("vb_wasm_session_open_project")
+pub fn vb_wasm_session_open_project(modules: Option<std.ffi.Ptr<u8>>, len: u32, max_instr: u64) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let limits = limits_for(max_instr)
+        let longest = limits.max_source_bytes + MAX_MODULES * (MODULE_HEADER_BYTES + MAX_NAME_BYTES)
+        let bytes = match read_input("project", modules, len, longest) {
+            .Ok(b) => move b,
+            .Err(r) => return publish(r),
+        }
+        match split_modules(bytes) {
+            .Ok(sources) => publish_session(open_session(sources, limits)),
             .Err(r) => publish(r),
         }
     }

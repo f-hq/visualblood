@@ -1,17 +1,24 @@
-.PHONY: check check-all check-blood-ui check-c-abi check-python check-wasm public-check public-stage
+.PHONY: check check-all check-blood-ui check-c-abi check-parity check-python check-reproducible check-wasm public-check public-stage
 check:
 	@sh tools/check-plan.sh
 	@sh tools/test-public-sync.sh
 	@sh tools/check-blood.sh
 
 # Everything. check-blood-ui also needs Google Chrome.
-check-all: check check-python check-c-abi check-wasm check-blood-ui
+check-all: check check-python check-c-abi check-wasm check-parity check-reproducible check-blood-ui
 
 check-python:
 	@for dir in reference diff bench; do python3 -m unittest discover -s tools/$$dir -p 'test_*.py' || exit 1; done
 
 check-c-abi:
 	@sh tools/check-c-abi.sh
+
+# The vb program, the C library, the Rust crate and the WebAssembly module against each other and Excel.
+check-parity:
+	@sh tools/check-parity.sh
+
+check-reproducible:
+	@sh tools/check-reproducible.sh
 
 check-wasm:
 	@sh tools/check-wasm.sh

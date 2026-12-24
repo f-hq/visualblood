@@ -13,7 +13,7 @@ export const STATUS = Object.freeze({
   INTERNAL: 70,
 });
 
-const VERSION = 4;
+const VERSION = 5;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
@@ -31,7 +31,29 @@ function packArgs(args) {
   return packed;
 }
 
-/** A compiled program that is in progress. `VisualBlood.openSession` makes one. */
+const MODULE_KINDS = Object.freeze({ standard: 0, class: 1 });
+
+/** Each module as its kind and two lengths in four bytes each, and then its name and its source. */
+function packModules(modules) {
+  const parts = modules.map(({ name = "", kind = "standard", source }) => {
+    if (!Object.hasOwn(MODULE_KINDS, kind)) throw new TypeError(`unknown module kind "${kind}"`);
+    return { kind: MODULE_KINDS[kind], name: encoder.encode(name), source: typeof source === "string" ? encoder.encode(source) : source };
+  });
+  const packed = new Uint8Array(parts.reduce((size, { name, source }) => size + 12 + name.length + source.length, 0));
+  const view = new DataView(packed.buffer);
+  let at = 0;
+  for (const { kind, name, source } of parts) {
+    view.setUint32(at, kind, true);
+    view.setUint32(at + 4, name.length, true);
+    view.setUint32(at + 8, source.length, true);
+    packed.set(name, at + 12);
+    packed.set(source, at + 12 + name.length);
+    at += 12 + name.length + source.length;
+  }
+  return packed;
+}
+
+/** A compiled program in progress. `openSession` and `openProject` of `VisualBlood` make one. */
 export class Session {
   #call;
   #close;
@@ -109,7 +131,19 @@ export class VisualBlood {
    * the instance, where JavaScript cannot collect it.
    */
   openSession(source, { maxInstructions = 0 } = {}) {
-    const result = this.#call([source], this.#exports.vb_wasm_session_open, BigInt(maxInstructions));
+    return this.#open(this.#call([source], this.#exports.vb_wasm_session_open, BigInt(maxInstructions)));
+  }
+
+  /**
+   * The same for a project. Each module is `{ name, kind, source }`. `kind` is "standard", which is
+   * the default, or "class". `name` appears in diagnostics and may be a file name. The module is
+   * called what its `Attribute VB_Name` says, or else `name` without folder and extension.
+   */
+  openProject(modules, { maxInstructions = 0 } = {}) {
+    return this.#open(this.#call([packModules(modules)], this.#exports.vb_wasm_session_open_project, BigInt(maxInstructions)));
+  }
+
+  #open(result) {
     if (result.status !== STATUS.OK) return { ...result, session: null };
     const handle = this.#exports.vb_wasm_session_handle();
     const call = (entry, args) => this.#call([entry, packArgs(args)], (...inputs) => this.#exports.vb_wasm_session_call(handle, ...inputs));

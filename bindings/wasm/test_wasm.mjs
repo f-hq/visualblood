@@ -25,7 +25,7 @@ test("the module has no host imports", () => {
 
 test("the direct engine probes keep their results", () => {
   const e = raw();
-  assert.equal(e.vb_wasm_version(), 4);
+  assert.equal(e.vb_wasm_version(), 5);
   assert.equal(e.vb_cint_f64(2.5), 2);
   assert.equal(e.vb_cint_f64(3.5), 4);
   assert.equal(e.vb_fib_vm(10), 55);
@@ -324,6 +324,68 @@ test("the session exports refuse a bad handle and a damaged argument list", () =
   assert.equal(e.vb_wasm_session_handle(), 0n, "only an open sets the handle");
   assert.equal(e.vb_wasm_session_call(session, ...entry, ...place([1, 0, 0, 0, 65])), STATUS.OK);
   assert.equal(e.vb_wasm_session_close(session), 1);
+});
+
+// ---- Projects ----
+
+const conformance = (path) => repo(`tests/conformance/${path}`);
+const LIFE = [
+  { name: "Case.bas", source: conformance("classes/initialize-terminate/Case.bas") },
+  { name: "LifeItem.cls", kind: "class", source: conformance("classes/initialize-terminate/LifeItem.cls") },
+  { name: "LifeLogger.bas", kind: "standard", source: conformance("classes/initialize-terminate/LifeLogger.bas") },
+];
+
+test("a project with a class gives what Excel gave", () => {
+  const rows = JSON.parse(conformance("observations/vba71-win64-excel-en-SG.json")).result.rows;
+  const wanted = rows.find((row) => row.startsWith("classes.initialize-terminate|")).split("|").slice(1).join("|");
+  const { session, ...result } = vb.openProject(LIFE);
+  assert.deepEqual(result, { status: STATUS.OK, output: "", diagnostics: "" });
+  for (let i = 0; i < 2; i++) assert.equal(session.call("Case.Probe").output, `${wanted}\n`);
+  assert.ok(session.close());
+});
+
+test("a project keeps its variables, and names its modules in diagnostics", () => {
+  const { session } = vb.openProject([
+    { name: "src/A.bas", source: "Public total As Long\nPublic Function Add(ByVal n As Long) As Long\nB.Bump n\nAdd = total\nEnd Function\n" },
+    { name: "B.bas", source: "Public Sub Bump(ByVal n As Long)\ntotal = total + 10 \\ n\nEnd Sub\n" },
+  ]);
+  assert.equal(session.call("A.Add", 2).output, "5\n");
+  assert.equal(session.call("Add", 1).output, "15\n");
+  assertFails(session.call("Add", 0), STATUS.VBA_ERROR, "B.bas:2:");
+  session.close();
+  const { session: none, ...failed } = vb.openProject([LIFE[0], { name: "Bad.cls", kind: "class", source: "x = = 1\n" }]);
+  assert.equal(none, null);
+  assertFails(failed, STATUS.INVALID, "Bad.cls:1:");
+});
+
+test("a project that is empty, too large or damaged is refused", () => {
+  const refused = (modules, status, text, options) => {
+    const { session, ...result } = vb.openProject(modules, options);
+    assert.equal(session, null);
+    assertFails(result, status, text);
+  };
+  refused([], STATUS.INVALID, "project");
+  refused(Array(4097).fill({ source: "" }), STATUS.LIMIT, "at most 4096 modules");
+  refused([{ name: "n".repeat(1025), source: "" }], STATUS.LIMIT, "name of module 1");
+  const half = `'${"x".repeat(600_000)}\n`;
+  refused([{ name: "A.bas", source: half }, { name: "B.bas", source: half }], STATUS.LIMIT, "B.bas:");
+  assert.throws(() => vb.openProject([{ kind: "form", source: "" }]), TypeError);
+
+  const e = raw();
+  const send = (bytes) => {
+    const ptr = e.vb_alloc(bytes.length) >>> 0;
+    new Uint8Array(e.memory.buffer).set(bytes, ptr);
+    assert.equal(e.vb_wasm_session_open_project(ptr, bytes.length, 0n), STATUS.INVALID);
+    assert.equal(e.vb_wasm_session_handle(), 0n);
+    return new TextDecoder().decode(new Uint8Array(e.memory.buffer, e.vb_wasm_diag_ptr() >>> 0, e.vb_wasm_diag_len()));
+  };
+  const word = (n) => [n & 255, (n >> 8) & 255, (n >> 16) & 255, n >>> 24];
+  assert.match(send([0, 0, 0]), /cut off/);
+  assert.match(send([...word(0), ...word(1), ...word(1), 65]), /cut off/);
+  assert.match(send([...word(0), ...word(0xffffffff), ...word(0xffffffff), 65]), /cut off/);
+  assert.match(send([...word(2), ...word(0), ...word(0)]), /module 1 has the unknown kind 2/);
+  assert.match(send([...word(0), ...word(2), ...word(0), 0xc3, 0x28]), /name of module 1 is not valid UTF-8/);
+  assert.equal(e.vb_wasm_session_open_project(0xfffffff0, 0xffffffff, 0n), STATUS.INVALID);
 });
 
 test("thousands of frames and sessions do not grow the memory", async () => {
