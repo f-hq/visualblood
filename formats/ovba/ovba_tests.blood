@@ -1,0 +1,589 @@
+namespace ovba
+
+// ---- Helpers that build small, deliberately wrong inputs ----
+
+/// Compresses with literal tokens only. `data` must fit in one chunk.
+fn literal_container(data: [u8]) -> Vec<u8> {
+    assert data.len > 0 && data.len <= 3600
+    let body: Vec<u8> = []
+    for i: u64 in 0u64..data.len() {
+        let b = data[i]
+        if i % 8 == 0 {
+            body.push(0)
+        }
+        body.push(b)
+    }
+    let out: Vec<u8> = [0x01u8]
+    out.push_u16_le((0xB000 | (body.len() - 1)).to_u16())
+    out.push_bytes(body)
+    out
+}
+
+fn text_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+struct TestStream {
+    name: str,
+    data: Vec<u8>,
+}
+
+struct TestModule {
+    name: str,
+    stream: str,
+    kind: u16 = 0x0021,
+    /// Offset that the `dir` stream declares.
+    offset: u64 = 0,
+    /// Bytes stored before the compressed source.
+    cached: u64 = 0,
+    source: str = "Sub A()\r\nEnd Sub\r\n",
+}
+
+fn module(name: str) -> TestModule {
+    TestModule { name: name.clone(), stream: name.clone() }
+}
+
+fn record(mut out: Vec<u8>, id: u16, body: [u8]) {
+    out.push_u16_le(id)
+    out.push_u32_le(body.len.to_u32())
+    out.push_bytes(body)
+}
+
+fn dir_stream(code_page: u16, modules: [TestModule]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let page: Vec<u8> = []
+    page.push_u16_le(code_page)
+    record(mut out, 0x0003, page)
+    record(mut out, 0x0004, text_bytes("Demo"))
+    record(mut out, 0x0016, text_bytes("stdole"))
+    record(mut out, 0x000D, text_bytes("libid"))
+    let count: Vec<u8> = []
+    count.push_u16_le(modules.len.to_u16())
+    record(mut out, 0x000F, count)
+    for m in modules {
+        record(mut out, 0x0019, text_bytes(m.name))
+        record(mut out, 0x001A, text_bytes(m.stream))
+        let offset: Vec<u8> = []
+        offset.push_u32_le(m.offset.to_u32())
+        record(mut out, 0x0031, offset)
+        record(mut out, m.kind, [])
+        record(mut out, 0x002B, [])
+    }
+    record(mut out, 0x0010, [])
+    out
+}
+
+fn push_dir_entry(mut out: Vec<u8>, name: str, kind: u8, right: u32, child: u32, start: u32, size: u64) {
+    let units = std.utf16.utf8_to_utf16(name)
+    for i: u64 in 0u64..32u64 {
+        out.push_u16_le(if i < units.len() { units[i] } else { 0 })
+    }
+    out.push_u16_le((units.len() * 2 + 2).to_u16())
+    out.push(kind)
+    out.push(1)
+    out.push_u32_le(0xFFFFFFFFu32)
+    out.push_u32_le(right)
+    out.push_u32_le(child)
+    out.push_bytes(Vec.filled<u8>(36, 0))
+    out.push_u32_le(start)
+    out.push_u64_le(size)
+}
+
+fn pad_to_sector(mut out: Vec<u8>, fill: u8) {
+    while out.len() % 512 != 0 {
+        out.push(fill)
+    }
+}
+
+/// Appends the sectors `from..from + count` to a FAT as one chain.
+fn push_chain(mut fat: Vec<u8>, from: u64, count: u64) {
+    for i: u64 in 0u64..count {
+        fat.push_u32_le(if i + 1 < count { (from + i + 1).to_u32() } else { 0xFFFFFFFEu32 })
+    }
+}
+
+/// Builds a compound file whose streams all use mini sectors: `PROJECT` and a `VBA` storage.
+/// Sector 0 holds the FAT, sector 1 the mini FAT, and the directory starts at sector 2.
+fn build_cfb(project: [u8], vba: [TestStream]) -> Vec<u8> {
+    let mini: Vec<u8> = []
+    let mini_fat: Vec<u8> = []
+    let entries: Vec<u8> = []
+    let tail: Vec<u8> = []
+    for i: u64 in 0u64..vba.len() {
+        let s = vba[i]
+        let right: u32 = if i + 1 < vba.len { (i + 4).to_u32() } else { 0xFFFFFFFFu32 }
+        push_mini_stream(mut tail, mut mini, mut mini_fat, s.name, right, s.data)
+    }
+    let project_entry: Vec<u8> = []
+    push_mini_stream(mut project_entry, mut mini, mut mini_fat, "PROJECT", 0xFFFFFFFFu32, project)
+
+    let mini_len = mini.len()
+    pad_to_sector(mut mini, 0)
+    pad_to_sector(mut mini_fat, 0xFF)
+    assert mini_fat.len() == 512
+
+    let dir_sectors = (3 + vba.len + 3) / 4
+    let mini_start = 2 + dir_sectors
+    push_dir_entry(mut entries, "Root Entry", 5, 0xFFFFFFFFu32, 1, mini_start.to_u32(), mini_len)
+    entries.push_bytes(project_entry)
+    entries.truncate(256)
+    // PROJECT is entry 1, its right sibling VBA is entry 2, and the VBA streams follow.
+    entries.put_u32_le(128 + 72, 2)
+    push_dir_entry(mut entries, "VBA", 1, 0xFFFFFFFFu32, 3, 0, 0)
+    entries.push_bytes(tail)
+    pad_to_sector(mut entries, 0)
+
+    let fat: Vec<u8> = []
+    fat.push_u32_le(0xFFFFFFFDu32)
+    push_chain(mut fat, 1, 1)
+    push_chain(mut fat, 2, dir_sectors)
+    push_chain(mut fat, mini_start, mini.len() / 512)
+    pad_to_sector(mut fat, 0xFF)
+    assert fat.len() == 512
+
+    let out: Vec<u8> = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+    out.push_bytes(Vec.filled<u8>(16, 0))
+    for v: u16 in [0x3Eu16, 3u16, 0xFFFEu16, 9u16, 6u16, 0u16, 0u16, 0u16] {
+        out.push_u16_le(v)
+    }
+    for v: u32 in [0u32, 1u32, 2u32, 0u32, 4096u32, 1u32, 1u32, 0xFFFFFFFEu32, 0u32, 0u32] {
+        out.push_u32_le(v)
+    }
+    while out.len() < 512 {
+        out.push(0xFF)
+    }
+    out.push_bytes(fat)
+    out.push_bytes(mini_fat)
+    out.push_bytes(entries)
+    out.push_bytes(mini)
+    out
+}
+
+fn push_mini_stream(mut entries: Vec<u8>, mut mini: Vec<u8>, mut mini_fat: Vec<u8>, name: str, right: u32, data: [u8]) {
+    assert data.len > 0 && data.len < 4096
+    let start = mini.len() / 64
+    push_dir_entry(mut entries, name, 2, right, 0xFFFFFFFFu32, start.to_u32(), data.len)
+    mini.push_bytes(data)
+    while mini.len() % 64 != 0 {
+        mini.push(0)
+    }
+    push_chain(mut mini_fat, start, mini.len() / 64 - start)
+}
+
+/// Builds a project from a raw `dir` stream, the `PROJECT` text and its modules.
+fn build_project(dir: [u8], project: str, modules: [TestModule]) -> Vec<u8> {
+    let streams: Vec<TestStream> = [TestStream { name: "dir", data: literal_container(dir) }]
+    for m in modules {
+        let data = Vec.filled<u8>(m.cached, 0xAA)
+        data.push_bytes(literal_container(text_bytes(m.source)))
+        streams.push(TestStream { name: m.stream.clone(), data: move data })
+    }
+    build_cfb(text_bytes(project), streams)
+}
+
+fn build_modules(code_page: u16, project: str, modules: [TestModule]) -> Vec<u8> {
+    build_project(dir_stream(code_page, modules), project, modules)
+}
+
+fn extract(data: [u8]) -> Result<ExtractedProject, OvbaError> {
+    try extract_vba_project(data, Limits {})
+}
+
+fn error_of(data: [u8]) -> Option<OvbaError> {
+    extract(data).err()
+}
+
+fn cfb_error(error: CfbError) -> Option<OvbaError> {
+    .Some(OvbaError.Cfb { error })
+}
+
+fn package_error(data: [u8]) -> Option<OvbaError> {
+    let r = try extract_office_file(data, Limits {})
+    r.err()
+}
+
+fn refused(error: PackageError) -> Option<OvbaError> {
+    .Some(OvbaError.Package { error })
+}
+
+// ---- The real workbook ----
+
+fn check_fixture(p: ExtractedProject) {
+    assert p.name == "VBAProject"
+    assert p.code_page == 1252
+    assert p.modules.len() == 5
+    let expected: Vec<str> = ["ThisWorkbook", "Sheet1", "hello", "VbaProbes", "Noise"]
+    for i: u64 in 0u64..expected.len() {
+        let name = expected[i]
+        assert p.modules[i].name == name
+        assert p.modules[i].stream_name == name
+        assert p.modules[i].kind == (if i < 2 { ModuleKind.Document } else { ModuleKind.Standard })
+        assert p.modules[i].text_offset == 0
+    }
+    let hello = "Option Explicit\r\n\r\nPublic Sub Main()\r\n    Debug.Print \"Hello, Visual Blood\"\r\nEnd Sub\r\n"
+    assert p.modules[2].source == text_bytes(hello)
+    assert p.modules[2].text == .Some(hello)
+
+    // Length and SHA-256 of tests/probes/VbaProbes.bas.
+    assert p.modules[3].source.len() == 2069
+    let digest: Vec<u8> = []
+    let _ = digest.push_hex_decoded("fd1c0e1bd2fd3c4401828d97bc0b60ef4c52450cf6ca8e13f7daff36113d9dd7") ?? 0
+    assert std.crypto.sha256(p.modules[3].source).to_vec() == digest
+
+    // More than one chunk, one of them raw, in regular sectors.
+    assert p.modules[4].source.len() > 4096
+    assert p.modules[4].source == text_bytes(noise_source())
+    assert p.diagnostics == [Diagnostic.SourceOnly]
+}
+
+test "extract_vba_project returns the exact source of a packed vbaProject.bin" {
+    check_fixture(extract_vba_project(fixture_bin()?, Limits {})?)
+}
+
+test "extract_office_file finds the project part of a packed xlsm" {
+    check_fixture(extract_office_file(fixture_xlsm()?, Limits {})?)
+}
+
+// ---- Compound file structure ----
+
+test "a short or foreign header is refused" {
+    let bin = fixture_bin()?
+    assert error_of([]) == cfb_error(.NotCompoundFile)
+    assert error_of(text_bytes("not a compound file")) == cfb_error(.NotCompoundFile)
+    assert error_of(bin.view_of()[0..100]) == cfb_error(.TruncatedHeader { len: 100 })
+    let v4 = bin.clone()
+    v4.put_u16_le(26, 4)
+    assert error_of(v4) == cfb_error(.UnsupportedVersion { major: 4 })
+    let shift = bin.clone()
+    shift.put_u16_le(30, 12)
+    assert error_of(shift) == cfb_error(.BadHeader { at: 30 })
+    let fat_count = bin.clone()
+    fat_count.put_u32_le(44, 0xFFFFFFFFu32)
+    assert error_of(fat_count) == cfb_error(.BadHeader { at: 44 })
+}
+
+test "every truncated file is refused" {
+    let bin = fixture_bin()?
+    for len: u64 in [512u64, 1024u64, 4096u64, 8192u64, 11263u64] {
+        assert error_of(bin.view_of()[0..len]).is_some()
+    }
+}
+
+test "circular allocation chains are refused" {
+    let bin = fixture_bin()?
+    let fat = sector_at(le32(bin, 76))
+    let dir = le32(bin, 48)
+    let own = bin.clone()
+    own.put_u32_le(fat + dir.to_u64() * 4, dir)
+    assert error_of(own) == cfb_error(.ChainCycle { sector: dir })
+
+    // A longer cycle: the last directory sector points back to the first.
+    let last = dir
+    while le32(bin, fat + last.to_u64() * 4) != END_OF_CHAIN {
+        last = le32(bin, fat + last.to_u64() * 4)
+    }
+    assert last != dir
+    let long = bin.clone()
+    long.put_u32_le(fat + last.to_u64() * 4, dir)
+    assert error_of(long) == cfb_error(.ChainCycle { sector: dir })
+
+    let mini = bin.clone()
+    mini.put_u32_le(sector_at(le32(bin, 60)), 0)
+    assert error_of(mini) == cfb_error(.ChainCycle { sector: 0 })
+}
+
+test "cross-linked, broken and out-of-range chains are refused" {
+    let bin = fixture_bin()?
+    let fat = sector_at(le32(bin, 76))
+    let dir = le32(bin, 48)
+    let shared = bin.clone()
+    shared.put_u32_le(60, dir)
+    assert error_of(shared) == cfb_error(.SharedSector { sector: dir })
+    let far = bin.clone()
+    far.put_u32_le(fat + dir.to_u64() * 4, 5000)
+    assert error_of(far) == cfb_error(.SectorOutOfRange { sector: 5000 })
+    let free = bin.clone()
+    free.put_u32_le(fat + dir.to_u64() * 4, 0xFFFFFFFFu32)
+    assert error_of(free) == cfb_error(.BrokenChain { marker: 0xFFFFFFFFu32 })
+}
+
+test "directory faults are refused" {
+    let modules = [module("A")]
+    let bin = build_modules(1252, "Module=A\r\n", modules)
+    assert extract(bin).is_ok()
+    let entries: u64 = 512 + 2 * 512
+
+    // VBA names its own parent list as its right sibling.
+    let cycle = bin.clone()
+    cycle.put_u32_le(entries + 2 * 128 + 72, 1)
+    assert error_of(cycle) == cfb_error(.DirectoryCycle { entry: 1 })
+    let outside = bin.clone()
+    outside.put_u32_le(entries + 2 * 128 + 72, 900)
+    assert error_of(outside) == cfb_error(.BadDirectoryEntry { entry: 900 })
+    let oversized = bin.clone()
+    oversized.put_u32_le(entries + 128 + 120, 4000)
+    assert error_of(oversized) == cfb_error(.ShortChain { need: 63, have: 1 })
+
+    let source = TestStream { name: "dir", data: literal_container(dir_stream(1252, modules)) }
+    let twin = TestStream { name: "DIR", data: source.data.clone() }
+    assert error_of(build_cfb(text_bytes("Module=A\r\n"), [source, twin])) == cfb_error(.DuplicateName { entry: 4 })
+}
+
+test "a missing stream is reported" {
+    let bin = build_cfb(text_bytes("Name=x\r\n"), [TestStream { name: "other", data: [1u8] }])
+    assert error_of(bin) == cfb_error(.MissingStream)
+}
+
+// ---- Decompression ----
+
+fn decompress_error(data: [u8], limit: u64) -> Option<DecompressError> {
+    let r = try decompress(data, limit)
+    r.err()
+}
+
+test "decompress expands literals and overlapping copies" {
+    assert decompress([0x01u8], 0)? == Vec.new<u8>()
+    assert decompress(literal_container(text_bytes("0123456789")), 10)? == text_bytes("0123456789")
+    // MS-OVBA 3.2.3 "maximum compression": one literal, then one copy of 72 bytes.
+    let packed: Vec<u8> = [0x01u8, 0x03u8, 0xB0u8, 0x02u8, 0x61u8, 0x45u8, 0x00u8]
+    assert decompress(packed, 73)? == Vec.filled<u8>(73, 0x61)
+    assert decompress_error(packed, 72) == .Some(.OutputLimit { limit: 72 })
+}
+
+test "decompress refuses corrupt containers" {
+    assert decompress_error([], 9) == .Some(.BadContainerSignature)
+    assert decompress_error([0x02u8], 9) == .Some(.BadContainerSignature)
+    assert decompress_error([0x01u8, 0x00u8], 9) == .Some(.TruncatedChunk { at: 1 })
+    assert decompress_error([0x01u8, 0x01u8, 0x80u8, 0x00u8, 0x61u8], 9) == .Some(.BadChunkSignature { at: 1 })
+    assert decompress_error([0x01u8, 0x09u8, 0xB0u8, 0x00u8, 0x61u8], 9) == .Some(.TruncatedChunk { at: 1 })
+    // A raw chunk that is not 4096 bytes long.
+    assert decompress_error([0x01u8, 0x01u8, 0x30u8, 0x61u8, 0x61u8], 9) == .Some(.TruncatedChunk { at: 1 })
+    // Half of a copy token.
+    assert decompress_error([0x01u8, 0x02u8, 0xB0u8, 0x02u8, 0x61u8, 0x00u8], 9) == .Some(.TruncatedChunk { at: 5 })
+    // A copy before any output, and a copy from before the chunk.
+    assert decompress_error([0x01u8, 0x02u8, 0xB0u8, 0x01u8, 0x00u8, 0x00u8], 9) == .Some(.BadCopyOffset { at: 4 })
+    assert decompress_error([0x01u8, 0x03u8, 0xB0u8, 0x02u8, 0x61u8, 0x00u8, 0x10u8], 9) == .Some(.BadCopyOffset { at: 5 })
+    // One literal and a copy of 4098 bytes pass the size of a chunk.
+    assert decompress_error([0x01u8, 0x03u8, 0xB0u8, 0x02u8, 0x61u8, 0xFFu8, 0x0Fu8], 9999) == .Some(.ChunkTooLarge { at: 5 })
+}
+
+// ---- Project records ----
+
+test "a bad TextOffset is refused and a good one skips the cached code" {
+    let good = [TestModule { offset: 5, cached: 5, ..module("A") }]
+    let p = extract_vba_project(build_modules(1252, "Module=A\r\n", good), Limits {})?
+    assert p.modules[0].text == .Some("Sub A()\r\nEnd Sub\r\n")
+    assert p.modules[0].text_offset == 5
+    assert p.diagnostics == [
+        .SourceOnly,
+        .ReferenceNotLoaded { name: "stdole" },
+        .CompiledCodeIgnored { module: "A", bytes: 5 },
+    ]
+
+    // 18 source bytes make a stream of 1 + 2 + 3 + 18 bytes.
+    for offset: u64 in [24u64, 25u64, 0xFFFFFFFFu64] {
+        let bad = build_modules(1252, "Module=A\r\n", [TestModule { offset, ..module("A") }])
+        assert error_of(bad) == .Some(.BadTextOffset { module: 0, offset, stream_len: 24 })
+    }
+    // Inside the stream, but not at a container.
+    let inside = build_modules(1252, "Module=A\r\n", [TestModule { offset: 4, ..module("A") }])
+    assert error_of(inside) == .Some(.Compression { error: .BadContainerSignature })
+}
+
+test "a corrupt chunk signature inside a project is refused" {
+    let dir = dir_stream(1252, [module("A")])
+    let bad = literal_container(dir)
+    bad[2] = 0x80
+    let bin = build_cfb(text_bytes("Module=A\r\n"), [TestStream { name: "dir", data: move bad }])
+    assert error_of(bin) == .Some(.Compression { error: .BadChunkSignature { at: 1 } })
+}
+
+test "malformed dir records are refused" {
+    let modules = [module("A")]
+    let dir = dir_stream(1252, modules)
+    let short = build_project(dir.view_of()[0..dir.len() - 6], "Module=A\r\n", modules)
+    assert error_of(short) == .Some(.TruncatedRecord { at: dir.len() - 6 })
+    let huge = dir.clone()
+    huge.put_u32_le(2, 0xFFFFFFFFu32)
+    assert error_of(build_project(huge, "Module=A\r\n", modules)) == .Some(.TruncatedRecord { at: 0 })
+    let unknown = dir.clone()
+    unknown.put_u16_le(0, 0x7777)
+    assert error_of(build_project(unknown, "Module=A\r\n", modules)) == .Some(.UnexpectedRecord { id: 0x7777, at: 0 })
+    // The code page record holds 8 bytes, the name 10, the reference 12 + 11.
+    let count = dir.clone()
+    count.put_u16_le(47, 2)
+    assert error_of(build_project(count, "Module=A\r\n", modules)) == .Some(.ModuleCountMismatch { declared: 2, found: 1 })
+    let end: Vec<u8> = []
+    record(mut end, 0x0010, [])
+    assert error_of(build_project(end, "Module=A\r\n", modules)) == .Some(.MissingRecord { id: 0x0003 })
+}
+
+test "modules with conflicting names are refused" {
+    let twice = [module("Same"), TestModule { name: "SAME", stream: "Other", source: "x" }]
+    assert error_of(build_modules(1252, "Module=Same\r\n", twice)) == .Some(.DuplicateModule { index: 1 })
+}
+
+test "module kinds come from the PROJECT stream and gaps are reported" {
+    let object: u16 = 0x0022
+    let modules = [
+        module("Std"),
+        TestModule { kind: object, ..module("Cls") },
+        TestModule { kind: object, ..module("Frm") },
+        TestModule { kind: object, ..module("Lost") },
+    ]
+    let project = "Module=Std\r\nClass=cls\r\nBaseClass=Frm\r\nModule=Ghost\r\n\r\n[Workspace]\r\nLost=0, 0\r\n"
+    let p = extract_vba_project(build_modules(1252, project, modules), Limits {})?
+    let kinds = p.modules.map { m => m.kind }
+    assert kinds == [ModuleKind.Standard, .Class, .Form, .Unlisted]
+    assert p.diagnostics == [
+        .SourceOnly,
+        .ReferenceNotLoaded { name: "stdole" },
+        .FormNotSupported { module: "Frm" },
+        .ModuleListMismatch { module: "Lost" },
+        .ModuleListMismatch { module: "GHOST" },
+    ]
+}
+
+test "a protected project is refused and an unprotected one is read" {
+    let modules = [module("A")]
+    // Values that Office writes for a project without protection.
+    let open = "Module=A\r\nCMG=\"0705D8E3D8EDDBF1DBF1DBF1DBF1\"\r\nDPB=\"0E0CD1ECDFF4E7F5E7F5E7\"\r\n"
+    assert error_of(build_modules(1252, open, modules)).is_none()
+    // The same DPB value with its last byte changed, so that it is no longer zero.
+    let locked = open.replace("F5E7\"", "F5E6\"")
+    assert error_of(build_modules(1252, locked, modules)) == .Some(.ProtectedProject)
+    for bad: str in ["DPB=\"0E\"\r\n", "DPB=\"zz0CD1ECDF\"\r\n", "DPB=\"0E0CD1ECDFF4E7\"\r\n"] {
+        assert error_of(build_modules(1252, bad, modules)) == .Some(.MalformedProjectStream)
+    }
+}
+
+test "code pages decode or fail in a visible way" {
+    let raw: Vec<u8> = [0x80u8, 0x41u8, 0xE9u8, 0x81u8]
+    assert decode_text(raw, 1252) == .Some("\u{20AC}A\u{E9}\u{81}")
+    assert decode_text(raw, 932) == .None
+    assert decode_text(raw, 65001) == .None
+    assert decode_text(text_bytes("plain"), 932) == .Some("plain")
+    assert decode_text(text_bytes("plain"), 10000) == .Some("plain")
+    assert decode_text(raw, 10000) == .None
+    assert decode_text(text_bytes("h\u{E9}"), 65001) == .Some("h\u{E9}")
+    // UTF-16 is not a superset of ASCII, so even ASCII names are refused.
+    assert error_of(build_modules(1200, "Module=A\r\n", [module("A")])) == .Some(.UnsupportedCodePage { code_page: 1200 })
+
+    let modules = [TestModule { source: "' \u{E9}", ..module("A") }]
+    let p = extract_vba_project(build_modules(932, "Module=A\r\n", modules), Limits {})?
+    assert p.modules[0].source == text_bytes("' \u{E9}")
+    assert p.modules[0].text == .None
+    assert p.diagnostics.contains(.SourceNotDecoded { module: "A", code_page: 932 })
+}
+
+// ---- Limits ----
+
+test "each limit is enforced on its own" {
+    let bin = fixture_bin()?
+    let size = bin.len()
+    let r1 = try extract_vba_project(bin, Limits { max_input_bytes: size - 1 })
+    assert r1.err() == .Some(.InputTooLarge { size, limit: size - 1 })
+    let r2 = try extract_vba_project(bin, Limits { max_streams: 4 })
+    assert r2.err() == .Some(.Cfb { error: .TooManyEntries { count: 12, limit: 4 } })
+    // Too small for the dir stream, and then too small for the last module.
+    for limit: u64 in [10u64, 7000u64] {
+        let r3 = try extract_vba_project(bin, Limits { max_expanded_bytes: limit })
+        assert r3.err() == .Some(.ExpandedTooLarge { limit })
+    }
+    let r4 = try extract_vba_project(bin, Limits { max_source_bytes: 7000 })
+    assert r4.err() == .Some(.SourceTooLarge { limit: 7000 })
+
+    let xlsm = fixture_xlsm()?
+    let r5 = try extract_office_file(xlsm, Limits { max_members: 6 })
+    assert r5.err() == .Some(.Package { error: .Zip { error: .TooManyEntries { count: 7, limit: 6 } } })
+    let r6 = try extract_office_file(xlsm, Limits { max_input_bytes: 100 })
+    assert r6.err() == .Some(.InputTooLarge { size: xlsm.len(), limit: 100 })
+}
+
+test "one expansion budget covers the ZIP part and the project" {
+    let xlsm = fixture_xlsm()?
+    let archive = zip.Archive.from_bytes(xlsm)?
+    let declared: u64 = 0
+    for entry in archive.entries() {
+        declared = declared + entry.uncompressed_size
+    }
+    // All members fit, but the project cannot expand its modules in what is left.
+    let r = try extract_office_file(xlsm, Limits { max_expanded_bytes: declared })
+    assert r.err() == .Some(.ExpandedTooLarge { limit: declared })
+}
+
+// ---- Office package ----
+
+fn rels(body: str) -> Vec<u8> {
+    text_bytes("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">${body}</Relationships>")
+}
+
+fn rel(kind: str, target: str) -> str {
+    "<Relationship Id=\"r\" Type=\"$kind\" Target=\"$target\"/>"
+}
+
+/// The packed workbook with one member replaced or added.
+fn repacked(path: str, plain: [u8]) -> Vec<u8> fails { std.Malformed, zip.Error } {
+    let archive = zip.Archive.from_bytes(fixture_xlsm()?)?
+    archive.put(path, plain, .Deflated)?
+    archive.to_bytes()
+}
+
+test "relationship targets resolve inside the package only" {
+    let part = "xl/_rels/workbook.xml.rels"
+    for good: str in ["vbaProject.bin", "/xl/vbaProject.bin", "../xl/./vbaProject.bin"] {
+        check_fixture(extract_office_file(repacked(part, rels(rel(REL_VBA, good)))?, Limits {})?)
+    }
+    for bad: str in ["../../vbaProject.bin", "", "x//y.bin", "..%2Fvba.bin", "file:///c/vba.bin", "xl\\vba.bin"] {
+        assert package_error(repacked(part, rels(rel(REL_VBA, bad)))?) == refused(.BadRelationshipTarget)
+    }
+    assert package_error(repacked(part, rels(rel(REL_VBA, "none.bin")))?) == refused(.MissingRelationship)
+    assert package_error(repacked(part, rels(""))?) == refused(.MissingRelationship)
+    let two = rel(REL_VBA, "vbaProject.bin")
+    two.push(rel(REL_VBA, "other.bin"))
+    assert package_error(repacked(part, rels(two))?) == refused(.AmbiguousRelationship)
+    let external = "<Relationship Type=\"${REL_VBA}\" Target=\"vbaProject.bin\" TargetMode=\"External\"/>"
+    assert package_error(repacked(part, rels(external))?) == refused(.ExternalRelationship)
+    assert package_error(repacked(part, text_bytes("<Relationships"))?) is .Some(.Package { error: .Xml { .. } })
+}
+
+test "unsafe and ambiguous member names are refused" {
+    for bad: str in ["../evil", "/abs", "a/../b", "a\\b", "a//b", "a/%2e%2e/b", "c:evil"] {
+        assert package_error(repacked(bad, [1u8])?) == refused(.UnsafeMemberName { index: 7 })
+    }
+    assert package_error(repacked("XL/VBAPROJECT.BIN", [1u8])?) == refused(.AmbiguousMember { index: 7 })
+}
+
+test "inputs that are not a readable package are refused" {
+    // An encrypted Office file is a compound file.
+    assert package_error(fixture_bin()?) == refused(.EncryptedOrLegacyFile)
+    assert package_error(text_bytes("plain text")) is .Some(.Package { error: .Zip { .. } })
+}
+
+// ---- Random damage ----
+
+test "property: random damage to a project never traps" (seed: u64, mut t: std.Tape) {
+    let bin = fixture_bin()?
+    for _ in 0u64..(1 + t.pick(8)) {
+        // Aim half of the changes at the header, where they reach the most checks.
+        let span: u64 = if t.bool() { 512 } else { bin.len() }
+        bin[t.pick(span)] = t.pick(256).to_u8()
+    }
+    let r = try extract_vba_project(bin, Limits {})
+    let source: u64 = if r is .Ok(p) { p.modules.fold(0u64, { n, m => n + m.source.len() }) } else { 0 }
+    assert source <= Limits {}.max_source_bytes
+    let _ = seed
+}
+
+test "property: random containers stay inside the output limit" (seed: u64, mut t: std.Tape) {
+    let data: Vec<u8> = [0x01u8]
+    let raw = t.bytes(200)
+    data.push_u16_le((0xB000 | raw.len()).to_u16())
+    data.push(t.pick(256).to_u8())
+    data.push_bytes(raw)
+    let limit = t.pick(5000)
+    let r = try decompress(data, limit)
+    let size: u64 = if r is .Ok(out) { out.len() } else { 0 }
+    assert size <= limit
+    let _ = seed
+}

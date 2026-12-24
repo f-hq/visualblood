@@ -1,0 +1,178 @@
+/// Finds the VBA project part of a macro-enabled Office ZIP package through its relationships.
+namespace ovba
+
+priv const REL_MAIN: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+priv const REL_MAIN_STRICT: str = "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument"
+priv const REL_VBA: str = "http://schemas.microsoft.com/office/2006/relationships/vbaProject"
+
+/// Why an Office package was refused.
+@derive(Eq, Show, Copy)
+pub enum PackageError {
+    /// The input is a compound file, not a ZIP: an encrypted package or a legacy document.
+    EncryptedOrLegacyFile
+    Zip { error: zip.Error }
+    Xml { error: xml.Error }
+    /// A member name is absolute, has an empty, `.` or `..` segment, or hides a separator.
+    UnsafeMemberName { index: u64 }
+    /// Two member names are equal when case is ignored.
+    AmbiguousMember { index: u64 }
+    MissingRelationship
+    AmbiguousRelationship
+    ExternalRelationship
+    BadRelationshipTarget
+}
+
+priv fn package_failure(error: PackageError) -> OvbaError {
+    .Package { error }
+}
+
+/// Accepts a plain relative part name, so that one file has exactly one spelling.
+priv fn is_safe_name(name: str) -> bool {
+    if name.contains("\\") || name.contains(":") {
+        return false
+    }
+    let folded = fold_name(name)
+    if folded.contains("%2F") || folded.contains("%5C") || folded.contains("%2E") {
+        return false
+    }
+    // A directory member ends in one slash.
+    let end = if name.ends_with("/") { name.len() - 1 } else { name.len() }
+    for segment in name[0..end].clone().split("/") {
+        if segment == "" || segment == "." || segment == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads one part and charges its size to the budget.
+priv fn read_part(archive: zip.Archive, path: str, mut budget: Budget) -> Vec<u8> fails { OvbaError } {
+    let options = zip_options(budget.limits)
+    options.max_inflate_bytes = budget.expanded_left
+    let part = try { archive.bytes(path, options)? } catch {
+        zip.Error.Missing => fail package_failure(.MissingRelationship),
+        zip.Error.InflatedTooLarge { .. } => fail OvbaError.ExpandedTooLarge { limit: budget.limits.max_expanded_bytes },
+        e => fail package_failure(.Zip { error: e }),
+    }
+    budget.expanded_left = budget.expanded_left - part.len()
+    part
+}
+
+priv fn zip_options(limits: Limits) -> zip.Options {
+    zip.Options {
+        max_entries: limits.max_members,
+        max_archive_bytes: limits.max_input_bytes,
+        max_entry_bytes: limits.max_expanded_bytes,
+        max_inflated_bytes: limits.max_expanded_bytes,
+        max_inflate_bytes: limits.max_expanded_bytes,
+    }
+}
+
+/// Resolves a relationship target against the folder of its source part. The result stays inside
+/// the package.
+priv fn resolve_target(folder: str, target: str) -> str fails { OvbaError } {
+    let segments: Vec<str> = []
+    if !target.starts_with("/") && folder != "" {
+        segments = folder.split("/")
+    }
+    let from: u64 = if target.starts_with("/") { 1 } else { 0 }
+    for segment in target[from..target.len()].clone().split("/") {
+        if segment == ".." {
+            if segments.len() == 0 {
+                fail package_failure(.BadRelationshipTarget)
+            }
+            let last = segments.len() - 1
+            segments.truncate(last)
+        } else if segment != "." {
+            segments.push(segment.clone())
+        }
+    }
+    let path = std.text.join(segments, "/")
+    if !is_safe_name(path) || path.ends_with("/") {
+        fail package_failure(.BadRelationshipTarget)
+    }
+    path
+}
+
+/// Returns the target of the only relationship whose type is `kind` or `alternative`.
+priv fn find_relationship(part: [u8], folder: str, kind: str, alternative: str) -> str fails { OvbaError } {
+    let scanner = xml.Scanner.new()
+    let found: Option<str> = .None
+    try {
+        scanner.try_push(part)?
+        scanner.finish()
+        loop {
+            match scanner.next()? {
+                .Token { token } => {
+                    let buf = scanner.buffer()
+                    if (token.kind is .StartTag | .EmptyTag) && token.named(buf, "Relationship") {
+                        let rel_type = attribute(token, buf, "Type")
+                        if rel_type == kind || rel_type == alternative {
+                            if attribute(token, buf, "TargetMode") == "External" {
+                                fail package_failure(.ExternalRelationship)
+                            }
+                            if found.is_some() {
+                                fail package_failure(.AmbiguousRelationship)
+                            }
+                            found = .Some(resolve_target(folder, attribute(token, buf, "Target"))?)
+                        }
+                    }
+                },
+                .NeedMore | .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { at, fault } => fail package_failure(.Xml { error: .Malformed { at, fault } }),
+        xml.Error.Truncated { at } => fail package_failure(.Xml { error: .Truncated { at } }),
+        xml.Error.TooLarge { at, cap } => fail package_failure(.Xml { error: .TooLarge { at, cap } }),
+        xml.Error.TooManyAttributes { at, cap } => fail package_failure(.Xml { error: .TooManyAttributes { at, cap } }),
+        xml.Error.WrongState { at } => fail package_failure(.Xml { error: .WrongState { at } }),
+        _ => ?,
+    }
+    let .Some(target) = found else { fail package_failure(.MissingRelationship) }
+    target
+}
+
+/// The decoded value of an unprefixed attribute, or an empty string.
+priv fn attribute(token: xml.Token, buf: [u8], name: str) -> str {
+    if token.attr_qualified(buf, name) is .Some(a) { a.value(buf) } else { "" }
+}
+
+/// Extracts the VBA project of a macro-enabled Office file, such as an `.xlsm` workbook.
+pub fn extract_office_file(data: [u8], limits: Limits) -> ExtractedProject fails { OvbaError } {
+    if data.len > limits.max_input_bytes {
+        fail OvbaError.InputTooLarge { size: data.len, limit: limits.max_input_bytes }
+    }
+    if data.len >= 4 && le32(data, 0) == 0xE011CFD0u32 {
+        fail package_failure(.EncryptedOrLegacyFile)
+    }
+    let archive = try { zip.Archive.from_bytes_with(data, zip_options(limits))? } catch {
+        e => fail package_failure(.Zip { error: e }),
+    }
+    let names = Set.new<str>()
+    let index: u64 = 0
+    for entry in archive.entries() {
+        if !is_safe_name(entry.path) {
+            fail package_failure(.UnsafeMemberName { index })
+        }
+        if !names.insert(fold_name(entry.path)) {
+            fail package_failure(.AmbiguousMember { index })
+        }
+        index = index + 1
+    }
+
+    let budget = Budget.new(limits)
+    let root_rels = read_part(archive, "_rels/.rels", mut budget)?
+    let main = find_relationship(root_rels, "", REL_MAIN, REL_MAIN_STRICT)?
+    let segments = main.split("/")
+    let last = segments.len() - 1
+    let file = segments[last].clone()
+    segments.truncate(last)
+    let folder = std.text.join(segments, "/")
+    let rels_path = if folder == "" { "" } else { "${folder}/" }
+    rels_path.push("_rels/${file}.rels")
+    let main_rels = read_part(archive, rels_path, mut budget)?
+    let project = find_relationship(main_rels, folder, REL_VBA, REL_VBA)?
+    let bin = read_part(archive, project, mut budget)?
+    extract_with_budget(bin, mut budget)?
+}

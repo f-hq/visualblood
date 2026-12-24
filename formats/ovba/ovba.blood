@@ -1,0 +1,492 @@
+/// Extracts VBA module source and metadata from a `vbaProject.bin` compound file (MS-OVBA).
+///
+/// The reader covers source text only. It ignores the compiled code that Office caches beside the
+/// source, so its result does not show what an Office installation would execute. Nothing here
+/// runs code, follows a reference, or bypasses a protected project.
+namespace ovba
+
+/// Separate ceilings for one extraction. Each check runs before the related allocation.
+@derive(Eq, Show, Copy)
+pub struct Limits {
+    /// Length of the input slice.
+    pub max_input_bytes: u64 = 33_554_432
+    /// Members in an Office ZIP package.
+    pub max_members: u64 = 4_096
+    /// Directory entries in the compound file, which also bounds its streams and modules.
+    pub max_streams: u64 = 4_096
+    /// Total bytes from all decompression in one extraction. In a ZIP package it also bounds the
+    /// total size that the members declare.
+    pub max_expanded_bytes: u64 = 67_108_864
+    /// Total module source.
+    pub max_source_bytes: u64 = 8_388_608
+}
+
+@derive(Eq, Show, Copy)
+pub enum ModuleKind {
+    Standard
+    Class
+    /// Code behind a host object, such as `ThisWorkbook`.
+    Document
+    Form
+    /// The `PROJECT` stream does not list this non-procedural module.
+    Unlisted
+}
+
+@derive(Eq, Show)
+pub struct ExtractedModule {
+    pub name: str,
+    pub stream_name: str,
+    pub kind: ModuleKind,
+    /// Exact decompressed source bytes in the project code page, with hidden attribute lines.
+    pub source: Vec<u8>,
+    /// `source` as text, or `.None` when this reader cannot decode the code page.
+    pub text: Option<str>,
+    /// Where the compressed source starts in the module stream.
+    pub text_offset: u64,
+}
+
+/// Facts that a caller must show with an extracted project.
+@derive(Eq, Show)
+pub enum Diagnostic {
+    /// Always present: cached compiled code was not inspected.
+    SourceOnly
+    /// The module stream has `bytes` of cached compiled code before its source.
+    CompiledCodeIgnored { module: str, bytes: u64 }
+    ReferenceNotLoaded { name: str }
+    FormNotSupported { module: str }
+    SourceNotDecoded { module: str, code_page: u16 }
+    /// The `PROJECT` stream and the `dir` stream disagree about this module.
+    ModuleListMismatch { module: str }
+}
+
+@derive(Eq, Show)
+pub struct ExtractedProject {
+    pub name: str,
+    pub code_page: u16,
+    /// Modules in `dir` stream order.
+    pub modules: Vec<ExtractedModule>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Why an extraction stopped. Offsets named `at` are in the decompressed `dir` stream.
+@derive(Eq, Show, Copy)
+pub enum OvbaError {
+    InputTooLarge { size: u64, limit: u64 }
+    ExpandedTooLarge { limit: u64 }
+    SourceTooLarge { limit: u64 }
+    Cfb { error: CfbError }
+    Compression { error: DecompressError }
+    TruncatedRecord { at: u64 }
+    BadRecordSize { id: u16, at: u64 }
+    UnexpectedRecord { id: u16, at: u64 }
+    MissingRecord { id: u16 }
+    ModuleCountMismatch { declared: u64, found: u64 }
+    DuplicateModule { index: u64 }
+    BadTextOffset { module: u64, offset: u64, stream_len: u64 }
+    UnsupportedCodePage { code_page: u16 }
+    MalformedProjectStream
+    /// The project is locked for viewing. This reader never works around that.
+    ProtectedProject
+    Package { error: PackageError }
+}
+
+/// What is left of the two output ceilings.
+@derive(Copy)
+priv struct Budget {
+    limits: Limits,
+    expanded_left: u64,
+    source_left: u64,
+}
+
+fn Budget.new(limits: Limits) -> Budget {
+    Budget { limits, expanded_left: limits.max_expanded_bytes, source_left: limits.max_source_bytes }
+}
+
+/// Decompresses `data` and charges the result to the budget.
+priv fn Budget.expand(mut b: Budget, data: [u8], is_source: bool) -> Vec<u8> fails { OvbaError } {
+    let source_binds = is_source && b.source_left < b.expanded_left
+    let cap = if source_binds { b.source_left } else { b.expanded_left }
+    let out = try { decompress(data, cap)? } catch {
+        DecompressError.OutputLimit { .. } => {
+            if source_binds {
+                fail OvbaError.SourceTooLarge { limit: b.limits.max_source_bytes }
+            }
+            fail OvbaError.ExpandedTooLarge { limit: b.limits.max_expanded_bytes }
+        },
+        e => fail OvbaError.Compression { error: e },
+    }
+    b.expanded_left = b.expanded_left - out.len()
+    if is_source {
+        b.source_left = b.source_left - out.len()
+    }
+    out
+}
+
+/// Code points for Windows-1252 bytes `0x80..=0x9F`. Windows maps the five unassigned bytes to
+/// the C1 control with the same value.
+priv const CP1252_HIGH: [u32; 32] = [
+    0x20ACu32, 0x81u32, 0x201Au32, 0x192u32, 0x201Eu32, 0x2026u32, 0x2020u32, 0x2021u32,
+    0x2C6u32, 0x2030u32, 0x160u32, 0x2039u32, 0x152u32, 0x8Du32, 0x17Du32, 0x8Fu32,
+    0x90u32, 0x2018u32, 0x2019u32, 0x201Cu32, 0x201Du32, 0x2022u32, 0x2013u32, 0x2014u32,
+    0x2DCu32, 0x2122u32, 0x161u32, 0x203Au32, 0x153u32, 0x9Du32, 0x17Eu32, 0x178u32,
+]
+
+/// Decodes `bytes`, or returns `.None` when this reader has no table for a byte it meets.
+priv fn decode_text(bytes: [u8], code_page: u16) -> Option<str> {
+    if code_page == 65001 {
+        return try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+    }
+    // These Windows pages and Mac Roman (10000) agree with ASCII below 0x80. Only 1252 has a
+    // table here for the other half.
+    let ascii_superset = code_page == 874 || code_page == 932 || code_page == 936 ||
+        code_page == 949 || code_page == 950 || (code_page >= 1250 && code_page <= 1258) ||
+        code_page == 10000
+    if !ascii_superset {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for b in bytes {
+        if b >= 0x80 && code_page != 1252 {
+            return .None
+        }
+        let c = if b >= 0x80 && b < 0xA0 { CP1252_HIGH[b.to_u64() - 0x80] } else { b.to_u32() }
+        let _ = out.push_scalar(c)
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn decode_name(bytes: [u8], code_page: u16) -> str fails { OvbaError } {
+    let .Some(name) = decode_text(bytes, code_page) else {
+        fail OvbaError.UnsupportedCodePage { code_page }
+    }
+    name
+}
+
+/// One record of the `dir` stream. `body` is a range in that stream.
+@derive(Copy)
+priv struct Record {
+    id: u16,
+    at: u64,
+    body: u64,
+    len: u64,
+}
+
+priv fn next_record(dir: [u8], at: u64) -> Record fails { OvbaError } {
+    if at > dir.len || dir.len - at < 6 {
+        fail OvbaError.TruncatedRecord { at }
+    }
+    let id = le16(dir, at)
+    let declared = le32(dir, at + 2).to_u64()
+    // PROJECTVERSION declares 4 but always carries 6 bytes (MS-OVBA 2.3.4.2.1.11).
+    if id == 0x0009 && declared != 4 {
+        fail OvbaError.BadRecordSize { id, at }
+    }
+    let len: u64 = if id == 0x0009 { 6 } else { declared }
+    if len > dir.len - at - 6 {
+        fail OvbaError.TruncatedRecord { at }
+    }
+    Record { id, at, body: at + 6, len }
+}
+
+priv fn Record.bytes(r: Record, dir: [u8]) -> [u8] {
+    dir[r.body..r.body + r.len]
+}
+
+priv fn Record.expect_len(r: Record, len: u64) fails { OvbaError } {
+    if r.len != len {
+        fail OvbaError.BadRecordSize { id: r.id, at: r.at }
+    }
+}
+
+/// Decodes a UTF-16 name record.
+priv fn Record.wide_name(r: Record, dir: [u8]) -> str fails { OvbaError } {
+    if r.len % 2 != 0 {
+        fail OvbaError.BadRecordSize { id: r.id, at: r.at }
+    }
+    let units: Vec<u16> = []
+    for i: u64 in 0u64..(r.len / 2) {
+        units.push(le16(dir, r.body + i * 2))
+    }
+    try { std.utf16.utf16_to_utf8_strict(units)? } catch {
+        std.Malformed { .. } => fail OvbaError.UnexpectedRecord { id: r.id, at: r.at },
+    }
+}
+
+/// A module as the `dir` stream declares it.
+priv struct ModuleDecl {
+    name: str,
+    stream_name: Option<str> = .None,
+    text_offset: Option<u64> = .None,
+    procedural: Option<bool> = .None,
+    closed: bool = false,
+}
+
+priv struct ProjectDecl {
+    name: str,
+    code_page: u16,
+    modules: Vec<ModuleDecl>,
+    references: Vec<str>,
+}
+
+/// Reads the `dir` stream (MS-OVBA 2.3.4.2). It refuses a record that the format does not define.
+priv fn parse_dir(dir: [u8]) -> ProjectDecl fails { OvbaError } {
+    let page: Option<u16> = .None
+    let project_name: Option<str> = .None
+    let declared: Option<u64> = .None
+    let modules: Vec<ModuleDecl> = []
+    let references: Vec<str> = []
+    let reference_name = ""
+    let at: u64 = 0
+    loop {
+        let r = next_record(dir, at)?
+        at = r.body + r.len
+        let id = r.id
+        if id == 0x0010 {
+            break
+        }
+        if id == 0x0003 {
+            r.expect_len(2)?
+            if page.is_some() {
+                fail OvbaError.UnexpectedRecord { id, at: r.at }
+            }
+            page = .Some(le16(dir, r.body))
+            continue
+        }
+
+        // Records of the open module. The first one is MODULENAME.
+        if is_module_record(id) {
+            let open = modules.len() > 0 && !modules[modules.len() - 1].closed
+            let m = modules.len() - (if open { 1u64 } else { 0u64 })
+            if id == 0x0019 {
+                if open || declared.is_none() {
+                    fail OvbaError.UnexpectedRecord { id, at: r.at }
+                }
+                let .Some(cp) = page else { fail OvbaError.MissingRecord { id: 0x0003 } }
+                modules.push(ModuleDecl { name: decode_name(r.bytes(dir), cp)? })
+                continue
+            }
+            if !open {
+                fail OvbaError.UnexpectedRecord { id, at: r.at }
+            }
+            if id == 0x0047 {
+                modules[m].name = r.wide_name(dir)?
+            } else if id == 0x001A {
+                let .Some(cp) = page else { fail OvbaError.MissingRecord { id: 0x0003 } }
+                modules[m].stream_name = .Some(decode_name(r.bytes(dir), cp)?)
+            } else if id == 0x0032 {
+                modules[m].stream_name = .Some(r.wide_name(dir)?)
+            } else if id == 0x0031 {
+                r.expect_len(4)?
+                modules[m].text_offset = .Some(le32(dir, r.body).to_u64())
+            } else if id == 0x0021 || id == 0x0022 {
+                r.expect_len(0)?
+                modules[m].procedural = .Some(id == 0x0021)
+            } else if id == 0x002B {
+                r.expect_len(0)?
+                modules[m].closed = true
+            }
+            continue
+        }
+
+        if id == 0x0004 {
+            let .Some(cp) = page else { fail OvbaError.MissingRecord { id: 0x0003 } }
+            project_name = .Some(decode_name(r.bytes(dir), cp)?)
+        } else if id == 0x000F {
+            r.expect_len(2)?
+            declared = .Some(le16(dir, r.body).to_u64())
+        } else if id == 0x0016 {
+            let .Some(cp) = page else { fail OvbaError.MissingRecord { id: 0x0003 } }
+            reference_name = decode_name(r.bytes(dir), cp)?
+        } else if id == 0x003E {
+            reference_name = r.wide_name(dir)?
+        } else if id == 0x000D || id == 0x000E || id == 0x002F {
+            references.push(reference_name.clone())
+            reference_name = ""
+        } else if id == 0x0030 {
+            // End of a control reference, whose optional second name repeats the first.
+            reference_name = ""
+        } else if !is_ignored_record(id) {
+            fail OvbaError.UnexpectedRecord { id, at: r.at }
+        }
+    }
+
+    let .Some(code_page) = page else { fail OvbaError.MissingRecord { id: 0x0003 } }
+    let .Some(name) = project_name else { fail OvbaError.MissingRecord { id: 0x0004 } }
+    let .Some(count) = declared else { fail OvbaError.MissingRecord { id: 0x000F } }
+    if count != modules.len() {
+        fail OvbaError.ModuleCountMismatch { declared: count, found: modules.len() }
+    }
+    if modules.len() > 0 && !modules[modules.len() - 1].closed {
+        fail OvbaError.MissingRecord { id: 0x002B }
+    }
+    ProjectDecl { name: move name, code_page, modules: move modules, references: move references }
+}
+
+/// MODULE records (MS-OVBA 2.3.4.2.3.2). Help text, cookies and access flags carry no source.
+priv fn is_module_record(id: u16) -> bool {
+    id == 0x0019 || id == 0x0047 || id == 0x001A || id == 0x0032 || id == 0x001C || id == 0x0048 ||
+        id == 0x0031 || id == 0x001E || id == 0x002C || id == 0x0021 || id == 0x0022 ||
+        id == 0x0025 || id == 0x0028 || id == 0x002B
+}
+
+/// Known project and reference records that this reader does not use.
+priv fn is_ignored_record(id: u16) -> bool {
+    id == 0x0001 || id == 0x004A || id == 0x0002 || id == 0x0014 || id == 0x0005 || id == 0x0040 ||
+        id == 0x0006 || id == 0x003D || id == 0x0007 || id == 0x0008 || id == 0x0009 ||
+        id == 0x000C || id == 0x003C || id == 0x0013 || id == 0x0033
+}
+
+/// Decodes an MS-OVBA 2.4.3 data field, such as the `DPB` value, from its hex text.
+priv fn decode_state(hex: str) -> Vec<u8> fails { OvbaError } {
+    let raw: Vec<u8> = []
+    try { let _ = raw.push_hex_decoded(hex)? } catch {
+        std.Malformed { .. } => fail OvbaError.MalformedProjectStream,
+    }
+    if raw.len() < 3 {
+        fail OvbaError.MalformedProjectStream
+    }
+    let seed = raw[0]
+    if (seed ^ raw[1]) != 2 {
+        fail OvbaError.MalformedProjectStream
+    }
+    let plain = seed ^ raw[2]
+    let older = raw[1]
+    let newer = raw[2]
+    let out: Vec<u8> = []
+    for i: u64 in 3u64..raw.len() {
+        let mask = ((older.to_u32() + plain.to_u32()) & 0xFF).to_u8()
+        plain = raw[i] ^ mask
+        older = newer
+        newer = raw[i]
+        out.push(plain)
+    }
+    let skip = ((seed & 6) / 2).to_u64()
+    if out.len() < skip + 4 || le32(out.view_of(), skip).to_u64() != out.len() - skip - 4 {
+        fail OvbaError.MalformedProjectStream
+    }
+    out[skip + 4..out.len()].to_vec()
+}
+
+priv struct ListedModule {
+    name: str,
+    kind: ModuleKind,
+}
+
+/// Reads the module list of the `PROJECT` stream and refuses a protected project.
+priv fn parse_project_stream(text: str) -> Vec<ListedModule> fails { OvbaError } {
+    let out: Vec<ListedModule> = []
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        // The sections after the properties hold editor window state only.
+        if line.starts_with("[") {
+            break
+        }
+        let eq = try { line.find("=")? } catch { std.NotFound { .. } => continue }
+        let key: view str = line[0..eq]
+        let value: view str = line[eq + 1..line.len()]
+        if key == "Module" {
+            out.push(ListedModule { name: value.to_owned(), kind: .Standard })
+        } else if key == "Class" {
+            out.push(ListedModule { name: value.to_owned(), kind: .Class })
+        } else if key == "BaseClass" {
+            out.push(ListedModule { name: value.to_owned(), kind: .Form })
+        } else if key == "Document" {
+            let end = try { value.find("/")? } catch { std.NotFound { .. } => value.len() }
+            out.push(ListedModule { name: value[0..end].clone(), kind: .Document })
+        } else if key == "CMG" || key == "DPB" {
+            let state = decode_state(value.to_owned().replace("\"", ""))?
+            // CMG holds protection flags and DPB a password. All zero means neither is set.
+            for b in state {
+                if b != 0 {
+                    fail OvbaError.ProtectedProject
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn read_stream(cf: CompoundFile, path: str) -> Vec<u8> fails { OvbaError } {
+    try { cf.read_stream(path)? } catch { e => fail OvbaError.Cfb { error: e } }
+}
+
+/// Extracts module source and metadata from the bytes of a `vbaProject.bin` part.
+pub fn extract_vba_project(data: [u8], limits: Limits) -> ExtractedProject fails { OvbaError } {
+    let budget = Budget.new(limits)
+    extract_with_budget(data, mut budget)?
+}
+
+priv fn extract_with_budget(data: [u8], mut budget: Budget) -> ExtractedProject fails { OvbaError } {
+    let limits = budget.limits
+    if data.len > limits.max_input_bytes {
+        fail OvbaError.InputTooLarge { size: data.len, limit: limits.max_input_bytes }
+    }
+    let cf = try { CompoundFile.open(data, limits.max_streams)? } catch {
+        e => fail OvbaError.Cfb { error: e },
+    }
+    let dir = budget.expand(read_stream(cf, "VBA/dir")?, false)?
+    let decl = parse_dir(dir.view_of())?
+    let code_page = decl.code_page
+    let listed = parse_project_stream(decode_name(read_stream(cf, "PROJECT")?, code_page)?)?
+
+    let kinds = Map.new<str, ModuleKind>()
+    for entry in listed {
+        kinds.insert(fold_name(entry.name), entry.kind)
+    }
+    let diagnostics: Vec<Diagnostic> = [.SourceOnly]
+    for name in decl.references {
+        diagnostics.push(.ReferenceNotLoaded { name: name.clone() })
+    }
+
+    let modules: Vec<ExtractedModule> = []
+    let names = Set.new<str>()
+    let stream_names = Set.new<str>()
+    let index: u64 = 0
+    for m in decl.modules {
+        let .Some(stream_name) = m.stream_name else { fail OvbaError.MissingRecord { id: 0x001A } }
+        let .Some(offset) = m.text_offset else { fail OvbaError.MissingRecord { id: 0x0031 } }
+        let .Some(procedural) = m.procedural else { fail OvbaError.MissingRecord { id: 0x0021 } }
+        let key = fold_name(m.name)
+        // One stream per module also keeps the total copied below the input length.
+        if !names.insert(key.clone()) || !stream_names.insert(fold_name(stream_name)) {
+            fail OvbaError.DuplicateModule { index }
+        }
+
+        let path = "VBA/"
+        path.push(stream_name)
+        let stream = read_stream(cf, path)?
+        if offset >= stream.len() {
+            fail OvbaError.BadTextOffset { module: index, offset, stream_len: stream.len() }
+        }
+        let source = budget.expand(stream.view_of()[offset..stream.len()], true)?
+
+        let listed_kind = kinds.remove(key)
+        let kind: ModuleKind = listed_kind ?? (if procedural { .Standard } else { .Unlisted })
+        if listed_kind.is_none() || (kind == .Standard) != procedural {
+            diagnostics.push(.ModuleListMismatch { module: m.name.clone() })
+        }
+        if kind == .Form {
+            diagnostics.push(.FormNotSupported { module: m.name.clone() })
+        }
+        if offset > 0 {
+            diagnostics.push(.CompiledCodeIgnored { module: m.name.clone(), bytes: offset })
+        }
+        let text = decode_text(source.view_of(), code_page)
+        if text.is_none() {
+            diagnostics.push(.SourceNotDecoded { module: m.name.clone(), code_page })
+        }
+        modules.push(ExtractedModule {
+            name: m.name.clone(),
+            stream_name: stream_name.clone(),
+            kind,
+            source: move source,
+            text: move text,
+            text_offset: offset,
+        })
+        index = index + 1
+    }
+    for name in kinds.keys_view() {
+        diagnostics.push(.ModuleListMismatch { module: name.clone() })
+    }
+    ExtractedProject { name: decl.name.clone(), code_page, modules: move modules, diagnostics: move diagnostics }
+}

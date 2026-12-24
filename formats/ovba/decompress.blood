@@ -1,0 +1,118 @@
+/// MS-OVBA 2.4.1 run-length decompression with a caller-supplied output bound.
+namespace ovba
+
+priv const CONTAINER_SIGNATURE: u8 = 0x01u8
+/// Decompressed bytes that one chunk may hold (MS-OVBA 2.4.1.1.4).
+priv const CHUNK_OUTPUT_MAX: u64 = 4096
+
+/// Why a compressed container was refused. `at` is a byte offset in the container.
+@derive(Eq, Show, Copy)
+pub enum DecompressError {
+    BadContainerSignature
+    BadChunkSignature { at: u64 }
+    TruncatedChunk { at: u64 }
+    BadCopyOffset { at: u64 }
+    ChunkTooLarge { at: u64 }
+    OutputLimit { limit: u64 }
+}
+
+/// Offset bits in a copy token when `produced` chunk bytes exist (MS-OVBA 2.4.1.3.19.1).
+priv fn copy_offset_bits(produced: u64) -> u64 {
+    let bits: u64 = 4
+    while bits < 12 && (1u64 << bits) < produced {
+        bits = bits + 1
+    }
+    bits
+}
+
+/// Fails when `add` more bytes would pass the chunk or the output bound. Callers run it before
+/// every append, so the output never grows past `max_output_bytes`.
+priv fn check_room(len: u64, chunk_start: u64, add: u64, max_output_bytes: u64, at: u64) fails { DecompressError } {
+    if len - chunk_start + add > CHUNK_OUTPUT_MAX {
+        fail DecompressError.ChunkTooLarge { at }
+    }
+    if add > max_output_bytes || len > max_output_bytes - add {
+        fail DecompressError.OutputLimit { limit: max_output_bytes }
+    }
+}
+
+/// Expands the tokens in `data[from..end]` onto `out`.
+priv fn expand_tokens(
+    data: [u8],
+    from: u64,
+    end: u64,
+    max_output_bytes: u64,
+    mut out: Vec<u8>,
+) fails { DecompressError } {
+    let chunk_start = out.len()
+    let i = from
+    while i < end {
+        let flags = data[i].to_u64()
+        i = i + 1
+        for bit: u64 in 0u64..8u64 {
+            if i >= end {
+                break
+            }
+            if (flags >> bit) & 1 == 0 {
+                check_room(out.len(), chunk_start, 1, max_output_bytes, i)?
+                out.push(data[i])
+                i = i + 1
+            } else {
+                if end - i < 2 {
+                    fail DecompressError.TruncatedChunk { at: i }
+                }
+                let token = data[i].to_u64() | (data[i + 1].to_u64() << 8)
+                let produced = out.len() - chunk_start
+                let length_bits = 16 - copy_offset_bits(produced)
+                let length = (token & ((1u64 << length_bits) - 1)) + 3
+                let offset = (token >> length_bits) + 1
+                if offset > produced {
+                    fail DecompressError.BadCopyOffset { at: i }
+                }
+                check_room(out.len(), chunk_start, length, max_output_bytes, i)?
+                // Byte by byte: a copy may overlap the bytes that it produces.
+                for _ in 0u64..length {
+                    let b = out[out.len() - offset]
+                    out.push(b)
+                }
+                i = i + 2
+            }
+        }
+    }
+}
+
+/// Decompresses one MS-OVBA compressed container. It fails before the output passes
+/// `max_output_bytes`.
+pub fn decompress(data: [u8], max_output_bytes: u64) -> Vec<u8> fails { DecompressError } {
+    if data.len == 0 || data[0] != CONTAINER_SIGNATURE {
+        fail DecompressError.BadContainerSignature
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 1
+    while i < data.len {
+        if data.len - i < 2 {
+            fail DecompressError.TruncatedChunk { at: i }
+        }
+        let header = data[i].to_u64() | (data[i + 1].to_u64() << 8)
+        if (header >> 12) & 7 != 3 {
+            fail DecompressError.BadChunkSignature { at: i }
+        }
+        let body = i + 2
+        let size = (header & 0x0FFF) + 1
+        if size > data.len - body {
+            fail DecompressError.TruncatedChunk { at: i }
+        }
+        if header >> 15 == 1 {
+            expand_tokens(data, body, body + size, max_output_bytes, mut out)?
+        } else {
+            // A raw chunk always stores exactly 4096 bytes.
+            if size != CHUNK_OUTPUT_MAX {
+                fail DecompressError.TruncatedChunk { at: i }
+            }
+            check_room(out.len(), out.len(), size, max_output_bytes, i)?
+            out.push_bytes(data[body..body + size])
+        }
+        i = body + size
+    }
+    out
+}

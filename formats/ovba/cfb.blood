@@ -1,0 +1,346 @@
+/// Bounded, read-only MS-CFB version 3 reader over a borrowed byte slice.
+///
+/// `CompoundFile.open` follows every allocation chain once and records which chain owns each
+/// sector. A chain that returns to its own sector is a cycle, and a sector that two chains claim
+/// is a cross-link. Both are refused, so a later read ends and copies at most the input length.
+namespace ovba
+
+priv const HEADER_LEN: u64 = 512
+priv const SECTOR_LEN: u64 = 512
+priv const MINI_SECTOR_LEN: u64 = 64
+priv const MINI_CUTOFF: u64 = 4096
+priv const DIR_ENTRY_LEN: u64 = 128
+priv const HEADER_DIFAT_LEN: u64 = 109
+priv const IDS_PER_SECTOR: u64 = 128
+priv const MAX_REGULAR_SECTOR: u32 = 0xFFFFFFFAu32
+priv const END_OF_CHAIN: u32 = 0xFFFFFFFEu32
+priv const NO_ENTRY: u32 = 0xFFFFFFFFu32
+
+/// Why a compound file was refused.
+@derive(Eq, Show, Copy)
+pub enum CfbError {
+    NotCompoundFile
+    TruncatedHeader { len: u64 }
+    UnsupportedVersion { major: u16 }
+    BadHeader { at: u64 }
+    /// A sector number points past the end of the input or of its allocation table.
+    SectorOutOfRange { sector: u32 }
+    /// A chain contains a free or reserved marker where it needs a sector number.
+    BrokenChain { marker: u32 }
+    ChainCycle { sector: u32 }
+    SharedSector { sector: u32 }
+    /// A chain has fewer sectors than its declared length needs.
+    ShortChain { need: u64, have: u64 }
+    TooManyEntries { count: u64, limit: u64 }
+    BadDirectoryEntry { entry: u32 }
+    DirectoryCycle { entry: u32 }
+    DuplicateName { entry: u32 }
+    MissingStream
+}
+
+/// An open compound file. It borrows the input and holds validated tables only.
+pub struct CompoundFile {
+    priv data: [u8],
+    priv fat: Vec<u32>,
+    priv mini_fat: Vec<u32>,
+    priv mini_sectors: Vec<u32>,
+    priv streams: Map<str, StreamRef>,
+}
+
+@derive(Copy)
+priv struct StreamRef {
+    start: u32,
+    size: u64,
+}
+
+/// One allocation table while it is validated: `owner[i]` is the chain that claimed unit `i`.
+priv struct Claims {
+    owner: Vec<u32>,
+    next_chain: u32,
+}
+
+priv fn Claims.new(units: u64) -> Claims {
+    Claims { owner: Vec.filled<u32>(units, 0u32), next_chain: 1 }
+}
+
+priv fn Claims.start_chain(mut c: Claims) -> u32 {
+    let id = c.next_chain
+    c.next_chain = id + 1
+    id
+}
+
+/// Marks `sector` as part of `chain`. Every sector is claimed at most once, which bounds each walk.
+priv fn Claims.claim(mut c: Claims, chain: u32, sector: u32) fails { CfbError } {
+    if sector > MAX_REGULAR_SECTOR {
+        fail CfbError.BrokenChain { marker: sector }
+    }
+    let at = sector.to_u64()
+    if at >= c.owner.len() {
+        fail CfbError.SectorOutOfRange { sector }
+    }
+    let owner = c.owner[at]
+    if owner == chain {
+        fail CfbError.ChainCycle { sector }
+    }
+    if owner != 0 {
+        fail CfbError.SharedSector { sector }
+    }
+    c.owner[at] = chain
+}
+
+/// Little-endian reads. The caller has already checked the bounds.
+priv fn le16(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn le32(b: [u8], at: u64) -> u32 {
+    le16(b, at).to_u32() | (le16(b, at + 2).to_u32() << 16)
+}
+
+priv fn sector_at(sector: u32) -> u64 {
+    HEADER_LEN + sector.to_u64() * SECTOR_LEN
+}
+
+/// Follows `start` through `table` to the end marker, claims every unit, and returns the chain.
+priv fn walk_chain(table: [u32], start: u32, mut claims: Claims) -> Vec<u32> fails { CfbError } {
+    let chain = claims.start_chain()
+    let out: Vec<u32> = []
+    let cur = start
+    while cur != END_OF_CHAIN {
+        claims.claim(chain, cur)?
+        if cur.to_u64() >= table.len {
+            fail CfbError.SectorOutOfRange { sector: cur }
+        }
+        out.push(cur)
+        cur = table[cur.to_u64()]
+    }
+    out
+}
+
+priv fn push_sector_ids(data: [u8], sector: u32, mut out: Vec<u32>) {
+    let base = sector_at(sector)
+    for i: u64 in 0u64..IDS_PER_SECTOR {
+        out.push(le32(data, base + i * 4))
+    }
+}
+
+/// Loads the FAT through the header DIFAT array and the DIFAT sector chain.
+priv fn load_fat(data: [u8], mut claims: Claims) -> Vec<u32> fails { CfbError } {
+    let want = le32(data, 44).to_u64()
+    if want == 0 || want > claims.owner.len() {
+        fail CfbError.BadHeader { at: 44 }
+    }
+    let fat: Vec<u32> = []
+    let fat_chain = claims.start_chain()
+    let seen: u64 = 0
+    while seen < want && seen < HEADER_DIFAT_LEN {
+        let sector = le32(data, 76 + seen * 4)
+        claims.claim(fat_chain, sector)?
+        push_sector_ids(data, sector, mut fat)
+        seen = seen + 1
+    }
+    let difat_chain = claims.start_chain()
+    let difat = le32(data, 68)
+    while seen < want {
+        claims.claim(difat_chain, difat)?
+        let base = sector_at(difat)
+        let i: u64 = 0
+        while i + 1 < IDS_PER_SECTOR && seen < want {
+            let sector = le32(data, base + i * 4)
+            claims.claim(fat_chain, sector)?
+            push_sector_ids(data, sector, mut fat)
+            i = i + 1
+            seen = seen + 1
+        }
+        difat = le32(data, base + (IDS_PER_SECTOR - 1) * 4)
+    }
+    fat
+}
+
+/// Uppercase form of a name for the case-insensitive comparison that MS-CFB 2.6.4 requires.
+priv fn fold_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        std.text.push_scalar(mut out, std.text.upper_char(c))
+    }
+    out
+}
+
+priv fn entry_name(data: [u8], at: u64, entry: u32) -> str fails { CfbError } {
+    let len = le16(data, at + 64).to_u64()
+    if len < 4 || len > 64 || len % 2 != 0 || le16(data, at + len - 2) != 0 {
+        fail CfbError.BadDirectoryEntry { entry }
+    }
+    let units: Vec<u16> = []
+    for i: u64 in 0u64..(len / 2 - 1) {
+        let u = le16(data, at + i * 2)
+        // NUL and the characters `/ \ : !` are illegal, and `/` separates our lookup paths.
+        if u == 0 || u == 0x2F || u == 0x5C || u == 0x3A || u == 0x21 {
+            fail CfbError.BadDirectoryEntry { entry }
+        }
+        units.push(u)
+    }
+    try { std.utf16.utf16_to_utf8_strict(units)? } catch {
+        std.Malformed { .. } => fail CfbError.BadDirectoryEntry { entry },
+    }
+}
+
+/// One directory entry that the tree walk still has to visit.
+priv struct Pending {
+    entry: u32,
+    prefix: str,
+}
+
+priv fn check_header(data: [u8]) fails { CfbError } {
+    if data.len < 8 || le32(data, 0) != 0xE011CFD0u32 || le32(data, 4) != 0xE11AB1A1u32 {
+        fail CfbError.NotCompoundFile
+    }
+    if data.len < HEADER_LEN {
+        fail CfbError.TruncatedHeader { len: data.len }
+    }
+    if le16(data, 28) != 0xFFFE {
+        fail CfbError.BadHeader { at: 28 }
+    }
+    let major = le16(data, 26)
+    if major != 3 {
+        fail CfbError.UnsupportedVersion { major }
+    }
+    if le16(data, 30) != 9 {
+        fail CfbError.BadHeader { at: 30 }
+    }
+    if le16(data, 32) != 6 {
+        fail CfbError.BadHeader { at: 32 }
+    }
+    if le32(data, 56).to_u64() != MINI_CUTOFF {
+        fail CfbError.BadHeader { at: 56 }
+    }
+}
+
+/// Opens `data` and validates its whole structure. `max_entries` bounds the directory.
+pub fn CompoundFile.open(data: [u8], max_entries: u64) -> CompoundFile fails { CfbError } {
+    check_header(data)?
+    // A partial last sector is not addressable, so a reference to it is out of range.
+    let claims = Claims.new((data.len - HEADER_LEN) / SECTOR_LEN)
+    let fat = load_fat(data, mut claims)?
+    let dir = walk_chain(fat.view_of(), le32(data, 48), mut claims)?
+    let count = dir.len() * (SECTOR_LEN / DIR_ENTRY_LEN)
+    if count > max_entries {
+        fail CfbError.TooManyEntries { count, limit: max_entries }
+    }
+    if count == 0 {
+        fail CfbError.BadHeader { at: 48 }
+    }
+
+    let mini_fat: Vec<u32> = []
+    if le32(data, 64) != 0 {
+        let chain = walk_chain(fat.view_of(), le32(data, 60), mut claims)?
+        for sector in chain {
+            push_sector_ids(data, sector, mut mini_fat)
+        }
+    }
+
+    let root = sector_at(dir[0])
+    if data[root + 66] != 5 {
+        fail CfbError.BadDirectoryEntry { entry: 0 }
+    }
+    // Version 3 writers may leave the high half of a size field undefined (MS-CFB 2.6.1).
+    let mini_len = le32(data, root + 120).to_u64()
+    let mini_sectors: Vec<u32> = []
+    if mini_len > 0 {
+        mini_sectors = walk_chain(fat.view_of(), le32(data, root + 116), mut claims)?
+        check_chain_len(mini_sectors.len(), SECTOR_LEN, mini_len)?
+    }
+    let mini_claims = Claims.new(mini_len / MINI_SECTOR_LEN)
+
+    let streams = Map.new<str, StreamRef>()
+    let names = Set.new<str>()
+    let visited = Vec.filled<bool>(count, false)
+    let pending: Vec<Pending> = [Pending { entry: le32(data, root + 76), prefix: "" }]
+    while pending.len() > 0 {
+        let Pending { entry, prefix } = pending.pop() ?? Pending { entry: NO_ENTRY, prefix: "" }
+        if entry == NO_ENTRY {
+            continue
+        }
+        let idx = entry.to_u64()
+        if idx == 0 || idx >= count {
+            fail CfbError.BadDirectoryEntry { entry }
+        }
+        if visited[idx] {
+            fail CfbError.DirectoryCycle { entry }
+        }
+        visited[idx] = true
+
+        let at = sector_at(dir[idx / 4]) + (idx % 4) * DIR_ENTRY_LEN
+        let path = prefix.clone()
+        path.push(fold_name(entry_name(data, at, entry)?))
+        if path.len() > MAX_PATH_LEN {
+            fail CfbError.BadDirectoryEntry { entry }
+        }
+        if !names.insert(path.clone()) {
+            fail CfbError.DuplicateName { entry }
+        }
+        pending.push(Pending { entry: le32(data, at + 68), prefix: prefix.clone() })
+        pending.push(Pending { entry: le32(data, at + 72), prefix: move prefix })
+
+        let kind = data[at + 66]
+        if kind == 1 {
+            path.push("/")
+            pending.push(Pending { entry: le32(data, at + 76), prefix: move path })
+        } else if kind == 2 {
+            let start = le32(data, at + 116)
+            let size = le32(data, at + 120).to_u64()
+            if size >= MINI_CUTOFF {
+                let chain = walk_chain(fat.view_of(), start, mut claims)?
+                check_chain_len(chain.len(), SECTOR_LEN, size)?
+            } else if size > 0 {
+                let chain = walk_chain(mini_fat.view_of(), start, mut mini_claims)?
+                check_chain_len(chain.len(), MINI_SECTOR_LEN, size)?
+            }
+            streams.insert(move path, StreamRef { start, size })
+        } else {
+            fail CfbError.BadDirectoryEntry { entry }
+        }
+    }
+
+    CompoundFile {
+        data,
+        fat: move fat,
+        mini_fat: move mini_fat,
+        mini_sectors: move mini_sectors,
+        streams: move streams,
+    }
+}
+
+/// Longest storage path that the reader keeps. It stops deep nesting from growing every prefix.
+priv const MAX_PATH_LEN: u64 = 1024
+
+priv fn check_chain_len(units: u64, unit_len: u64, size: u64) fails { CfbError } {
+    let need = (size + unit_len - 1) / unit_len
+    if units < need {
+        fail CfbError.ShortChain { need, have: units }
+    }
+}
+
+/// Copies the stream at `path`, for example `VBA/dir`. Names compare without case.
+pub fn CompoundFile.read_stream(cf: CompoundFile, path: str) -> Vec<u8> fails { CfbError } {
+    let .Some(stream) = cf.streams.lookup(fold_name(path)) else {
+        fail CfbError.MissingStream
+    }
+    let out = Vec.with_capacity<u8>(stream.size)
+    let mini = stream.size < MINI_CUTOFF
+    let unit: u64 = if mini { MINI_SECTOR_LEN } else { SECTOR_LEN }
+    let cur = stream.start
+    // `open` proved that the chain covers `size`, so every index below is in range.
+    while out.len() < stream.size {
+        let idx = cur.to_u64()
+        let at = if mini {
+            sector_at(cf.mini_sectors[idx / 8]) + (idx % 8) * MINI_SECTOR_LEN
+        } else {
+            sector_at(cur)
+        }
+        let take = std.num.min(unit, stream.size - out.len())
+        out.push_bytes(cf.data[at..at + take])
+        cur = if mini { cf.mini_fat[idx] } else { cf.fat[idx] }
+    }
+    out
+}
