@@ -393,6 +393,10 @@ async function programs() {
 async function mouse() {
   const page = await Page.open("/", 1280, 800, false);
   await ready(page);
+  await page.click("Run Live Race");
+  await page.reads("2,118 lines, right. ");
+  await page.reads("676,500, right. ");
+  assert(await page.eval("document.querySelectorAll('#access button').length") > 5, "desktop stays painted after Run Live Race");
   await page.click("Close");
   await sleep(50);
   await page.click("Close");

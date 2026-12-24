@@ -340,7 +340,8 @@ function step(kind, mods, a, b) {
     if (selection[0] === 0) {
       if (calls === 0) return frame;
       takePicture();
-      return ui.step(performance.now());
+      // mods = 1 asks for a full painted frame even if a background timer just became overdue during EV_WORK.
+      return ui.step(performance.now(), 0, 1);
     }
     micros = Math.round((performance.now() - start) * 1000);
   }
