@@ -14,7 +14,10 @@ mkdir -p target "$SITE/examples"
 blood build bindings/wasm --target wasm32-unknown --emit cdylib --opt 3 --lto thin -o target/visualblood.wasm
 cp target/visualblood.wasm bindings/wasm/visualblood.mjs "$SITE/"
 cp demo/web/index.html demo/web/style.css demo/web/app.js demo/web/worker.js "$SITE/"
-cp tests/examples/hello.bas bench/cases/fib_recursive/fib_batch.bas demo/web/examples/infinite_loop.bas "$SITE/examples/"
+cp tests/examples/hello.bas bench/cases/fib_recursive/fib_batch.bas demo/web/examples/infinite_loop.bas \
+    tests/probes/VbaProbes.bas "$SITE/examples/"
+# The rows that Microsoft Excel returned for VbaProbes.bas. The page compares its own run with them.
+cp tests/probes/observations/vba71-win64-excel-en-SG.json "$SITE/examples/VbaProbes.excel.json"
 echo "Assembled target/web"
 [ "${1:-}" != "--assemble-only" ] || exit 0
 

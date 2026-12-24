@@ -1,5 +1,8 @@
 // The page: editor, worker control and readouts. The engine itself runs in worker.js.
 
+/** What Excel returned for the probes, written by tools/reference in this repository. */
+const EXCEL_RECORD = "examples/VbaProbes.excel.json";
+
 /** A run without a result after this time ends with its worker. */
 const DEADLINE_MS = 5000;
 const UNLIMITED = 2n ** 64n - 1n;
@@ -20,6 +23,12 @@ const PRESETS = {
     budget: 1_000_000,
     note: `The budget ends this program first. Tick "No budget" to end it yourself with Terminate, or wait ${DEADLINE_MS / 1000} seconds and the page will do it.`,
   },
+  probes: {
+    file: "VbaProbes.bas",
+    entry: "VbaProbes.ProbeReport",
+    budget: 1_000_000,
+    note: "Twelve places where VBA surprises people. Run compares each result with a recording of Microsoft Excel, VBA 7.1.",
+  },
 };
 
 const OUTCOMES = {
@@ -34,6 +43,7 @@ const OUTCOMES = {
 const $ = (id) => document.getElementById(id);
 const count = new Intl.NumberFormat("en-US");
 const sources = {};
+let excel; // The recorded observation of the probes.
 
 let module;
 let worker;
@@ -97,6 +107,8 @@ function receive(data) {
     if (wasReady) replaceWorker();
   } else if (active !== null && data.id === active.id) {
     const checked = active.type === "check";
+    // Only the probe report has a recording to compare with.
+    const isReport = active.preset === "probes" && /^(VbaProbes\.)?ProbeReport$/i.test(active.entry);
     finish();
     const [label, text] = OUTCOMES[data.status] ?? OUTCOMES[70];
     const ok = data.status === 0;
@@ -110,6 +122,7 @@ function receive(data) {
       data.diagnostics,
       ok && checked ? "No objections. Nothing ran." : text,
     );
+    if (ok && !checked && isReport) compareWithExcel(data.output);
   }
 }
 
@@ -127,17 +140,18 @@ function start(type) {
   const unlimited = $("no-budget").checked;
   if (!unlimited && !$("budget").reportValidity()) return;
   const budget = unlimited ? UNLIMITED : BigInt($("budget").value || 0);
+  const entry = $("entry").value.trim();
 
-  active = { id: nextId++, type, started: performance.now() };
+  active = { id: nextId++, type, preset, entry, started: performance.now() };
   active.timer = setTimeout(() => stop(`No result after ${DEADLINE_MS / 1000} seconds. The page ended the worker.`), DEADLINE_MS);
   active.frame = requestAnimationFrame(tick);
   setStatus("Running", "busy");
   $("p-code").textContent = "";
-  $("output").textContent = "";
+  showOutput("");
   $("diagnostics").replaceChildren();
   $("message").textContent = type === "run" ? "Running in a worker." : "Checking in a worker.";
   updateControls();
-  worker.postMessage({ type, id: active.id, source: $("source").value, budget });
+  worker.postMessage({ type, id: active.id, source: $("source").value, budget, entry });
 }
 
 /** Shows time passing. This page can do that because the program is not on its thread. */
@@ -169,7 +183,7 @@ function stop(message) {
 function show(label, tone, output, diagnostics, message) {
   setStatus(label, tone);
   $("message").textContent = message;
-  $("output").textContent = output;
+  showOutput(output);
   const lines = diagnostics.split("\n").filter(Boolean);
   $("diagnostics").replaceChildren(...lines.map(diagnosticItem));
 
@@ -179,6 +193,45 @@ function show(label, tone, output, diagnostics, message) {
     $("msgbox-icon").dataset.tone = tone;
     if (!$("msgbox").open) $("msgbox").showModal();
   }
+}
+
+/** Shows program text. VBA ends lines with CR LF, and a page shows CR as a stray character. */
+function showOutput(text) {
+  $("output").textContent = text.replaceAll("\r\n", "\n");
+  $("output").hidden = false;
+  $("comparison").hidden = true;
+}
+
+/** Replaces the plain text of a probe report by a table of its rows beside Excel's. */
+function compareWithExcel(output) {
+  const ours = output.split("\r\n");
+  if (ours.at(-1) === "") ours.pop();
+  const theirs = excel.result.rows;
+  let matched = 0;
+  const rows = Array.from({ length: Math.max(ours.length, theirs.length) }, (_, i) => {
+    const same = ours[i] === theirs[i];
+    if (same) matched += 1;
+    const [name, varType = "", ...value] = (ours[i] ?? "(no row)").split("|");
+    const row = document.createElement("tr");
+    row.dataset.tone = same ? "" : "bad";
+    const head = document.createElement("th");
+    head.scope = "row";
+    head.textContent = name;
+    row.append(head);
+    for (const text of [varType, value.join("|"), same ? "agrees" : `gave ${theirs[i] ?? "no row"}`]) {
+      row.insertCell().textContent = text;
+    }
+    return row;
+  });
+  $("comparison-rows").replaceChildren(...rows);
+  $("comparison").scrollTop = 0;
+  $("comparison").hidden = false;
+  $("output").hidden = true;
+  const all = matched === rows.length;
+  if (!all) setStatus("Differs", "bad");
+  $("message").textContent =
+    `${matched} of ${rows.length} rows match ${excel.reference.host_product} ${excel.reference.office_file_version}.` +
+    (all ? " 100% faithfully cursed." : "");
 }
 
 /** A diagnostic with a position goes to its line when it is pressed. */
@@ -218,7 +271,7 @@ function updateCaret() {
 
 function select(name) {
   preset = name;
-  const { budget, note } = PRESETS[name];
+  const { budget, note, entry = "" } = PRESETS[name];
   for (const tab of document.querySelectorAll("[role=tab]")) {
     const selected = tab.dataset.preset === name;
     tab.setAttribute("aria-selected", selected);
@@ -228,6 +281,7 @@ function select(name) {
   $("source").value = sources[name];
   $("source").scrollTop = 0;
   $("source").setSelectionRange(0, 0);
+  $("entry").value = entry;
   $("budget").value = budget;
   $("no-budget").checked = false;
   $("budget").disabled = false;
@@ -260,6 +314,12 @@ $("source").onkeydown = (event) => {
     start("run");
   }
 };
+$("entry").onkeydown = (event) => {
+  if (event.key === "Enter" || event.key === "F5") {
+    event.preventDefault();
+    start("run");
+  }
+};
 for (const name of ["keyup", "pointerup", "input"]) $("source").addEventListener(name, updateCaret);
 
 // ---- Loading ----
@@ -278,6 +338,7 @@ async function gzipLength(data) {
 try {
   const [wasm] = await Promise.all([
     load("visualblood.wasm").then((r) => r.arrayBuffer()),
+    load(EXCEL_RECORD).then(async (r) => { excel = await r.json(); }),
     ...Object.entries(PRESETS).map(async ([name, { file }]) => {
       sources[name] = (await (await load(`examples/${file}`)).text()).replaceAll("\r\n", "\n");
     }),

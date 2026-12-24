@@ -2,7 +2,7 @@
 ///
 /// Memory protocol, for one instance on one thread:
 /// 1. `vb_alloc(len)` gives a buffer in linear memory. The host writes UTF-8 source there.
-/// 2. `vb_wasm_check` or `vb_wasm_run` reads the buffer and returns a status.
+/// 2. `vb_wasm_check`, `vb_wasm_run` or `vb_wasm_run_entry` reads it and returns a status.
 /// 3. The `vb_wasm_out_*` and `vb_wasm_diag_*` functions locate the text of that last call. It
 ///    stays valid until the next check or run.
 /// 4. `vb_free` gives the buffer back.
@@ -13,10 +13,11 @@
 /// A pointer that may be 0 is an `Option`, because Blood traps on 0 for a plain `Ptr`.
 namespace vb_wasm
 
-/// The interface version: 2 added source execution to the version 1 probe.
+/// The interface version: 2 added source execution to the version 1 probe, and 3 added
+/// `vb_wasm_run_entry`.
 @export("vb_wasm_version")
 pub fn vb_wasm_version() -> u32 {
-    2u32
+    3u32
 }
 
 /// The process exit codes of `vb`. A failed program reports the engine's own code.
@@ -25,6 +26,9 @@ priv const STATUS_INVALID: u32 = 3u32
 priv const STATUS_POLICY: u32 = 5u32
 
 priv const MODULE_NAME: str = "Module1.bas"
+
+/// Longest entry name. A VBA name has at most 255 characters, and an entry has at most two.
+priv const MAX_ENTRY_BYTES: u64 = 2_048
 
 priv extern service CMemory {
     fn alloc(size: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "malloc"
@@ -56,18 +60,18 @@ fn refuse(status: u32, message: str) -> Report {
     Report { status, diagnostics: "$message\n" }
 }
 
-/// Copies the source out of the host buffer after it checks the whole range.
-priv fn read_source(data: Option<std.ffi.Ptr<u8>>, len: u32, limit: u64) -> Result<Vec<u8>, Report> needs { CMemory } {
+/// Copies `what` out of the host buffer after it checks the whole range.
+priv fn read_input(what: str, data: Option<std.ffi.Ptr<u8>>, len: u32, limit: u64) -> Result<Vec<u8>, Report> needs { CMemory } {
     let .Some(start) = data else {
-        return .Err(refuse(STATUS_INVALID, "source pointer is 0"))
+        return .Err(refuse(STATUS_INVALID, "$what pointer is 0"))
     }
     let size = len.to_u64()
     let end = CMemory.memory_end()
     if start.raw() > end || size > end - start.raw() {
-        return .Err(refuse(STATUS_INVALID, "source range is outside linear memory"))
+        return .Err(refuse(STATUS_INVALID, "$what range is outside linear memory"))
     }
     if size > limit {
-        return .Err(refuse(STATUS_POLICY, "source length $size exceeds the limit of $limit bytes"))
+        return .Err(refuse(STATUS_POLICY, "$what length $size exceeds the limit of $limit bytes"))
     }
     let bytes = Vec.zeroed_u8(size)
     if size > 0 {
@@ -92,9 +96,24 @@ fn check_source(source: [u8], limits: engine.Limits) -> Report {
     }
 }
 
-fn run_source(source: [u8], limits: engine.Limits) -> Report {
-    match engine.run_buffer(MODULE_NAME, source, .None, engine.Profile.default(), limits) {
-        .Completed { output, .. } => Report { status: STATUS_OK, output: move output },
+/// What a run shows, as `vb run` prints it: the program output, then the value a Function
+/// returned. The value gets a newline unless it already ends with one.
+fn render_run(output: str, value: Option<engine.VbaValue>) -> str {
+    let text = output.clone()
+    if value is .Some(v) {
+        let shown = engine.vba_display(v)
+        text.push(shown)
+        if !shown.ends_with("\n") {
+            text.push("\n")
+        }
+    }
+    text
+}
+
+/// Runs `entry`, or `Sub Main` without one.
+fn run_source(source: [u8], entry: Option<str>, limits: engine.Limits) -> Report {
+    match engine.run_buffer(MODULE_NAME, source, entry, engine.Profile.default(), limits) {
+        .Completed { output, value } => Report { status: STATUS_OK, output: render_run(output, value) },
         .Failed { diagnostics } => failed(diagnostics),
     }
 }
@@ -159,7 +178,7 @@ pub fn vb_wasm_check(source: Option<std.ffi.Ptr<u8>>, len: u32, max_instr: u64) 
     provide { CMemory, std.Unsafe } {
         clear_last()
         let limits = limits_for(max_instr)
-        publish(match read_source(source, len, limits.max_source_bytes) {
+        publish(match read_input("source", source, len, limits.max_source_bytes) {
             .Ok(bytes) => check_source(bytes, limits),
             .Err(r) => move r,
         })
@@ -172,8 +191,49 @@ pub fn vb_wasm_run(source: Option<std.ffi.Ptr<u8>>, len: u32, max_instr: u64) ->
     provide { CMemory, std.Unsafe } {
         clear_last()
         let limits = limits_for(max_instr)
-        publish(match read_source(source, len, limits.max_source_bytes) {
-            .Ok(bytes) => run_source(bytes, limits),
+        publish(match read_input("source", source, len, limits.max_source_bytes) {
+            .Ok(bytes) => run_source(bytes, .None, limits),
+            .Err(r) => move r,
+        })
+    }
+}
+
+/// Reads an entry name. A length of 0 means none, whatever the pointer is.
+priv fn read_entry(data: Option<std.ffi.Ptr<u8>>, len: u32) -> Result<Option<str>, Report> needs { CMemory } {
+    if len == 0 {
+        return .Ok(.None)
+    }
+    let bytes = match read_input("entry", data, len, MAX_ENTRY_BYTES) {
+        .Ok(b) => move b,
+        .Err(r) => return .Err(move r),
+    }
+    try {
+        .Ok(.Some(std.text.from_utf8(bytes)?))
+    } catch {
+        std.Malformed { .. } => .Err(refuse(STATUS_INVALID, "entry is not valid UTF-8")),
+    }
+}
+
+/// Checks UTF-8 source, runs one public procedure without parameters, and returns a status.
+/// The entry is `Proc` or `Module.Proc` in UTF-8. An empty entry runs `Sub Main`.
+/// The value of a Function follows the output of the program.
+@export("vb_wasm_run_entry")
+pub fn vb_wasm_run_entry(
+    source: Option<std.ffi.Ptr<u8>>,
+    source_len: u32,
+    entry: Option<std.ffi.Ptr<u8>>,
+    entry_len: u32,
+    max_instr: u64,
+) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let limits = limits_for(max_instr)
+        let name = match read_entry(entry, entry_len) {
+            .Ok(n) => move n,
+            .Err(r) => return publish(r),
+        }
+        publish(match read_input("source", source, source_len, limits.max_source_bytes) {
+            .Ok(bytes) => run_source(bytes, name, limits),
             .Err(r) => move r,
         })
     }

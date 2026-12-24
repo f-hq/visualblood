@@ -22,10 +22,11 @@ self.onmessage = async ({ data }) => {
       postMessage({ type: "ready", clockStep: clockStep(), memoryBytes: engine.memoryBytes });
       return;
     }
-    const call = data.type === "run" ? "run" : "check";
     const start = performance.now();
     // The wrapper takes a new view of linear memory after every call into the module.
-    const result = engine[call](data.source, data.budget);
+    const result = data.type === "run"
+      ? engine.run(data.source, { maxInstructions: data.budget, entry: data.entry })
+      : engine.check(data.source, data.budget);
     const elapsed = (performance.now() - start) * 1000;
     postMessage({ type: "result", id: data.id, ...result, elapsed, memoryBytes: engine.memoryBytes });
   } catch (error) {

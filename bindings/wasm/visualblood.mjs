@@ -13,7 +13,7 @@ export const STATUS = Object.freeze({
   INTERNAL: 70,
 });
 
-const VERSION = 2;
+const VERSION = 3;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
@@ -43,12 +43,21 @@ export class VisualBlood {
 
   /** Checks a module without running it. */
   check(source, maxInstructions = 0) {
-    return this.#call(this.#exports.vb_wasm_check, source, maxInstructions);
+    return this.#call([source], maxInstructions, this.#exports.vb_wasm_check);
   }
 
-  /** Runs the public `Sub Main` of a module. A budget of 0 selects the engine default. */
-  run(source, maxInstructions = 0) {
-    return this.#call(this.#exports.vb_wasm_run, source, maxInstructions);
+  /**
+   * Runs a module. `options` is `{ maxInstructions, entry }`, or the budget alone.
+   *
+   * A budget of 0 selects the engine default. `entry` names a public procedure without
+   * parameters, as `Proc` or `Module.Proc`. Without it the public `Sub Main` runs. The value of a
+   * Function follows the program's own text in `output`.
+   */
+  run(source, options = {}) {
+    const { maxInstructions = 0, entry = "" } = typeof options === "object" ? options : { maxInstructions: options };
+    return entry.length === 0
+      ? this.#call([source], maxInstructions, this.#exports.vb_wasm_run)
+      : this.#call([source, entry], maxInstructions, this.#exports.vb_wasm_run_entry);
   }
 
   // Any call may grow memory, and growth detaches every older view. Never keep the result.
@@ -61,16 +70,25 @@ export class VisualBlood {
   }
 
   // If a call traps, the exception passes through and the instance must not be used again.
-  #call(fn, source, maxInstructions) {
+  #call(inputs, maxInstructions, fn) {
     const e = this.#exports;
-    const bytes = typeof source === "string" ? encoder.encode(source) : source;
-    const ptr = e.vb_alloc(bytes.length) >>> 0;
-    if (ptr === 0) {
-      return { status: STATUS.INTERNAL, output: "", diagnostics: "out of WebAssembly memory\n" };
+    const budget = BigInt(maxInstructions);
+    const blocks = []; // Pointer and length of each input, as `fn` takes them.
+    const release = () => {
+      for (let i = 0; i < blocks.length; i += 2) e.vb_free(blocks[i], blocks[i + 1]);
+    };
+    for (const input of inputs) {
+      const bytes = typeof input === "string" ? encoder.encode(input) : input;
+      const ptr = e.vb_alloc(bytes.length) >>> 0;
+      if (ptr === 0) {
+        release();
+        return { status: STATUS.INTERNAL, output: "", diagnostics: "out of WebAssembly memory\n" };
+      }
+      this.#view(ptr, bytes.length).set(bytes);
+      blocks.push(ptr, bytes.length);
     }
-    this.#view(ptr, bytes.length).set(bytes);
-    const status = fn(ptr, bytes.length, BigInt(maxInstructions)) >>> 0;
-    e.vb_free(ptr, bytes.length);
+    const status = fn(...blocks, budget) >>> 0;
+    release();
     return {
       status,
       output: this.#text(e.vb_wasm_out_ptr(), e.vb_wasm_out_len()),
