@@ -170,40 +170,64 @@ public static class Win {
         }
     }
 
-    static long Picture(Rectangle area, Bitmap image) {
+    // Every fourth pixel of a part of the screen.
+    static int[] Picture(Rectangle area, Bitmap image) {
         using (var g = Graphics.FromImage(image)) g.CopyFromScreen(area.Location, Point.Empty, area.Size);
         var data = image.LockBits(new Rectangle(Point.Empty, area.Size), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-        var row = new int[area.Width]; long hash = 17;
+        var row = new int[area.Width]; var all = new List<int>();
         for (int y = 0; y < area.Height; y += 4) {
             Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, row.Length);
-            for (int x = 0; x < row.Length; x += 4) hash = unchecked(hash * 1000003 + row[x]);
+            for (int x = 0; x < row.Length; x += 4) all.Add(row[x]);
         }
         image.UnlockBits(data);
-        return hash;
+        return all.ToArray();
     }
 
-    // Holds a key and watches a part of the screen: pictures seen, longest time without a new one, and
-    // pictures that still came later than 250 ms after the key went up. Empty without the focus.
+    static double Changed(int[] a, int[] b) {
+        int n = 0;
+        for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) n++;
+        return (double)n / a.Length;
+    }
+
+    // Different pictures of a part of the screen in some time. Empty without the focus.
+    public static double[] Watch(IntPtr window, int ms, Rectangle area) {
+        if (GetForegroundWindow() != window) return new double[0];
+        using (var image = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppArgb)) {
+            var last = Picture(area, image); int seen = 0;
+            var clock = Stopwatch.StartNew();
+            while (clock.ElapsedMilliseconds < ms) {
+                var now = Picture(area, image);
+                if (Changed(now, last) > 0) { seen++; last = now; }
+                Thread.Sleep(2);
+            }
+            return new double[] { seen };
+        }
+    }
+
+    // Holds a key that turns the player, and watches a part of the screen: pictures seen, the longest
+    // time without a new one, the median share of it that a picture changed, and the largest share
+    // that changed later than 250 ms after the key went up. Torches flicker then, but nothing turns.
     public static double[] Hold(IntPtr window, byte key, int ms, Rectangle area) {
         if (GetForegroundWindow() != window) return new double[0];
         using (var image = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppArgb)) {
-            long last = Picture(area, image);
-            int seen = 0, late = 0; double gap = 0, changed = 0;
+            var last = Picture(area, image); var shares = new List<double>();
+            double gap = 0, changed = 0, after = 0;
             var clock = Stopwatch.StartNew();
             keybd_event(key, 0, 1, UIntPtr.Zero);
             try {
                 while (clock.ElapsedMilliseconds < ms && GetForegroundWindow() == window) {
-                    long now = Picture(area, image);
-                    double t = clock.Elapsed.TotalMilliseconds;
-                    if (now != last) { seen++; last = now; gap = Math.Max(gap, t - changed); changed = t; }
-                    Thread.Sleep(4);
+                    var now = Picture(area, image);
+                    double t = clock.Elapsed.TotalMilliseconds, share = Changed(now, last);
+                    if (share > 0) { shares.Add(share); last = now; gap = Math.Max(gap, t - changed); changed = t; }
+                    Thread.Sleep(2);
                 }
                 gap = Math.Max(gap, clock.Elapsed.TotalMilliseconds - changed);
             } finally { keybd_event(key, 0, 3, UIntPtr.Zero); }
             Thread.Sleep(250);
             last = Picture(area, image);
-            for (int i = 0; i < 20; i++) { Thread.Sleep(20); long now = Picture(area, image); if (now != last) { late++; last = now; } }
-            return new double[] { seen, gap, late };
+            for (int i = 0; i < 20; i++) { Thread.Sleep(20); var now = Picture(area, image); after = Math.Max(after, Changed(now, last)); last = now; }
+            shares.Sort();
+            return new double[] { shares.Count, gap, shares.Count > 0 ? shares[shares.Count / 2] : 0, after };
         }
     }
 
@@ -266,9 +290,22 @@ try {
   $dog.Start()
   $script:root = [System.Windows.Automation.AutomationElement]::FromHandle($window)
   Await 'Run Live Race'
+  # The dungeon is behind the Welcome window from the start.
+  Await 'Bring Dungeon 3D to the front'
   $report.ready_ms = $clock.ElapsedMilliseconds
   $report.title = $root.Current.Name
   $report.names = @(Buttons | ForEach-Object { $_.Current.Name } | Where-Object { $_ })
+
+  if ($isFree) {
+    $null = [Win]::SetForegroundWindow($window)
+    Start-Sleep -Milliseconds 300
+    $client = [Win]::Client($window)
+    $scale = $client.Width / 1280.0
+    # The part of the dungeon that the Welcome window leaves free.
+    $part = New-Object Drawing.Rectangle ([int]($client.X + 120 * $scale)), ([int]($client.Y + 100 * $scale)), ([int](360 * $scale)), ([int](320 * $scale))
+    $live = [Win]::Watch($window, 2000, $part)
+    if ($live.Count) { $report.live_pictures = $live[0] / 2 }
+  }
 
   Press 'Run Live Race' ''
   Start-Sleep -Milliseconds 500
@@ -283,8 +320,7 @@ try {
   Press 'Start' 'Shut Down...'
   # The open menu hides everything under it, so an item closes it again.
   Press 'Dungeon 3D' 'New game'
-  # The dungeon looks around by itself at first.
-  Start-Sleep -Seconds 8
+  Start-Sleep -Milliseconds 500
 
   $report.real_input = 'not tried, because somebody uses the machine'
   if ($isFree) {
@@ -297,7 +333,7 @@ try {
     $held = [Win]::Hold($window, 0x27, 1500, $area)
     if ($held.Count) {
       $report.real_input = 'used'
-      $report.held = [ordered]@{ pictures = $held[0]; longest_pause_ms = $held[1]; pictures_after_release = $held[2] }
+      $report.held = [ordered]@{ pictures = $held[0]; longest_pause_ms = $held[1]; share_changed = $held[2]; share_after_release = $held[3] }
       if ([Win]::RightClick($window, [int]($client.X + 1200 * $scale), [int]($client.Y + 700 * $scale))) {
         Await 'Arrange Icons'
         Step 'the right button opened the menu'

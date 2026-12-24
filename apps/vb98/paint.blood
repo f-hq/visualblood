@@ -1,8 +1,8 @@
 /// Pixels: icons, the halftone wallpaper, blood drips and the pictures of the games.
 ///
-/// A canvas holds at most 256 strokes, so large pictures are split into strips. Every stroke is a
-/// horizontal bar, which the browser page paints as a plain rectangle. The wallpaper has far more
-/// dots than that, so it is a picture of its own.
+/// A canvas holds at most 256 strokes. Every stroke is a horizontal bar, which the browser page paints
+/// as a plain rectangle. The wallpaper and the dungeon have far more dots than that, so each of them is
+/// a picture of its own.
 namespace vb98
 
 pub fn rgb(hex: u32) -> ui.Color {
@@ -591,68 +591,40 @@ pub fn art(i: u64, zoom: f32) -> Art {
 
 // ---- Games ----
 
-/// The ten colours of a PALETTE command.
-priv fn palette(text: str) -> [ui.Color; 10] {
-    let out: [ui.Color; 10] = [rgb(0u32); 10]
+/// The colours of a PALETTE command, by their digit from 0 to f.
+priv fn palette(text: str) -> [u32; 16] {
+    let out: [u32; 16] = [dot_ink(0u32); 16]
     let words = text.split(" ")
-    for i in 0..std.num.min(words.len(), 10) {
+    for i in 0..std.num.min(words.len(), 16) {
         let hex = 0u32
         for b in std.bytes.of_str(words[i]) {
             if std.enc.hex_nibble(b) is .Some(digit) {
                 hex = (hex << 4) | digit.to_u32()
             }
         }
-        out[i] = rgb(hex)
+        out[i] = dot_ink(hex)
     }
     out
 }
 
-/// Columns of a picture that share a canvas. Each needs 32 bars at most.
-priv const COLUMNS: u64 = 8
-
-/// The digit that a column of a picture has most often.
-priv fn most_common(p: Picture, x: u64) -> u8 {
-    let counts: [u64; 16] = [0; 16]
-    let best: u64 = 0
-    for y in 0..p.height {
-        let digit = (p.at(x, y) & 0x0Fu8).to_u64()
-        counts[digit] = counts[digit] + 1
-        if counts[digit] > counts[best] {
-            best = digit
-        }
+/// The picture of a game with PIXELS, `width` by `height` dots large. Nothing in it is smooth.
+pub fn Picture.paint(p: Picture, width: u64, height: u64, mut out: [u32]) {
+    if p.width == 0 || p.height == 0 || out.len() != width * height {
+        return
     }
-    best.to_u8()
-}
-
-/// A picture of digits, `scale` points for each pixel. Each column is one long bar in its most common
-/// colour and short bars on top of it. A dithered picture needs only half as many bars that way.
-pub fn pixels(mut v: ui.View<Msg>, p: Picture, scale: f32) {
     let colours = palette(p.value("PALETTE"))
-    let width = std.num.min(p.width, 128)
-    let height = std.num.min(p.height, 62)
-    v.row("columns", ui.Box { h: .Fill }) { mut v =>
-        for part in 0..(width + COLUMNS - 1) / COLUMNS {
-            let first = part * COLUMNS
-            let count = std.num.min(COLUMNS, width - first)
-            v.canvas_static("part$part", ui.Size { w: count.to_f32() * scale, h: height.to_f32() * scale }) { mut c =>
-                for x in first..first + count {
-                    let ground = most_common(p, x)
-                    let left = (x - first).to_f32() * scale
-                    bar(mut c, left, 0.0, scale, height.to_f32() * scale, colours[ground.to_u64() % 10])
-                    let from: u64 = 0
-                    while from < height {
-                        let digit = p.at(x, from) & 0x0Fu8
-                        let to = from + 1
-                        while to < height && p.at(x, to) & 0x0Fu8 == digit {
-                            to = to + 1
-                        }
-                        if digit != ground {
-                            bar(mut c, left, from.to_f32() * scale, scale, (to - from).to_f32() * scale, colours[digit.to_u64() % 10])
-                        }
-                        from = to
-                    }
-                }
+    for y in 0..height {
+        let row = y * p.height / height
+        // Rows that are the same are copied.
+        if y > 0 && row == (y - 1) * p.height / height {
+            for x in 0..width {
+                out[y * width + x] = out[(y - 1) * width + x]
             }
+            continue
+        }
+        for x in 0..width {
+            let digit = std.enc.hex_nibble(p.at(x * p.width / width, row)) ?? 0u8
+            out[y * width + x] = colours[digit.to_u64()]
         }
     }
 }

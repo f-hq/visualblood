@@ -11,40 +11,76 @@ priv fn content_size(a: App, m: Metrics) -> ui.Size {
     match a {
         .Dungeon => {
             let scale = pixel_scale(m)
-            ui.Size { w: 96.0 * scale + 10.0, h: 60.0 * scale + 67.0 }
+            ui.Size { w: DUNGEON_W * scale + 10.0, h: DUNGEON_H * scale + 67.0 }
         },
         .Snake => ui.Size { w: 517.0, h: 446.0 },
         .Mines => ui.Size { w: 272.0, h: 384.0 },
-        .Probes => ui.Size { w: 388.0, h: 454.0 },
+        .Probes => ui.Size { w: 388.0, h: 438.0 },
         .Grep => ui.Size { w: std.num.min(room_w, 786.0), h: 361.0 },
         .Welcome => ui.Size { w: WELCOME_W, h: std.num.min(room_h, 512.0) },
-        .Runaway => ui.Size { w: 394.0, h: 151.0 },
+        .Runaway => ui.Size { w: 394.0, h: 140.0 },
         .Pad => ui.Size { w: std.num.min(room_w, 934.0), h: std.num.min(room_h, 612.0) },
-        .About => ui.Size { w: 394.0, h: 321.0 },
+        .About => ui.Size { w: 394.0, h: 262.0 },
     }
 }
+
+/// Pixels of the dungeon.
+priv const DUNGEON_W: f32 = 160.0
+priv const DUNGEON_H: f32 = 100.0
 
 /// Points for each pixel of the dungeon.
 priv fn pixel_scale(m: Metrics) -> f32 {
     if m.narrow {
         // The page puts every edge on a whole pixel of the screen, so any scale has no seams.
-        let high = (m.vh - m.taskbar - m.title - 170.0) / 60.0
-        return std.num.max(std.num.min((m.vw - 16.0) / 96.0, high), 1.0)
+        let high = (m.vh - m.taskbar - m.title - 170.0) / DUNGEON_H
+        return std.num.max(std.num.min((m.vw - 16.0) / DUNGEON_W, high), 1.0)
     }
-    let wide = (m.vw - 20.0) / 96.0
-    let high = (m.vh - m.taskbar - m.title - 74.0) / 60.0
-    std.num.max(std.f32.floor(std.num.min(std.num.min(wide, high), 6.0)), 1.0)
+    let wide = (m.vw - 20.0) / DUNGEON_W
+    let high = (m.vh - m.taskbar - m.title - 74.0) / DUNGEON_H
+    std.num.max(std.f32.floor(std.num.min(std.num.min(wide, high), if m.vw >= 1700.0 { 6.0 } else { 4.0 })), 1.0)
+}
+
+/// The picture of the dungeon as a window with `zoom` pixels for each point shows it, in bytes of red,
+/// green, blue and opacity, with its width and height. Its rows come in groups of the same.
+pub fn Desktop.dungeon_picture(s: Desktop, zoom: f32, desk: ui.Size) -> (Vec<u8>, u64, u64) {
+    let scale = pixel_scale(metrics(desk)) * zoom
+    let w = (DUNGEON_W * scale + 0.5).to_u64()
+    let h = (DUNGEON_H * scale + 0.5).to_u64()
+    let p = s.dungeon.picture
+    if p.width == 0 || p.height == 0 {
+        return ([], 0, 0)
+    }
+    let small: Vec<u32> = Vec.filled(w * p.height, 0u32)
+    p.paint(w, p.height, mut small)
+    let bytes = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        let row = y * p.height / h
+        if y > 0 && row == (y - 1) * p.height / h {
+            let from = (y - 1) * w * 4
+            for i in from..from + w * 4 {
+                bytes.push(bytes[i])
+            }
+            continue
+        }
+        for pixel in small[row * w..(row + 1) * w] {
+            bytes.push((pixel & 0xFFu32).to_u8())
+            bytes.push(((pixel >> 8u32) & 0xFFu32).to_u8())
+            bytes.push(((pixel >> 16u32) & 0xFFu32).to_u8())
+            bytes.push((pixel >> 24u32).to_u8())
+        }
+    }
+    (bytes, w, h)
 }
 
 /// Share of the free space to the left of a new window and above it.
 priv fn first_place(a: App) -> (f32, f32) {
     match a {
-        .Dungeon => (0.17, 0.3),
+        .Dungeon => (0.17, 0.1),
         .Snake => (0.42, 0.62),
         .Mines => (0.95, 0.14),
         .Probes => (0.42, 0.3),
         .Grep => (0.55, 0.35),
-        .Welcome => (0.5, 0.45),
+        .Welcome => (0.8, 0.8),
         .Runaway => (0.5, 0.4),
         .Pad => (0.5, 0.5),
         .About => (0.5, 0.35),
@@ -93,12 +129,14 @@ priv fn view_source(mut v: ui.View<Msg>, m: Metrics, a: App) {
     button(mut v, m, "source", "View / Edit .bas", 103.0, .ViewSource(a))
 }
 
-/// Four buttons for a touch screen. A press holds the direction and a tap moves on for a moment.
-priv fn pad_buttons(mut v: ui.View<Msg>) {
+/// Buttons for a touch screen. A press holds the direction and a tap moves on for a moment. `fires`
+/// adds one that casts.
+priv fn pad_buttons(mut v: ui.View<Msg>, fires: bool) {
     v.row("pad", ui.Box { gap: 8.0, justify: .Center, pad: ui.Insets { top: 8.0, bottom: 2.0 } }) { mut v =>
-        let names: [(str, str, u32); 4] = [("left", "Left", LEFT), ("up", "Up", FORWARD), ("down", "Down", BACK), ("right", "Right", RIGHT)]
+        let names: [(str, str, u32); 5] = [("left", "Left", LEFT), ("up", "Up", FORWARD), ("down", "Down", BACK), ("right", "Right", RIGHT), ("fire", "Fire", FIRE)]
         for n in names {
             let key = n.2
+            if key == FIRE && !fires { continue }
             v.col(n.0, ui.Box { w: .Fixed(60.0), h: .Fixed(48.0) }) { mut v =>
                 let frame = open_edge(mut v, "a", .Fill, .Fill, .Raised, FACE_COLOUR, true)
                 v.canvas_static("sign", ui.Size { w: 56.0, h: 44.0 }) { mut c => arrow(mut c, key) }
@@ -123,6 +161,11 @@ priv fn arrow(mut c: ui.canvas.Ctx, key: u32) {
         match key {
             LEFT => bar(mut c, 22.0 + d * 2.0, 21.0 - d, 2.0, 2.0 + d * 2.0, rgb(INK)),
             RIGHT => bar(mut c, 34.0 - d * 2.0, 21.0 - d, 2.0, 2.0 + d * 2.0, rgb(INK)),
+            FIRE => {
+                // A drop of blood
+                bar(mut c, 27.0 - d, 12.0 + d * 2.0, 2.0 + d * 2.0, 2.0, rgb(BLOOD))
+                bar(mut c, 20.0 + d * 0.5, 26.0 + d, 16.0 - d, 1.0, rgb(BLOOD))
+            },
             FORWARD => bar(mut c, 27.0 - d, 15.0 + d * 2.0, 2.0 + d * 2.0, 2.0, rgb(INK)),
             _ => bar(mut c, 27.0 - d, 28.0 - d * 2.0, 2.0 + d * 2.0, 2.0, rgb(INK)),
         }
@@ -138,22 +181,25 @@ priv fn dungeon(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
         view_source(mut v, m, .Dungeon)
         if m.narrow {
             button(mut v, m, "map", "Map", 50.0, .Press(MAP))
-        } else {
-            let style = font(mut v, TEXT, SANS, .Left, 0x3C3234u32)
-            label(mut v, "keys", "Arrow keys or WASD walk. Q and E step aside. M hides the map.", .Fill, 16.0, style)
         }
     }
     v.row("place", ui.Box { justify: .Center }) { mut v =>
         let frame = open_bevel(mut v, "well", .Hug, .Hug, .Sunken, INK)
-        v.col("picture", ui.Box { w: .Fixed(96.0 * scale), h: .Fixed(60.0 * scale) }) { mut v => pixels(mut v, s.dungeon.picture, scale) }
+        v.image("picture", ui.Size { w: DUNGEON_W * scale, h: DUNGEON_H * scale }, s.screen)
+        v.decorative()
         close_bevel(mut v, move frame)
     }
     if m.narrow {
-        pad_buttons(mut v)
+        pad_buttons(mut v, true)
     }
     let rate = s.dungeon.rate()
-    let speed = if rate > 0 { ", $rate FPS" } else { "" }
-    status(mut v, "${timing(s.dungeon)}$speed", if m.narrow { "" } else { compiled(s.dungeon, "raycaster3d.bas") }, 260.0)
+    let speed = "${timing(s.dungeon)}${if rate > 0 { ", $rate FPS" } else { "" }}"
+    let hint = s.dungeon.picture.value("HINT")
+    if m.narrow {
+        status(mut v, if hint == "" { speed } else { hint }, "", 0.0)
+    } else {
+        status(mut v, if hint == "" { "WASD Move   Q E Sidestep   Space Fire   F Open   M Map" } else { hint }, speed, 270.0)
+    }
 }
 
 priv fn timing(g: Game) -> str {
@@ -203,7 +249,7 @@ priv fn snake(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
         close_bevel(mut v, move frame)
     }
     if m.narrow {
-        pad_buttons(mut v)
+        pad_buttons(mut v, false)
     }
     let hint = p.value("HINT")
     if m.narrow {
@@ -371,8 +417,7 @@ priv fn probes(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
         close_bevel(mut v, move frame)
     }
     v.col("note", ui.Box { pad: ui.Insets { left: 6.0, top: 7.0, right: 6.0, bottom: 3.0 } }) { mut v =>
-        plain(mut v, "one", "Excel column: a recording of ${vb98.sources.EXCEL_HOST}.", .Fill)
-        plain(mut v, "two", "Each value follows its VarType.", .Fill)
+        plain(mut v, "one", "Excel column: ${vb98.sources.EXCEL_HOST}", .Fill)
     }
     status(mut v, if s.probes_us > 0u32 { "VBA report ${grouped("${s.probes_us}")} \u{B5}s" } else { "VbaProbes.bas" }, "", 0.0)
 }
@@ -496,7 +541,7 @@ priv fn grep(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
             let big = font(mut v, if m.narrow { 13.0 } else { 20.0 }, SANS_BOLD, .Left, BLOOD_DEEP)
             let count = if is_done { "${grouped(g.matches)} of ${grouped("$LOG_LINES")} lines contain \"${g.searched}\"" } else { "Writing a log." }
             label(mut v, "count", count, .Fill, 26.0, big)
-            plain(mut v, "time", if is_done { "${milliseconds_text(g.search_us)} ms in VBA, with the copy of the log" } else { "" }, .Fill)
+            plain(mut v, "time", if is_done { "${milliseconds_text(g.search_us)} ms in VBA" } else { "" }, .Fill)
         }
         let frame = open_bevel(mut v, "speed", .Fixed(if m.narrow { 116.0 } else { 178.0 }), .Fixed(46.0), .Sunken, 0x100002u32)
         v.row("read", ui.Box { h: .Fill, align: .Center, gap: 5.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
@@ -530,12 +575,7 @@ priv fn runaway(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
         icon(mut v, "skull", .Skull, 3.0, m.has_art)
         v.col("words", ui.Box {}) { mut v =>
             for i in 0..4 {
-                let line = [
-                    "This macro loops forever, raises an error each time",
-                    "and ignores it. It gets 1,000,000 instructions.",
-                    "Then it stops, whether it wants to or not.",
-                    "",
-                ][i]
+                let line = ["", "An endless loop that ignores every error.", "Budget: 1,000,000 instructions.", ""][i]
                 v.col_ix(i, ui.Box {}) { mut v => plain(mut v, "line", line, .Fill) }
             }
         }
@@ -555,14 +595,7 @@ priv fn about(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
         v.col("words", ui.Box {}) { mut v =>
             let big = font(mut v, 20.0, SANS_BOLD, .Left, BLOOD_DEEP)
             label(mut v, "product", "Visual Blood 98", .Fill, 28.0, big)
-            let lines: [str; 3] = if s.is_native {
-                ["Windows, games and the Visual Basic engine are", "one program, written in Blood. The games have no", "access to files, the network or other programs."]
-            } else {
-                ["Windows, games and the Visual Basic engine are", "one WebAssembly module, written in Blood. It has", "no access to anything outside its own memory."]
-            }
-            plain(mut v, "one", lines[0], .Fill)
-            plain(mut v, "two", lines[1], .Fill)
-            plain(mut v, "three", lines[2], .Fill)
+            plain(mut v, "one", "Classic Visual Basic, written in Blood.", .Fill)
         }
     }
     v.row("place", ui.Box { pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
@@ -574,8 +607,8 @@ priv fn about(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
             if s.is_native { ("HTML, JavaScript", "None") } else { ("Packed with gzip", if s.facts.packed > 0u32 { "${grouped("${s.facts.packed}")} bytes" } else { "" }) },
             if s.is_native { ("Browser", "None") } else { ("Host imports", "0") },
             ("Compiler", "Blood 0.0.21"),
-            ("Excel comparison", "114 of 114 test programs match"),
-            ("VBScript", "18 of 18 scripts match"),
+            ("Excel comparison", "134 of 134 test programs match"),
+            ("VBScript", "24 of 24 scripts match"),
         ]
         v.col("rows", ui.Box { h: .Hug }) { mut v =>
             for i in 0..rows.len {
@@ -583,10 +616,6 @@ priv fn about(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
             }
         }
         close_bevel(mut v, move frame)
-    }
-    v.col("note", ui.Box { pad: ui.Insets { left: 6.0, top: 9.0, right: 6.0, bottom: 5.0 } }) { mut v =>
-        plain(mut v, "one", if s.is_native { "Every game is a .bas file, and" } else { "The page measured both sizes in this browser. Every game" }, .Fill)
-        plain(mut v, "two", if s.is_native { "compiled once when its window opens." } else { "is a .bas file, compiled once when its window opens." }, .Fill)
     }
 }
 
@@ -762,27 +791,34 @@ priv fn diagnostic(mut v: ui.View<Msg>, line: str) {
 priv const CODE: f32 = 13.0
 
 priv fn editor(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
-    let p = s.pad
     let line_h: f32 = if m.narrow { 24.0 } else { 19.0 }
     let is_live = takes_text(s, .Pad)
     v.col("editor", ui.Box { h: .Fill }) { mut v =>
         let frame = open_bevel(mut v, "well", .Fill, .Fill, .Sunken, PAPER)
         v.scroll("lines", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
-            let quiet = font(mut v, 11.0, CODE_FACE, .Right, 0xB0A4A5u32)
-            let current = font(mut v, 11.0, CODE_FACE, .Right, BLOOD)
-            for i in 0..p.lines.len() {
-                v.row_ix(i, ui.Box { h: .Fixed(line_h), align: .Center, gap: 6.0 }) { mut v =>
-                    label(mut v, "number", "${i + 1}", .Fixed(28.0), 15.0, if i == p.line { current } else { quiet })
-                    v.decorative()
-                    if i == p.line && is_live {
-                        active_line(mut v, p, line_h)
-                    } else {
-                        code_line(mut v, i, p.lines[i], line_h, letter_width(s, CODE))
-                    }
-                }
-            }
+            // A long program is laid out again only when something changed, and not for each picture of the
+            // dungeon behind this window.
+            let rev = (s.touched * 4) | (if is_live { 1 } else { 0 }) | (if m.narrow { 2 } else { 0 })
+            v.col_rev("code", rev, ui.Box { h: .Hug }) { mut v => code_lines(mut v, s, line_h, is_live) }
         }
         close_bevel(mut v, move frame)
+    }
+}
+
+priv fn code_lines(mut v: ui.View<Msg>, s: Desktop, line_h: f32, is_live: bool) {
+    let p = s.pad
+    let quiet = font(mut v, 11.0, CODE_FACE, .Right, 0xB0A4A5u32)
+    let current = font(mut v, 11.0, CODE_FACE, .Right, BLOOD)
+    for i in 0..p.lines.len() {
+        v.row_ix(i, ui.Box { h: .Fixed(line_h), align: .Center, gap: 6.0 }) { mut v =>
+            label(mut v, "number", "${i + 1}", .Fixed(28.0), 15.0, if i == p.line { current } else { quiet })
+            v.decorative()
+            if i == p.line && is_live {
+                active_line(mut v, p, line_h)
+            } else {
+                code_line(mut v, i, p.lines[i], line_h, letter_width(s, CODE))
+            }
+        }
     }
 }
 
@@ -909,7 +945,7 @@ priv fn active_line(mut v: ui.View<Msg>, p: Scratchpad, h: f32) {
 /// Identity of the text field in line `line`: the keys of the boxes around it, from the outside.
 pub fn field_id(line: u64) -> ui.Id {
     let id = ui.key("root").index(App.Pad.index())
-    for name in ["window", "b", "c", "d", "e", "inside", "body", "content", "work", "editor", "well", "b", "c", "d", "e", "lines"] {
+    for name in ["window", "b", "c", "d", "e", "inside", "body", "content", "work", "editor", "well", "b", "c", "d", "e", "lines", "code"] {
         id = id.child(name)
     }
     id.index(line).child("field")

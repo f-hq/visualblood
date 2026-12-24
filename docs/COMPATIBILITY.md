@@ -2,11 +2,11 @@
 
 ## TL;DR
 
-Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 114 test cases and 12 probes it gives the same results as Microsoft Excel, on 18 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
+Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 134 test cases and 12 probes it gives the same results as Microsoft Excel, on 24 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
 Those results cover 64-bit VBA 7.1 and VBScript only. For 32-bit VBA, VBA 6 and VB6 no Microsoft product was at hand, so their rules follow the documentation.
 A real macro often uses something that is missing. It then stops before it runs, with exit code 6 and the name of the feature. The engine knows [every name of the VBA library](#names-of-the-library), also those that it cannot run.
 
-This page describes the first release candidate, with the engine of revision `351a66e`. `make check-rc1` checks it, and runs the [commands](#commands) in a fresh clone.
+This page describes the first release candidate, with the engine of revision `3674b37`. `make check-rc1` checks it, and runs the [commands](#commands) in a fresh clone.
 
 ## Labels
 
@@ -21,8 +21,8 @@ A measured feature matches in the cases that were tried. Other uses of it can st
 
 | Reference | Version | Recorded results |
 |---|---|---|
-| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [114 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 probes](../tests/probes/observations/vba71-win64-excel-en-SG.json), [letters](../tests/fixtures/letters/pairs.json) |
-| Windows Script Host, 64 bits | VBScript 10.0.26100.8457 | [18 scripts](../tests/conformance/observations/vbscript-win64-en-SG.json) |
+| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [134 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 probes](../tests/probes/observations/vba71-win64-excel-en-SG.json), [letters](../tests/fixtures/letters/pairs.json) |
+| Windows Script Host, 64 bits | VBScript 10.0.26100.8457 | [24 scripts](../tests/conformance/observations/vbscript-win64-en-SG.json) |
 | Microsoft Word, 64 bits | 16.0.20729.20116 | [35 scenarios](../tests/host/observations/word-win64-en-SG.json) |
 
 All of them ran on one Windows 11 machine with the locale en-SG. The [test guide](TESTING.md) describes how a result is recorded.
@@ -33,16 +33,17 @@ One engine runs all dialects. `--dialect` and `--target` select the profile. The
 
 | Feature | `vba71` win64 | `vba71` win32 | `vba6` | `vb6` | `vbscript` |
 |---|---|---|---|---|---|
-| Numbers: arithmetic, overflow, rounding, `Mod`, `\`, `^` | Measured, 17 cases | Prediction only | Prediction only | Prediction only | Measured |
-| Variant values, `Empty`, `Null`, comparison | Measured, 12 | Prediction only | Prediction only | Prediction only | Measured |
+| Numbers: arithmetic, overflow, rounding, `Mod`, `\`, `^`, `Sin`, `Log`, `Rnd` | Measured, 20 cases | Prediction only | Prediction only | Prediction only | Measured |
+| Variant values, `Empty`, `Null`, comparison, `Single` | Measured, 13 | Prediction only | Prediction only | Prediction only | Measured |
 | `Not`, `And`, `Or`, `Xor` | Measured, 7 | Prediction only | Prediction only | Prediction only | Measured |
-| Strings: `&`, `+`, `Mid`, `Left`, `Trim`, `InStr`, `UCase` | Measured, 11 | Prediction only | Prediction only | Prediction only | Measured |
+| Strings: `&`, `+`, `Mid`, `Trim`, `InStr`, `UCase`, `Split`, `Join`, `Chr`, `Like` | Measured, 17 | Prediction only | Prediction only | Prediction only | Measured |
 | `ByRef`, `ByVal`, arguments in extra parentheses | Measured, 4 | Prediction only | Prediction only | Prediction only | Measured |
-| Arrays with one dimension, `ReDim Preserve` | Measured, 4 | Prediction only | Prediction only | Prediction only | Measured |
-| `If`, `For`, `Do`, `Select Case`, `Exit` | Measured, 8 | Prediction only | Prediction only | Prediction only | Measured |
+| `Optional`, `IsMissing`, named arguments | Measured, 2 | Prediction only | Prediction only | Prediction only | Not in the language |
+| Arrays with up to 60 dimensions, in a Variant and as a parameter, `Array`, `ReDim Preserve`, `Erase` | Measured, 10 | Prediction only | Prediction only | Prediction only | Measured |
+| `If`, `IIf`, `For`, `Do`, `Select Case`, `Exit` | Measured, 9 | Prediction only | Prediction only | Prediction only | Measured |
 | `On Error`, `Err` | Measured, 12 | Prediction only | Prediction only | Prediction only | Measured |
 | `Const`, and the constants of the library | Measured, 5 | Prediction only | Prediction only | Prediction only | Measured |
-| Classes, `New`, `Set`, `Property`, `Class_Terminate` | Measured, 14 | Prediction only | Prediction only | Prediction only | Measured |
+| Classes, `New`, `Set`, `Property`, `Class_Terminate` | Measured, 15 | Prediction only | Prediction only | Prediction only | Measured |
 | Default members | Measured, 2 | Prediction only | Prediction only | Prediction only | Measured |
 | `For Each` | Measured, 5 | Prediction only | Prediction only | Prediction only | Measured, arrays only |
 | Several modules, module-level variables | Measured, 2 | Prediction only | Prediction only | Prediction only | Unsupported, one file |
@@ -59,21 +60,21 @@ For `vba71` win32, `vba6` and `vb6`, ten [fixtures](../tests/fixtures/profiles/e
 
 ### Unsupported in every dialect that has it
 
-- Types `Single`, `Currency`, `Date`, `Byte` and `Decimal`, date literals, `Enum`, `Type` and fixed-length strings.
-- Arrays with several dimensions, array parameters, arrays in a VBA Variant, and `Erase`.
-- `Optional` and `ParamArray` parameters. Named arguments work for a `Collection` only.
+- Types `Currency`, `Date`, `Byte` and `Decimal`, date literals, `Enum`, `Type` and fixed-length strings.
+- `ParamArray` parameters.
+- The elements of an array declared `As New`: they stay `Nothing`, and using one raises Error 91.
 - `Implements`, and classes with a default instance.
-- `Like`, `Option Compare`, `GoSub`, `LSet`, `Mid` as a statement, `DefInt`, and type characters after a name, as in `a%`.
+- `Option Compare`, `GoSub`, `LSet`, `Mid` as a statement, `DefInt`, and type characters after a name, as in `a%`.
 - `AddressOf`, and forms and controls of any kind.
 - In VBScript: `Execute`, `Eval`, `RegExp`, `CreateObject`, and every member of `WScript` except `Echo`.
 - VB5 and earlier, VB.NET and QuickBASIC are not planned for this engine.
 
 ## Library functions
 
-These work in all dialects: `Abs`, `CBool`, `CDbl`, `CInt`, `CLng`, `CStr`, `CVar`, `CVErr`, `Fix`, `InStr` with up to three arguments, `Int`, `IsArray`, `IsEmpty`, `IsError`, `IsNull`, `IsObject`, `LBound`, `LCase`, `Left`, `Len`, `LTrim`, `Mid`, `Replace`, `Right`, `RTrim`, `Sgn`, `Space`, `Sqr`, `Str`, `Trim`, `TypeName`, `UBound`, `UCase` and `VarType`.
-`CLngLng` works in 64-bit VBA and `CLngPtr` in VBA 7. VBScript itself has no `CVar`, `CVErr`, `IsError` and `Str`, so a script that calls one gets Error 13, or Error 500 with `Option Explicit`, as in `cscript.exe`.
+These work in all dialects: `Abs`, `Array`, `Asc`, `AscW`, `Atn`, `CBool`, `CDbl`, `Chr`, `ChrW`, `CInt`, `CLng`, `Cos`, `CSng`, `CStr`, `Exp`, `Fix`, `InStr`, `InStrRev`, `Int`, `IsArray`, `IsEmpty`, `IsNull`, `IsObject`, `Join`, `LBound`, `LCase`, `Left`, `Len`, `Log`, `LTrim`, `Mid`, `Randomize`, `Replace` with three arguments, `Right`, `Rnd`, `Round`, `RTrim`, `Sgn`, `Sin`, `Space`, `Split`, `Sqr`, `String`, `StrReverse`, `Tan`, `Trim`, `TypeName`, `UBound`, `UCase` and `VarType`. `InStr` and `InStrRev` take `vbTextCompare`.
+VBA also has `CVar`, `CVErr`, `IIf`, `IsError`, `IsMissing` and `Str`. `CLngLng` works in 64-bit VBA and `CLngPtr` in VBA 7. A script that calls one of these gets Error 13, or Error 500 with `Option Explicit`, as in `cscript.exe`.
 
-All other library functions are unsupported. Macros often need these: `Array`, `Asc`, `Chr`, `DateAdd`, `Format`, `Hex`, `IIf`, `InStrRev`, `IsNumeric`, `Join`, `MsgBox`, `Now`, `Rnd`, `Round`, `Split`, `StrComp`, `Timer` and `Val`.
+All other library functions are unsupported. Macros often need these: `CByte`, `CCur`, `CDate`, `DateAdd`, `Filter`, `Format`, `Hex`, `IsDate`, `IsNumeric`, `MsgBox`, `Now`, `StrComp`, `StrConv`, `Timer` and `Val`.
 
 **Constants.** All 272 constants of the VBA library, such as `vbTextCompare` and `vbYes`, have the value and the `VarType` that Excel gives them. VBScript has its own set, and its values were recorded with `cscript.exe`.
 
@@ -332,7 +333,7 @@ The other builds and checks:
 | WebAssembly module, interface 5 | Yes | Yes | Yes | No | 64-bit VBA 7.1 |
 | Desktop, `vb98.wasm` or [a native program](#the-desktop-without-a-browser) | Yes | No | For its games | No | 64-bit VBA 7.1 |
 
-The first four ran the same 121 programs: the 114 Excel cases, the probes and 6 programs that must fail. Exit code, output and error text were the same bytes in all of them.
+The first four ran the same 141 programs: the 134 Excel cases, the probes and 6 programs that must fail. Exit code, output and error text were the same bytes in all of them.
 A session keeps module-level variables from call to call. Its arguments go in as text, and a parameter must be `ByVal`.
 The limits have the same defaults everywhere. JavaScript can change the instruction limit only, `vb` that one and the memory, and C and Rust all five.
 
@@ -347,16 +348,16 @@ target/vb98-native
 
 | System | State |
 |---|---|
-| Windows 11 x86-64 | `vb98.exe` builds: one file of 3,158,528 bytes. Its Direct3D 12 code drew the desktop on an NVIDIA graphics card, without a window and with exit code 0. The real window opens in about 0.3 s, and it answered every message within 80 ms while its buttons were pressed |
+| Windows 11 x86-64 | `vb98.exe` builds: one file of about 3.3 MB. Its Direct3D 12 code drew the desktop on an NVIDIA graphics card, without a window and with exit code 0. The real window opens in about 0.3 s, and it answered every message within 150 ms while its buttons were pressed |
 | Linux arm64 | Builds. Without the window libraries it says so and ends with exit code 2, which is all that was tried here |
 | macOS | Untested |
 
 - **Windows** needs nothing but its own files and `VCRUNTIME140.dll`, which Microsoft's Visual C++ runtime installs. [The script](../tools/build-vb98-native.sh) builds on a Windows machine over SSH: `VB_REF_HOST=<ssh alias> tools/build-vb98-native.sh --windows`.
 - **Linux** needs `wgpu_native`, FreeType, HarfBuzz, Fontconfig, xkbcommon, and Wayland or XCB, with their headers when it is built.
-- **Mouse and keys on Windows.** Blood 0.0.21 does not report the right mouse button and the release of a key there. [keyboard.blood](../apps/vb98-native/keyboard.blood) asks Windows for both, and only while the desktop has the focus. In a test that held a key for 1.5 s, the dungeon showed 44 pictures and never stood still for more than 60 ms. Without this part it showed 7 and stopped. Ctrl and a click, or Shift and F10, also open the menus of a right click. On Linux a held key walks on with each repeat of the keyboard.
-- **Direct3D takes 4,096 strokes for a frame** and drops the rest, which are the topmost ones. Icons, the logo and the name on the Start menu are therefore pictures in a native window. The logo, the dungeon and the open Start menu together need about 2,250 strokes, and all windows at once about 3,300.
+- **Mouse and keys on Windows.** Blood 0.0.21 does not report the right mouse button and the release of a key there. [keyboard.blood](../apps/vb98-native/keyboard.blood) asks Windows for both, and only while the desktop has the focus. In a test that held a key for 1.5 s, the dungeon showed 44 pictures and never stood still for more than 50 ms. Without this part it showed 7 and stopped. Ctrl and a click, or Shift and F10, also open the menus of a right click. On Linux a held key walks on with each repeat of the keyboard.
+- **Direct3D takes 4,096 strokes for a frame** and drops the rest, which are the topmost ones. Icons, the logo and the name on the Start menu are therefore pictures in a native window, and so is each frame of the dungeon. The desk at the start needs about 150 strokes, and all windows at once about 1,250.
 - **Stalls.** The program writes a line to the error output for each message that takes 100 ms or more: `vb98.exe 2> log.txt`.
-- **The check.** `VB_REF_HOST=<ssh alias> tools/check-vb98-windows.sh` draws three scenes on the graphics card, counts the strokes and looks for the logo, the name on the Start menu and its icons in the pictures. With `--interactive` it opens the window on the desktop of that machine, reads and presses its buttons through UI Automation, and fails when the window does not answer for 500 ms.
+- **The check.** `VB_REF_HOST=<ssh alias> tools/check-vb98-windows.sh` draws three scenes on the graphics card, counts the strokes and looks for the logo, the dungeon, the name on the Start menu and its icons in the pictures. With `--interactive` it opens the window on the desktop of that machine, reads and presses its buttons through UI Automation, holds a key, watches the dungeon move, and fails when the window does not answer for 500 ms.
 - **Access.** The program may read the clock and its arguments, and write to the terminal. The package `vb98` in it still has no capability.
 
 ## Reproducible builds

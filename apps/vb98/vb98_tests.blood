@@ -14,6 +14,7 @@ const CTRL: u32 = 8u32
 
 fn Rig.open(w: f32, h: f32) -> Rig {
     let rig = Rig { desktop: Desktop.new(true), surface: ui.web.Surface.open<Msg>(w, h, true) }
+    rig.desktop.resize(ui.Size { w, h })
     rig.step(0u32, 0u32, 0i32, 0i32)
     rig
 }
@@ -179,42 +180,151 @@ test "nothing that a window shows is outside of it" {
     }
 }
 
+/// A number of the state of the dungeon: 0 and 1 are the place, 2 is the angle.
+fn Rig.dungeon(r: Rig, i: u64) -> u64 {
+    let numbers = r.desktop.dungeon.state.split(" ")
+    number(numbers[i])
+}
+
 test "the dungeon turns and walks while a key is held" {
     let r = Rig.open(1280.0, 800.0)
     r.launch(.Dungeon)
     assert r.desktop.dungeon.failure == ""
-    let start = r.desktop.dungeon.state.clone()
-    assert r.desktop.dungeon.picture.cells.len() == 96 * 60
-    assert r.strokes() > 1500u32
+    let p = r.desktop.dungeon.picture
+    assert p.width == 160 && p.height == 100 && p.cells.len() == 16_000
+    let (x, angle) = (r.dungeon(0), r.dungeon(2))
+    // With reduced motion nothing moves before the first key.
+    r.wait(200)
+    assert r.dungeon(0) == x && r.dungeon(2) == angle
     r.key(ui.engine.HOST_KEY_UP)
     r.wait(200)
-    let moved = r.desktop.dungeon.state.clone()
-    assert moved[0..5] != start[0..5]
+    let moved = r.dungeon(0)
+    assert moved > x
     r.key((RELEASED + FORWARD).to_i32())
     r.wait(100)
-    let stopped = r.desktop.dungeon.state.clone()
+    let stopped = r.dungeon(0)
+    let frames = r.desktop.dungeon.frames
     r.wait(200)
-    assert r.desktop.dungeon.state == stopped
+    // The world goes on without the player.
+    assert r.dungeon(0) == stopped && r.desktop.dungeon.frames > frames + 3
     // The letter d turns right.
     r.key(0x64i32)
-    assert r.desktop.dungeon.state[10..15] != stopped[10..15]
     r.key((RELEASED + RIGHT).to_i32())
+    r.wait(40)
+    // A press that is over before the next picture counts too.
+    assert r.dungeon(2) == angle + 12
 }
 
-test "the buttons on a phone walk for a moment" {
+test "Space casts, F opens a door and M hides the map" {
+    let r = Rig.open(1280.0, 800.0)
+    r.launch(.Dungeon)
+    r.key(0x20i32)
+    r.wait(50)
+    // The number of pictures that the bolt has left.
+    assert r.dungeon(15) > 0
+    r.key((RELEASED + FIRE).to_i32())
+    assert r.desktop.held == 0u32
+    // Also after a click on a button, which has the focus then.
+    let button = r.icon("New game")
+    r.click_at(button.x + 20.0, button.y + 10.0, 0u32)
+    r.wait(50)
+    assert r.dungeon(15) == 0
+    r.key(0x20i32)
+    r.wait(50)
+    assert r.dungeon(15) > 0
+    r.key((RELEASED + FIRE).to_i32())
+    assert r.dungeon(3) == 1
+    r.key(0x6Di32)
+    r.wait(100)
+    assert r.dungeon(3) == 0
+    // In front of the first door, which looks to the east.
+    let numbers = r.desktop.dungeon.state.split(" ")
+    numbers[0] = "5632"
+    numbers[1] = "3584"
+    numbers[2] = "0"
+    r.desktop.dungeon.state = std.text.join(numbers, " ")
+    let first: u64 = 17
+    assert r.dungeon(first) == 0
+    r.key(0x66i32)
+    r.wait(40)
+    assert r.dungeon(first) > 0
+}
+
+test "the desk opens with the live dungeon behind the Welcome window" {
+    let r = Rig.open(1280.0, 800.0)
+    r.desktop.reduced = false
+    r.key(WELCOME_KEY.to_i32())
+    assert r.desktop.stack.len() == 2 && r.desktop.front() == .Some(.Welcome)
+    let m = metrics(ui.Size { w: 1280.0, h: 800.0 })
+    let (back, over) = (window_rect(r.desktop, .Dungeon, m), window_rect(r.desktop, .Welcome, m))
+    assert over.x > back.x + 200.0 && over.y > back.y + 60.0 && over.x < back.right() && over.y < back.bottom()
+    // It moves, and nobody is hurt in it.
+    let (frames, angle) = (r.desktop.dungeon.frames, r.dungeon(2))
+    r.wait(1000)
+    assert r.desktop.dungeon.frames > frames + 20 && r.dungeon(2) != angle && r.dungeon(4) == 100
+    // One click brings it to the front.
+    r.click_at(back.x + 60.0, back.y + 200.0, 0u32)
+    assert r.desktop.front() == .Some(.Dungeon)
+    // A phone shows the Welcome window alone, and nothing runs behind it.
+    let phone = Rig.open(390.0, 844.0)
+    phone.desktop.reduced = false
+    phone.key(WELCOME_KEY.to_i32())
+    assert phone.desktop.stack.len() == 1 && phone.desktop.dungeon.frames == 0
+}
+
+test "the buttons on a phone walk for a moment, and one casts" {
     let r = Rig.open(390.0, 844.0)
     r.launch(.Dungeon)
-    let start = r.desktop.dungeon.state.clone()
+    let start = r.dungeon(0)
     r.press("Up")
     r.wait(400)
-    let after = r.desktop.dungeon.state.clone()
-    assert after != start
+    let after = r.dungeon(0)
+    assert after > start
     r.wait(200)
-    assert r.desktop.dungeon.state == after
+    assert r.dungeon(0) == after
+    r.press("Fire")
+    r.wait(50)
+    assert r.dungeon(15) > 0
     r.press("Close")
     r.launch(.Snake)
+    assert !r.has("Fire")
     r.press("Down")
     assert r.desktop.snake.picture.value("HINT") == ""
+}
+
+test "the end of the dungeon is a message, and OK starts it again" {
+    let r = Rig.open(1280.0, 800.0)
+    r.launch(.Dungeon)
+    let numbers = r.desktop.dungeon.state.split(" ")
+    numbers[4] = "0"
+    r.desktop.dungeon.state = std.text.join(numbers, " ")
+    r.key(ui.engine.HOST_KEY_UP)
+    let .Some(n) = r.desktop.notice else {
+        assert false
+        return
+    }
+    assert n.text.starts_with("The keep has claimed you.")
+    r.press("OK")
+    assert r.desktop.notice.is_none() && r.dungeon(4) == 100
+}
+
+test "a picture has sixteen colours and keeps its pixels sharp at every size" {
+    let p = Picture { width: 2, height: 1, cells: [0x31u8, 0x66u8] }
+    p.values.insert("PALETTE", "#000000 #010203 #0 #0 #0 #0 #0 #0 #0 #0 #0 #0 #0 #0 #0 #a0b0c0")
+    let out: Vec<u32> = Vec.filled(6 * 2, 0u32)
+    p.paint(6, 2, mut out)
+    for y in 0..2 {
+        for x in 0..6 {
+            assert out[y * 6 + x] == (if x < 3 { 0xFF030201u32 } else { 0xFFC0B0A0u32 })
+        }
+    }
+    let desktop = Desktop.new(false)
+    let (none, _w, _h) = desktop.dungeon_picture(2.0, ui.Size { w: 1280.0, h: 800.0 })
+    assert none.is_empty()
+    desktop.dungeon.picture = move p
+    let (bytes, w, h) = desktop.dungeon_picture(2.0, ui.Size { w: 1280.0, h: 800.0 })
+    assert w == 1280 && h == 800 && bytes.len() == w * h * 4
+    assert bytes[0] == 1u8 && bytes[3] == 255u8 && bytes[bytes.len() - 4] == 0xA0u8
 }
 
 test "the snake waits, moves by itself and ends with a message box" {
@@ -406,11 +516,49 @@ test "windows lie over each other, and a click brings one to the front" {
     assert r.desktop.front() == .Some(.Snake)
 }
 
+test "My Computer and the Recycle Bin are the first icons" {
+    let r = Rig.open(1280.0, 800.0)
+    let names: [str; 10] = [
+        "My Computer", "Recycle Bin", "Visual Blood", "Dungeon 3D", "Blood Snake 98", "BloodSweeper 98", "12 Cursed Probes", "vbgrep 98",
+        "Runaway Macro", "VBA Scratchpad",
+    ]
+    let above: f32 = 0.0
+    for i in 0..names.len {
+        let at = r.icon(names[i])
+        assert at.x == 8.0 && at.y > above
+        above = at.y
+        // The menu of a right click opens what the icon shows.
+        r.click_at(at.x + 40.0, at.y + 20.0, 1u32)
+        assert r.desktop.selected == .Some(i)
+        r.press("Properties")
+        let .Some(n) = r.desktop.notice else {
+            assert false
+            return
+        }
+        assert n.title == "${names[i]} Properties"
+        r.press("OK")
+        r.wait(1000)
+        r.click_at(at.x + 40.0, at.y + 20.0, 0u32)
+        r.click_at(at.x + 40.0, at.y + 20.0, 0u32)
+        if i == BIN {
+            assert r.desktop.notice.is_some()
+            r.press("OK")
+        } else {
+            let .Some(a) = r.desktop.front() else {
+                assert false
+                return
+            }
+            assert a.title() == names[i]
+            r.press("Close")
+        }
+    }
+}
+
 test "an icon is selected by a click, opens by two, and can be moved" {
     let r = Rig.open(1280.0, 800.0)
     let from = r.icon("vbgrep 98")
     r.click_at(from.x + 40.0, from.y + 20.0, 0u32)
-    assert r.desktop.selected == .Some(App.Grep.index()) && r.desktop.front().is_none()
+    assert r.desktop.selected == .Some(App.Grep.index() + 2) && r.desktop.front().is_none()
     // Enter opens what is selected.
     r.key(13i32)
     assert r.desktop.front() == .Some(.Grep)
@@ -491,7 +639,7 @@ test "a press on a window does not reach what is under it" {
     r.surface.win.invalidate()
     r.wait(50)
     // The table lies over the icon of the search.
-    let under = r.icon("vbgrep 98")
+    let under = r.icon("BloodSweeper 98")
     let (x, y) = (under.x + 40.0, under.y + 20.0)
     assert x < 388.0 && y < 480.0
     r.click_at(x, y, 0u32)
@@ -499,7 +647,7 @@ test "a press on a window does not reach what is under it" {
     r.click_at(x, y, 1u32)
     assert r.desktop.menu.is_none()
     r.drag(x, y, 300.0, 50.0)
-    assert r.icon("vbgrep 98").x == under.x
+    assert r.icon("BloodSweeper 98").x == under.x
 }
 
 test "the runaway macro halts at its budget" {
@@ -520,14 +668,14 @@ test "a native window works without key releases and without a right button" {
     let r = Rig.open(1280.0, 800.0)
     r.desktop.is_native = true
     r.launch(.Dungeon)
-    let start = r.desktop.dungeon.state.clone()
+    let start = r.dungeon(2)
     r.key(ui.engine.HOST_KEY_RIGHT)
     r.wait(400)
-    let turned = r.desktop.dungeon.state.clone()
+    let turned = r.dungeon(2)
     assert turned != start && r.desktop.held == 0u32
     // It ends by itself.
     r.wait(300)
-    assert r.desktop.dungeon.state == turned
+    assert r.dungeon(2) == turned
     r.press("Close")
 
     // Ctrl and the left button are a right click, on the desk, on an icon and on a cell.
@@ -691,7 +839,7 @@ test "the Welcome window opens on its key and shows five tabs" {
         r.press("Next >")
         assert r.desktop.intro.tab == 4
         r.press("Close")
-        assert r.desktop.front().is_none() && r.desktop.open.is_empty()
+        assert r.desktop.front() == (if size.w < 700.0 { .None } else { .Some(.Dungeon) })
         r.launch(.Welcome)
     }
 }
@@ -773,14 +921,14 @@ test "a native window walks while a key is down, and stops with it" {
     r.key(ui.engine.HOST_KEY_RIGHT)
     r.wait(400)
     // No pause until the keyboard repeats the key.
-    let turning = r.desktop.dungeon.state.clone()
+    let turning = r.dungeon(2)
     r.wait(100)
-    assert r.desktop.dungeon.state != turning
+    assert r.dungeon(2) != turning
     r.desktop.hold_only(LEFT)
     r.wait(50)
-    let stopped = r.desktop.dungeon.state.clone()
+    let stopped = r.dungeon(2)
     r.wait(300)
-    assert r.desktop.dungeon.state == stopped
+    assert r.dungeon(2) == stopped
 }
 
 /// Direct3D takes 4096 strokes for a frame and drops the rest, which are the topmost ones.
@@ -792,19 +940,10 @@ test "a native window stays far below the strokes that Direct3D takes" {
     r.launch(.Welcome)
     r.launch(.Dungeon)
     // The logo, the dungeon and the Start menu together.
-    let most = 0u32
-    for i in 0..130 {
-        r.key(ui.engine.HOST_KEY_RIGHT)
-        // Every tenth step walks, so that the walls come near.
-        if i % 10 == 9 { r.key(ui.engine.HOST_KEY_UP) }
-        r.wait(33)
-        r.desktop.start_open = true
-        r.surface.win.invalidate()
-        r.wait(10)
-        most = std.num.max(most, r.strokes())
-    }
-    assert most > 1000u32
-    assert most < 2500u32
+    r.desktop.start_open = true
+    r.surface.win.invalidate()
+    r.wait(10)
+    assert r.strokes() > 50u32 && r.strokes() < 500u32
     // Every window at once, with the dungeon in front.
     r.desktop.start_open = false
     r.surface.win.invalidate()
@@ -813,7 +952,7 @@ test "a native window stays far below the strokes that Direct3D takes" {
         r.launch(a)
     }
     r.launch(.Dungeon)
-    assert r.strokes() < 3600u32
+    assert r.strokes() < 2000u32
 }
 
 test "the pictures of a native window have their sizes at every zoom" {

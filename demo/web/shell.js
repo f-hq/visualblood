@@ -212,6 +212,47 @@ function paintWallpaper() {
   blood_free(at, bytes);
 }
 
+// ---- Dungeon ----
+
+const dungeon = document.createElement("canvas");
+/** Offsets in an image of a frame. The band is in the flags. */
+const IMAGE = { clip: 16, flags: 60 };
+/** Room for the picture of a game, which has far fewer pixels. */
+const MOST_PIXELS = 256 * 256;
+let room = 0;
+
+/**
+ * Takes the picture of the dungeon out of the module. It is small, and the page only makes it larger.
+ * The memory of the module can move here, so this comes before the frame and never while it is painted.
+ */
+function takePicture() {
+  const { blood_alloc, memory, read_picture } = ui.exports;
+  if (room === 0) room = blood_alloc(8 + MOST_PIXELS * 4, 16) >>> 0;
+  if (room === 0) return;
+  const count = read_picture(ui.handle, room, 2, room + 8, MOST_PIXELS);
+  if (count === 0) return;
+  const [w, h] = new Uint32Array(memory.buffer, room, 2);
+  if (dungeon.width !== w || dungeon.height !== h) [dungeon.width, dungeon.height] = [w, h];
+  dungeon.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(memory.buffer, room + 8, count * 4).slice(), w, h), 0, 0);
+}
+
+/** Paints the images of one band. The dungeon is the only one. */
+function images(data, count, overlay, band) {
+  for (let i = 0; i < count; i++) {
+    const at = i * STRIDE.image;
+    const flags = data.getUint32(at + IMAGE.flags, true);
+    if (!!(flags & 4) !== overlay || ((flags >>> 8) & 0xff) !== band) continue;
+    const box = (o) => [0, 4, 8, 12].map((k) => data.getFloat32(at + o + k, true));
+    const [x, y, w, h] = box(0);
+    const [left, top, right, bottom] = [x, y, x + w, y + h].map((n) => Math.round(n * scale));
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    clipTo(box(IMAGE.clip));
+    ctx.drawImage(dungeon, left, top, right - left, bottom - top);
+    ctx.restore();
+  }
+}
+
 // ---- The loop ----
 
 let ui, sync, last;
@@ -231,6 +272,7 @@ function paint(frame) {
   const lines = new DataView(frame.strokes.buffer, frame.strokes.byteOffset, frame.strokeCount * STRIDE.stroke);
   const clips = frame.clipCount
     ? new DataView(frame.clips.buffer, frame.clips.byteOffset, frame.clipCount * STRIDE.clip) : null;
+  const pictures = new DataView(frame.images.buffer, frame.images.byteOffset, frame.imageCount * STRIDE.image);
   const last = { base: -1, overlay: -1 };
   const note = (isOverlay, band) => {
     const layer = isOverlay ? "overlay" : "base";
@@ -244,11 +286,16 @@ function paint(frame) {
     const caps = lines.getUint32(i * STRIDE.stroke + CAPS, true);
     note(caps & 4, (caps >>> 8) & 0xff);
   }
+  for (let i = 0; i < frame.imageCount; i++) {
+    const flags = pictures.getUint32(i * STRIDE.image + IMAGE.flags, true);
+    note(flags & 4, (flags >>> 8) & 0xff);
+  }
   for (const run of frame.runs) note(run.overlay, run.band);
   for (const layer of ["base", "overlay"]) {
     let next = 0;
     for (let band = 0; band <= last[layer]; band++) {
       drawQuads2d(ctx, frame, width, height, scale, layer, false, band);
+      images(pictures, frame.imageCount, layer === "overlay", band);
       next = strokes(frame, lines, clips, layer === "overlay", band, next);
       words(frame.runs, layer === "overlay", band);
     }
@@ -273,7 +320,11 @@ function step(kind, mods, a, b) {
   for (let calls = 0; ; calls++) {
     const start = performance.now();
     const { selection } = ui.step(start, EV_WORK, 0, micros);
-    if (selection[0] === 0) return calls === 0 ? frame : ui.step(performance.now());
+    if (selection[0] === 0) {
+      if (calls === 0) return frame;
+      takePicture();
+      return ui.step(performance.now());
+    }
     micros = Math.round((performance.now() - start) * 1000);
   }
 }
@@ -337,7 +388,7 @@ function resize() {
 
 const ARROWS = { ArrowUp: 63232, ArrowDown: 63233, ArrowLeft: 63234, ArrowRight: 63235 };
 /** What the module calls each direction that can be held. The release of one is a key of its own. */
-const HOLDS = { ArrowUp: 1, KeyW: 1, ArrowDown: 2, KeyS: 2, ArrowLeft: 4, KeyA: 4, ArrowRight: 8, KeyD: 8, KeyQ: 16, KeyE: 32 };
+const HOLDS = { ArrowUp: 1, KeyW: 1, ArrowDown: 2, KeyS: 2, ArrowLeft: 4, KeyA: 4, ArrowRight: 8, KeyD: 8, KeyQ: 16, KeyE: 32, Space: 128 };
 const RELEASED = 0xe000;
 /** Two more keys that no keyboard has: the desktop is on the screen, and Ctrl with Enter. */
 const WELCOME = 0xe100, RUN = 0xe10d;

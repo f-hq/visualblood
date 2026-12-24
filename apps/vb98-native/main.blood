@@ -98,7 +98,7 @@ priv fn scene_of(args: [str]) -> Option<Scene> {
 
 /// Opens the windows of a scene, one message after the other.
 priv fn set_scene(scene: Scene, mut sh: ui.app.Shell<ui.app.Main, vb98.Msg>) {
-    sh.at("welcome", 0, .Open(.Welcome))
+    sh.at("begin", 0, .Begin)
     if scene == .Everything {
         for i in 0..vb98.APPS.len {
             sh.at("open$i", 1 + i, .Open(vb98.APPS[i]))
@@ -120,11 +120,13 @@ priv fn run(scene: Scene) -> u8 needs { ui.WindowHost, User32, std.sys.Clock, st
     defer runner.close()
     let desktop = vb98.Desktop.new(false)
     desktop.is_native = true
+    desktop.screen = ui.ImageId.none()
     desktop.hears_releases = hears_releases()
     desktop.learn(1u32, minute_of_day())
     let painted = Painted {}
     let has_fonts = false
     let button = RightButton {}
+    let shown: u64 = 0
     loop {
         let goes_on = runner.next(
             mut desktop,
@@ -172,11 +174,30 @@ priv fn run(scene: Scene) -> u8 needs { ui.WindowHost, User32, std.sys.Clock, st
             height: std.f32.floor(info.h * info.scale + 0.5).to_u64(),
             zoom: info.scale,
         }
-        if wanted == painted || wanted.width == 0 || wanted.height == 0 {
+        if wanted.width == 0 || wanted.height == 0 {
             continue
         }
+        if wanted == painted {
+            // The dungeon has a new picture about 30 times a second.
+            if shown != desktop.dungeon.frames {
+                shown = desktop.dungeon.frames
+                let (picture, w, h) = desktop.dungeon_picture(info.scale, ui.Size { w: info.w, h: info.h })
+                if w > 0 {
+                    let old = desktop.screen
+                    let made = old
+                    let _ = runner.with_window(ui.app.MAIN, |mut window| {
+                        made = window.replace_image(old, picture, w, h)
+                    })
+                    desktop.screen = made
+                    runner.invalidate(ui.app.MAIN)
+                }
+            }
+            continue
+        }
+        desktop.resize(ui.Size { w: info.w, h: info.h })
         let is_new_zoom = wanted.zoom != painted.zoom
         painted = wanted
+        shown = 0
         let pixels: Vec<u32> = Vec.filled(wanted.width * wanted.height, 0u32)
         vb98.wallpaper(wanted.width, wanted.height, wanted.zoom, mut pixels)
         let picture = as_bytes(pixels)

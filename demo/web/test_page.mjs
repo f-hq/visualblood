@@ -53,6 +53,21 @@ const RECORDER = `{
   });
 }`;
 
+/** Script that finds the pixels of the dungeon in a part of its picture that have one of some colours. */
+const dots = (x, y, w, h, colours) => `(() => {
+  const b = [...document.querySelectorAll("#desk button")].find((b) => b.ariaLabel.trim() === "New game").getBoundingClientRect();
+  // The picture begins 31 points under the top of this button. Each of its pixels has 4 points.
+  const copy = new OffscreenCanvas(${w}, ${h}).getContext("2d", { willReadFrequently: true });
+  copy.imageSmoothingEnabled = false;
+  copy.drawImage(document.getElementById("picture"), Math.round(b.x) + 1 + ${x * 4}, Math.round(b.y) + 31 + ${y * 4}, ${w * 4}, ${h * 4}, 0, 0, ${w}, ${h});
+  const { data } = copy.getImageData(0, 0, ${w}, ${h}), out = [];
+  for (let i = 0; i < ${w * h}; i++) {
+    if (${JSON.stringify(colours)}.includes(data[i * 4] << 16 | data[i * 4 + 1] << 8 | data[i * 4 + 2])) out.push(i);
+  }
+  return out;
+})()`;
+const ORB = dots(70, 62, 20, 8, [0xff4d50, 0xcc1a2f]);
+
 class Page {
   static async open(path, width, height, isPhone, isStill = false) {
     const page = new Page();
@@ -128,6 +143,10 @@ class Page {
     await this.key("keyUp", key, code);
   }
   /** A short number for all that is above the taskbar, whose clock goes on by itself. */
+  /** Where the map of the dungeon has the colour of the player. The dawn below the last row has it too. */
+  player() { return this.eval(dots(133, 3, 24, 23, [0xf6e8cc])); }
+  /** How much of the orb is over the hand. */
+  async orb() { return (await this.eval(ORB)).length; }
   picture() {
     return this.eval(`(() => {
       const c = document.getElementById("picture");
@@ -166,12 +185,17 @@ async function desktop() {
   await page.reads("0 imports \u00b7 Pure Blood");
   await page.until(`painted.some((t) => /^\\d{1,2}:\\d\\d [AP]M$/.test(t))`, "the clock");
 
+  // The dungeon is behind the Welcome window from the start, and a click brings it to the front.
   await page.reads("Welcome to Visual Blood");
-  await page.click("Play");
-  await page.click("Launch Dungeon 3D");
-  await page.reads("raycaster3d.bas compiled once, in ");
-  await page.shot("dungeon");
-  const start = await page.picture();
+  await page.reads("Dungeon 3D");
+  await page.shot("start");
+  await page.click("Bring Dungeon 3D to the front");
+  await page.reads("WASD Move   Q E Sidestep   Space Fire   F Open   M Map");
+  // The first key wakes it here, because this visitor wants little motion.
+  await page.tap("ArrowDown");
+  await sleep(300);
+  const start = await page.player();
+  assert.equal(start.length, 1, "the map shows the player");
   await page.key("keyDown", "ArrowUp", "ArrowUp");
   const before = await page.eval("paints");
   await sleep(1000);
@@ -182,13 +206,20 @@ async function desktop() {
   assert(rate >= 10, `only ${rate} pictures in a second`);
   await page.key("keyUp", "ArrowUp", "ArrowUp");
   await sleep(120);
-  const walked = await page.picture();
-  assert.notEqual(walked, start, "a held arrow key walks");
-  await sleep(200);
-  assert.equal(await page.picture(), walked, "the walk ends with the key");
-  await page.tap("d", "KeyD");
-  await sleep(80);
-  assert.notEqual(await page.picture(), walked, "D turns");
+  const walked = await page.player();
+  assert.notDeepEqual(walked, start, "a held arrow key walks");
+  const picture = await page.picture();
+  await sleep(300);
+  assert.deepEqual(await page.player(), walked, "the walk ends with the key");
+  assert.notEqual(await page.picture(), picture, "the torches burn on");
+  await page.shot("dungeon");
+  await page.tap("m", "KeyM");
+  await sleep(150);
+  assert.deepEqual(await page.player(), [], "M hides the map");
+  // The orb leaves the hand when Space casts it.
+  assert(await page.orb() > 20, "the orb is in the hand");
+  await page.tap(" ", "Space");
+  await page.until(`(${ORB}).length < 5`, "Space casts the orb");
   console.log(`Dungeon 3D: ${rate} pictures in one second of walking. The window says: ${timing}`);
 
   await page.open("Blood Snake 98");
@@ -245,7 +276,7 @@ async function welcome() {
     ["CInt(2.5) and CInt(3.5)", "2 and 4", "MATCH"], ["CInt(True)", "-1", "MATCH"], ["Null + 1", "<Null>", "MATCH"],
     ["ByRef and (x)", "11 and 10", "MATCH"], ["2000 * 365", "Error 6", "MATCH"], [`UCase("\u00e9")`, "\u00c9", "MATCH"],
   ]);
-  await page.reads("114/114 Excel");
+  await page.reads("134/134 Excel");
   await page.shot("welcome-cursed");
   await tab(page, "Sandbox", [
     ["Call Windows (Declare)", "VB4001"], ["Start a program (Shell)", "VB2920"], ["Loop forever", "VB5002"], ["Fill the memory", "VB5004"],
@@ -255,10 +286,11 @@ async function welcome() {
   await page.until(`painted.some((t) => /^0 errors, \\d+\\.\\d\\d ms$/.test(t))`, "the check finds no errors");
   await page.shot("welcome-xray");
   await page.click("Next >");
-  await page.reads("Every window has a button that shows its source.");
+  await page.reads("Find the key. Leave the keep.");
   await page.shot("welcome-play");
   await page.click("Close");
-  await page.until(`!painted.includes("Welcome to Visual Blood")`, "the desktop is free");
+  await page.until(`!painted.includes("Welcome to Visual Blood")`, "the dungeon is in front");
+  await page.click("Close");
   await page.open("Visual Blood");
   await page.reads("Welcome to Visual Blood");
   await page.click("Close");
@@ -271,6 +303,8 @@ async function welcome() {
 async function programs() {
   const page = await Page.open("/", 1280, 800, false, true);
   await ready(page);
+  await page.click("Close");
+  await sleep(50);
   await page.click("Close");
   await page.open("12 Cursed Probes");
   await page.reads("12/12 MATCH");
@@ -350,6 +384,8 @@ async function programs() {
 async function mouse() {
   const page = await Page.open("/", 1280, 800, false);
   await ready(page);
+  await page.click("Close");
+  await sleep(50);
   await page.click("Close");
   const home = await page.icon("vbgrep 98");
   await page.press(home);

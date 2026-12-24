@@ -36,12 +36,14 @@ pub fn App.title(a: App) -> str {
 }
 
 pub enum Msg {
+    /// Sets the desk as it is at the start: the dungeon, and the Welcome window over it.
+    Begin
     /// Opens a window, or brings it to the front.
     Open(App)
     Close
     Minimize
     ToggleMaximized
-    /// Icons go by their number: that of the application, and then the Recycle Bin.
+    /// Icons go by their number, see `icon_app`.
     Select(u64)
     Deselect
     OpenIcon(u64)
@@ -106,6 +108,10 @@ pub const RIGHT: u32 = 8u32
 pub const STEP_LEFT: u32 = 16u32
 pub const STEP_RIGHT: u32 = 32u32
 pub const MAP: u32 = 64u32
+pub const FIRE: u32 = 128u32
+pub const USE: u32 = 256u32
+/// Not a key: the dungeon is behind another window, so it moves and nobody gets hurt.
+priv const DEMO: u32 = 512u32
 
 priv const PICTURE_MS: u64 = 33
 priv const DRIP_MS: u64 = 90
@@ -239,9 +245,20 @@ pub struct Offset {
     pub y: f32 = 0.0,
 }
 
-/// The number of the Recycle Bin among the icons.
-pub const BIN: u64 = 9
+/// The icons stand in the order of Windows 98: My Computer, the Recycle Bin, and then the programs.
+pub const BIN: u64 = 1
 pub const ICONS: u64 = 10
+
+/// The application of an icon, or none for the Recycle Bin.
+pub fn icon_app(icon: u64) -> Option<App> {
+    if icon == 0 {
+        .Some(.About)
+    } else if icon > BIN && icon < ICONS {
+        .Some(APPS[icon - 2])
+    } else {
+        .None
+    }
+}
 
 /// The menu of a right click.
 @derive(Copy, Eq)
@@ -273,6 +290,8 @@ pub struct Desktop {
     pub hears_releases: bool = false,
     /// The window has every picture of `art`.
     pub has_art: bool = false,
+    /// The picture of the dungeon. A native window sets it, and the page has only this one.
+    pub screen: ui.ImageId = ui.ImageId { raw: 1u32 },
     /// The picture of the wallpaper in a native window. A page keeps its own.
     pub wallpaper: ui.ImageId = ui.ImageId.none(),
     /// Windows that are open, in the order of the taskbar.
@@ -299,10 +318,14 @@ pub struct Desktop {
 
     pub dungeon: Game,
     pub held: u32 = 0u32,
+    /// Keys that went down since the last picture. A short press may be over by now, and still counts.
+    priv tapped: u32 = 0u32,
     pub coast: u32 = 0u32,
     pub coast_frames: u32 = 0u32,
-    /// Frames left in which the visitor looks around, until the first key.
-    pub glances: u32 = 0u32,
+    /// A key was pressed in the dungeon. With reduced motion it stands still until then.
+    pub played: bool = false,
+    /// The desk is as narrow as a phone, so it shows the front window only.
+    pub is_narrow: bool = false,
     pub walking: bool = false,
 
     pub snake: Game,
@@ -320,6 +343,8 @@ pub struct Desktop {
     priv jobs: Vec<Job> = [],
     priv timed: Option<Job> = .None,
 
+    /// The event that last changed more than time and place, see `Msg.is_passing`.
+    pub touched: u64 = 0,
     /// Counts what happened. It is the only source of chance, because there is no clock here.
     pub events: u64 = 0,
     /// A timer that belongs to an earlier generation does nothing.
@@ -330,7 +355,6 @@ pub struct Desktop {
 pub fn Desktop.new(reduced: bool) -> Desktop {
     Desktop {
         reduced,
-        glances: if reduced { 0u32 } else { 86u32 },
         dungeon: Game.new(vb98.sources.DUNGEON),
         snake: Game.new(vb98.sources.SNAKE),
         mines: Game.new(vb98.sources.MINES),
@@ -492,44 +516,47 @@ priv fn Desktop.walk(mut s: Desktop, keys: u32) {
     s.dungeon.ask([keys.to_i32(), 0i32])
 }
 
+/// Notes the size of the desk. A dungeon that comes into sight goes on.
+pub fn Desktop.resize(mut s: Desktop, size: ui.Size) {
+    s.is_narrow = metrics(size).narrow
+}
+
 /// Stops walking in every direction whose key is no longer down.
 pub fn Desktop.hold_only(mut s: Desktop, keys: u32) {
     s.held = s.held & keys
 }
 
-/// Starts the picture timer when something moves and it is not running yet.
-priv fn Desktop.keep_walking(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
-    if s.walking || !s.is_front(.Dungeon) {
-        return
+/// Whether the dungeon moves now: in front, or in sight behind another window.
+priv fn Desktop.is_dungeon_live(s: Desktop) -> bool {
+    if s.is_off || !s.stack.contains(App.Dungeon) || s.dungeon.failure != "" {
+        return false
     }
-    if s.held != 0u32 || s.coast_frames > 0u32 {
+    if s.reduced {
+        return s.is_front(.Dungeon) && (s.played || s.coast_frames > 0u32)
+    }
+    !s.is_narrow || s.front() == .Some(.Dungeon)
+}
+
+/// Starts the picture timer if the dungeon moves and it is not running yet.
+priv fn Desktop.keep_walking(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
+    if !s.walking && s.is_dungeon_live() {
         s.walking = true
         cmds.after(milliseconds(PICTURE_MS), .DungeonTick(s.generation))
-    } else if s.glances > 0u32 {
-        s.walking = true
-        cmds.after(milliseconds(80), .DungeonTick(s.generation))
     }
 }
 
 priv fn Desktop.dungeon_tick(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
     s.walking = false
-    if !s.is_front(.Dungeon) {
+    if !s.is_dungeon_live() {
         return
     }
-    let keys = s.held
-    if s.coast_frames > 0u32 {
+    let keys = if s.is_front(.Dungeon) { s.held | s.tapped } else { DEMO }
+    s.tapped = 0u32
+    if keys != DEMO && s.coast_frames > 0u32 {
         keys = keys | s.coast
         s.coast_frames = s.coast_frames - 1u32
     }
-    if keys != 0u32 {
-        s.glances = 0u32
-    } else if s.glances > 0u32 {
-        s.glances = s.glances - 1u32
-        keys = RIGHT
-    }
-    if keys != 0u32 {
-        s.walk(keys)
-    }
+    s.walk(keys)
     s.keep_walking(mut cmds)
 }
 
@@ -580,8 +607,8 @@ priv fn Desktop.show(mut s: Desktop, a: App, mut cmds: ui.Cmds<Msg>) {
 priv fn Desktop.open_icon(mut s: Desktop, icon: u64, mut cmds: ui.Cmds<Msg>) {
     s.menu = .None
     s.start_open = false
-    if icon < APPS.len {
-        s.show(APPS[icon], mut cmds)
+    if icon_app(icon) is .Some(a) {
+        s.show(a, mut cmds)
     } else {
         s.notice = .Some(Notice { icon: .Info, title: "Recycle Bin", text: "The Recycle Bin is empty. Blood has no garbage collector." })
     }
@@ -589,10 +616,9 @@ priv fn Desktop.open_icon(mut s: Desktop, icon: u64, mut cmds: ui.Cmds<Msg>) {
 
 /// What the Properties of an icon say.
 priv fn properties(icon: u64) -> Notice {
-    if icon >= APPS.len {
+    let .Some(a) = icon_app(icon) else {
         return Notice { icon: .Bin, title: "Recycle Bin Properties", text: "Contents: 0 objects.\nReason: Blood has no garbage collector." }
     }
-    let a = APPS[icon]
     let title = "${a.title()} Properties"
     let program = match a.program() {
         .Some(i) => i,
@@ -603,7 +629,7 @@ priv fn properties(icon: u64) -> Notice {
     Notice {
         icon: a.icon(),
         title,
-        text: "Type: Visual Basic program.\nSource: ${p.file}, ${p.source.lines().len()} lines, ${grouped("${p.source.len()}")} bytes.\nRuns in: Visual Blood, with no access to anything outside its memory.",
+        text: "Type: Visual Basic program.\nSource: ${p.file}, ${p.source.lines().len()} lines, ${grouped("${p.source.len()}")} bytes.",
     }
 }
 
@@ -612,14 +638,13 @@ priv fn Desktop.wake(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
     s.generation = s.generation + 1
     s.walking = false
     s.held = 0u32
+    s.tapped = 0u32
+    if s.stack.contains(App.Dungeon) && s.dungeon.state == "" {
+        s.walk(DEMO)
+    }
+    s.keep_walking(mut cmds)
     let .Some(front) = s.front() else { return }
     match front {
-        .Dungeon => {
-            if s.dungeon.state == "" {
-                s.walk(0u32)
-            }
-            s.keep_walking(mut cmds)
-        },
         .Snake => {
             if s.snake.state == "" {
                 s.snake_frame(0u32)
@@ -644,7 +669,7 @@ priv fn Desktop.wake(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
                 s.search.ask()
             }
         },
-        .Welcome | .Runaway | .Pad | .About => {},
+        .Dungeon | .Welcome | .Runaway | .Pad | .About => {},
     }
     if s.drips && !s.reduced && !s.drips_running {
         s.drips_running = true
@@ -656,7 +681,10 @@ priv fn Desktop.wake(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
 priv fn Desktop.new_game(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
     let .Some(front) = s.front() else { return }
     match front {
-        .Dungeon => s.dungeon.restart(),
+        .Dungeon => {
+            s.dungeon.restart()
+            s.played = false
+        },
         // The best score is part of the state, so the snake restarts itself.
         .Snake => if s.snake.failure == "" && s.snake.state != "" && !s.snake_waits() {
             s.turns.clear()
@@ -737,7 +765,7 @@ priv fn Desktop.apply_pad(mut s: Desktop, a: App, mut cmds: ui.Cmds<Msg>) {
     }
     let source = s.pad.source()
     s.pad.status = "Applied"
-    s.pad.message = "Applied. The window runs your version now."
+    s.pad.message = "Applied."
     match a {
         .Dungeon => s.dungeon = Game.new(source),
         .Snake => s.snake = Game.new(source),
@@ -756,17 +784,17 @@ priv fn Desktop.apply_pad(mut s: Desktop, a: App, mut cmds: ui.Cmds<Msg>) {
 
 priv fn Desktop.press(mut s: Desktop, key: u32, mut cmds: ui.Cmds<Msg>) {
     if s.is_front(.Dungeon) {
-        s.glances = 0u32
-        if key == MAP {
-            s.walk(MAP)
-        } else {
+        s.played = true
+        // These two do something once, however long the key is down.
+        if key != MAP && key != USE {
             s.held = s.held | key
-            // The first frame comes at once, so that a short press is never lost.
-            if !s.walking {
-                s.walk(s.held)
-            }
-            s.keep_walking(mut cmds)
         }
+        if s.walking {
+            s.tapped = s.tapped | key
+        } else {
+            s.walk(s.held | key)
+        }
+        s.keep_walking(mut cmds)
     } else if s.is_front(.Snake) && key < STEP_LEFT {
         if s.snake_waits() {
             s.snake_frame(arrow_code(key))
@@ -821,10 +849,27 @@ pub fn update(mut s: Desktop, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds
     cmds
 }
 
+/// Whether a message only lets time pass or moves a window, so that no text in a window changes.
+priv fn Msg.is_passing(msg: Msg) -> bool {
+    match msg {
+        .DungeonTick(_) | .SnakeTick(_) | .SecondTick(_) | .DripTick | .LookAtClock | .Drag { .. } => true,
+        _ => false,
+    }
+}
+
 /// What a message does.
 pub fn Desktop.handle(mut s: Desktop, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     s.events = s.events + 1
+    if !msg.is_passing() {
+        s.touched = s.events
+    }
     match move msg {
+        .Begin => {
+            if !s.is_narrow {
+                s.show(.Dungeon, mut cmds)
+            }
+            s.show(.Welcome, mut cmds)
+        },
         .Open(a) => s.show(a, mut cmds),
         .Close | .Minimize | .ToggleMaximized if s.stack.is_empty() => {},
         .Close => {
@@ -915,7 +960,7 @@ pub fn Desktop.handle(mut s: Desktop, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let .Some(answered) = std.mem.take(mut s.notice) else { return }
             if answered.failed {
                 s.view_source(answered.from, mut cmds)
-            } else if answered.from == .Some(.Snake) && s.front() == .Some(.Snake) {
+            } else if (answered.from == .Some(.Snake) || answered.from == .Some(.Dungeon)) && s.front() == answered.from {
                 s.new_game(mut cmds)
             } else {
                 s.wake(mut cmds)
@@ -923,10 +968,10 @@ pub fn Desktop.handle(mut s: Desktop, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .NewGame => s.new_game(mut cmds),
         .Press(key) => s.press(key, mut cmds),
-        .Release(key) => s.held = s.held & (0x7Fu32 ^ key),
+        .Release(key) => s.held = s.held & (0xFFu32 ^ key),
         .Nudge(key) => {
             if s.is_front(.Dungeon) {
-                s.glances = 0u32
+                s.played = true
                 s.coast = key
                 s.coast_frames = NUDGE_FRAMES
                 s.keep_walking(mut cmds)

@@ -28,19 +28,23 @@ sys.path.insert(0, str(TOOLS / "bench"))
 from run_windows_r02 import POWERSHELL, Host  # noqa: E402
 
 HARD_LIMIT = 4096
-# The most that a scene may use. Two windows and a menu are the usual case, all windows the worst.
-STROKES = {"welcome": 2500, "menu": 2500, "everything": 3600}
+# The most that a scene may use. The first is the desk at the start: the dungeon and the Welcome window.
+STROKES = {"welcome": 600, "menu": 600, "everything": 2000}
 SUBMIT_P99_US = 8000
 LONGEST_ANSWER_MS = 500
 # A held key moves the dungeon each 33 ms. The old build paused for 300 ms and more.
 LONGEST_PAUSE_MS = 200
+# Pictures in a second of the dungeon behind the Welcome window. It aims at 30, and some look the same.
+LIVE_PICTURES = 18
 
 # Places in a window of 1280 by 800 points: left, top, width, height.
-LOGO = (340, 140, 600, 85)
+LOGO = (530, 219, 600, 85)
+# The part of the dungeon that the Welcome window leaves free, with the health in its status strip.
+DUNGEON = (118, 92, 370, 392)
 SPINE = {"spine-top": (8, 590, 28, 60), "spine-middle": (8, 650, 28, 60), "spine-bottom": (8, 710, 28, 55)}
 MENU_ROWS = (386, 428, 461, 494, 535, 568, 601, 634, 667, 741)
 MENU = {**SPINE, **{f"menu-icon-{i}": (44, y, 26, 24) for i, y in enumerate(MENU_ROWS)}}
-REGIONS: dict[str, dict[str, tuple[int, int, int, int]]] = {"welcome": {"logo": LOGO}, "menu": MENU, "everything": MENU}
+REGIONS: dict[str, dict[str, tuple[int, int, int, int]]] = {"welcome": {"logo": LOGO, "dungeon": DUNGEON}, "menu": MENU, "everything": MENU}
 
 
 def region_problem(name: str, counts: list[int]) -> str:
@@ -48,6 +52,8 @@ def region_problem(name: str, counts: list[int]) -> str:
     total, white, red, face, colours = counts
     if name == "logo" and (white < total * 0.12 or red < total * 0.07):
         return f"the logo is not complete: {white} light and {red} red pixels of {total}"
+    if name == "dungeon" and (colours < 12 or face > 0 or red < total * 0.02):
+        return f"the dungeon is not there: {colours} colours, {red} red pixels and {face} of a window, of {total}"
     if name.startswith("spine") and white < total * 0.05:
         return f"the name on the Start menu is not complete: {white} white pixels of {total} in {name}"
     if name.startswith("menu-icon") and (face > total * 0.75 or colours < 3):
@@ -94,8 +100,10 @@ def desktop_problems(report: dict[str, Any]) -> list[str]:
     if held := report.get("held"):
         if held["pictures"] < 10 or held["longest_pause_ms"] > LONGEST_PAUSE_MS:
             found.append(f"a held key gave {held['pictures']:.0f} pictures with a pause of {held['longest_pause_ms']:.0f} ms")
-        if held["pictures_after_release"]:
-            found.append("the dungeon moved on after the key went up")
+        if held["share_after_release"] > held["share_changed"] / 2:
+            found.append("the dungeon turned on after the key went up")
+    if (live := report.get("live_pictures")) is not None and live < LIVE_PICTURES:
+        found.append(f"the dungeon in the background shows only {live:.0f} pictures in a second")
     return found
 
 
@@ -127,6 +135,7 @@ def check(host: Host, build: str, interactive: bool, pictures: Path) -> list[str
             watch = report.get("watch") or {}
             print(f"{'FAIL' if problems else 'ok  '} window      open after {report.get('window_ms')} ms, {len(report['names'])} names in UI Automation, {len(report['steps'])} steps")
             print(f"     watchdog    {watch.get('looks')} looks, the slowest answer took {watch.get('worst_ms', 0):.0f} ms")
+            print(f"     background  {report.get('live_pictures', 'not watched')} pictures of the dungeon in a second")
             print(f"     held key    {report.get('held') or report.get('real_input')}")
             if stalls := (report.get("stalls") or "").strip():
                 print(f"     vb98.exe says: {stalls}")
