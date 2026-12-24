@@ -1,4 +1,7 @@
-/// Explicit-bound VBA arrays and generational ByRef location handles.
+/// VBA arrays, and generational ByRef location handles.
+///
+/// An array is a value, `VbaValue.Arr`. A declared array is a variable that holds one from
+/// the start, and a Variant can get one later.
 namespace engine
 
 /// Element storage class for a typed or Variant VBA array.
@@ -12,6 +15,7 @@ pub enum VbaArrayElemKind {
     Bool,
     Object,
     LongLong,
+    Single,
 }
 
 /// Returns the default initial element value for an array element type.
@@ -25,6 +29,22 @@ pub fn default_elem_value(kind: VbaArrayElemKind) -> VbaValue {
         .Bool => .Bool(false),
         .Object => .Obj(NOTHING),
         .LongLong => .LongLong(0),
+        .Single => .Single(0.0f32),
+    }
+}
+
+/// `VarType` and `TypeName` of a type.
+fn VbaArrayElemKind.describe(kind: VbaArrayElemKind) -> (str, i32) {
+    match kind {
+        .Variant => ("Variant", 12i32),
+        .Integer => ("Integer", 2i32),
+        .Long => ("Long", 3i32),
+        .LongLong => ("LongLong", 20i32),
+        .Double => ("Double", 5i32),
+        .Str => ("String", 8i32),
+        .Bool => ("Boolean", 11i32),
+        .Object => ("Object", 9i32),
+        .Single => ("Single", 4i32),
     }
 }
 
@@ -41,6 +61,10 @@ priv fn convert_elem_value(kind: VbaArrayElemKind, val: VbaValue) -> Result<VbaV
         },
         .Double => match vba_cdbl(val) {
             .Ok(x) => .Ok(.Double(x)),
+            .Err(e) => .Err(e),
+        },
+        .Single => match vba_csng(val) {
+            .Ok(x) => .Ok(.Single(x)),
             .Err(e) => .Err(e),
         },
         .Str => match vba_cstr(val) {
@@ -62,223 +86,204 @@ priv fn convert_elem_value(kind: VbaArrayElemKind, val: VbaValue) -> Result<VbaV
     }
 }
 
-priv fn checked_bound_count(lbound: i32, ubound: i32) -> Result<u64, VbaRuntimeErr> {
-    let lb = lbound.to_i64()
-    let ub = ubound.to_i64()
-    if ub < lb {
-        return .Err(VbaRuntimeErr.subscript_out_of_range())
+/// `convert_elem_value` that keeps a value of the right type without a copy.
+fn into_elem_value(kind: VbaArrayElemKind, move val: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    let fits = match val {
+        .Str(_) => kind == .Str || kind == .Variant,
+        .Long(_) => kind == .Long || kind == .Variant,
+        _ => kind == .Variant,
     }
-    .Ok((ub - lb + 1).to_u64())
+    if fits { .Ok(move val) } else { convert_elem_value(kind, val) }
 }
 
-/// Computes a checked column-major linear index for multi-dimensional arrays.
-pub fn vba_linear_index_nd(bounds: [(i32, i32)], indices: [i32]) -> Result<u64, VbaRuntimeErr> {
-    if bounds.len() == 0 || bounds.len() != indices.len() {
-        return .Err(VbaRuntimeErr.subscript_out_of_range())
-    }
-    let linear = 0u64
-    let stride = 1u64
-    for d in 0..bounds.len() {
-        let lb = bounds[d].0
-        let ub = bounds[d].1
-        let idx = indices[d]
-        if ub < lb || idx < lb || idx > ub {
+/// Lower and upper bound of one dimension.
+@derive(Copy, Eq, Show)
+pub struct Bounds {
+    pub lower: i32,
+    pub upper: i32,
+}
+
+fn Bounds.count(b: Bounds) -> u64 {
+    if b.upper < b.lower { 0 } else { (b.upper.to_i64() - b.lower.to_i64() + 1).to_u64() }
+}
+
+/// Most dimensions that VBA allows.
+pub const MAX_RANK: u64 = 60
+
+/// Largest number of elements the engine counts. Storage limits stop far below it.
+priv const MAX_ELEMENTS: u64 = 1_099_511_627_776
+
+/// Number of elements, or Error 9 for a dimension without any.
+fn count_elements(dims: [Bounds]) -> Result<u64, VbaRuntimeErr> {
+    let total: u64 = 1
+    for b in dims {
+        if b.count() == 0 {
             return .Err(VbaRuntimeErr.subscript_out_of_range())
         }
-        let dim_len = (ub.to_i64() - lb.to_i64() + 1).to_u64()
-        let rel = (idx.to_i64() - lb.to_i64()).to_u64()
-        linear += rel * stride
-        stride *= dim_len
+        total = total * b.count()
+        if total > MAX_ELEMENTS {
+            return .Err(VbaRuntimeErr.numbered(7i32))
+        }
     }
-    .Ok(linear)
+    .Ok(total)
 }
 
-/// VBA array with explicit lower/upper bounds, element coercion, and lock tracking.
-@derive(Eq, Show)
-pub struct VbaArray {
-    pub lbound: i32,
-    pub ubound: i32,
+/// How a variable that holds an array was declared.
+@derive(Copy, Eq, Show)
+pub enum Declared {
+    /// A Variant, which can get any other value.
+    No,
+    Dynamic,
+    /// With bounds, so `ReDim` raises Error 10.
+    Fixed,
+}
+
+pub struct ArrayInfo {
+    /// One entry for each dimension, and none before the first `ReDim`.
+    pub dims: Vec<Bounds>,
     pub elem_kind: VbaArrayElemKind,
-    pub allocated: bool,
-    pub elements: Vec<VbaValue>,
-    pub lock_count: u32,
+    pub declared: Declared = .No,
+    /// `For Each` loops that run over it. Nothing may resize it before they end.
+    pub lock_count: u32 = 0u32,
 }
 
-/// Allocates a 1D VBA array initialized to default values for `elem_kind`.
-/// Rejects `ubound < lbound` with Error 9 (Subscript out of range).
-pub fn VbaArray.new_1d(
-    elem_kind: VbaArrayElemKind,
-    lbound: i32,
-    ubound: i32,
-) -> Result<VbaArray, VbaRuntimeErr> {
-    let count = match checked_bound_count(lbound, ubound) {
-        .Ok(c) => c,
-        .Err(e) => return .Err(e),
-    }
+/// The rest stands behind a pointer, because every value is as large as the largest one.
+pub struct VbaArray {
+    /// The first dimension varies fastest, as in Office.
+    pub elements: Vec<VbaValue>,
+    pub info: Box<ArrayInfo>,
+}
+
+priv fn new_array(elem_kind: VbaArrayElemKind, move dims: Vec<Bounds>, move elements: Vec<VbaValue>) -> VbaArray {
+    VbaArray { elements: move elements, info: Box.new(ArrayInfo { dims: move dims, elem_kind }) }
+}
+
+fn VbaArray.set_declared(mut arr: VbaArray, declared: Declared) {
+    let info = arr.info.take()
+    info.declared = declared
+    arr.info.set(move info)
+}
+
+fn VbaArray.set_locks(mut arr: VbaArray, lock_count: u32) {
+    let info = arr.info.take()
+    info.lock_count = lock_count
+    arr.info.set(move info)
+}
+
+priv fn VbaArray.set_dims(mut arr: VbaArray, move dims: Vec<Bounds>) {
+    let info = arr.info.take()
+    info.dims = move dims
+    arr.info.set(move info)
+}
+
+/// An array with default elements. A dimension without elements raises Error 9.
+pub fn VbaArray.from_bounds(elem_kind: VbaArrayElemKind, dims: [Bounds]) -> Result<VbaArray, VbaRuntimeErr> {
+    let count = count_elements(dims)?
     let elements: Vec<VbaValue> = Vec.with_capacity(count)
     for _ in 0..count {
         elements.push(default_elem_value(elem_kind))
     }
-    .Ok(VbaArray {
-        lbound,
-        ubound,
-        elem_kind,
-        allocated: true,
-        elements: move elements,
-        lock_count: 0u32,
-    })
+    .Ok(new_array(elem_kind, dims.to_vec(), move elements))
 }
 
-/// Creates an unallocated dynamic VBA array descriptor.
+/// A dynamic array before its first `ReDim`.
 pub fn VbaArray.new_unallocated(elem_kind: VbaArrayElemKind) -> VbaArray {
-    VbaArray {
-        lbound: 0i32,
-        ubound: -1i32,
-        elem_kind,
-        allocated: false,
-        elements: Vec.new(),
-        lock_count: 0u32,
-    }
+    new_array(elem_kind, [], [])
 }
 
-/// Returns the inclusive lower bound, or Error 9 if unallocated.
-pub fn VbaArray.lbound(arr: VbaArray) -> Result<i32, VbaRuntimeErr> {
-    if !arr.allocated {
+/// One dimension from 0 on, as `Array` and `Split` make it. It can be empty.
+pub fn VbaArray.from_values(elem_kind: VbaArrayElemKind, move elements: Vec<VbaValue>) -> VbaArray {
+    let upper = elements.len().to_i32() - 1i32
+    new_array(elem_kind, [Bounds { lower: 0i32, upper }], move elements)
+}
+
+/// Bounds of dimension `dim`, counted from 1. Error 9 when there is none.
+pub fn VbaArray.bounds(arr: VbaArray, dim: i32) -> Result<Bounds, VbaRuntimeErr> {
+    if dim < 1i32 || dim.to_u64() > arr.info.view().dims.len() {
         return .Err(VbaRuntimeErr.subscript_out_of_range())
     }
-    .Ok(arr.lbound)
+    .Ok(arr.info.view().dims[dim.to_u64() - 1])
 }
 
-/// Returns the inclusive upper bound, or Error 9 if unallocated.
-pub fn VbaArray.ubound(arr: VbaArray) -> Result<i32, VbaRuntimeErr> {
-    if !arr.allocated {
+/// Place of an element, or Error 9.
+pub fn VbaArray.offset(arr: VbaArray, indices: [i32]) -> Result<u64, VbaRuntimeErr> {
+    if indices.len != arr.info.view().dims.len() || indices.len == 0 {
         return .Err(VbaRuntimeErr.subscript_out_of_range())
     }
-    .Ok(arr.ubound)
-}
-
-priv fn checked_offset_1d(arr: VbaArray, index: i32) -> Result<u64, VbaRuntimeErr> {
-    if !arr.allocated || index < arr.lbound || index > arr.ubound {
-        return .Err(VbaRuntimeErr.subscript_out_of_range())
+    let at: u64 = 0
+    let stride: u64 = 1
+    for d in 0..indices.len {
+        let b = arr.info.view().dims[d]
+        if indices[d] < b.lower || indices[d] > b.upper {
+            return .Err(VbaRuntimeErr.subscript_out_of_range())
+        }
+        at = at + (indices[d].to_i64() - b.lower.to_i64()).to_u64() * stride
+        stride = stride * b.count()
     }
-    .Ok((index.to_i64() - arr.lbound.to_i64()).to_u64())
+    .Ok(at)
 }
 
-/// Reads an element by VBA index, returning Error 9 if unallocated or out of range.
-pub fn VbaArray.get(arr: VbaArray, index: i32) -> Result<VbaValue, VbaRuntimeErr> {
-    let offset = match checked_offset_1d(arr, index) {
-        .Ok(o) => o,
-        .Err(e) => return .Err(e),
-    }
-    .Ok(arr.elements[offset].clone())
-}
-
-/// Converts `val` to the array's element type and stores it at `index`.
-pub fn VbaArray.set(mut arr: VbaArray, index: i32, val: VbaValue) -> Result<(), VbaRuntimeErr> {
-    let offset = match checked_offset_1d(arr, index) {
-        .Ok(o) => o,
-        .Err(e) => return .Err(e),
-    }
-    let converted = match convert_elem_value(arr.elem_kind, val) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
-    }
-    arr.elements[offset] = converted
-    .Ok(())
-}
-
-/// Increments the active ByRef borrow lock count.
-pub fn VbaArray.lock(mut arr: VbaArray) {
-    arr.lock_count += 1u32
-}
-
-/// Decrements the active ByRef borrow lock count if locked.
-pub fn VbaArray.unlock(mut arr: VbaArray) {
-    if arr.lock_count > 0u32 {
-        arr.lock_count -= 1u32
-    }
-}
-
-/// Resizes a VBA array.
-/// Returns Error 10 if locked by an active ByRef borrow, or Error 9 if bounds are
-/// invalid or if `preserve` attempts to change the lower bound of an allocated array.
-pub fn VbaArray.redim(
-    mut arr: VbaArray,
-    new_lbound: i32,
-    new_ubound: i32,
-    preserve: bool,
-) -> Result<(), VbaRuntimeErr> {
-    if arr.lock_count > 0u32 {
+/// Gives the array new bounds. With `preserve` it keeps its elements, and then only the
+/// upper bound of the last dimension may differ.
+pub fn VbaArray.redim(mut arr: VbaArray, dims: [Bounds], preserve: bool) -> Result<(), VbaRuntimeErr> {
+    let elem_kind = arr.info.view().elem_kind
+    if arr.info.view().declared == .Fixed || arr.info.view().lock_count > 0u32 {
         return .Err(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked"))
     }
-    let new_count = match checked_bound_count(new_lbound, new_ubound) {
-        .Ok(c) => c,
-        .Err(e) => return .Err(e),
-    }
-    if preserve && arr.allocated && new_lbound != arr.lbound {
-        return .Err(VbaRuntimeErr.subscript_out_of_range())
-    }
-    let next_elements: Vec<VbaValue> = Vec.with_capacity(new_count)
-    let copy_len = if preserve && arr.allocated {
-        let old_len = arr.elements.len()
-        if old_len < new_count { old_len } else { new_count }
+    let count = count_elements(dims)?
+    let old = arr.info.view().dims.clone()
+    if preserve && !old.is_empty() {
+        let last = dims.len - 1
+        if old.len() != dims.len || old[last].lower != dims[last].lower || old[0..last] != dims[0..last] {
+            return .Err(VbaRuntimeErr.subscript_out_of_range())
+        }
     } else {
-        0u64
+        arr.elements.clear()
     }
-    for i in 0..copy_len {
-        next_elements.push(arr.elements[i].clone())
+    // The last dimension varies slowest, so its elements are added or dropped at the end.
+    arr.set_dims(dims.to_vec())
+    arr.elements.truncate(count)
+    for _ in arr.elements.len()..count {
+        arr.elements.push(default_elem_value(elem_kind))
     }
-    for _ in copy_len..new_count {
-        next_elements.push(default_elem_value(arr.elem_kind))
-    }
-    arr.lbound = new_lbound
-    arr.ubound = new_ubound
-    arr.allocated = true
-    arr.elements = move next_elements
     .Ok(())
 }
 
-/// Releases array storage and marks the array unallocated.
-pub fn VbaArray.erase(mut arr: VbaArray) {
-    arr.lbound = 0i32
-    arr.ubound = -1i32
-    arr.allocated = false
-    arr.elements = Vec.new()
+/// `Erase`: a fixed array gets default elements, and a dynamic one gives up its storage.
+pub fn VbaArray.erase(mut arr: VbaArray) -> Result<(), VbaRuntimeErr> {
+    if arr.info.view().lock_count > 0u32 {
+        return .Err(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked"))
+    }
+    if arr.info.view().declared == .Fixed {
+        let kind = arr.info.view().elem_kind
+        for item in mut arr.elements {
+            item = default_elem_value(kind)
+        }
+    } else {
+        arr.elements = []
+        arr.set_dims([])
+    }
+    .Ok(())
 }
 
-/// Generational location handle for safe ByRef aliasing without raw pointers.
+/// Most levels of arrays inside arrays that a reference can go into.
+pub const MAX_DEPTH: u64 = 3
+
+/// Generational location handle for safe ByRef aliasing without raw pointers. It names a
+/// variable, or an element of the array in it.
 @derive(Copy, Eq, Show)
 pub struct RefLocation {
     pub owner_frame: u32,
     pub generation: u32,
     pub slot: u16,
-    pub is_array_elem: bool,
-    pub array_index: i32,
+    /// How many entries of `path` count. 0 is the variable itself.
+    pub depth: u8 = 0u8,
+    /// Offset of the element in each array on the way.
+    pub path: [u32; 3] = [0u32, 0u32, 0u32],
 }
 
 pub fn RefLocation.local(owner_frame: u32, generation: u32, slot: u16) -> RefLocation {
-    RefLocation {
-        owner_frame,
-        generation,
-        slot,
-        is_array_elem: false,
-        array_index: 0i32,
-    }
-}
-
-pub fn RefLocation.array_elem(
-    owner_frame: u32,
-    generation: u32,
-    slot: u16,
-    array_index: i32,
-) -> RefLocation {
-    RefLocation {
-        owner_frame,
-        generation,
-        slot,
-        is_array_elem: true,
-        array_index,
-    }
+    RefLocation { owner_frame, generation, slot }
 }
 
 /// Checks whether a handle still matches the target frame generation.

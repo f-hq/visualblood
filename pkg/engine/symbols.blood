@@ -63,6 +63,7 @@ fn kind_of_value(v: VbaValue) -> VbaArrayElemKind {
         .Long(_) => .Long,
         .Double(_) => .Double,
         .LongLong(_) => .LongLong,
+        .Single(_) => .Single,
         .Str(_) => .Str,
         .Bool(_) => .Bool,
         _ => .Variant,
@@ -188,6 +189,7 @@ fn Compiler.const_value(c: Compiler, m: Module, id: u32) -> Result<VbaValue, Con
     match m.exprs[id.to_u64()].kind {
         .IntLit { val, is_integer } => .Ok(if is_integer { .Integer(val.to_i16()) } else { .Long(val) }),
         .DblLit { val } => .Ok(.Double(val)),
+        .SglLit { val } => .Ok(.Single(val)),
         .BigLit { val } => .Ok(.LongLong(val)),
         .StrLit { val } => .Ok(.Str(val.clone())),
         .BoolLit { val } => .Ok(.Bool(val)),
@@ -217,6 +219,9 @@ fn Compiler.const_value(c: Compiler, m: Module, id: u32) -> Result<VbaValue, Con
             let b = c.const_value(m, rhs)?
             if op == .Is {
                 return .Err(.NotConstant)
+            }
+            if op == .Like {
+                return const_result(call_builtin(.Like, [a, b]))
             }
             let ka = kind_of_value(a)
             let kb = kind_of_value(b)
@@ -416,24 +421,29 @@ priv fn Compiler.publish(mut c: Compiler) {
 }
 
 /// Constant bounds of a declared array, or `.None` after a report.
-fn Compiler.array_bounds(mut c: Compiler, m: Module, d: VarDecl, lower: Option<u32>, upper: u32) -> Option<(i32, i32)> {
-    let first: i32 = c.option_base
-    if lower is .Some(id) {
-        let .Some(n) = c.constant_bound(m, id) else {
+fn Compiler.array_bounds(mut c: Compiler, m: Module, d: VarDecl, dims: [DimBounds]) -> Option<Vec<Bounds>> {
+    let found: Vec<Bounds> = []
+    if dims.len > MAX_RANK {
+        c.invalid("VB2105", "an array has at most $MAX_RANK dimensions", d.span)
+        return .None
+    }
+    for dim in dims {
+        let lower: Option<i32> = if dim.lower is .Some(id) { c.constant_bound(m, id) } else { .Some(c.option_base) }
+        let (.Some(first), .Some(last)) = (lower, c.constant_bound(m, dim.upper)) else {
             c.invalid("VB2117", "array bounds of '${d.name}' must be constant", d.span)
             return .None
         }
-        first = n
+        if last < first {
+            c.invalid("VB2118", "array '${d.name}' has no elements", d.span)
+            return .None
+        }
+        found.push(Bounds { lower: first, upper: last })
     }
-    let .Some(last) = c.constant_bound(m, upper) else {
-        c.invalid("VB2117", "array bounds of '${d.name}' must be constant", d.span)
+    if count_elements(found.view_of()).is_err() {
+        c.invalid("VB2118", "array '${d.name}' is too large", d.span)
         return .None
     }
-    if last < first {
-        c.invalid("VB2118", "array '${d.name}' has no elements", d.span)
-        return .None
-    }
-    .Some((first, last))
+    .Some(move found)
 }
 
 /// Constant converted to a Long, as an array bound is.
@@ -457,65 +467,63 @@ fn Compiler.module_slot(mut c: Compiler, ty: VbaArrayElemKind) -> Place {
     c.global_banks.set(bank_of(ty), Bank { next: bank.next + 1u32, ..bank })
     if ty == .Object {
         c.global_objects.push(bank.next.to_u16())
+    } else if ty == .Single {
+        c.global_singles.push(bank.next.to_u16())
     } else if ty == .LongLong {
         c.global_long_longs.push(bank.next.to_u16())
     }
     .Global { slot: bank.next.to_u16() }
 }
 
-/// Storage for a module-level or `Static` variable, or `.None` after a report.
-fn Compiler.module_place(mut c: Compiler, m: Module, d: VarDecl) -> Option<Place> {
+/// A module-level or `Static` variable with its storage, or `.None` after a report.
+fn Compiler.module_variable(mut c: Compiler, m: Module, d: VarDecl, class: u16) -> Option<Variable> {
     let ty = d.ty.kind
-    let decl = ArrayDecl { ty, is_fixed: false, lower: 0i32, upper: -1i32 }
-    match d.shape {
-        .Scalar => return .Some(c.module_slot(ty)),
-        .DynamicArray => {},
-        .FixedArray { lower, upper } => {
-            let .Some(bounds) = c.array_bounds(m, d, lower, upper) else { return .None }
-            decl = ArrayDecl { ty, is_fixed: true, lower: bounds.0, upper: bounds.1 }
-        },
+    let dims: Vec<Bounds> = []
+    if d.shape is .Scalar {
+        return .Some(Variable { ty, place: c.module_slot(ty), class, is_new: d.ty.is_new })
     }
-    let scope: ArrayScope = if c.class != NO_CLASS { .Field } else { .Global }
-    let index: u64 = 0
+    if d.shape is .FixedArray { dims: wanted } {
+        let .Some(bounds) = c.array_bounds(m, d, wanted.view_of()) else { return .None }
+        dims = move bounds
+    }
+    let rank = dims.len().to_u8()
+    let place = c.module_slot(.Variant)
+    let reg = match place {
+        .Global { slot } => slot,
+        .Field { field } => field,
+        _ => 0u16,
+    }
+    let decl = ArrayDecl { ty, reg, dims: move dims }
     if c.class != NO_CLASS {
-        index = c.classes[c.class.to_u64()].arrays.len()
-        c.classes[c.class.to_u64()].arrays.push(decl)
+        c.classes[c.class.to_u64()].arrays.push(move decl)
     } else {
-        index = c.global_arrays.len()
-        c.global_arrays.push(decl)
+        c.global_arrays.push(move decl)
     }
-    .Some(.Array { id: ArrayId { scope, index: index.to_u16() }, is_fixed: decl.is_fixed })
+    let array: ArrayShape = if c.is_script {
+        .Script
+    } else if rank == 0u8 {
+        .Dynamic
+    } else {
+        .Fixed { rank }
+    }
+    .Some(Variable { ty, place, class, array })
 }
 
 priv fn Compiler.add_module_var(mut c: Compiler, m: Module, v: ModuleVar) {
     let d = v.decl
     let .Some(class) = c.class_named(d.ty.class_name, d.span) else { return }
-    if d.shape != .Scalar && c.class != NO_CLASS && v.is_public {
+    if !(d.shape is .Scalar) && c.class != NO_CLASS && v.is_public {
         c.invalid("VB2131", "array '${d.name}' cannot be a public member of a class", d.span)
         return
     }
-    let shape = d.shape
-    if c.is_script && c.class == NO_CLASS && shape == .Scalar {
-        // `ReDim x(3)` makes an array of `Dim x`.
-        for stmt in m.stmts {
-            if stmt.kind is .ReDim { items, .. } {
-                for item in items {
-                    if ascii_eq_ignore_case(item.name, d.name) {
-                        shape = .DynamicArray
-                    }
-                }
-            }
-        }
-    }
-    let .Some(place) = c.module_place(m, VarDecl { name: d.name.clone(), ty: d.ty.clone(), shape, span: d.span }) else { return }
-    if v.with_events && place is .Field { field } {
+    let .Some(variable) = c.module_variable(m, d, class) else { return }
+    if v.with_events && variable.place is .Field { field } {
         if class.to_u64() >= c.class_modules.len() || class == c.class || modules_events(c, class) == 0 {
             c.invalid("VB2136", "'${d.name}' needs another class with events", d.span)
         } else {
             c.classes[c.class.to_u64()].event_fields.push(field)
         }
     }
-    let variable = Variable { ty: d.ty.kind, place, class, is_new: d.ty.is_new }
     c.add_symbol(d.name, v.is_public, .Var { var: variable }, "VB2104", "declaration of variable", d.span)
 }
 
@@ -529,7 +537,13 @@ priv fn Compiler.param_sigs(mut c: Compiler, decls: [ParamDecl]) -> Vec<ParamSig
     let params: Vec<ParamSig> = []
     for param in decls {
         let class = c.class_named(param.ty.class_name, param.span) ?? NO_CLASS
-        params.push(ParamSig { ty: param.ty.kind, by_ref: param.by_ref, class })
+        params.push(ParamSig {
+            ty: param.ty.kind,
+            by_ref: param.by_ref,
+            class,
+            is_array: param.is_array,
+            is_optional: param.is_optional,
+        })
     }
     params
 }
@@ -586,16 +600,34 @@ priv fn Compiler.add_handlers(mut c: Compiler, m: Module) {
     }
 }
 
-priv fn Compiler.add_procedure(mut c: Compiler, proc: ProcDecl) {
+/// Default of an Optional parameter, in the type of the parameter.
+priv fn Compiler.param_default(mut c: Compiler, m: Module, param: ParamDecl) -> Option<VbaValue> {
+    let .Some(id) = param.default else { return .None }
+    match c.const_value(m, id) {
+        .Ok(v) => match convert_elem_value(param.ty.kind, v) {
+            .Ok(x) => return .Some(x),
+            .Err(e) => c.invalid("VB2121", "the default of '${param.name}' has no value: ${e.message}", param.span),
+        },
+        .Err(_) => c.invalid("VB2121", "the default of '${param.name}' needs a constant expression", param.span),
+    }
+    .None
+}
+
+priv fn Compiler.add_procedure(mut c: Compiler, m: Module, proc: ProcDecl) {
     let params = c.param_sigs(proc.params.view_of())
     let result: VbaArrayElemKind = .Variant
     let result_class = NO_CLASS
     if proc.return_type is .Some(ty) {
-        result = ty.kind
+        result = if ty.is_array { .Variant } else { ty.kind }
         result_class = c.class_named(ty.class_name, proc.span) ?? NO_CLASS
+    }
+    let infos: Vec<ParamInfo> = []
+    for param in proc.params {
+        infos.push(ParamInfo { name: param.name.clone(), default: c.param_default(m, param) })
     }
     let id = c.sigs.len().to_u32()
     c.sigs.push(ProcSig {
+        infos: move infos,
         name: proc.name.clone(),
         is_function: proc.is_function,
         is_property: proc.property.is_some(),
@@ -639,7 +671,7 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
             c.add_module_var(modules[i], v)
         }
         for proc in modules[i].procs {
-            c.add_procedure(proc)
+            c.add_procedure(modules[i], proc)
         }
         if c.is_script {
             c.add_script_names(modules[i])

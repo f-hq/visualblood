@@ -110,11 +110,11 @@ priv fn operand_error(a: VbaValue, b: VbaValue) -> Option<VbaRuntimeErr> {
     if b is .Obj(r) {
         return .Some(object_value_error(r))
     }
-    if a is .ErrVal(_) || b is .ErrVal(_) { .Some(VbaRuntimeErr.type_mismatch()) } else { .None }
+    let is_wrong = a is .ErrVal(_) || b is .ErrVal(_) || a is .Arr(_) || b is .Arr(_)
+    if is_wrong { .Some(VbaRuntimeErr.type_mismatch()) } else { .None }
 }
 
 /// Tagged runtime value for VBA Variant storage and dynamic operations.
-@derive(Eq, Show)
 pub enum VbaValue {
     Empty,
     Null,
@@ -127,6 +127,40 @@ pub enum VbaValue {
     Obj(ObjRef),
     /// Whole number of 64 bits. Only 64-bit VBA has it.
     LongLong(i64),
+    Single(f32),
+    Arr(VbaArray),
+}
+
+impl std.Eq for VbaValue {
+    fn eq(a: VbaValue, b: VbaValue) -> bool {
+        match (a, b) {
+            (.Empty, .Empty) | (.Null, .Null) => true,
+            (.Integer(x), .Integer(y)) => x == y,
+            (.Long(x), .Long(y)) => x == y,
+            (.LongLong(x), .LongLong(y)) => x == y,
+            (.Double(x), .Double(y)) => x == y,
+            (.Single(x), .Single(y)) => x == y,
+            (.Str(x), .Str(y)) => x == y,
+            (.ErrVal(x), .ErrVal(y)) => x == y,
+            (.Bool(x), .Bool(y)) => x == y,
+            (.Obj(x), .Obj(y)) => x == y,
+            (.Arr(x), .Arr(y)) => {
+                let same = x.info.view().dims == y.info.view().dims && x.info.view().elem_kind == y.info.view().elem_kind
+                for i in 0..x.elements.len() {
+                    same = same && x.elements[i] == y.elements[i]
+                }
+                same
+            },
+            _ => false,
+        }
+    }
+}
+
+impl std.Show for VbaValue {
+    fn show(v: VbaValue, mut s: str) {
+        s.push("${vba_var_type(v)}:")
+        s.push(vba_display(v))
+    }
 }
 
 /// Returns the exact MS-VBAL VarType numeric tag for a runtime value.
@@ -142,6 +176,8 @@ pub fn vba_var_type(v: VbaValue) -> i32 {
         .Bool(_) => 11i32,
         .Obj(_) => 9i32,
         .LongLong(_) => 20i32,
+        .Single(_) => 4i32,
+        .Arr(a) => 8192i32 + a.info.view().elem_kind.describe().1,
     }
 }
 
@@ -300,6 +336,10 @@ pub fn vba_cint(v: VbaValue) -> Result<i16, VbaRuntimeErr> {
                 .Err(e) => .Err(e),
             }
         },
+        .Single(x) => match bankers_round_f64(x.to_f64()) {
+            .Ok(r) => i64_to_i16_checked(r),
+            .Err(e) => .Err(e),
+        },
         .Bool(true) => .Ok(-1i16),
         .Bool(false) => .Ok(0i16),
         .Str(s) => {
@@ -311,7 +351,7 @@ pub fn vba_cint(v: VbaValue) -> Result<i16, VbaRuntimeErr> {
                 },
             }
         },
-        .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .ErrVal(_) | .Arr(_) => .Err(VbaRuntimeErr.type_mismatch()),
         .Obj(r) => .Err(object_value_error(r)),
     }
 }
@@ -330,6 +370,10 @@ pub fn vba_clng(v: VbaValue) -> Result<i32, VbaRuntimeErr> {
                 .Err(e) => .Err(e),
             }
         },
+        .Single(x) => match bankers_round_f64(x.to_f64()) {
+            .Ok(r) => i64_to_i32_checked(r),
+            .Err(e) => .Err(e),
+        },
         .Bool(true) => .Ok(-1i32),
         .Bool(false) => .Ok(0i32),
         .Str(s) => {
@@ -341,7 +385,7 @@ pub fn vba_clng(v: VbaValue) -> Result<i32, VbaRuntimeErr> {
                 },
             }
         },
-        .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .ErrVal(_) | .Arr(_) => .Err(VbaRuntimeErr.type_mismatch()),
         .Obj(r) => .Err(object_value_error(r)),
     }
 }
@@ -351,6 +395,7 @@ pub fn vba_clnglng(v: VbaValue) -> Result<i64, VbaRuntimeErr> {
     match v {
         .LongLong(n) => .Ok(n),
         .Double(x) => bankers_round_f64(x),
+        .Single(x) => bankers_round_f64(x.to_f64()),
         .Str(s) => {
             // Digits convert without a detour through a Double, which would round them.
             let exact: Option<i64> = try {
@@ -382,12 +427,22 @@ pub fn vba_cdbl(v: VbaValue) -> Result<f64, VbaRuntimeErr> {
         .Long(n) => .Ok(n.to_f64()),
         .LongLong(n) => .Ok(n.to_f64()),
         .Double(x) => .Ok(x),
+        .Single(x) => .Ok(x.to_f64()),
         .Bool(true) => .Ok(-1.0),
         .Bool(false) => .Ok(0.0),
         .Str(s) => parse_vba_number_str(s),
-        .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .ErrVal(_) | .Arr(_) => .Err(VbaRuntimeErr.type_mismatch()),
         .Obj(r) => .Err(object_value_error(r)),
     }
+}
+
+/// Converts a VBA value to Single (f32). A value that is too large raises Error 6.
+pub fn vba_csng(v: VbaValue) -> Result<f32, VbaRuntimeErr> {
+    if v is .Single(x) {
+        return .Ok(x)
+    }
+    let small = vba_cdbl(v)?.to_f32()
+    if std.f64.is_finite(small.to_f64()) { .Ok(small) } else { .Err(VbaRuntimeErr.overflow()) }
 }
 
 /// Converts a VBA value to Boolean (0 -> false, non-zero -> true, Null -> Error 94).
@@ -405,6 +460,7 @@ pub fn vba_cbool(v: VbaValue) -> Result<bool, VbaRuntimeErr> {
                 .Ok(x != 0.0)
             }
         },
+        .Single(x) => .Ok(x != 0.0f32),
         .Bool(b) => .Ok(b),
         .Str(s) => {
             let trimmed = s.trim()
@@ -419,13 +475,14 @@ pub fn vba_cbool(v: VbaValue) -> Result<bool, VbaRuntimeErr> {
                 }
             }
         },
-        .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .ErrVal(_) | .Arr(_) => .Err(VbaRuntimeErr.type_mismatch()),
         .Obj(r) => .Err(object_value_error(r)),
     }
 }
 
-/// Significant digits VBA shows for a Double.
+/// Significant digits VBA shows for a Double and for a Single.
 priv const DOUBLE_DIGITS: u64 = 15
+priv const SINGLE_DIGITS: u64 = 7
 
 /// Decimal digits and position of a positive finite number, equal to
 /// `0.<digits> * 10^point`, without leading or trailing zeros.
@@ -434,9 +491,8 @@ priv struct DecimalForm {
     point: i64,
 }
 
-/// Reads the shortest decimal text of `x` and rounds it to `DOUBLE_DIGITS`.
-priv fn decimal_form(x: f64) -> DecimalForm {
-    let raw = "$x"
+/// Reads `raw`, the decimal text of a number.
+priv fn decimal_form(raw: str) -> DecimalForm {
     let digits: Vec<u8> = []
     let point: i64 = 0
     let seen_dot = false
@@ -468,25 +524,6 @@ priv fn decimal_form(x: f64) -> DecimalForm {
         }
         point = if negative { point - exponent } else { point + exponent }
     }
-    if digits.len() > DOUBLE_DIGITS {
-        let round_up = digits[DOUBLE_DIGITS] >= 5u8
-        digits.truncate(DOUBLE_DIGITS)
-        let at = DOUBLE_DIGITS
-        while round_up && at > 0 {
-            at = at - 1
-            if digits[at] == 9u8 {
-                digits[at] = 0u8
-            } else {
-                digits[at] = digits[at] + 1u8
-                round_up = false
-            }
-        }
-        if round_up {
-            // Every digit was 9, so all are 0 now and the value is a power of ten.
-            digits[0] = 1u8
-            point = point + 1
-        }
-    }
     while digits.len() > 1 && digits[digits.len() - 1] == 0u8 {
         digits.truncate(digits.len() - 1)
     }
@@ -499,17 +536,32 @@ priv fn push_digits(mut out: str, digits: [u8]) {
     }
 }
 
-/// Formats a Double as VBA does: up to 15 significant digits, and an exponent
-/// when plain notation would need more than 15 digits on either side of the point.
+/// Formats a Double as VBA does.
 priv fn format_vba_f64(x: f64) -> str {
-    if x == 0.0 {
+    if std.f64.is_infinite(x) {
+        return if x < 0.0 { "-inf" } else { "inf" }
+    }
+    format_number(x, DOUBLE_DIGITS)
+}
+
+/// Formats a Single as VBA does, with 7 digits.
+priv fn format_vba_f32(x: f32) -> str {
+    format_number(x.to_f64(), SINGLE_DIGITS)
+}
+
+/// Writes a number with up to `kept` significant digits, and an exponent when plain
+/// notation would need more than that on either side of the point. The exact binary value
+/// is rounded once, half away from zero.
+priv fn format_number(x: f64, kept: u64) -> str {
+    let is_negative = x < 0.0
+    let form = decimal_form(std.text.fmt_f64_sci(std.f64.abs(x), kept - 1))
+    if form.digits.is_empty() || (form.digits.len() == 1 && form.digits[0] == 0u8) {
         return "0"
     }
-    let form = decimal_form(std.f64.abs(x))
     let count = form.digits.len().to_i64()
-    let out = if x < 0.0 { "-" } else { "" }
+    let out = if is_negative { "-" } else { "" }
     let all = form.digits.view_of()
-    let limit = DOUBLE_DIGITS.to_i64()
+    let limit = kept.to_i64()
     if form.point > limit || (form.point <= 0 && count - form.point > limit) {
         push_digits(mut out, all[0..1])
         if count > 1 {
@@ -547,6 +599,9 @@ pub fn vba_display(v: VbaValue) -> str {
     if v is .Obj(r) {
         return if r.is_nothing() { "Nothing" } else { "Object" }
     }
+    if v is .Arr(a) {
+        return "${a.info.view().elem_kind.describe().0}()"
+    }
     match vba_cstr(v) {
         .Ok(s) => s,
         .Err(_) => "Null",
@@ -562,10 +617,12 @@ pub fn vba_cstr(v: VbaValue) -> Result<str, VbaRuntimeErr> {
         .Long(n) => .Ok("$n"),
         .LongLong(n) => .Ok("$n"),
         .Double(x) => .Ok(format_vba_f64(x)),
+        .Single(x) => .Ok(format_vba_f32(x)),
+        .Arr(_) => .Err(VbaRuntimeErr.type_mismatch()),
         .Str(s) => .Ok(s.clone()),
         .Bool(true) => .Ok("True"),
         .Bool(false) => .Ok("False"),
-        .ErrVal(code) => .Ok("Error $code"),
+        .ErrVal(code) => .Ok(if code == MISSING_CODE { "Error 448" } else { "Error $code" }),
         .Obj(r) => .Err(object_value_error(r)),
     }
 }

@@ -364,6 +364,9 @@ fn Compiler.bind_member(
 ) -> Option<Value> {
     let span = m.exprs[id.to_u64()].span
     let .Member { object, name, args } = m.exprs[id.to_u64()].kind else { return .None }
+    if needs_value && c.item_chain(m, id) is .Some(chain) {
+        return c.bind_item_get(m, chain, want, span)
+    }
     c.bind_member_of(m, whole(object), name, args.view_of(), needs_value, want, span)
 }
 
@@ -520,11 +523,11 @@ priv fn Compiler.bind_module_member(
     match symbol.kind {
         .Const { index } => c.emit_const(c.consts[index.to_u64()].value.clone(), want),
         .Var { var } => {
-            if var.place is .Array { .. } || (args.len > 0 && var.is_indexable()) {
+            if var.is_array() || (args.len > 0 && var.is_indexable()) {
                 return c.bind_element(m, var, name, args, want, span)
             }
             if args.len > 0 {
-                let _ = c.array_of(var, name, span)
+                let _ = c.check_holds_array(var, name, span)
                 return .None
             }
             c.read_variable(var, name, want, span)
@@ -556,16 +559,14 @@ priv fn Compiler.bind_method(
         let .Some(result) = c.bind_method(m, proc_id, name, owner, [], true, .None, span) else { return .None }
         return c.bind_default_get(m, result, args, needs_value, want, span)
     }
-    let params = c.sigs[proc_id.to_u64()].params.clone()
-    if !c.check_arg_count(name, args.len, params.len(), params.len(), span) {
-        return .None
-    }
+    let sig = c.sigs[proc_id.to_u64()].clone()
+    let .Some(slots) = c.order_args(m, name, sig.params.view_of(), sig.infos.view_of(), args, span) else { return .None }
     let is_function = c.sigs[proc_id.to_u64()].is_function
     if needs_value && !is_function {
         c.invalid("VB2107", "Sub '$name' does not return a value", span)
         return .None
     }
-    let .Some(regs) = c.bind_arg_regs(m, params.view_of(), args) else { return .None }
+    let .Some(regs) = c.bind_arg_regs(m, .Some(proc_id), sig.params.view_of(), slots.view_of()) else { return .None }
     let .Some(packed) = c.pack_args(m, proc_id, owner, regs.view_of()) else { return .None }
     if !needs_value {
         c.emit(.Call { proc_id, arg_start: packed.start, arg_count: packed.count, has_dst: false, dst: 0u16 })
@@ -712,26 +713,25 @@ priv fn Compiler.bind_late_arg(mut c: Compiler, m: Module, id: u32) -> Option<u1
     match expr.kind {
         .Name { name } => {
             if c.use_variable(name) is .Some(v) {
-                if v.place is .Array { .. } {
-                    c.unsupported("VB2903", "passing a whole array is not supported yet", expr.span)
-                    return .None
-                }
-                return .Some(c.ref_variable(v))
+                return .Some(c.ref_variable(if v.is_array() { v.whole() } else { v }))
             }
         },
         .Call { name, args } => {
-            if c.indexed_variable(name) is .Some(v) && v.place is .Array { .. } {
-                return c.ref_element(m, v, name, args.view_of(), expr.span)
+            if c.indexed_variable(name) is .Some(v) && v.is_array() && args.is_empty() {
+                return .Some(c.ref_variable(v.whole()))
             }
         },
         _ => {},
+    }
+    if c.item_chain(m, id) is .Some(chain) {
+        return c.bind_item_ref(m, chain, expr.span)
     }
     let .Some(v) = c.bind_expr(m, id, .None) else { return .None }
     .Some(c.late_temp(v))
 }
 
 /// Reference to a new Variant temporary with a copy of `v`.
-priv fn Compiler.late_temp(mut c: Compiler, v: Value) -> u16 {
+fn Compiler.late_temp(mut c: Compiler, v: Value) -> u16 {
     let copy = Value { ty: .Variant, reg: c.temp(.Var) }
     let boxed = c.convert(v, .Variant, .Some(copy))
     c.emit_move(copy, boxed)
@@ -757,6 +757,10 @@ fn Compiler.bind_assign_to(mut c: Compiler, m: Module, target: u32, value: u32, 
             }
         },
         .Member { object, name, args } => {
+            if c.item_chain(m, target) is .Some(chain) {
+                c.bind_item_put(m, chain, value, is_set, span)
+                return
+            }
             if name.is_empty() {
                 c.bind_default_put(m, whole(object), args.view_of(), NewValue { id: value }, is_set, span)
                 return
@@ -812,7 +816,7 @@ priv fn Compiler.bind_member_put(mut c: Compiler, m: Module, target: u32, class:
 
 /// Assignment to `name(args)` or `module.name(args)` where the name is a variable.
 priv fn Compiler.bind_put_variable(mut c: Compiler, m: Module, v: Variable, name: str, args: [u32], value: u32, is_set: bool, span: Span) {
-    if args.len > 0 && v.is_indexable() {
+    if args.len > 0 && v.ty == .Object && !v.is_array() {
         c.bind_default_put(m, .Variable { v }, args, NewValue { id: value }, is_set, span)
     } else if args.len > 0 && is_set {
         c.bind_set_element(m, v, name, args, value, span)
@@ -907,7 +911,7 @@ priv fn Compiler.bind_set_name(mut c: Compiler, m: Module, name: str, value: u32
 }
 
 priv fn Compiler.bind_set_variable(mut c: Compiler, m: Module, v: Variable, value: u32, span: Span) {
-    if v.place is .Array { .. } || (v.ty != .Object && v.ty != .Variant) {
+    if v.is_array() || (v.ty != .Object && v.ty != .Variant) {
         c.invalid("VB2126", "'Set' needs an object variable", span)
         return
     }
@@ -915,17 +919,13 @@ priv fn Compiler.bind_set_variable(mut c: Compiler, m: Module, v: Variable, valu
     c.store_place(v, found)
 }
 
-/// `Set` on an array element.
+/// `Set` on an element of an array, or on an item of a Variant.
 priv fn Compiler.bind_set_element(mut c: Compiler, m: Module, v: Variable, name: str, args: [u32], value: u32, span: Span) {
     if v.ty != .Object && v.ty != .Variant {
         c.invalid("VB2126", "'Set' needs an object variable", span)
         return
     }
-    let .Some(array) = c.array_of(v, name, span) else { return }
-    let .Some(raw) = c.bind_object(m, value, v.class) else { return }
-    let src = c.hold(raw, m, args)
-    let .Some(at) = c.bind_index(m, args, span) else { return }
-    c.emit(.StoreElem { array, index: at.reg, src: src.reg, ty: v.ty })
+    c.bind_item_put(m, ItemChain { v: c.shadowed(name, v), name: name.clone(), groups: [args.to_vec()] }, value, true, span)
 }
 
 /// Assignment to a public variable of an object.
@@ -1009,9 +1009,9 @@ fn Compiler.bind_property_put(
         },
     }
     let count = c.sigs[proc_id.to_u64()].params.len() - 1
-    if !c.check_arg_count(name, args.len, count, count, span) {
-        return
-    }
+    let sig = c.sigs[proc_id.to_u64()].clone()
+    // The last parameter takes the new value.
+    let .Some(slots) = c.order_args(m, name, sig.params.view_of()[0..count], sig.infos.view_of()[0..count], args, span) else { return }
     let param = c.sigs[proc_id.to_u64()].params[count]
     // The new value is evaluated first for Let. It is always passed as a copy. An object
     // goes to a Variant or object parameter as it is.
@@ -1036,8 +1036,7 @@ fn Compiler.bind_property_put(
         later.push(arg)
     }
     let held = c.hold(converted, m, later.view_of())
-    let params = c.sigs[proc_id.to_u64()].params.clone()
-    let .Some(regs) = c.bind_arg_regs(m, params.view_of(), args) else { return }
+    let .Some(regs) = c.bind_arg_regs(m, .Some(proc_id), sig.params.view_of()[0..count], slots.view_of()) else { return }
     if param.by_ref {
         let copy = if c.is_kept(held) { c.copy_to_temp(held) } else { held }
         regs.push(c.ref_to(copy))

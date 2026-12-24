@@ -1,0 +1,120 @@
+/// Tests of arrays, optional parameters and `For Each` over arrays. The expected values come
+/// from Excel 7.1.
+namespace engine
+
+test "arrays have up to 60 dimensions, and For Each takes the first one fastest" {
+    let decl = "Dim a(1 To 3, 2 To 4) As Long, i, j, n, r As String\n"
+    assert run_body("${decl}For i = 1 To 3\nFor j = 2 To 4\na(i, j) = i * 10 + j\nNext\nNext\nFor Each n In a\nr = r & n & \" \"\nNext\nDebug.Print r & LBound(a, 2) & UBound(a, 1) & UBound(a, 2)") == "12 22 32 13 23 33 14 24 34 234\n"
+    for wrong in ["a(4, 2)", "a(1, 1)", "UBound(a, 3)", "UBound(a, 0)", "LBound(a, -1)"] {
+        assert run_body("${decl}Debug.Print $wrong") == "VB4009@4:1"
+    }
+    assert run_body("${decl}Debug.Print a(1)") == "VB2105@4:13"
+    assert run_body("Dim a(1, 1, 1, 1, 1, 1, 1, 1) As Integer\na(1, 0, 1, 0, 1, 0, 1, 1) = 7\nDebug.Print a(1, 0, 1, 0, 1, 0, 1, 1) & a(0, 0, 0, 0, 0, 0, 0, 0)") == "70\n"
+}
+
+test "ReDim Preserve changes only the last upper bound" {
+    let decl = "Dim a() As Long\nReDim a(1, 2)\na(1, 2) = 13\n"
+    assert run_body("${decl}ReDim Preserve a(1, 3)\nDebug.Print a(1, 2) & a(1, 3)\nReDim Preserve a(1, 1)\nDebug.Print UBound(a, 2)") == "130\n1\n"
+    for wrong in ["a(2, 2)", "a(1, 1 To 2)", "a(5)", "a(1, 2, 3)"] {
+        assert run_body("${decl}ReDim Preserve $wrong") == "VB4009@6:1"
+    }
+}
+
+test "ReDim without room for an element" {
+    let head = "Dim a() As Long, v, n As Long\nn = -3\nReDim a(2)\na(1) = 5\nv = Array(1, 2)\nOn Error Resume Next\n"
+    assert run_body("${head}ReDim Preserve a(n)\nDebug.Print Err.Number & UBound(a) & a(1)") == "925\n"
+    assert run_body("${head}ReDim a(n)\nDebug.Print Err.Number\nErr.Clear\nn = UBound(a)\nDebug.Print Err.Number") == "9\n9\n"
+    assert run_body("${head}ReDim v(n)\nDebug.Print Err.Number & TypeName(v)") == "7Empty\n"
+    assert run_body("${head}ReDim Preserve v(n)\nDebug.Print Err.Number & UBound(v)") == "91\n"
+    assert script("Dim d()\nReDim d(2)\nn = -3\nOn Error Resume Next\nReDim d(n)\nWScript.Echo Err.Number & UBound(d)") == "72\n"
+}
+
+test "a Variant takes a copy of an array, and a ByRef parameter shares it" {
+    let head = "Sub Put(v)\nv(1) = 9\nEnd Sub\nSub PutCopy(ByVal v)\nv(1) = 8\nEnd Sub\nSub Main()\nDim a(1 To 2) As Long, v, w\na(1) = 1\nv = a\n"
+    assert run_text("${head}v(1) = 5\nDebug.Print a(1) & v(1) & TypeName(v) & VarType(v)\nEnd Sub") == "15Long()8195\n"
+    assert run_text("${head}Put a\nPutCopy v\nDebug.Print a(1) & v(1)\nPut v\nw = v\nw(1) = 0\nDebug.Print v(1)\nEnd Sub") == "91\n9\n"
+    assert run_text("${head}w = Array(1, Array(2, 3))\nw(1)(0) = 7\nDebug.Print w(1)(0) & w(1)(1) & UBound(w(1))\nEnd Sub") == "731\n"
+}
+
+test "Erase clears a fixed array and gives up a dynamic one" {
+    assert run_body("Dim a(1) As Long, b() As Long, v\na(1) = 4\nErase a\nDebug.Print a(1) & UBound(a)\nReDim b(3)\nv = Array(1)\nErase b, v\nDebug.Print IsArray(v)\nDebug.Print UBound(b)") == "VB4009@11:1"
+    assert run_body("Dim a(1) As Long, v\na(1) = 4\nv = Array(1)\nErase a, v\nDebug.Print a(1) & UBound(a) & IsArray(v)") == "01True\n"
+}
+
+test "For Each locks an array, also one in a Variant" {
+    let head = "Dim v, w, k, r\nv = Array(1, 2)\nOn Error Resume Next\nFor Each k In v\n"
+    let tail = "\nr = r & Err.Number & k & \" \"\nErr.Clear\nNext\nDebug.Print r & UBound(v) & v(1)"
+    assert run_body("${head}v(1) = 9$tail") == "01 09 19\n"
+    assert run_body("${head}v = 5$tail") == "101 102 12\n"
+    assert run_body("${head}ReDim v(5)$tail") == "101 102 12\n"
+    assert run_body("${head}Erase v$tail") == "101 102 12\n"
+    assert run_body("Dim v, k\nv = Array(1, 2)\nFor Each k In v\nExit For\nNext\nv = 5\nDebug.Print v") == "5\n"
+    // A script goes on without the assignment and without an error.
+    assert script("v = Array(1, 2)\nFor Each k In v\nv = 5\nNext\nWScript.Echo UBound(v)") == "1\n"
+}
+
+test "a declared array of a script takes no other value" {
+    assert script("Dim f(2)\nf = Array(1)") == "VB4013@2:1"
+    assert script("Dim d()\nReDim d(1)\nOn Error Resume Next\nd = Array(1, 2, 3)\nWScript.Echo Err.Number & UBound(d)") == "131\n"
+    assert script("Dim x\nReDim x(2)\nx = Split(\"a b\")\nWScript.Echo x(1) & TypeName(x)") == "bVariant()\n"
+}
+
+test "a script reads an element after the calls behind it" {
+    let source = "Dim a(1), v\na(0) = 1\nv = 1\nFunction Up()\na(0) = 5\nv = 5\nUp = \"u\"\nEnd Function\nClass K\nEnd Class\nWScript.Echo a(0), v, Up()"
+    assert script(source) == "5 5 u\n"
+}
+
+test "a function of the library is no variable" {
+    assert run_text("Sub Main()\nTrim = 5\nEnd Sub") == "VB2109@2:1"
+    assert run_text("Sub Main()\nDim Trim\nTrim = 5\nDebug.Print Trim\nEnd Sub") == "5\n"
+    assert script("On Error Resume Next\nTrim = 5\nWScript.Echo Err.Number") == "501\n"
+}
+
+test "optional parameters" {
+    let head = "Function F(ByVal a As Long, Optional ByVal b As Long = 5, Optional c, Optional d As String) As String\nF = a & b & IsMissing(c) & IsMissing(b) & \"[\" & d & \"]\"\nEnd Function\nFunction G(Optional v)\nG = H(v) & IsMissing(v) & VarType(v)\nEnd Function\nFunction H(Optional ByVal v)\nH = IsMissing(v)\nEnd Function\nSub Main()\nDim v\n"
+    assert run_text("${head}Debug.Print F(1) & F(1, 2) & F(1, , 3) & F(1, , , \"x\")\nEnd Sub") == "15TrueFalse[]12TrueFalse[]15FalseFalse[]15TrueFalse[x]\n"
+    assert run_text("${head}Debug.Print F(b:=3, a:=2) & F(2, d:=\"y\")\nEnd Sub") == "23TrueFalse[]25TrueFalse[y]\n"
+    assert run_text("${head}Debug.Print G() & G(1) & G(v)\nEnd Sub") == "TrueTrue10FalseFalse2FalseFalse0\n"
+    // The error of a left-out argument reads as 448, and `CVErr(448)` is not that error.
+    assert run_text("${head}Debug.Print H(CVErr(448)) & CStr(CVErr(448))\nEnd Sub") == "FalseError 448\n"
+    assert run_text("Sub S(Optional a = 1, b)\nEnd Sub") == "VB2012@1:6"
+}
+
+test "Array keeps its values as they are" {
+    assert run_body("Dim v, c As New Collection\nc.Add 7\nv = Array(1, \"a\", 2.5, c, Empty, Null)\nDebug.Print LBound(v) & UBound(v) & VarType(v) & v(1) & v(3)(1) & v(3).Count & IsNull(v(5)) & UBound(Array())") == "058204a71True-1\n"
+    assert run_body("Debug.Print Array(4, 5, 6)(2) & Split(\"a,b\", \",\")(1)") == "6b\n"
+    assert run_body("Dim s() As String\ns = Split(\"a b\")\nDebug.Print s(1)") == "b\n"
+    assert run_body("Dim s() As String\ns = Array(\"a\")") == "VB4013@4:1"
+}
+
+test "property: elements of arrays keep what they get" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    // Any shape gives each element a place of its own.
+    let sizes = [t.pick(4) + 1, t.pick(4) + 1, t.pick(3) + 1]
+    let dims: Vec<Bounds> = []
+    for size in sizes {
+        let lower = t.pick(7).to_i32() - 3i32
+        dims.push(Bounds { lower, upper: lower + size.to_i32() - 1i32 })
+    }
+    let .Ok(a) = VbaArray.from_bounds(.Long, dims.view_of()) else {
+        assert false
+        return
+    }
+    let seen: Vec<bool> = []
+    for _ in 0..a.elements.len() {
+        seen.push(false)
+    }
+    for i in dims[0].lower..dims[0].upper + 1i32 {
+        for j in dims[1].lower..dims[1].upper + 1i32 {
+            for k in dims[2].lower..dims[2].upper + 1i32 {
+                let .Ok(at) = a.offset([i, j, k]) else {
+                    assert false
+                    return
+                }
+                assert !seen[at]
+                seen[at] = true
+            }
+        }
+    }
+    assert sizes[0] * sizes[1] * sizes[2] == a.elements.len()
+}

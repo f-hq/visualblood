@@ -57,6 +57,7 @@ priv fn show_expr(m: Module, id: u32) -> str {
             "${show_expr(m, object)}.$name{${std.text.join(parts, ", ")}}"
         },
         .Missing => "",
+        .SglLit { val } => "$val!",
         .NamedArg { name, value } => "$name:=${show_expr(m, value)}",
         .Paren { inner } => "[${show_expr(m, inner)}]",
         .Unary { op, operand } => "(${op_name("$op")} ${show_expr(m, operand)})",
@@ -196,16 +197,13 @@ test "a bad block header does not orphan its terminator" {
 test "well-formed unsupported source has its own codes" {
     let cases: [(str, str)] = [
         ("Dim x As Date", "VB2901@2:10"),
-        ("Dim x(3, 4) As Long", "VB2903@2:8"),
         ("Dim x& ", "VB2902@2:5"),
-        ("x = a Like b", "VB2904@2:7"),
-        ("x = 1.5!", "VB2901@2:5"),
+        ("x = 1.5@", "VB2901@2:5"),
         ("a! = 1", "VB2902@2:1"),
         ("Err.Number = 1", "VB2905@2:1"),
         ("x = AddressOf y", "VB2906@2:5"),
         ("On x GoTo 1, 2", "VB2911@2:1"),
         ("End", "VB2911@2:1"),
-        ("Erase a", "VB2911@2:1"),
         ("Debug.Print 1; 2", "VB2912@2:14"),
         ("Print #1", "VB2911@2:1"),
     ]
@@ -213,7 +211,7 @@ test "well-formed unsupported source has its own codes" {
         assert parse_codes(in_sub(case.0)) == case.1
     }
     assert parse_codes("Implements Z") == "VB2915@1:1"
-    assert parse_codes("Private Type T\na As Long\nEnd Type\nSub A(b() As Long)\nEnd Sub") == "VB2915@1:1 VB2903@4:7"
+    assert parse_codes("Private Type T\na As Long\nEnd Type\nSub A(ParamArray b())\nEnd Sub") == "VB2915@1:1 VB2914@4:7"
     assert parse_codes("Option Compare Text") == "VB2913@1:1"
 }
 
@@ -325,8 +323,11 @@ test "property: whole random programs run to a defined end" (seed: u64, mut t: s
         "Select Case v\nCase 1 To 3\nn = 0\nCase \"x\", Is > d\nv = d\nCase Else\nd = v\nEnd Select", "Resume Next",
         "For d = 2 To 0 Step -0.5\nIf d = n Then Exit For\nNext", "v = Mid(s, n, 2)", "n = Len(s) * 1000", "s = Left$(v, n)",
         "v = Not v", "v = -v", "b = Not b", "v = v ^ 2", "n = UBound(q)", "Resume L2",
+        "m(n, 1) = d", "v = m", "v = m(1, n)", "ReDim q(1, n)", "ReDim Preserve q(1, 4)", "Erase m, q", "v = Split(s, v)", "s = Join(v, n)", "v = Array(v, n, d)", "v(1) = s",
+        "b = s Like v", "n = InStr(n, s, v, 1)", "n = InStrRev(s, v, n)", "s = String(n, s) & Chr(n)", "n = Asc(s)", "d = Round(d, n) + Rnd(d)", "Randomize d",
+        "For Each v In m\nd = d + v\nNext", "For Each x In v\nv = n\nNext", "s = StrReverse(IIf(b, s, v))", "d = Sin(d) * Exp(n)",
     ]
-    let text = "Sub Bump(x As Long)\nx = x + 1\nEnd Sub\nSub Vary(x)\nx = x & 1\nEnd Sub\nFunction Twice(x As Long) As Long\nx = x + 1\nTwice = x * 2\nEnd Function\nSub Main()\nDim n As Long, i As Long, d As Double, s As String, b As Boolean, v, a(1 To 4) As Long, q()\n"
+    let text = "Sub Bump(x As Long)\nx = x + 1\nEnd Sub\nSub Vary(x)\nx = x & 1\nEnd Sub\nFunction Twice(x As Long) As Long\nx = x + 1\nTwice = x * 2\nEnd Function\nSub Main()\nDim n As Long, i As Long, d As Double, s As String, b As Boolean, v, x, a(1 To 4) As Long, q(), m(1 To 2, 3) As Double\n"
     let picks = t.bytes(24)
     let mid = picks.len() / 2
     for i in 0..picks.len() {

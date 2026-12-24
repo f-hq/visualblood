@@ -16,10 +16,10 @@ priv const PREC_POWER: u32 = 14u32
 priv const RESERVED_WORDS: str = " addressof and any as attribute boolean byref byte byval call case const currency date debug declare dim do double each else elseif empty end endif enum eqv erase event exit false for friend function global gosub goto if imp implements in integer is let like long longlong longptr loop lset me mod new next not nothing null on open option optional or paramarray preserve print private public raiseevent redim rem resume return rset select set shared single static stop string sub then to true type typeof until variant wend while with withevents xor "
 
 /// Statement keywords that are valid VBA but not implemented.
-priv const UNSUPPORTED_STATEMENTS: str = " date declare end erase event get global gosub implements lset open print put return rset stop write "
+priv const UNSUPPORTED_STATEMENTS: str = " date declare end event get global gosub implements lset open print put return rset stop write "
 
 /// Built-in type names that are valid VBA but not implemented.
-priv const UNSUPPORTED_TYPES: str = " any byte currency date single "
+priv const UNSUPPORTED_TYPES: str = " any byte currency date "
 
 /// Module-level statements that set default types by first letter.
 priv const DEF_TYPE_WORDS: str = " defbool defbyte defcur defdate defdbl defint deflng deflnglng deflngptr defobj defsng defstr defvar "
@@ -76,6 +76,8 @@ struct Parser {
     profile: Profile,
     /// Inside a `Declare`, whose parameters may be `As Any`.
     in_declare: bool,
+    /// At the parameters of a Property Let or Set.
+    in_property_put: bool,
     /// At the statements of a script outside of its procedures.
     in_script_body: bool,
     classes: Vec<ScriptClass>,
@@ -317,6 +319,8 @@ fn Parser.parse_as_type(mut p: Parser) -> Option<TypeRef> {
         .Integer
     } else if word == "double" {
         .Double
+    } else if word == "single" {
+        .Single
     } else if word == "boolean" {
         .Bool
     } else if word == "string" {
@@ -361,34 +365,30 @@ fn Parser.parse_class_type(mut p: Parser, is_new: bool) -> Option<TypeRef> {
     .Some(TypeRef { kind: .Object, class_name: if is_generic { "" } else { move class_name }, is_new })
 }
 
-@derive(Copy, Eq, Show)
-priv struct ArrayBounds {
-    lower: Option<u32>,
-    upper: u32,
-}
-
-/// Parses `[lower To] upper)` after an opening parenthesis.
-fn Parser.parse_bounds(mut p: Parser) -> Option<ArrayBounds> {
-    let .Some(first) = p.parse_expr() else { return .None }
-    let bounds = ArrayBounds { lower: .None, upper: first }
-    let to_span = p.span()
-    if p.eat_word("to") {
-        if p.refuse_in_script("a lower bound", to_span) {
-            return .None
+/// Parses `[lower To] upper, ...)` after an opening parenthesis.
+fn Parser.parse_bounds(mut p: Parser) -> Option<Vec<DimBounds>> {
+    let dims: Vec<DimBounds> = []
+    loop {
+        let .Some(first) = p.parse_expr() else { return .None }
+        let bounds = DimBounds { lower: .None, upper: first }
+        let to_span = p.span()
+        if p.eat_word("to") {
+            if p.refuse_in_script("a lower bound", to_span) {
+                return .None
+            }
+            let .Some(upper) = p.parse_expr() else { return .None }
+            bounds = DimBounds { lower: .Some(first), upper }
         }
-        let .Some(upper) = p.parse_expr() else { return .None }
-        bounds = ArrayBounds { lower: .Some(first), upper }
-    }
-    if p.kind() == .Comma {
-        let span = p.span()
-        p.unsupported("VB2903", "arrays with several dimensions are not supported yet", span)
-        return .None
+        dims.push(bounds)
+        if !p.eat(.Comma) {
+            break
+        }
     }
     if !p.eat(.RParen) {
         p.expected("')'")
         return .None
     }
-    .Some(bounds)
+    .Some(move dims)
 }
 
 /// Parses `name[(bounds)] [As type]`.
@@ -400,8 +400,8 @@ fn Parser.parse_var_decl(mut p: Parser) -> Option<VarDecl> {
         if p.eat(.RParen) {
             shape = .DynamicArray
         } else {
-            let .Some(bounds) = p.parse_bounds() else { return .None }
-            shape = .FixedArray { lower: bounds.lower, upper: bounds.upper }
+            let .Some(dims) = p.parse_bounds() else { return .None }
+            shape = .FixedArray { dims: move dims }
         }
     }
     let .Some(ty) = p.parse_as_type() else { return .None }
@@ -430,6 +430,7 @@ priv enum NumberLiteral {
     Value { val: i32, is_integer: bool },
     Big { val: i64 },
     Double { val: f64 },
+    Single { val: f32 },
     TooLarge,
     Unsupported,
 }
@@ -438,16 +439,24 @@ priv enum NumberLiteral {
 priv fn decode_float_literal(lexeme: str) -> NumberLiteral {
     let end = lexeme.len()
     let suffix = lexeme.byte(end - 1)
-    if suffix == 0x21u8 || suffix == 0x40u8 {
+    if suffix == 0x40u8 {
         return .Unsupported
     }
-    if suffix == 0x23u8 {
+    if suffix == 0x23u8 || suffix == 0x21u8 {
         end = end - 1
     }
     // VBA also accepts `D` as the exponent letter.
     let digits = ascii_lower(lexeme[0..end].clone()).replace("d", "e")
     match parse_vba_number_str(digits) {
-        .Ok(val) => .Double { val },
+        .Ok(val) => {
+            if suffix != 0x21u8 {
+                return .Double { val }
+            }
+            match vba_csng(.Double(val)) {
+                .Ok(small) => .Single { val: small },
+                .Err(_) => .TooLarge,
+            }
+        },
         .Err(_) => .TooLarge,
     }
 }
@@ -546,50 +555,49 @@ fn Parser.add_expr(mut p: Parser, move kind: ExprKind, span: Span, child_height:
 @derive(Copy, Eq, Show)
 priv struct OpInfo {
     prec: u32,
-    /// `.None` for an operator the engine cannot run yet.
-    op: Option<BinaryOp>,
+    op: BinaryOp,
 }
 
 fn Parser.binary_op(p: Parser) -> Option<OpInfo> {
     match p.kind() {
-        .Caret => .Some(OpInfo { prec: PREC_POWER, op: .Some(.Pow) }),
-        .Star => .Some(OpInfo { prec: 12u32, op: .Some(.Mul) }),
-        .Slash => .Some(OpInfo { prec: 12u32, op: .Some(.Div) }),
-        .Backslash => .Some(OpInfo { prec: 11u32, op: .Some(.IntDiv) }),
-        .Plus => .Some(OpInfo { prec: 9u32, op: .Some(.Add) }),
-        .Minus => .Some(OpInfo { prec: 9u32, op: .Some(.Sub) }),
-        .Amp => .Some(OpInfo { prec: 8u32, op: .Some(.Concat) }),
-        .Lt => .Some(OpInfo { prec: PREC_COMPARE, op: .Some(.Lt) }),
-        .Le => .Some(OpInfo { prec: PREC_COMPARE, op: .Some(.Le) }),
-        .Eq => .Some(OpInfo { prec: PREC_COMPARE, op: .Some(.Eq) }),
-        .Ne => .Some(OpInfo { prec: PREC_COMPARE, op: .Some(.Ne) }),
-        .Gt => .Some(OpInfo { prec: PREC_COMPARE, op: .Some(.Gt) }),
-        .Ge => .Some(OpInfo { prec: PREC_COMPARE, op: .Some(.Ge) }),
+        .Caret => .Some(OpInfo { prec: PREC_POWER, op: .Pow }),
+        .Star => .Some(OpInfo { prec: 12u32, op: .Mul }),
+        .Slash => .Some(OpInfo { prec: 12u32, op: .Div }),
+        .Backslash => .Some(OpInfo { prec: 11u32, op: .IntDiv }),
+        .Plus => .Some(OpInfo { prec: 9u32, op: .Add }),
+        .Minus => .Some(OpInfo { prec: 9u32, op: .Sub }),
+        .Amp => .Some(OpInfo { prec: 8u32, op: .Concat }),
+        .Lt => .Some(OpInfo { prec: PREC_COMPARE, op: .Lt }),
+        .Le => .Some(OpInfo { prec: PREC_COMPARE, op: .Le }),
+        .Eq => .Some(OpInfo { prec: PREC_COMPARE, op: .Eq }),
+        .Ne => .Some(OpInfo { prec: PREC_COMPARE, op: .Ne }),
+        .Gt => .Some(OpInfo { prec: PREC_COMPARE, op: .Gt }),
+        .Ge => .Some(OpInfo { prec: PREC_COMPARE, op: .Ge }),
         .Ident => {
             let word = p.word_lower()
             if word == "and" {
-                return .Some(OpInfo { prec: 5u32, op: .Some(.And) })
+                return .Some(OpInfo { prec: 5u32, op: .And })
             }
             if word == "or" {
-                return .Some(OpInfo { prec: 4u32, op: .Some(.Or) })
+                return .Some(OpInfo { prec: 4u32, op: .Or })
             }
             if word == "mod" {
-                return .Some(OpInfo { prec: 10u32, op: .Some(.Mod) })
+                return .Some(OpInfo { prec: 10u32, op: .Mod })
             }
             if word == "is" {
-                return .Some(OpInfo { prec: PREC_COMPARE, op: .Some(.Is) })
+                return .Some(OpInfo { prec: PREC_COMPARE, op: .Is })
             }
             if word == "like" {
-                return .Some(OpInfo { prec: PREC_COMPARE, op: .None })
+                return .Some(OpInfo { prec: PREC_COMPARE, op: .Like })
             }
             if word == "xor" {
-                return .Some(OpInfo { prec: 3u32, op: .Some(.Xor) })
+                return .Some(OpInfo { prec: 3u32, op: .Xor })
             }
             if word == "eqv" {
-                return .Some(OpInfo { prec: 2u32, op: .Some(.Eqv) })
+                return .Some(OpInfo { prec: 2u32, op: .Eqv })
             }
             if word == "imp" {
-                return .Some(OpInfo { prec: PREC_LOWEST, op: .Some(.Imp) })
+                return .Some(OpInfo { prec: PREC_LOWEST, op: .Imp })
             }
             .None
         },
@@ -620,19 +628,12 @@ fn Parser.climb(mut p: Parser, min_prec: u32) -> Option<u32> {
         if info.prec < min_prec {
             return .Some(lhs)
         }
-        if info.op.is_none() {
-            let op_span = p.span()
-            let shown = p.toks[p.pos].lexeme.clone()
-            p.unsupported("VB2904", "operator '$shown' is not supported yet", op_span)
-        }
         p.advance()
         let .Some(rhs) = p.parse_expr_from(info.prec + 1u32) else { return .None }
-        if info.op is .Some(op) {
-            let child_height = std.num.max(p.height_of(lhs), p.height_of(rhs))
-            let span = p.span_from(start)
-            let .Some(id) = p.add_expr(.Binary { op, lhs, rhs }, span, child_height) else { return .None }
-            lhs = id
-        }
+        let child_height = std.num.max(p.height_of(lhs), p.height_of(rhs))
+        let span = p.span_from(start)
+        let .Some(id) = p.add_expr(.Binary { op: info.op, lhs, rhs }, span, child_height) else { return .None }
+        lhs = id
     }
 }
 
@@ -678,6 +679,10 @@ fn Parser.parse_operand(mut p: Parser) -> Option<u32> {
                 .Big { val } => {
                     p.advance()
                     p.add_expr(.BigLit { val }, start, 0u32)
+                },
+                .Single { val } => {
+                    p.advance()
+                    p.add_expr(.SglLit { val }, start, 0u32)
                 },
                 .Double { val } => {
                     p.advance()
@@ -743,7 +748,7 @@ fn Parser.parse_word_operand(mut p: Parser) -> Option<u32> {
     if word == "nothing" || word == "me" || word == "new" || word == "typeof" {
         return p.parse_object_operand(word)
     }
-    if word_in(" addressof date string ", word) {
+    if word_in(" addressof date ", word) || (word == "string" && p.kind_at(1) != .LParen) {
         let shown = p.toks[p.pos].lexeme.clone()
         p.unsupported("VB2906", "'$shown' in an expression is not supported yet", start)
         return .None
@@ -885,7 +890,7 @@ priv fn is_ident_type_suffix_end(name: str) -> bool {
 
 /// Like `parse_name`, but accepts the `$` of a library function such as `Left$(`.
 fn Parser.parse_function_name(mut p: Parser) -> Option<str> {
-    if p.toks[p.pos].lexeme.ends_with("$") && p.kind_at(1) == .LParen {
+    if p.kind_at(1) == .LParen && (p.toks[p.pos].lexeme.ends_with("$") || p.is_word("string")) {
         let name = p.toks[p.pos].lexeme.clone()
         p.advance()
         return .Some(move name)
@@ -1213,6 +1218,9 @@ fn Parser.parse_stmt_inner(mut p: Parser, inline: bool) -> Option<u32> {
     if word == "redim" {
         return p.parse_redim()
     }
+    if word == "erase" {
+        return p.parse_erase()
+    }
     if word_in(UNSUPPORTED_STATEMENTS, word) {
         let shown = p.toks[p.pos].lexeme.clone()
         p.unsupported("VB2911", "statement '$shown' is not supported yet", start)
@@ -1355,7 +1363,7 @@ fn Parser.parse_redim(mut p: Parser) -> Option<u32> {
             p.expected("'('")
             return .None
         }
-        let .Some(bounds) = p.parse_bounds() else { return .None }
+        let .Some(dims) = p.parse_bounds() else { return .None }
         let ty: Option<TypeRef> = .None
         if p.is_word("as") {
             ty = p.parse_as_type()
@@ -1363,12 +1371,26 @@ fn Parser.parse_redim(mut p: Parser) -> Option<u32> {
                 return .None
             }
         }
-        items.push(RedimItem { name: move name, ty: move ty, lower: bounds.lower, upper: bounds.upper, span })
+        items.push(RedimItem { name: move name, ty: move ty, dims: move dims, span })
         if !p.eat(.Comma) {
             break
         }
     }
     p.add_stmt(.ReDim { preserve, items: move items }, start)
+}
+
+fn Parser.parse_erase(mut p: Parser) -> Option<u32> {
+    let start = p.span()
+    p.advance()
+    let names: Vec<str> = []
+    loop {
+        let .Some(name) = p.parse_name("an array name") else { return .None }
+        names.push(move name)
+        if !p.eat(.Comma) {
+            break
+        }
+    }
+    p.add_stmt(.Erase { names: move names }, start)
 }
 
 /// Parses an optional `While cond` or `Until cond`.
@@ -1906,8 +1928,8 @@ fn Parser.parse_for_each(mut p: Parser) -> Option<u32> {
 
 fn Parser.comparison_op(p: Parser) -> Option<BinaryOp> {
     if p.binary_op() is .Some(info) {
-        if info.prec == PREC_COMPARE && info.op != .Some(.Is) {
-            return info.op
+        if info.prec == PREC_COMPARE && info.op != .Is && info.op != .Like {
+            return .Some(info.op)
         }
     }
     .None
@@ -2091,6 +2113,26 @@ fn Parser.parse_option(mut p: Parser) {
 
 /// Parses the parenthesized parameter list. `false` means it was reported.
 fn Parser.parse_params(mut p: Parser, mut params: Vec<ParamDecl>) -> bool {
+    let start = p.span()
+    if !p.parse_param_list(mut params) {
+        return false
+    }
+    // The new value of a Property Let or Set comes last, and is never left out.
+    let last = params.len() - (if p.in_property_put && params.len() > 0 { 1 } else { 0 })
+    for i in 1..last {
+        if params[i - 1].is_optional && !params[i].is_optional {
+            p.invalid("VB2012", "parameter '${params[i].name}' behind an Optional one must be Optional too", start)
+        }
+    }
+    true
+}
+
+/// `As type` of a parameter, or `= default` behind a name without one.
+priv fn Parser.parse_param_type(mut p: Parser) -> Option<TypeRef> {
+    if p.kind() == .Eq { .Some(TypeRef { kind: .Variant }) } else { p.parse_as_type() }
+}
+
+priv fn Parser.parse_param_list(mut p: Parser, mut params: Vec<ParamDecl>) -> bool {
     if !p.eat(.LParen) || p.eat(.RParen) {
         return true
     }
@@ -2099,21 +2141,41 @@ fn Parser.parse_params(mut p: Parser, mut params: Vec<ParamDecl>) -> bool {
         if (p.is_word("optional") || p.is_word("paramarray")) && p.refuse_in_script("'${p.toks[p.pos].lexeme}'", span) {
             return false
         }
-        if p.is_word("optional") || p.is_word("paramarray") {
-            p.unsupported("VB2914", "Optional and ParamArray parameters are not supported yet", span)
+        if p.is_word("paramarray") {
+            p.unsupported("VB2914", "ParamArray parameters are not supported yet", span)
             return false
         }
+        let is_optional = p.eat_word("optional")
         // A parameter without a keyword is ByRef.
         let by_ref = !p.eat_word("byval")
         let _ = by_ref && p.eat_word("byref")
         let name_span = p.span()
         let .Some(name) = p.parse_name("a parameter name") else { return false }
-        if p.kind() == .LParen {
-            p.unsupported("VB2903", "array parameters are not supported yet", name_span)
-            return false
+        let is_array = p.kind() == .LParen && p.kind_at(1) == .RParen
+        if is_array {
+            p.advance()
+            p.advance()
         }
-        let .Some(ty) = p.parse_as_type() else { return false }
-        params.push(ParamDecl { name: move name, ty, by_ref, span: name_span })
+        let .Some(ty) = p.parse_param_type() else { return false }
+        let default: Option<u32> = .None
+        if is_optional && p.eat(.Eq) {
+            default = p.parse_expr()
+            if default.is_none() {
+                return false
+            }
+        }
+        if is_array && !p.profile.is_script() && (!by_ref || is_optional) {
+            p.invalid("VB2012", "array parameter '$name' must be ByRef, and not Optional", name_span)
+        }
+        params.push(ParamDecl {
+            name: move name,
+            ty,
+            by_ref,
+            is_array: is_array && !p.profile.is_script(),
+            is_optional,
+            default,
+            span: name_span,
+        })
         if !p.eat(.Comma) {
             break
         }
@@ -2139,11 +2201,17 @@ fn Parser.parse_proc(mut p: Parser, is_public: bool, start: Span) {
     let name = p.parse_name("a procedure name") ?? ""
     let params: Vec<ParamDecl> = []
     let return_type: Option<TypeRef> = .None
+    p.in_property_put = is_property && !is_function
     if name.is_empty() || !p.parse_params(mut params) {
         p.skip_stmt()
     } else {
         if is_function {
             return_type = p.parse_as_type()
+            if return_type is .Some(found) && p.kind() == .LParen && p.kind_at(1) == .RParen {
+                p.advance()
+                p.advance()
+                return_type = .Some(TypeRef { is_array: true, ..found.clone() })
+            }
             if return_type.is_none() {
                 p.skip_stmt()
             }
@@ -2476,6 +2544,7 @@ pub fn parse_module(module_id: u32, module_name: str, text: str, is_class: bool,
         is_class,
         profile: profile.clone(),
         in_declare: false,
+        in_property_put: false,
         in_script_body: false,
         classes: [],
     }

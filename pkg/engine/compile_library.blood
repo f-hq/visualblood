@@ -1,0 +1,356 @@
+/// Binding of calls to the functions of the library.
+namespace engine
+
+/// A library function in an expression. `Randomize` gives no value.
+fn Compiler.bind_library_value(
+    mut c: Compiler,
+    m: Module,
+    target: LibraryName,
+    name: str,
+    args: [u32],
+    want: Option<Value>,
+    span: Span,
+) -> Option<Value> {
+    if target is .Function { id: .Randomize, .. } {
+        c.invalid("VB2107", "'$name' does not return a value", span)
+        return .None
+    }
+    c.bind_library_call(m, target, name, args, want, span)
+}
+
+fn Compiler.bind_library_call(
+    mut c: Compiler,
+    m: Module,
+    target: LibraryName,
+    name: str,
+    args: [u32],
+    want: Option<Value>,
+    span: Span,
+) -> Option<Value> {
+    if args.len == 1 && c.named_array(m, args[0]) is .Some(array) {
+        if c.bind_array_question(target, array.ty, want) is .Some(answer) {
+            return .Some(answer)
+        }
+    }
+    match target {
+        .IsArray => {
+            if !c.check_arg_count(name, args.len, 1, 1, span) {
+                return .None
+            }
+            c.bind_is_array(m, args[0], want, span)
+        },
+        .Convert { to } => {
+            if !c.check_arg_count(name, args.len, 1, 1, span) {
+                return .None
+            }
+            let .Some(v) = c.bind_expr(m, args[0], .None) else { return .None }
+            .Some(c.convert_named(c.plain(m, args[0], v, if to == .Variant { .Assign } else { .Operand }), to, want))
+        },
+        .TypeName => {
+            if !c.check_arg_count(name, args.len, 1, 1, span) {
+                return .None
+            }
+            let .Some(v) = c.bind_expr(m, args[0], .None) else { return .None }
+            let boxed = c.convert(v, .Variant, .None)
+            let dst = c.dest(.Str, want)
+            c.emit(.TypeNameOf { dst, src: boxed.reg })
+            .Some(Value { ty: .Str, reg: dst })
+        },
+        .Bound { upper } => {
+            if !c.check_arg_count(name, args.len, 1, 2, span) {
+                return .None
+            }
+            c.bind_bound(m, args, upper, want, span)
+        },
+        .Function { id, result } => {
+            let arity = builtin_arity(id)
+            if !c.check_arg_count(name, args.len, arity.0, arity.1, span) {
+                return .None
+            }
+            c.bind_library_function(m, id, result, args, want)
+        },
+        .MakeArray => c.bind_make_array(m, args, want),
+    }
+}
+
+/// `Array`, which keeps objects as they are.
+priv fn Compiler.bind_make_array(mut c: Compiler, m: Module, args: [u32], want: Option<Value>) -> Option<Value> {
+    if args.len > 0xFFFF {
+        c.unsupported("VB2908", "'Array' takes at most 65535 values", m.exprs[args[0].to_u64()].span)
+        return .None
+    }
+    let regs: Vec<u16> = []
+    for i in 0..args.len {
+        let .Some(v) = c.bind_expr(m, args[i], .None) else { return .None }
+        let held = c.hold(v, m, args[i + 1..args.len])
+        regs.push(c.convert(c.read_late(m, args[i], held, args[i + 1..args.len]), .Variant, .None).reg)
+    }
+    let start = c.call_arg_regs.len().to_u32()
+    for reg in regs {
+        c.call_arg_regs.push(reg)
+    }
+    let dst = c.dest(.Var, want)
+    c.emit(.MakeArray { dst, arg_start: start, count: args.len.to_u16() })
+    .Some(Value { ty: .Variant, reg: dst })
+}
+
+/// Whether a library name stands for a value without any argument.
+priv fn takes_nothing(target: LibraryName) -> bool {
+    match target {
+        .MakeArray => true,
+        .Function { id, .. } => builtin_arity(id).0 == 0,
+        _ => false,
+    }
+}
+
+/// Binds a function whose number of arguments is right. `result` is the type that the
+/// library declares.
+fn Compiler.bind_library_function(
+    mut c: Compiler,
+    m: Module,
+    id: Builtin,
+    result: VbaArrayElemKind,
+    args: [u32],
+    want: Option<Value>,
+) -> Option<Value> {
+    if id == .InStr && args.len == 4 && c.literal_operand(m, args[3]) is .Some(k) && k.val == 0i32 {
+        // `vbBinaryCompare` changes nothing.
+        return c.bind_library_function(m, id, result, args[0..3], want)
+    }
+    let values: Vec<Value> = []
+    let banks: [TextBank; 3] = [.Variant, .Variant, .Variant]
+    let any_variant = false
+    for i in 0..args.len {
+        if c.text_place(m, id, args, i) is .Some(place) {
+            banks[i] = place.source.bank
+            any_variant = any_variant || place.ty == .Variant
+            values.push(Value { ty: place.ty, reg: place.source.reg })
+            continue
+        }
+        let .Some(v) = c.bind_library_arg(m, id, args, i) else { return .None }
+        any_variant = any_variant || v.ty == .Variant || v.ty == .Object
+        if v.ty == .LongLong && takes_long(id, i, args.len) {
+            let _ = c.convert(v, .Long, .None)
+            return .None
+        }
+        if v.ty == .Str && i < banks.len {
+            banks[i] = .Text
+        }
+        values.push(c.hold(v, m, args[i + 1..args.len]))
+    }
+    if c.is_script {
+        for i in 0..args.len {
+            if i < banks.len && banks[i] != .Variant && banks[i] != .Text {
+                // Nothing after it can change it.
+                continue
+            }
+            let late = c.read_late(m, args[i], values[i], args[i + 1..args.len])
+            if late.reg != values[i].reg {
+                values[i] = c.plain_library_arg(m, id, args[i], late)
+            }
+        }
+    }
+    let first = if args.len > 0 { values[0] } else { Value { ty: .Variant, reg: 0u16 } }
+    if id == .Len && !any_variant && first.ty != .Str {
+        // For a declared number VBA returns its storage size instead.
+        c.unsupported("VB2920", "'Len' of a declared number is not supported yet", m.exprs[args[0].to_u64()].span)
+        return .None
+    }
+    if !any_variant {
+        if id == .InStr && args.len < 4 {
+            return .Some(c.emit_find(values.view_of(), banks, want))
+        }
+        if first.ty == .Str && (id == .Len || id == .Left || id == .Right || id == .Mid) {
+            return .Some(c.emit_text_read(id, values.view_of(), banks[0], result, want))
+        }
+        if math_function(id) is .Some(function) {
+            let src = c.convert(first, .Double, .None).reg
+            let dst = c.dest(.Double, want)
+            c.emit(.MathDouble { function, dst, src })
+            return .Some(Value { ty: .Double, reg: dst })
+        }
+        if (id == .Int || id == .Fix) && (is_whole(first.ty) || first.ty == .Bool) {
+            return .Some(if first.ty == .Bool { c.convert(first, .Integer, want) } else { first })
+        }
+    }
+    let regs: Vec<u16> = []
+    for i in 0..args.len {
+        // The other values go through a Variant.
+        regs.push(if i >= banks.len || banks[i] == .Variant { c.convert(values[i], .Variant, .None).reg } else { values[i].reg })
+    }
+    let start = c.call_arg_regs.len().to_u32()
+    for reg in regs {
+        c.call_arg_regs.push(reg)
+    }
+    let ty = if any_variant { result } else { builtin_result_type(id, first.ty, result) }
+    if c.is_script && id == .VarType {
+        ty = .Integer
+    }
+    let is_text = ty == .Str
+    let raw = c.dest(if is_text { .Str } else { .Var }, if is_text || ty == .Variant { want } else { .None })
+    c.emit(.CallBuiltin { call: BuiltinCall { id, is_text, dst: raw, arg_start: start, arg_count: args.len.to_u8(), banks } })
+    if is_text {
+        return .Some(Value { ty: .Str, reg: raw })
+    }
+    .Some(c.convert(Value { ty: .Variant, reg: raw }, ty, want))
+}
+
+/// Binds argument `i` of a library function, or its default when the call leaves it out.
+priv fn Compiler.bind_library_arg(mut c: Compiler, m: Module, id: Builtin, args: [u32], i: u64) -> Option<Value> {
+    if m.exprs[args[i].to_u64()].kind is .Missing {
+        if builtin_default(id, i) is .Some(v) {
+            if c.is_script {
+                // VBScript takes a left-out argument for a wrong one.
+                c.raise(13i32)
+            }
+            return c.emit_const(v, .None)
+        }
+    }
+    let .Some(bound) = c.bind_expr(m, args[i], .None) else { return .None }
+    .Some(c.plain_library_arg(m, id, args[i], bound))
+}
+
+priv fn Compiler.plain_library_arg(mut c: Compiler, m: Module, id: Builtin, arg: u32, v: Value) -> Value {
+    if keeps_objects(id) { v } else { c.plain(m, arg, v, if asks_type(id) { .Probe } else { .Operand }) }
+}
+
+/// `TypeName`, `VarType` and `IsArray` of a whole array.
+priv fn Compiler.bind_array_question(mut c: Compiler, target: LibraryName, ty: VbaArrayElemKind, want: Option<Value>) -> Option<Value> {
+    let about = ty.describe()
+    match target {
+        .IsArray => c.emit_const(.Bool(true), want),
+        .TypeName => c.emit_const(.Str("${about.0}()"), want),
+        .Function { id: .VarType, .. } => c.emit_const(.Long(8192i32 + about.1), want),
+        _ => .None,
+    }
+}
+
+/// `InStr` without a Variant argument works on the registers themselves, so a search
+/// in a long text does not copy it.
+fn Compiler.emit_find(mut c: Compiler, args: [Value], banks: [TextBank; 3], want: Option<Value>) -> Value {
+    let has_start = args.len == 3
+    let start = if has_start { c.convert(args[0], .Long, .None) } else { c.emit_whole(1i32, false, .None) }
+    let at = args.len - 2
+    // A number becomes a text in a register.
+    let bank: TextBank = if args[at].ty == .Str { banks[at] } else { .Text }
+    let text = TextSource { bank, reg: c.convert(args[at], .Str, .None).reg }
+    let needle = c.convert(args[args.len - 1], .Str, .None)
+    let dst = c.dest(.Long, want)
+    c.emit(.FindText { dst, start: start.reg, text, needle: needle.reg })
+    Value { ty: .Long, reg: dst }
+}
+
+/// `Len`, `Left`, `Right` or `Mid` of a declared String without a Variant argument.
+/// `result` is the type that the library declares.
+fn Compiler.emit_text_read(
+    mut c: Compiler,
+    id: Builtin,
+    args: [Value],
+    bank: TextBank,
+    result: VbaArrayElemKind,
+    want: Option<Value>,
+) -> Value {
+    let text = TextSource { bank, reg: args[0].reg }
+    if id == .Len {
+        let dst = c.dest(.Long, want)
+        c.emit(.CountText { dst, text })
+        return Value { ty: .Long, reg: dst }
+    }
+    let first = c.convert(args[1], .Long, .None)
+    let has_count = args.len > 2
+    let count = if has_count { c.convert(args[2], .Long, .None).reg } else { 0u16 }
+    let dst = c.dest(.Str, if result == .Str { want } else { .None })
+    let op: CutOp = if id == .Left {
+        .Left
+    } else if id == .Right {
+        .Right
+    } else {
+        .Mid
+    }
+    c.emit(.CutText { op, dst, text, first: first.reg, count, has_count })
+    c.convert(Value { ty: .Str, reg: dst }, result, want)
+}
+
+/// A variable that a text function reads where it is.
+@derive(Copy)
+struct PlaceOfText {
+    source: TextSource,
+    ty: VbaArrayElemKind,
+}
+
+/// Place of argument `i` when it is a ByRef parameter, a module-level variable or a field
+/// that holds a text. Loading those would copy it. A local variable has a register anyway.
+fn Compiler.text_place(mut c: Compiler, m: Module, id: Builtin, args: [u32], i: u64) -> Option<PlaceOfText> {
+    if i != text_argument(id, args.len) || !reads_text(id) || c.any_may_call(m, args[i + 1..args.len]) {
+        return .None
+    }
+    let expr = m.exprs[args[i].to_u64()]
+    let .Name { name } = expr.kind else { return .None }
+    let .Some(v) = c.find_variable(name) else { return .None }
+    if v.is_array() {
+        return .None
+    }
+    let is_text = v.ty == .Str
+    if !is_text && (v.ty != .Variant || c.has_objects) {
+        return .None
+    }
+    let source = match v.place {
+        .Ref { reg } => TextSource { bank: .Reference, reg },
+        .Global { slot } => {
+            if v.flag != NO_FLAG {
+                return .None
+            }
+            TextSource { bank: if is_text { .GlobalText } else { .GlobalVariant }, reg: slot }
+        },
+        .Field { field } => {
+            if !is_text {
+                return .None
+            }
+            TextSource { bank: .Field, reg: field }
+        },
+        _ => return .None,
+    }
+    c.check_ambiguous(name, expr.span)
+    .Some(PlaceOfText { source, ty: v.ty })
+}
+
+/// Two halves of a character next to each other, as in `x & ChrW(&HD83D) & ChrW(&HDE00)`.
+struct SurrogatePair {
+    text: str,
+    /// What stands before the first half.
+    before: Option<u32>,
+}
+
+/// Finds the usual way to write a character above U+FFFF. A text cannot hold one half of it,
+/// so both become one constant.
+fn Compiler.surrogate_pair(c: Compiler, m: Module, lhs: u32, rhs: u32) -> Option<SurrogatePair> {
+    let .Some(low) = c.surrogate_half(m, rhs) else { return .None }
+    let before: Option<u32> = .None
+    let first = lhs
+    if m.exprs[lhs.to_u64()].kind is .Binary { op: .Concat, lhs: start, rhs: end } {
+        before = .Some(start)
+        first = end
+    }
+    let .Some(high) = c.surrogate_half(m, first) else { return .None }
+    if high >= 0xDC00u32 || low < 0xDC00u32 {
+        return .None
+    }
+    let text = std.text.Builder.with_capacity(4)
+    let _ = text.push_scalar(0x10000u32 + ((high - 0xD800u32) << 10) + (low - 0xDC00u32))
+    .Some(SurrogatePair { text: std.text.Builder.finish(move text), before })
+}
+
+/// The half of a character that `ChrW` makes of a constant.
+priv fn Compiler.surrogate_half(c: Compiler, m: Module, id: u32) -> Option<u32> {
+    let .Call { name, args } = m.exprs[id.to_u64()].kind else { return .None }
+    let key = ascii_lower(name)
+    if (key != "chrw" && key != "chrw$") || args.len() != 1 || c.is_procedure("chrw") || c.find_variable("chrw").is_some() {
+        return .None
+    }
+    let code: i32 = match m.exprs[args[0].to_u64()].kind {
+        .Unary { op: .Neg, operand } => if c.literal_operand(m, operand) is .Some(k) { 0i32 - k.val } else { return .None },
+        _ => if c.literal_operand(m, args[0]) is .Some(k) { k.val } else { return .None },
+    }
+    let unit = code.to_i64() & 0xFFFF
+    if code < -32768i32 || code > 65535i32 || unit < 0xD800 || unit > 0xDFFF { .None } else { .Some(unit.to_u32()) }
+}

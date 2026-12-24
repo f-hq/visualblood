@@ -33,7 +33,7 @@ pub fn bank_of(ty: VbaArrayElemKind) -> RegKind {
         .Bool => .Bool,
         .Str => .Str,
         .Double => .Double,
-        .Variant | .Object | .LongLong => .Var,
+        .Variant | .Object | .LongLong | .Single => .Var,
     }
 }
 
@@ -44,7 +44,7 @@ pub fn return_kind_of(ty: VbaArrayElemKind) -> ReturnKind {
         .Bool => .Bool,
         .Str => .Str,
         .Double => .Double,
-        .Variant | .Object | .LongLong => .Var,
+        .Variant | .Object | .LongLong | .Single => .Var,
     }
 }
 
@@ -54,23 +54,24 @@ pub const NO_CLASS: u16 = 0xFFFFu16
 /// Member name that stands for the default member of a class.
 pub const DEFAULT_NAME: u16 = 0xFFFFu16
 
-/// Which procedures share an array.
+/// Where a variable that holds an array is kept.
 @derive(Copy, Eq, Show)
 pub enum ArrayScope {
+    /// A Var register.
     Local,
+    /// What a Ref register names.
+    Reference,
+    /// A Var register of the module-level frame.
     Global,
-    /// An array of the object whose method runs.
+    /// A field of the object whose method runs.
     Field,
 }
 
+/// A variable that holds an array: a declared one, or a Variant.
 @derive(Copy, Eq, Show)
 pub struct ArrayId {
     pub scope: ArrayScope,
     pub index: u16,
-}
-
-pub fn ArrayId.local(index: u16) -> ArrayId {
-    ArrayId { scope: .Local, index }
 }
 
 /// What a late-bound member access does.
@@ -136,6 +137,11 @@ pub struct BuiltinCall {
     pub arg_start: u32,
 }
 
+/// Bank of argument `i`. The ones behind the third are always Variants.
+fn BuiltinCall.bank(call: BuiltinCall, i: u64) -> TextBank {
+    if i < call.banks.len { call.banks[i] } else { .Variant }
+}
+
 /// Compact typed-register instruction.
 /// Call arguments are stored in `ProcCode.call_arg_regs[arg_start .. arg_start + arg_count]`.
 @derive(Copy, Eq, Show)
@@ -180,6 +186,7 @@ pub enum Instr {
 
     ConstEmpty { dst: u16 },
     ConstLongLong { dst: u16, val: i64 },
+    ConstSingle { dst: u16, val: f32 },
     /// Whole-number arithmetic on Var registers that hold LongLong values.
     BinaryLongLong { op: BinaryOp, dst: u16, lhs: u16, rhs: u16 },
     ConstNull { dst: u16 },
@@ -197,6 +204,10 @@ pub enum Instr {
     /// Condition value of a Variant. Null counts as False.
     TruthVar { dst: u16, src: u16 },
     CallBuiltin { call: BuiltinCall },
+    /// `Sin`, `Log` and so on of a Double.
+    MathDouble { function: MathFunction, dst: u16, src: u16 },
+    /// `Array`, whose elements are the `count` Var registers in `call_arg_regs`.
+    MakeArray { dst: u16, arg_start: u32, count: u16 },
 
     /// `InStr` on declared Strings, with a Long result.
     FindText { dst: u16, start: u16, text: TextSource, needle: u16 },
@@ -209,7 +220,8 @@ pub enum Instr {
     /// `is_temp` marks the value of an expression, which a late-bound call converts to
     /// the parameter type. A variable has to have that type already.
     RefLocal { dst: u16, src: u16, ty: VbaArrayElemKind, is_temp: bool },
-    RefElem { dst: u16, array: ArrayId, index: u16 },
+    /// `index` is the first of `rank` Long registers.
+    RefElem { dst: u16, array: ArrayId, index: u16, rank: u8 },
     /// Points at a module-level variable, or at a field of the object in Var register 0.
     RefGlobal { dst: u16, slot: u16, ty: VbaArrayElemKind },
     RefField { dst: u16, field: u16, ty: VbaArrayElemKind },
@@ -217,11 +229,23 @@ pub enum Instr {
     LoadRef { dst: u16, src: u16, ty: VbaArrayElemKind },
     StoreRef { dst: u16, src: u16, ty: VbaArrayElemKind },
 
-    /// `ty` is the element type of the array.
-    LoadElem { dst: u16, array: ArrayId, index: u16, ty: VbaArrayElemKind },
-    StoreElem { array: ArrayId, index: u16, src: u16, ty: VbaArrayElemKind },
-    ArrayBound { dst: u16, array: ArrayId, is_upper: bool },
-    RedimArray { array: ArrayId, lower: u16, upper: u16, preserve: bool },
+    /// `ty` is the type of the register. An array in a Variant converts to its own.
+    LoadElem { dst: u16, array: ArrayId, index: u16, rank: u8, ty: VbaArrayElemKind },
+    StoreElem { array: ArrayId, index: u16, rank: u8, src: u16, ty: VbaArrayElemKind },
+    /// Bound of the dimension in Long register `dim`.
+    ArrayBound { dst: u16, array: ArrayId, is_upper: bool, dim: u16 },
+    /// `first` is the first of `rank` pairs of Long registers, lower bounds before upper
+    /// ones. A Variant without an array gets one of `ty`.
+    RedimArray { array: ArrayId, first: u16, rank: u8, preserve: bool, ty: VbaArrayElemKind },
+    EraseArray { array: ArrayId },
+    HoldsArray { dst: u16, array: ArrayId },
+    /// `name(args)(args)...` on a value that is known only at run time. `call_arg_regs` has
+    /// the number of arguments of each group, and then their Ref registers. An object
+    /// gives its default member.
+    LoadItem { dst: u16, array: ArrayId, arg_start: u32, groups: u8 },
+    /// The Ref register of the new value follows the last group. `dst` is a spare register.
+    StoreItem { dst: u16, array: ArrayId, arg_start: u32, groups: u8, is_set: bool },
+    RefItem { dst: u16, array: ArrayId, arg_start: u32, groups: u8 },
 
     /// `slot` is a register of the module-level frame.
     LoadGlobal { dst: u16, slot: u16, ty: VbaArrayElemKind },
@@ -361,13 +385,16 @@ pub fn with_jump_target(instr: Instr, target: u32) -> Instr {
     }
 }
 
-/// An array of a procedure. A fixed one is allocated with its frame.
-@derive(Copy, Eq, Show)
+/// A declared array, and the Var register or the field that holds it. A fixed one is
+/// allocated together with its frame or object.
+@derive(Eq, Show)
 pub struct ArrayDecl {
     pub ty: VbaArrayElemKind,
-    pub is_fixed: bool,
-    pub lower: i32,
-    pub upper: i32,
+    pub reg: u16,
+    /// Bounds of a fixed array, or none for a dynamic one.
+    pub dims: Vec<Bounds>,
+    /// The variable is a Variant that starts with an array, as in VBScript.
+    pub is_loose: bool = false,
 }
 
 /// Declared type of a parameter.
@@ -375,13 +402,6 @@ pub struct ArrayDecl {
 pub struct ParamType {
     pub ty: VbaArrayElemKind,
     pub class: u16 = NO_CLASS,
-}
-
-/// Something that a procedure releases when it ends.
-@derive(Copy, Eq, Show)
-pub enum CleanupSlot {
-    Var { reg: u16 },
-    Array { index: u16 },
 }
 
 /// Compiled bytecode body for a single procedure.
@@ -412,10 +432,14 @@ pub struct ProcCode {
     pub param_types: Vec<ParamType> = [],
     /// Var registers that start as Nothing instead of Empty.
     pub nothing_regs: Vec<u16> = [],
+    /// Value of each left-out parameter, for one that is Optional.
+    pub param_defaults: Vec<Option<VbaValue>> = [],
+    /// Var registers of type Single, which start as 0.
+    pub single_regs: Vec<u16> = [],
     /// Var registers of type LongLong, which start as 0.
     pub long_long_regs: Vec<u16> = [],
     /// Order in which variables release their objects. The rest follows.
-    pub cleanup: Vec<CleanupSlot> = [],
+    pub cleanup: Vec<u16> = [],
 }
 
 @derive(Copy, Eq, Show)

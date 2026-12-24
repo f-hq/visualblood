@@ -161,6 +161,9 @@ fn Vm.call_member(
     if is_again && !(vm.vars[obj_at] is .Obj(_)) {
         return .Err(numbered_fault(if name == DEFAULT_NAME { 13i32 } else { 451i32 }))
     }
+    if name == DEFAULT_NAME && mode == .Get && vm.vars[obj_at] is .Arr(_) {
+        return vm.index_value(obj_at, args, dst)
+    }
     if name == DEFAULT_NAME && !(vm.vars[obj_at] is .Obj(_)) && args.len > (if mode == .Let || mode == .Set { 1 } else { 0 }) {
         // Arguments behind a plain value, which is no array.
         return .Err(numbered_fault(13i32))
@@ -233,12 +236,20 @@ fn Vm.call_member(
     if args.len > 0 && wanted == 0 && callee.return_kind != .Void && wanted_name != DEFAULT_NAME {
         return .Err(numbered_fault(451i32))
     }
-    if args.len != wanted {
+    // The new value of a Let or Set belongs to the last parameter.
+    let given = args.len - (if is_put { 1 } else { 0 })
+    let takes = wanted - (if is_put && wanted > 0 { 1 } else { 0 })
+    let is_short = false
+    for i in given..takes {
+        is_short = is_short || callee.param_defaults.len() <= i + 1 || callee.param_defaults[i + 1].is_none()
+    }
+    if given > takes || is_short || (is_put && wanted == 0) {
         return .Err(numbered_fault(if args.len < wanted && !vm.is_script { 449i32 } else if wanted_name == DEFAULT_NAME { 13i32 } else { 450i32 }))
     }
     for i in 0..args.len {
-        let param = callee.param_types[i + 1]
-        if callee.param_kinds[i + 1] != .Ref && param.ty != .Variant && param.ty != .Object {
+        let at = if i < given { i + 1 } else { wanted }
+        let param = callee.param_types[at]
+        if callee.param_kinds[at] != .Ref && param.ty != .Variant && param.ty != .Object {
             let value = vm.refs[b.refs + args[i].to_u64()]
             let v = vm.load_ref(value)?
             if v is .Obj(_) {
@@ -246,14 +257,32 @@ fn Vm.call_member(
             }
         }
     }
+    let sources: Vec<VarRef> = Vec.with_capacity(wanted)
+    let made = vm.frames[vm.top].has_spares
+    for i in 0..wanted {
+        if i >= takes {
+            sources.push(vm.refs[b.refs + args[given].to_u64()])
+            continue
+        }
+        let default: Option<VbaValue> = if i + 1 < callee.param_defaults.len() { callee.param_defaults[i + 1].clone() } else { .None }
+        let is_left_out = i >= given || (default.is_some() && vm.load_ref(vm.refs[b.refs + args[i].to_u64()])? == MISSING)
+        if is_left_out && default is .Some(v) {
+            sources.push(vm.add_spare(v.clone())?)
+            made = true
+        } else {
+            sources.push(vm.refs[b.refs + args[i].to_u64()])
+        }
+    }
     vm.frames[vm.top].has_spares = false
+    let caller = vm.top
     vm.enter(prog, linked, proc_id, mode == .Get, dst)?
+    vm.frames[caller].has_spares = made && vm.frames[caller].has_spares
     vm.frames[vm.top].is_late = true
     let to = vm.frames[vm.top].bases
     vm.store_var(to.vars, .Obj(r))?
     to = to.after_one(.Var)
-    for i in 0..args.len {
-        let from = vm.refs[b.refs + args[i].to_u64()]
+    for i in 0..wanted {
+        let from = sources[i]
         let param = callee.param_types[i + 1]
         if callee.param_kinds[i + 1] != .Ref {
             let v = vm.load_ref(from)?
@@ -314,18 +343,24 @@ priv fn Vm.plain_argument(mut vm: Vm, prog: Program, linked: Linked, arg: u16, v
     let b = vm.frames[vm.top].bases
     let at = b.refs + arg.to_u64()
     if !vm.refs[at].is_temp {
-        let slot = vm.vars.len() - b.vars
-        if slot > 65_535 {
-            return .Err(host_stop(.PolicyStop, "VB0005", "procedure needs too many registers"))
-        }
-        vm.vars.push(.Empty)
-        let loc = RefLocation.local(vm.top.to_u32(), vm.frames[vm.top].generation, slot.to_u16())
-        vm.refs[at] = VarRef { loc, ty: .Variant, is_temp: true }
+        vm.refs[at] = vm.add_spare(.Empty)?
         vm.frames[vm.top].has_spares = true
     }
     vm.start_read(prog, linked, r, getter, vm.refs[at].loc.slot)?
     vm.run_again(if getter is .Proc { .. } { vm.top - 1 } else { vm.top }, is_again)
     .Ok(())
+}
+
+/// Adds a register behind those of the current frame, for a value without a variable.
+priv fn Vm.add_spare(mut vm: Vm, move v: VbaValue) -> Result<VarRef, Fault> {
+    let slot = vm.vars.len() - vm.frames[vm.top].bases.vars
+    if slot > 65_535 {
+        return .Err(host_stop(.PolicyStop, "VB0005", "procedure needs too many registers"))
+    }
+    vm.vars.push(.Empty)
+    vm.store_var(vm.vars.len() - 1, move v)?
+    let loc = RefLocation.local(vm.top.to_u32(), vm.frames[vm.top].generation, slot.to_u16())
+    .Ok(VarRef { loc, ty: .Variant, is_temp: true })
 }
 
 /// Removes the spare registers of an earlier instruction.

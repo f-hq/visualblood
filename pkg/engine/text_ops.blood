@@ -112,7 +112,7 @@ fn Vm.place_of(vm: Vm, source: TextSource) -> Result<Option<TextPlace>, Fault> {
         .Field => .Ok(.Some(.Field { object: vm.object_in(b.vars)?, field: at })),
         .Reference => {
             let r = vm.refs[b.refs + at]
-            if r.loc.is_array_elem || (r.ty != .Str && r.ty != .Variant) {
+            if r.loc.depth > 0u8 || (r.ty != .Str && r.ty != .Variant) {
                 return .Ok(.None)
             }
             if !r.object.is_nothing() {
@@ -292,30 +292,39 @@ priv fn Vm.put_value(mut vm: Vm, place: TextPlace, move v: VbaValue) {
 /// is copied.
 fn Vm.builtin(mut vm: Vm, prog: Program, call: BuiltinCall) -> Result<(), Fault> {
     let b = vm.frames[vm.top].bases
+    if call.id == .Rnd || call.id == .Randomize {
+        return vm.random(prog, call)
+    }
     let regs = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs.view_of()
     let count = call.arg_count.to_u64()
-    let places: Vec<Option<TextPlace>> = Vec.with_capacity(count)
+    // No function takes more than 4 arguments, so nothing here needs the heap.
+    let places: [Option<TextPlace>; 4] = [.None, .None, .None, .None]
     for i in 0..count {
-        places.push(vm.place_of(TextSource { bank: call.banks[i], reg: regs[call.arg_start.to_u64() + i] })?)
+        places[i] = vm.place_of(TextSource { bank: call.bank(i), reg: regs[call.arg_start.to_u64() + i] })?
     }
-    let args: Vec<VbaValue> = Vec.with_capacity(count)
-    let text_at = if call.id == .InStr { count - 2 } else { 0 }
+    let args: [VbaValue; 4] = [.Empty, .Empty, .Empty, .Empty]
+    let text_at = text_argument(call.id, count)
     let mark = if places[text_at] is .Some(place) { vm.mark_of(place) } else { TextMark.start() }
     let read: u64 = 0
     for i in 0..count {
         let v: VbaValue = if places[i] is .Some(place) {
-            let twin = first_twin(places.view_of(), i)
+            let twin = first_twin(places, i)
             if twin < i { args[twin].clone() } else { vm.take_value(place) }
         } else {
             vm.load_ref(vm.refs[b.refs + regs[call.arg_start.to_u64() + i].to_u64()])?
         }
         read = read + value_text_bytes(v)
-        args.push(move v)
+        args[i] = move v
     }
     let size = value_text_bytes(args[text_at])
-    let result = run_builtin(call.id, args.view_of(), vm.limits.max_storage_bytes - vm.live_bytes, mut mark)
+    let limits = Allowance {
+        room: vm.limits.max_storage_bytes - vm.live_bytes,
+        work: (vm.limits.max_instructions - vm.steps) * BYTES_PER_STEP,
+        is_script: vm.is_script,
+    }
+    let result = run_builtin(call.id, args[0..count], limits, mut mark)
     for i in 0..count {
-        if places[i] is .Some(place) && first_twin(places.view_of(), i) == i {
+        if places[i] is .Some(place) && first_twin(places, i) == i {
             vm.put_value(place, std.mem.replace(mut args[i], .Empty))
         }
     }
@@ -338,7 +347,68 @@ fn Vm.builtin(mut vm: Vm, prog: Program, call: BuiltinCall) -> Result<(), Fault>
         },
         .Err(.Raised { err }) => .Err(vba_fault(err)),
         .Err(.TooLong) => .Err(vm.storage_stop()),
+        .Err(.TooMuchWork) => {
+            // The loop stops at the limit before the next instruction.
+            vm.steps = vm.limits.max_instructions
+            .Ok(())
+        },
+        .Err(.HalfCharacter) => .Err(.Stop {
+            kind: .UnsupportedFeature,
+            code: "VB4005",
+            message: "one half of a surrogate pair is not supported yet",
+        }),
     }
+}
+
+/// `Rnd` and `Randomize`. The state belongs to the VM, so it stays between calls.
+priv fn Vm.random(mut vm: Vm, prog: Program, call: BuiltinCall) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    if call.arg_count > 0u8 {
+        let regs = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs.view_of()
+        let reg = regs[call.arg_start.to_u64()].to_u64()
+        let v: VbaValue = if call.bank(0) == .Text { .Str(vm.strs[b.strs + reg].clone()) } else { vm.vars[b.vars + reg].clone() }
+        let changed: Result<u32, VbaRuntimeErr> = if call.id == .Rnd {
+            match vba_csng(v) {
+                .Ok(n) => .Ok(step_random(vm.random_state, n)),
+                .Err(e) => .Err(e),
+            }
+        } else {
+            match vba_cdbl(v) {
+                .Ok(n) => .Ok(seed_random(vm.random_state, n)),
+                .Err(e) => .Err(e),
+            }
+        }
+        match changed {
+            .Ok(state) => vm.random_state = state,
+            .Err(e) => return .Err(vba_fault(e)),
+        }
+    } else if call.id == .Rnd {
+        vm.random_state = step_random(vm.random_state, 1.0f32)
+    }
+    if call.id == .Randomize {
+        // Without a number VBA takes the clock, which the engine does not have.
+        return .Ok(())
+    }
+    vm.store_var(b.vars + call.dst.to_u64(), .Single(random_value(vm.random_state)))
+}
+
+/// `Array`.
+fn Vm.collect_array(mut vm: Vm, prog: Program, dst: u16, arg_start: u32, count: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let regs = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs.view_of()
+    let size = count.to_u64() * VALUE_BYTES
+    for i in 0..count.to_u64() {
+        size = size + value_text_bytes(vm.vars[b.vars + regs[arg_start.to_u64() + i].to_u64()])
+    }
+    vm.reserve(size)?
+    let elements: Vec<VbaValue> = Vec.with_capacity(count.to_u64())
+    for i in 0..count.to_u64() {
+        match accept_value(.Empty, vm.vars[b.vars + regs[arg_start.to_u64() + i].to_u64()].clone()) {
+            .Ok(v) => elements.push(v.clone()),
+            .Err(e) => return .Err(vba_fault(e)),
+        }
+    }
+    vm.store_var(b.vars + dst.to_u64(), .Arr(VbaArray.from_values(.Variant, move elements)))
 }
 
 /// Index of the first argument with the same place as argument `i`.

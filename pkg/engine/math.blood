@@ -1,0 +1,159 @@
+/// `Sin`, `Cos`, `Tan`, `Atn`, `Log`, `Exp`, `Round`, `Rnd` and `Randomize`.
+namespace engine
+
+/// The processor refuses an angle from 2^63 on, and VBA raises Error 5 then.
+priv const MAX_ANGLE: f64 = 9223372036854775808.0
+
+@derive(Copy, Eq, Show)
+pub enum MathFunction {
+    Sin,
+    Cos,
+    Tan,
+    Atn,
+    Log,
+    Exp,
+}
+
+/// A function of one number.
+pub fn vba_math(f: MathFunction, x: f64) -> Result<f64, VbaRuntimeErr> {
+    match f {
+        .Sin | .Cos | .Tan => {
+            if std.f64.abs(x) >= MAX_ANGLE {
+                return .Err(VbaRuntimeErr.invalid_procedure_call())
+            }
+            .Ok(if f == .Tan { std.f64.tan(x) } else { sine_of(x, if f == .Sin { 0 } else { 1 }) })
+        },
+        .Atn => .Ok(std.f64.atan(x)),
+        .Log => if x <= 0.0 { .Err(VbaRuntimeErr.invalid_procedure_call()) } else { .Ok(std.f64.ln(x)) },
+        .Exp => {
+            let y = std.f64.exp(x)
+            if y > std.f64.MAX { .Err(VbaRuntimeErr.overflow()) } else { .Ok(y) }
+        },
+    }
+}
+
+/// Angles from here on go to the standard library, whose last digit is less exact.
+priv const MAX_NEAR_ANGLE: f64 = 1000000.0
+
+priv const TWO_BY_PI: f64 = 0.6366197723675814
+
+/// A quarter turn in parts of 33 bits, so that the products below are exact, and the rest.
+priv const QUARTER_1: f64 = 1.5707963267341256
+priv const QUARTER_2: f64 = 6.077100506303966e-11
+priv const QUARTER_3: f64 = 2.0222662487111665e-21
+priv const QUARTER_REST: f64 = 8.4784276603689e-32
+
+/// `Sin` of an angle, or `Cos` when `ahead` is 1: that many quarter turns further on.
+///
+/// `Sin` and `Cos` print 15 digits, so the last bits count. The angle inside of its quarter
+/// is `r + tail`, as one Double is not exact enough.
+priv fn sine_of(x: f64, ahead: i64) -> f64 {
+    if std.f64.abs(x) >= MAX_NEAR_ANGLE {
+        return if ahead == 0 { std.f64.sin(x) } else { std.f64.cos(x) }
+    }
+    let turns = std.f64.round_ties_even(x * TWO_BY_PI)
+    let r = x - turns * QUARTER_1
+    let tail: f64 = 0.0
+    for part in [turns * QUARTER_2, turns * QUARTER_3, turns * QUARTER_REST] {
+        // Subtracts `part` and keeps what the rounding loses.
+        let next = r - part
+        let back = next - r
+        tail = tail + ((r - (next - back)) - (part + back))
+        r = next
+    }
+    let quarter = (turns.to_i64() + ahead) & 3
+    let v = if quarter & 1 == 0 { near_sine(r, tail) } else { near_cosine(r, tail) }
+    if quarter >= 2 { -v } else { v }
+}
+
+/// Sine of `r + tail`, which is at most an eighth of a turn, by its Taylor series.
+priv fn near_sine(r: f64, tail: f64) -> f64 {
+    let z = r * r
+    let rest = -1.0 / 6.0 + z * (1.0 / 120.0 + z * (-1.0 / 5040.0 + z * (1.0 / 362880.0 + z * (-1.0 / 39916800.0
+        + z * (1.0 / 6227020800.0 + z * (-1.0 / 1307674368000.0 + z / 355687428096000.0))))))
+    r + (r * z * rest + tail * (1.0 - z / 2.0))
+}
+
+/// Cosine of `r + tail`.
+priv fn near_cosine(r: f64, tail: f64) -> f64 {
+    let z = r * r
+    let rest = 1.0 / 24.0 + z * (-1.0 / 720.0 + z * (1.0 / 40320.0 + z * (-1.0 / 3628800.0 + z * (1.0 / 479001600.0
+        + z * (-1.0 / 87178291200.0 + z / 20922789888000.0)))))
+    let half = z / 2.0
+    let main = 1.0 - half
+    main + (((1.0 - main) - half) + (z * z * rest - r * tail))
+}
+
+/// Most digits that `Round` takes.
+priv const MAX_DIGITS: i32 = 22
+
+/// Rounds half to even after a multiplication by a power of ten, as Excel does it.
+priv fn round_f64(x: f64, digits: i32) -> f64 {
+    if digits == 0i32 {
+        return std.f64.round_ties_even(x)
+    }
+    let scale: f64 = 1.0
+    for _ in 0i32..digits {
+        scale = scale * 10.0
+    }
+    let scaled = x * scale
+    // A number this large has no digits behind the point.
+    if std.f64.abs(scaled) > std.f64.MAX { x } else { std.f64.round_ties_even(scaled) / scale }
+}
+
+/// `Round`, whose result has the type of its number. Text becomes a Double.
+pub fn vba_round(v: VbaValue, digits: i32) -> Result<VbaValue, VbaRuntimeErr> {
+    if digits < 0i32 || digits > MAX_DIGITS {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    match v {
+        .Null => return .Ok(.Null),
+        .Integer(n) => return .Ok(.Integer(n)),
+        .Long(n) => return .Ok(.Long(n)),
+        .LongLong(n) => return .Ok(.LongLong(n)),
+        .Empty => return .Ok(.Integer(0i16)),
+        .Bool(b) => return .Ok(.Integer(if b { -1i16 } else { 0i16 })),
+        .Single(x) => return .Ok(.Single(round_f64(x.to_f64(), digits).to_f32())),
+        _ => {},
+    }
+    match vba_cdbl(v) {
+        .Ok(x) => .Ok(.Double(round_f64(x, digits))),
+        .Err(e) => .Err(e),
+    }
+}
+
+// ---- Random numbers -----------------------------------------------------
+
+/// State of `Rnd` when a program starts.
+const FIRST_RANDOM: u32 = 0x50000u32
+
+priv const RANDOM_MASK: u32 = 0xFFFFFFu32
+
+/// The next of the 2^24 states.
+priv fn next_random(state: u32) -> u32 {
+    ((state.to_u64() * 1140671485 + 12820163) & RANDOM_MASK.to_u64()).to_u32()
+}
+
+/// `Rnd(n)`: a negative number picks a place in the sequence, 0 repeats the last value, and
+/// any other goes on.
+fn step_random(state: u32, n: f32) -> u32 {
+    if n == 0.0f32 {
+        return state
+    }
+    if n > 0.0f32 {
+        return next_random(state)
+    }
+    let bits = std.f32.to_bits(n)
+    next_random(((bits.to_u64() + (bits >> 24).to_u64()) & RANDOM_MASK.to_u64()).to_u32())
+}
+
+/// The number between 0 and 1 that stands for a state.
+fn random_value(state: u32) -> f32 {
+    (state.to_f64() / 16777216.0).to_f32()
+}
+
+/// `Randomize n`, which leaves the low byte of the state as it is.
+fn seed_random(state: u32, n: f64) -> u32 {
+    let high = (std.f64.to_bits(n) >> 32).to_u32()
+    (state & 0xFFu32) | ((((high >> 16) ^ high) & 0xFFFFu32) << 8)
+}

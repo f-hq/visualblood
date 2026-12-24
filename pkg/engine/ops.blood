@@ -43,6 +43,7 @@ priv enum NumVal {
     Int(i16),
     Lng(i32),
     Big(i64),
+    Sgl(f32),
     Dbl(f64),
 }
 
@@ -98,6 +99,7 @@ priv fn to_num_val(v: VbaValue) -> Result<NumVal, VbaRuntimeErr> {
         .Long(n) => .Ok(.Lng(n)),
         .LongLong(n) => .Ok(.Big(n)),
         .Double(x) => .Ok(.Dbl(x)),
+        .Single(x) => .Ok(.Sgl(x)),
         .Bool(true) => .Ok(.Int(-1i16)),
         .Bool(false) => .Ok(.Int(0i16)),
         .Str(s) => match parse_vba_number_str(s) {
@@ -105,7 +107,7 @@ priv fn to_num_val(v: VbaValue) -> Result<NumVal, VbaRuntimeErr> {
             .Err(e) => .Err(e),
         },
         .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
-        .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .ErrVal(_) | .Arr(_) => .Err(VbaRuntimeErr.type_mismatch()),
         .Obj(r) => .Err(object_value_error(r)),
     }
 }
@@ -129,7 +131,7 @@ priv fn NumVal.whole(n: NumVal) -> Option<i64> {
         .Int(x) => .Some(x.to_i64()),
         .Lng(x) => .Some(x.to_i64()),
         .Big(x) => .Some(x),
-        .Dbl(_) => .None,
+        .Dbl(_) | .Sgl(_) => .None,
     }
 }
 
@@ -138,8 +140,21 @@ priv fn NumVal.float(n: NumVal) -> f64 {
         .Int(x) => x.to_f64(),
         .Lng(x) => x.to_f64(),
         .Big(x) => x.to_f64(),
+        .Sgl(x) => x.to_f64(),
         .Dbl(x) => x,
     }
+}
+
+/// Whether an operation of a Single with this operand gives a Single. A Long makes a
+/// Double, because a Single cannot hold all of its digits.
+priv fn NumVal.fits_single(n: NumVal) -> bool {
+    n is .Int(_) || n is .Sgl(_)
+}
+
+/// Single of an exact result. As in Excel, one that is too large becomes an infinite Double.
+priv fn single_result(x: f64) -> VbaValue {
+    let small = x.to_f32()
+    if std.f64.is_finite(small.to_f64()) { .Single(small) } else { .Double(small.to_f64()) }
 }
 
 priv fn eval_numeric_variant(op: ArithOp, a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
@@ -151,6 +166,13 @@ priv fn eval_numeric_variant(op: ArithOp, a: VbaValue, b: VbaValue) -> Result<Vb
         .Ok(x) => x,
         .Err(e) => return .Err(e),
     }
+    if (na is .Sgl(_) && nb.fits_single()) || (nb is .Sgl(_) && na.fits_single()) {
+        return .Ok(single_result(match op {
+            .Add => na.float() + nb.float(),
+            .Sub => na.float() - nb.float(),
+            .Mul => na.float() * nb.float(),
+        }))
+    }
     if na is .Big(_) || nb is .Big(_) {
         if na.whole() is .Some(x) && nb.whole() is .Some(y) {
             // Between Variants a result that does not fit becomes a Double.
@@ -160,7 +182,7 @@ priv fn eval_numeric_variant(op: ArithOp, a: VbaValue, b: VbaValue) -> Result<Vb
     }
     match (na, nb) {
         (.Int(x), .Int(y)) => .Ok(promote_i64_to_i16_or_i32(eval_i64_op(op, x.to_i64(), y.to_i64()))),
-        (.Dbl(_), _) | (_, .Dbl(_)) => eval_f64_op(op, na.float(), nb.float()),
+        (.Dbl(_), _) | (_, .Dbl(_)) | (.Sgl(_), _) | (_, .Sgl(_)) => eval_f64_op(op, na.float(), nb.float()),
         _ => .Ok(promote_i64_to_i32_or_f64(eval_i64_op(op, na.whole() ?? 0, nb.whole() ?? 0))),
     }
 }
@@ -247,11 +269,11 @@ pub fn vba_bitwise_not(v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
         .Integer(n) => .Ok(.Integer((-1i64 - n.to_i64()).to_i16())),
         .Long(n) => .Ok(.Long((-1i64 - n.to_i64()).to_i32())),
         .LongLong(n) => .Ok(.LongLong(-1 - n)),
-        .Double(_) | .Str(_) => match vba_clng(v) {
+        .Double(_) | .Single(_) | .Str(_) => match vba_clng(v) {
             .Ok(n) => .Ok(.Long((-1i64 - n.to_i64()).to_i32())),
             .Err(e) => .Err(e),
         },
-        .ErrVal(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .ErrVal(_) | .Arr(_) => .Err(VbaRuntimeErr.type_mismatch()),
         .Obj(r) => .Err(object_value_error(r)),
     }
 }
@@ -430,9 +452,16 @@ pub fn vba_variant_binary(op: BinaryOp, a: VbaValue, b: VbaValue) -> Result<VbaV
         .Err(e) => return .Err(e),
     }
     match vba_f64_binary(op, x, y) {
-        .Ok(r) => .Ok(.Double(r)),
+        .Ok(r) => {
+            let is_single = (a is .Single(_) && gives_single(b)) || (b is .Single(_) && gives_single(a))
+            .Ok(if op == .Div && is_single { single_result(r) } else { .Double(r) })
+        },
         .Err(e) => .Err(e),
     }
+}
+
+priv fn gives_single(v: VbaValue) -> bool {
+    v is .Single(_) || is_integer_class(v)
 }
 
 /// How a comparison with a Variant operand treats text. The declared type of the
@@ -541,6 +570,10 @@ pub fn vba_variant_compare(op: BinaryOp, mode: CompareMode, a: VbaValue, b: VbaV
     let y = match vba_cdbl(b) {
         .Ok(n) => n,
         .Err(e) => return .Err(e),
+    }
+    if (a is .Single(_) && b is .Double(_)) || (a is .Double(_) && b is .Single(_)) {
+        // The Double is rounded, so that a Single of 0.1 equals 0.1.
+        return .Ok(.Bool(order_satisfies(op, vba_compare_f64(x.to_f32().to_f64(), y.to_f32().to_f64()))))
     }
     .Ok(.Bool(order_satisfies(op, vba_compare_f64(x, y))))
 }

@@ -1,0 +1,708 @@
+/// Arrays in the VM. An array is a value in a variable, in a field, or in an element of
+/// another array, and a `ValuePlace` names any of these.
+namespace engine
+
+/// Where a variable is kept.
+@derive(Copy, Eq)
+enum Home {
+    /// Absolute slot of the Var bank.
+    Slot { at: u64 },
+    Field { object: u64, field: u64 },
+}
+
+/// A value: a variable, or an element of the array in it, and so on inwards.
+@derive(Copy, Eq)
+struct ValuePlace {
+    home: Home,
+    /// How many entries of `path` count.
+    depth: u8 = 0u8,
+    path: [u32; 3] = [0u32, 0u32, 0u32],
+}
+
+/// A change of the array in a place.
+priv enum Edit {
+    Redim { dims: Vec<Bounds>, preserve: bool },
+    Erase,
+    Lock,
+    Unlock,
+}
+
+priv fn not_an_array() -> VbaRuntimeErr {
+    VbaRuntimeErr.type_mismatch()
+}
+
+/// Bytes that a value takes besides its own slot.
+@inline(always)
+fn value_text_bytes(v: VbaValue) -> u64 {
+    match v {
+        .Str(s) => s.len(),
+        .Arr(_) => array_bytes(v),
+        _ => 0,
+    }
+}
+
+priv fn array_bytes(v: VbaValue) -> u64 {
+    let .Arr(a) = v else { return 0 }
+    let total = a.elements.len() * VALUE_BYTES
+    if a.info.view().elem_kind == .Str || a.info.view().elem_kind == .Variant {
+        for item in a.elements {
+            total = total + (if item is .Str(s) { s.len() } else { array_bytes(item) })
+        }
+    }
+    total
+}
+
+/// Whether the elements of an array can hold objects.
+fn may_hold_objects(a: VbaArray) -> bool {
+    a.info.view().elem_kind == .Object || a.info.view().elem_kind == .Variant
+}
+
+/// Replaces a value, or an element inside of it. Gives what was there before.
+priv fn put_value(mut v: VbaValue, path: [u32], move value: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    if path.len == 0 {
+        return .Ok(std.mem.replace(mut v, move value))
+    }
+    let .Arr(arr) = std.mem.replace(mut v, .Empty) else { return .Err(not_an_array()) }
+    let at = path[0].to_u64()
+    let result: Result<VbaValue, VbaRuntimeErr> = if at >= arr.elements.len() {
+        .Err(VbaRuntimeErr.subscript_out_of_range())
+    } else if path.len == 1 {
+        .Ok(std.mem.replace(mut arr.elements[at], move value))
+    } else {
+        put_value(mut arr.elements[at], path[1..path.len], move value)
+    }
+    v = .Arr(move arr)
+    move result
+}
+
+/// Changes the array in a value, or in an element inside of it.
+priv fn edit_value(mut v: VbaValue, path: [u32], move change: Edit) -> Result<(), VbaRuntimeErr> {
+    if path.len == 0 {
+        // The array leaves the value while it changes.
+        let .Arr(arr) = std.mem.replace(mut v, .Empty) else { return .Err(not_an_array()) }
+        let done: Result<(), VbaRuntimeErr> = match change {
+            .Redim { dims, preserve } => arr.redim(dims.view_of(), preserve),
+            .Erase => arr.erase(),
+            .Lock => {
+                arr.set_locks(arr.info.view().lock_count + 1u32)
+                .Ok(())
+            },
+            .Unlock => {
+                let locks = arr.info.view().lock_count
+                arr.set_locks(if locks > 0u32 { locks - 1u32 } else { 0u32 })
+                .Ok(())
+            },
+        }
+        v = .Arr(move arr)
+        return move done
+    }
+    let .Arr(arr) = std.mem.replace(mut v, .Empty) else { return .Err(not_an_array()) }
+    let at = path[0].to_u64()
+    let result: Result<(), VbaRuntimeErr> = if at < arr.elements.len() {
+        edit_value(mut arr.elements[at], path[1..path.len], move change)
+    } else {
+        .Err(VbaRuntimeErr.subscript_out_of_range())
+    }
+    v = .Arr(move arr)
+    move result
+}
+
+/// The value at the end of a path. The caller has checked the path.
+priv fn inner_value(v: VbaValue, path: [u32]) -> view VbaValue from { v } {
+    if path.len == 0 {
+        return v
+    }
+    match v {
+        .Arr(a) => inner_value(a.elements[path[0].to_u64()], path[1..path.len]),
+        _ => v,
+    }
+}
+
+priv fn check_path(v: VbaValue, path: [u32]) -> Result<(), VbaRuntimeErr> {
+    if path.len == 0 {
+        return .Ok(())
+    }
+    let .Arr(a) = v else { return .Err(not_an_array()) }
+    if path[0].to_u64() >= a.elements.len() {
+        return .Err(VbaRuntimeErr.subscript_out_of_range())
+    }
+    check_path(a.elements[path[0].to_u64()], path[1..path.len])
+}
+
+// ---- Places -------------------------------------------------------------
+
+/// Place of a variable that the current procedure names.
+fn Vm.place_at(vm: Vm, id: ArrayId) -> Result<ValuePlace, Fault> {
+    let at = id.index.to_u64()
+    let b = vm.frames[vm.top].bases
+    match id.scope {
+        .Local => .Ok(ValuePlace { home: .Slot { at: b.vars + at } }),
+        .Global => .Ok(ValuePlace { home: .Slot { at } }),
+        .Field => .Ok(ValuePlace { home: .Field { object: vm.object_in(b.vars)?, field: at } }),
+        .Reference => vm.ref_place(vm.refs[b.refs + at]),
+    }
+}
+
+/// Place that a reference names. Its type lives in the Var bank, or it names an element.
+fn Vm.ref_place(vm: Vm, r: VarRef) -> Result<ValuePlace, Fault> {
+    let home: Home = if r.object.is_nothing() {
+        .Slot { at: vm.owner_bases(r)?.vars + r.loc.slot.to_u64() }
+    } else {
+        .Field { object: r.object.index.to_u64(), field: r.loc.slot.to_u64() }
+    }
+    let place = ValuePlace { home, depth: r.loc.depth, path: r.loc.path }
+    match check_path(vm.home_value(home), place.path[0..place.depth.to_u64()]) {
+        .Ok(_) => .Ok(place),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+priv fn Vm.home_value(vm: Vm, home: Home) -> view VbaValue {
+    match home {
+        .Slot { at } => vm.vars[at],
+        .Field { object, field } => vm.objects[object].fields[field],
+    }
+}
+
+/// The value in a place that one of the functions above has made.
+fn Vm.value_in(vm: Vm, place: ValuePlace) -> view VbaValue {
+    inner_value(vm.home_value(place.home), place.path[0..place.depth.to_u64()])
+}
+
+/// Place of an element of the array in `place`.
+fn Vm.element_place(vm: Vm, place: ValuePlace, indices: [i32]) -> Result<ValuePlace, Fault> {
+    let .Arr(a) = vm.value_in(place) else { return .Err(vba_fault(not_an_array())) }
+    let at = match a.offset(indices) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(vba_fault(e)),
+    }
+    if place.depth.to_u64() == MAX_DEPTH {
+        return .Err(.Stop { kind: .UnsupportedFeature, code: "VB2903", message: "arrays inside arrays go only $MAX_DEPTH levels deep yet" })
+    }
+    let inner = place
+    inner.path[place.depth.to_u64()] = at.to_u32()
+    inner.depth = place.depth + 1u8
+    .Ok(inner)
+}
+
+/// Values of `rank` Long registers from `first` on.
+priv fn Vm.indices(vm: Vm, first: u16, rank: u8) -> [i32] {
+    let at = vm.frames[vm.top].bases.longs + first.to_u64()
+    vm.longs[at..at + rank.to_u64()]
+}
+
+/// Puts a value in a place, and gives what was there before.
+priv fn Vm.put_in(mut vm: Vm, place: ValuePlace, move value: VbaValue) -> Result<VbaValue, Fault> {
+    let path = place.path
+    let depth = place.depth.to_u64()
+    let old = match place.home {
+        .Slot { at } => {
+            if !vm.marks.is_empty() {
+                vm.forget(.Variant { slot: at })
+            }
+            put_value(mut vm.vars[at], path[0..depth], move value)
+        },
+        .Field { object, field } => {
+            if !vm.marks.is_empty() {
+                vm.forget(.Field { object, field })
+            }
+            put_value(mut vm.objects[object].fields[field], path[0..depth], move value)
+        },
+    }
+    match move old {
+        .Ok(v) => .Ok(move v),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+/// Changes the array in a place.
+priv fn Vm.edit_in(mut vm: Vm, place: ValuePlace, move change: Edit) -> Result<(), Fault> {
+    let path = place.path
+    let depth = place.depth.to_u64()
+    let done = match place.home {
+        .Slot { at } => {
+            if !vm.marks.is_empty() {
+                vm.forget(.Variant { slot: at })
+            }
+            edit_value(mut vm.vars[at], path[0..depth], move change)
+        },
+        .Field { object, field } => {
+            if !vm.marks.is_empty() {
+                vm.forget(.Field { object, field })
+            }
+            edit_value(mut vm.objects[object].fields[field], path[0..depth], move change)
+        },
+    }
+    match done {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+/// What an assignment to a variable does that cannot take another value: one with an array
+/// that a `For Each` loop runs over, or an array that a script has declared.
+fn Vm.refuse_value(vm: Vm, old: VbaValue) -> Option<Result<(), Fault>> {
+    let .Arr(a) = old else { return .None }
+    if vm.is_script && a.info.view().declared != .No {
+        return .Some(.Err(vba_fault(not_an_array())))
+    }
+    if a.info.view().lock_count == 0u32 {
+        return .None
+    }
+    // A script goes on without the assignment and without an error.
+    .Some(if vm.is_script { .Ok(()) } else { .Err(vba_fault(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked"))) })
+}
+
+/// The value as a variable keeps it that held `old`. A copy of an array is not declared,
+/// not fixed and not in use. A declared array only takes an array of its own type.
+fn accept_value(old: VbaValue, move v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    let declared: Declared = if old is .Arr(a) { a.info.view().declared } else { .No }
+    if declared == .No && !(v is .Arr(_)) {
+        return .Ok(move v)
+    }
+    let .Arr(arr) = move v else { return .Err(not_an_array()) }
+    if old is .Arr(a) && declared != .No {
+        if a.info.view().elem_kind != arr.info.view().elem_kind {
+            return .Err(not_an_array())
+        }
+        if declared == .Fixed || a.info.view().lock_count > 0u32 {
+            return .Err(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked"))
+        }
+    }
+    arr.set_declared(declared)
+    arr.set_locks(0u32)
+    .Ok(.Arr(move arr))
+}
+
+/// Puts the declared arrays of a frame or an object in their places.
+fn Vm.place_arrays(mut vm: Vm, home: Home, decls: [ArrayDecl]) -> Result<(), Fault> {
+    for decl in decls {
+        let made = VbaArray.new_unallocated(decl.ty)
+        if !decl.dims.is_empty() {
+            let count = match count_elements(decl.dims.view_of()) {
+                .Ok(n) => n,
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+            vm.reserve(count * VALUE_BYTES)?
+            vm.charge_bytes(count * VALUE_BYTES)
+            vm.live_bytes = vm.live_bytes + count * VALUE_BYTES
+            made = match VbaArray.from_bounds(decl.ty, decl.dims.view_of()) {
+                .Ok(a) => a,
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+        }
+        made.set_declared(if decl.is_loose {
+            .No
+        } else if decl.dims.is_empty() {
+            .Dynamic
+        } else {
+            .Fixed
+        })
+        match home {
+            .Slot { at } => vm.vars[at + decl.reg.to_u64()] = .Arr(move made),
+            .Field { object, .. } => vm.objects[object].fields[decl.reg.to_u64()] = .Arr(move made),
+        }
+    }
+    .Ok(())
+}
+
+// ---- Elements -----------------------------------------------------------
+
+/// Offset of an element of the array in a value, or `.None` when there is none.
+@inline(always)
+priv fn offset_in(v: VbaValue, indices: [i32]) -> Option<u64> {
+    let .Arr(a) = v else { return .None }
+    let dims: [Bounds] = a.info.view().dims.view_of()
+    if indices.len != dims.len || indices.len == 0 {
+        return .None
+    }
+    let at: u64 = 0
+    let stride: u64 = 1
+    for d in 0..indices.len {
+        let b = dims[d]
+        if indices[d] < b.lower || indices[d] > b.upper {
+            return .None
+        }
+        at = at + (indices[d].to_i64() - b.lower.to_i64()).to_u64() * stride
+        stride = stride * b.count()
+    }
+    .Some(at)
+}
+
+/// A number or a Boolean of an array, for `run_fast`. Anything else gives `.None`.
+fn number_in(v: VbaValue, indices: [i32]) -> Option<VbaValue> {
+    let .Some(at) = offset_in(v, indices) else { return .None }
+    let .Arr(a) = v else { return .None }
+    match a.elements[at] {
+        .Long(n) => .Some(.Long(n)),
+        .Integer(n) => .Some(.Long(n.to_i32())),
+        .Double(x) => .Some(.Double(x)),
+        .Bool(b) => .Some(.Bool(b)),
+        _ => .None,
+    }
+}
+
+/// Puts a number in an array of numbers, for `run_fast`. The registers have the type of the
+/// elements already.
+fn put_number(mut v: VbaValue, indices: [i32], n: VbaValue) -> bool {
+    let .Some(at) = offset_in(v, indices) else { return false }
+    let .Arr(a) = std.mem.replace(mut v, .Empty) else { return false }
+    a.elements[at] = n.clone()
+    v = .Arr(move a)
+    true
+}
+
+/// Stores a value in an element, in the type of the array.
+fn Vm.store_element(mut vm: Vm, place: ValuePlace, move v: VbaValue) -> Result<(), Fault> {
+    let array = ValuePlace { depth: place.depth - 1u8, ..place }
+    let kind: VbaArrayElemKind = if vm.value_in(array) is .Arr(a) { a.info.view().elem_kind } else { .Variant }
+    let kept: VbaValue = match into_elem_value(kind, move v) {
+        .Ok(x) => move x,
+        .Err(e) => return .Err(vba_fault(e)),
+    }
+    if kept is .Arr(_) {
+        kept = match accept_value(.Empty, move kept) {
+            .Ok(x) => move x,
+            .Err(e) => return .Err(vba_fault(e)),
+        }
+    }
+    let size = value_text_bytes(kept)
+    if size > 0 {
+        vm.reserve(size)?
+        vm.charge_bytes(size)
+    }
+    vm.retain(kept)
+    let old = vm.put_in(place, move kept)?
+    vm.live_bytes = vm.live_bytes + size - value_text_bytes(old)
+    vm.release(old)
+    .Ok(())
+}
+
+/// Slot of a local or a module-level variable, which most arrays are in.
+priv fn Vm.slot_of(vm: Vm, id: ArrayId) -> Option<u64> {
+    match id.scope {
+        .Local => .Some(vm.frames[vm.top].bases.vars + id.index.to_u64()),
+        .Global => .Some(id.index.to_u64()),
+        _ => .None,
+    }
+}
+
+/// `store_element` for an array in a slot, without the way through a place.
+priv fn Vm.store_in_slot(mut vm: Vm, slot: u64, at: u64, move v: VbaValue) -> Result<(), Fault> {
+    let kind: VbaArrayElemKind = if vm.vars[slot] is .Arr(a) { a.info.view().elem_kind } else { .Variant }
+    let kept: VbaValue = match into_elem_value(kind, move v) {
+        .Ok(x) => move x,
+        .Err(e) => return .Err(vba_fault(e)),
+    }
+    let size = value_text_bytes(kept)
+    if size > 0 {
+        vm.reserve(size)?
+        vm.charge_bytes(size)
+    }
+    vm.retain(kept)
+    let .Arr(arr) = std.mem.replace(mut vm.vars[slot], .Empty) else { return .Err(vba_fault(not_an_array())) }
+    let old = std.mem.replace(mut arr.elements[at], move kept)
+    vm.vars[slot] = .Arr(move arr)
+    vm.live_bytes = vm.live_bytes + size - value_text_bytes(old)
+    vm.release(old)
+    .Ok(())
+}
+
+fn Vm.load_element(mut vm: Vm, dst: u16, array: ArrayId, first: u16, rank: u8, ty: VbaArrayElemKind) -> Result<(), Fault> {
+    let slot = vm.slot_of(array)
+    let whole: view VbaValue = if slot is .Some(at) { vm.vars[at] } else { vm.value_in(vm.place_at(array)?) }
+    let .Arr(a) = whole else { return .Err(vba_fault(not_an_array())) }
+    match a.offset(vm.indices(first, rank)) {
+        .Ok(at) => {
+            let v: VbaValue = a.elements[at].clone()
+            let to = vm.frames[vm.top].bases.slot(ty, dst)
+            if ty == .Variant {
+                return vm.store_var(to, move v)
+            }
+            if ty == .Str && v is .Str(_) {
+                let .Str(text) = move v else { return .Ok(()) }
+                return vm.store_str(to, move text)
+            }
+            vm.write_slot(ty, to, v)
+        },
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+/// Reference to an element that `place` names. `array` is the variable around it.
+fn Vm.refer(vm: Vm, array: ArrayId, place: ValuePlace) -> VarRef {
+    let ty: VbaArrayElemKind = if vm.value_in(ValuePlace { depth: place.depth - 1u8, ..place }) is .Arr(a) { a.info.view().elem_kind } else { .Variant }
+    let b = vm.frames[vm.top].bases
+    if array.scope == .Reference {
+        let outer = vm.refs[b.refs + array.index.to_u64()]
+        return VarRef { loc: RefLocation { depth: place.depth, path: place.path, ..outer.loc }, ty, object: outer.object }
+    }
+    let owner = if array.scope == .Local { vm.top } else { 0 }
+    let object = if array.scope == .Field && vm.vars[b.vars] is .Obj(me) { me } else { NOTHING }
+    let loc = RefLocation {
+        owner_frame: owner.to_u32(),
+        generation: vm.frames[owner].generation,
+        slot: array.index,
+        depth: place.depth,
+        path: place.path,
+    }
+    VarRef { loc, ty, object }
+}
+
+// ---- Size ---------------------------------------------------------------
+
+/// `ReDim` with bounds that hold no element. Without `Preserve` the old array is gone, and a
+/// Variant is Empty then. A script keeps the array and has another error.
+priv fn Vm.refuse_bounds(mut vm: Vm, place: ValuePlace, preserve: bool, e: VbaRuntimeErr) -> Result<(), Fault> {
+    let no_memory = vba_fault(VbaRuntimeErr.numbered(7i32))
+    if vm.is_script {
+        return .Err(move no_memory)
+    }
+    if preserve {
+        return .Err(vba_fault(e))
+    }
+    if vm.value_in(place) is .Arr(a) && (a.info.view().declared != .No || a.info.view().lock_count > 0u32) {
+        vm.erase(place)?
+        return .Err(vba_fault(e))
+    }
+    let old = vm.put_in(place, .Empty)?
+    vm.live_bytes = vm.live_bytes - value_text_bytes(old)
+    vm.release(old)
+    .Err(move no_memory)
+}
+
+/// `ReDim`. A variable without an array gets one of `ty`.
+fn Vm.redim(mut vm: Vm, place: ValuePlace, dims: [Bounds], preserve: bool, ty: VbaArrayElemKind) -> Result<(), Fault> {
+    let count = match count_elements(dims) {
+        .Ok(n) => n,
+        .Err(e) => return vm.refuse_bounds(place, preserve, e),
+    }
+    vm.reserve(count * VALUE_BYTES)?
+    vm.charge_bytes(count * VALUE_BYTES)
+    if !(vm.value_in(place) is .Arr(_)) {
+        let old = vm.put_in(place, .Arr(VbaArray.new_unallocated(ty)))?
+        vm.live_bytes = vm.live_bytes - value_text_bytes(old)
+        vm.release(old)
+    }
+    let before = value_text_bytes(vm.value_in(place))
+    let dropped: Vec<VbaValue> = []
+    if !vm.objects.is_empty() && vm.value_in(place) is .Arr(a) {
+        for i in (if preserve { count } else { 0 })..a.elements.len() {
+            if a.elements[i] is .Obj(_) || a.elements[i] is .Arr(_) {
+                dropped.push(a.elements[i].clone())
+            }
+        }
+    }
+    vm.edit_in(place, .Redim { dims: dims.to_vec(), preserve })?
+    vm.live_bytes = vm.live_bytes + value_text_bytes(vm.value_in(place)) - before
+    for v in dropped {
+        vm.release(v)
+    }
+    .Ok(())
+}
+
+priv fn Vm.erase(mut vm: Vm, place: ValuePlace) -> Result<(), Fault> {
+    let before = value_text_bytes(vm.value_in(place))
+    let dropped: Vec<VbaValue> = []
+    if !vm.objects.is_empty() && vm.value_in(place) is .Arr(a) {
+        for v in a.elements {
+            if v is .Obj(_) || v is .Arr(_) {
+                dropped.push(v.clone())
+            }
+        }
+    }
+    vm.edit_in(place, .Erase)?
+    vm.live_bytes = vm.live_bytes + value_text_bytes(vm.value_in(place)) - before
+    for v in dropped {
+        vm.release(v)
+    }
+    .Ok(())
+}
+
+fn Vm.lock_array(mut vm: Vm, place: ValuePlace) -> Result<(), Fault> {
+    vm.edit_in(place, .Lock)
+}
+
+/// The variable can have another value by now, and then nothing is locked any more.
+fn Vm.unlock_array(mut vm: Vm, place: ValuePlace) {
+    let is_there = match place.home {
+        .Slot { at } => at < vm.vars.len(),
+        .Field { object, field } => field < vm.objects[object].fields.len(),
+    }
+    if is_there && vm.home_value(place.home) is .Arr(_) {
+        let _ = vm.edit_in(place, .Unlock)
+    }
+}
+
+// ---- Items of a value that is known at run time -------------------------
+
+/// The Ref registers of one group of arguments.
+@derive(Copy)
+priv struct ItemGroup {
+    start: u64,
+    count: u64,
+}
+
+priv fn read_group(table: [u16], at: u64) -> ItemGroup {
+    ItemGroup { start: at + 1, count: table[at].to_u64() }
+}
+
+/// Numbers in a group of arguments, as indices.
+priv fn Vm.group_indices(vm: Vm, table: [u16], group: ItemGroup) -> Result<Vec<i32>, Fault> {
+    let b = vm.frames[vm.top].bases
+    let found: Vec<i32> = Vec.with_capacity(group.count)
+    for k in 0..group.count {
+        match vba_clng(vm.load_ref(vm.refs[b.refs + table[group.start + k].to_u64()])?) {
+            .Ok(n) => found.push(n),
+            .Err(e) => return .Err(vba_fault(e)),
+        }
+    }
+    .Ok(move found)
+}
+
+/// How far the groups go into arrays, and which group meets a value that is none.
+@derive(Copy)
+priv struct ItemWalk {
+    place: ValuePlace,
+    /// Groups that found their element.
+    used: u64,
+    /// Place in the table of the first group that did not.
+    next: u64,
+}
+
+priv fn Vm.walk_items(vm: Vm, array: ArrayId, table: [u16], start: u64, groups: u64) -> Result<ItemWalk, Fault> {
+    let place = vm.place_at(array)?
+    let at = start
+    let used: u64 = 0
+    while used < groups && vm.value_in(place) is .Arr(_) {
+        let group = read_group(table, at)
+        place = vm.element_place(place, vm.group_indices(table, group)?.view_of())?
+        at = group.start + group.count
+        used = used + 1
+    }
+    .Ok(ItemWalk { place, used, next: at })
+}
+
+priv fn deep_member_stop() -> Fault {
+    .Stop { kind: .UnsupportedFeature, code: "VB2903", message: "more arguments behind an object in an array are not supported yet" }
+}
+
+/// Runs an instruction on items. An object at the end of the way answers with its default
+/// member, for which `call_member` does the rest.
+fn Vm.run_item(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let table = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs.view_of()
+    match instr {
+        .LoadItem { dst, array, arg_start, groups } => {
+            if vm.frames[vm.top].is_redirected {
+                // The default member gave an object, whose own default comes next.
+                let last = vm.walk_items(array, table, arg_start.to_u64(), groups.to_u64())?.next
+                let group = read_group(table, last)
+                return vm.call_member(prog, linked, dst, DEFAULT_NAME, .Get, table[group.start..group.start + group.count], dst)
+            }
+            let walk = vm.walk_items(array, table, arg_start.to_u64(), groups.to_u64())?
+            let v: VbaValue = vm.value_in(walk.place).to_owned()
+            vm.store_var(b.vars + dst.to_u64(), move v)?
+            if walk.used == groups.to_u64() {
+                return .Ok(())
+            }
+            if walk.used + 1 < groups.to_u64() {
+                return .Err(if vm.vars[b.vars + dst.to_u64()] is .Obj(_) { deep_member_stop() } else { vba_fault(not_an_array()) })
+            }
+            let group = read_group(table, walk.next)
+            vm.call_member(prog, linked, dst, DEFAULT_NAME, .Get, table[group.start..group.start + group.count], dst)
+        },
+        .StoreItem { dst, array, arg_start, groups, is_set } => {
+            let end = arg_start.to_u64()
+            for _ in 0..groups.to_u64() {
+                end = end + 1 + table[end].to_u64()
+            }
+            let mode: MemberMode = if is_set { .Set } else { .Let }
+            let walk = vm.walk_items(array, table, arg_start.to_u64(), groups.to_u64())?
+            if vm.frames[vm.top].is_redirected {
+                let group = read_group(table, walk.next)
+                return vm.call_member(prog, linked, dst, DEFAULT_NAME, mode, table[group.start..end + 1], dst)
+            }
+            if walk.used == groups.to_u64() {
+                let v = vm.load_ref(vm.refs[b.refs + table[end].to_u64()])?
+                return vm.store_element(walk.place, move v)
+            }
+            if walk.used + 1 < groups.to_u64() {
+                return .Err(if vm.value_in(walk.place) is .Obj(_) { deep_member_stop() } else { vba_fault(not_an_array()) })
+            }
+            let v: VbaValue = vm.value_in(walk.place).to_owned()
+            vm.store_var(b.vars + dst.to_u64(), move v)?
+            let group = read_group(table, walk.next)
+            vm.call_member(prog, linked, dst, DEFAULT_NAME, mode, table[group.start..end + 1], dst)
+        },
+        .RefItem { dst, array, arg_start, groups } => {
+            let walk = vm.walk_items(array, table, arg_start.to_u64(), groups.to_u64())?
+            if walk.used < groups.to_u64() {
+                return .Err(vba_fault(not_an_array()))
+            }
+            vm.refs[b.refs + dst.to_u64()] = vm.refer(array, walk.place)
+            .Ok(())
+        },
+        _ => .Ok(()),
+    }
+}
+
+// ---- Instructions on arrays ---------------------------------------------
+
+/// Executes any instruction on arrays.
+fn Vm.exec_array(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    match instr {
+        .LoadElem { dst, array, index, rank, ty } => return vm.load_element(dst, array, index, rank, ty),
+        .StoreElem { array, index, rank, src, ty } => {
+            let v = vm.read_slot(ty, b.slot(ty, src))
+            if !(v is .Arr(_)) && vm.slot_of(array) is .Some(slot) {
+                if offset_in(vm.vars[slot], vm.indices(index, rank)) is .Some(at) {
+                    return vm.store_in_slot(slot, at, move v)
+                }
+            }
+            let place = vm.element_place(vm.place_at(array)?, vm.indices(index, rank))?
+            return vm.store_element(place, move v)
+        },
+        .RefElem { dst, array, index, rank } => {
+            let place = vm.element_place(vm.place_at(array)?, vm.indices(index, rank))?
+            vm.refs[b.refs + dst.to_u64()] = vm.refer(array, place)
+        },
+        .ArrayBound { dst, array, is_upper, dim } => {
+            let .Arr(a) = vm.value_in(vm.place_at(array)?) else { return .Err(vba_fault(not_an_array())) }
+            match a.bounds(vm.longs[b.longs + dim.to_u64()]) {
+                .Ok(found) => vm.longs[b.longs + dst.to_u64()] = if is_upper { found.upper } else { found.lower },
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+        },
+        .RedimArray { array, first, rank, preserve, ty } => {
+            let numbers = vm.indices(first, rank * 2u8)
+            let dims: Vec<Bounds> = []
+            for d in 0..rank.to_u64() {
+                dims.push(Bounds { lower: numbers[2 * d], upper: numbers[2 * d + 1] })
+            }
+            return vm.redim(vm.place_at(array)?, dims.view_of(), preserve, ty)
+        },
+        .EraseArray { array } => return vm.erase(vm.place_at(array)?),
+        .HoldsArray { dst, array } => {
+            vm.bools[b.bools + dst.to_u64()] = vm.value_in(vm.place_at(array)?) is .Arr(_)
+        },
+        _ => return vm.run_item(prog, linked, instr),
+    }
+    .Ok(())
+}
+
+/// Element of an array in a Var slot. `args` are Ref registers.
+fn Vm.index_value(mut vm: Vm, at: u64, args: [u16], dst: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let indices: Vec<i32> = Vec.with_capacity(args.len)
+    for arg in args {
+        match vba_clng(vm.load_ref(vm.refs[b.refs + arg.to_u64()])?) {
+            .Ok(n) => indices.push(n),
+            .Err(e) => return .Err(vba_fault(e)),
+        }
+    }
+    let place = vm.element_place(ValuePlace { home: .Slot { at } }, indices.view_of())?
+    let v: VbaValue = vm.value_in(place).to_owned()
+    vm.store_var(b.vars + dst.to_u64(), move v)
+}

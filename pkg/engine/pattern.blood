@@ -1,0 +1,159 @@
+/// The `Like` operator: `?`, `*`, `#`, `[list]` and `[!list]` on UTF-16 units.
+namespace engine
+
+/// Raised when a match reads more than it may.
+@derive(Copy)
+struct TooMuchWork {}
+
+/// A unit of a text: a byte of an ASCII text, or else a UTF-16 unit.
+priv trait Unit {
+    fn code(u: Self) -> u32
+}
+
+priv impl Unit for u8 {
+    fn code(u: u8) -> u32 { u.to_u32() }
+}
+
+priv impl Unit for u16 {
+    fn code(u: u16) -> u32 { u.to_u32() }
+}
+
+priv fn to_units(s: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len)
+    let at: u64 = 0
+    while at < s.len {
+        let c = scalar_at(s, at)
+        if c > 0xFFFFu32 {
+            out.push((0xD800u32 + ((c - 0x10000u32) >> 10)).to_u16())
+            out.push((0xDC00u32 + ((c - 0x10000u32) & 0x3FFu32)).to_u16())
+        } else {
+            out.push(c.to_u16())
+        }
+        at = at + utf8_scalar_bytes(s, at, s.len)
+    }
+    out
+}
+
+/// What one element of a pattern makes of a unit of the text.
+@derive(Copy)
+priv struct ListMatch {
+    is_match: bool,
+    /// `[]` stands for no unit at all.
+    is_nothing: bool,
+    /// Place in the pattern behind the element.
+    next: u64,
+}
+
+/// Matches `s` against `pattern`. A bad list raises Error 93 once a unit has to match it.
+/// The match may take `max_work` steps.
+fn vba_like(s: [u8], pattern: [u8], max_work: u64) -> bool fails { VbaRuntimeErr, TooMuchWork } {
+    if std.bytes.is_ascii(s) && std.bytes.is_ascii(pattern) {
+        return match_units(s, pattern, max_work)?
+    }
+    let text = to_units(s)
+    let wanted = to_units(pattern)
+    match_units(text.view_of(), wanted.view_of(), max_work)?
+}
+
+priv fn match_units<T: Unit>(s: [T], pattern: [T], max_work: u64) -> bool fails { VbaRuntimeErr, TooMuchWork } {
+    let i: u64 = 0
+    let p: u64 = 0
+    // Where the last `*` stands, and the first unit behind what it covers. Any earlier `*`
+    // has its shortest match, and a longer one cannot help.
+    let star: Option<u64> = .None
+    let covered: u64 = 0
+    let work: u64 = 0
+    loop {
+        work = work + 1
+        if work > max_work {
+            fail TooMuchWork {}
+        }
+        if p < pattern.len && Unit.code(pattern[p]) == 0x2Au32 {
+            p = p + 1
+            star = .Some(p)
+            covered = i
+            if p == pattern.len {
+                return true
+            }
+            continue
+        }
+        if i == s.len {
+            return is_empty_pattern(pattern, p)
+        }
+        if p < pattern.len {
+            let found = match_unit(Unit.code(s[i]), pattern, p)?
+            work = work + (found.next - p) / 8
+            if found.is_nothing {
+                p = found.next
+                continue
+            }
+            if found.is_match {
+                i = i + 1
+                p = found.next
+                continue
+            }
+        }
+        let .Some(back) = star else { return false }
+        covered = covered + 1
+        i = covered
+        p = back
+    }
+}
+
+/// Whether the rest of a pattern matches the end of the text.
+priv fn is_empty_pattern<T: Unit>(pattern: [T], from: u64) -> bool {
+    let p = from
+    while p < pattern.len {
+        if Unit.code(pattern[p]) == 0x2Au32 {
+            p = p + 1
+        } else if p + 1 < pattern.len && Unit.code(pattern[p]) == 0x5Bu32 && Unit.code(pattern[p + 1]) == 0x5Du32 {
+            p = p + 2
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Matches unit `c` with the element of the pattern at `at`, which is no `*`.
+priv fn match_unit<T: Unit>(c: u32, pattern: [T], at: u64) -> ListMatch fails { VbaRuntimeErr } {
+    match Unit.code(pattern[at]) {
+        0x3Fu32 => ListMatch { is_match: true, is_nothing: false, next: at + 1 },
+        0x23u32 => ListMatch { is_match: c >= 0x30u32 && c <= 0x39u32, is_nothing: false, next: at + 1 },
+        0x5Bu32 => match_list(c, pattern, at + 1)?,
+        other => ListMatch { is_match: c == other, is_nothing: false, next: at + 1 },
+    }
+}
+
+/// Matches unit `c` with the list whose first unit is at `from`.
+priv fn match_list<T: Unit>(c: u32, pattern: [T], from: u64) -> ListMatch fails { VbaRuntimeErr } {
+    let end = from
+    while end < pattern.len && Unit.code(pattern[end]) != 0x5Du32 {
+        end = end + 1
+    }
+    if end == pattern.len {
+        fail VbaRuntimeErr.numbered(93i32)
+    }
+    if end == from {
+        return ListMatch { is_match: true, is_nothing: true, next: end + 1 }
+    }
+    // `[!]` is the character `!` itself.
+    let is_negated = Unit.code(pattern[from]) == 0x21u32 && end > from + 1
+    let k = if is_negated { from + 1 } else { from }
+    let is_listed = false
+    while k < end {
+        let low = Unit.code(pattern[k])
+        if k + 2 < end && Unit.code(pattern[k + 1]) == 0x2Du32 {
+            let high = Unit.code(pattern[k + 2])
+            if high < low {
+                fail VbaRuntimeErr.numbered(93i32)
+            }
+            is_listed = is_listed || (c >= low && c <= high)
+            k = k + 3
+        } else {
+            is_listed = is_listed || c == low
+            k = k + 1
+        }
+    }
+    ListMatch { is_match: is_listed != is_negated, is_nothing: false, next: end + 1 }
+}

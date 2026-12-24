@@ -2,6 +2,7 @@
 /// the implementations in `value.blood` and `stdlib.blood`.
 namespace engine
 
+/// No case has a field: a comparison of two of these is then one instruction.
 @derive(Copy, Eq, Show)
 pub enum Builtin {
     VarType,
@@ -28,6 +29,28 @@ pub enum Builtin {
     Sgn,
     Sqr,
     Str,
+    IsMissing,
+    IIf,
+    Chr,
+    ChrW,
+    Asc,
+    AscW,
+    StringOf,
+    StrReverse,
+    InStrRev,
+    Split,
+    Join,
+    /// The operator, whose operands are the arguments.
+    Like,
+    Sin,
+    Cos,
+    Tan,
+    Atn,
+    Log,
+    Exp,
+    Round,
+    Rnd,
+    Randomize,
 }
 
 /// What a library name stands for.
@@ -38,6 +61,8 @@ pub enum LibraryName {
     Bound { upper: bool },
     TypeName,
     IsArray,
+    /// `Array`, which takes any number of arguments.
+    MakeArray,
     Function { id: Builtin, result: VbaArrayElemKind },
 }
 
@@ -45,10 +70,48 @@ pub enum LibraryName {
 pub fn builtin_arity(id: Builtin) -> (u64, u64) {
     match id {
         .Left | .Right => (2, 2),
-        .Mid | .InStr => (2, 3),
-        .Replace => (3, 3),
+        .Mid => (2, 3),
+        .InStr | .InStrRev => (2, 4),
+        .Split => (1, 4),
+        .Replace | .IIf => (3, 3),
+        .StringOf | .Like => (2, 2),
+        .Join | .Round => (1, 2),
+        .Rnd | .Randomize => (0, 1),
         _ => (1, 1),
     }
+}
+
+/// What a left-out argument in the middle stands for.
+pub fn builtin_default(id: Builtin, i: u64) -> Option<VbaValue> {
+    match id {
+        .Split => if i == 1 {
+            .Some(.Str(" "))
+        } else if i == 2 {
+            .Some(.Integer(-1i16))
+        } else {
+            .None
+        },
+        .InStrRev => if i == 2 { .Some(.Integer(-1i16)) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The function of one number that a name stands for.
+fn math_function(id: Builtin) -> Option<MathFunction> {
+    match id {
+        .Sin => .Some(.Sin),
+        .Cos => .Some(.Cos),
+        .Tan => .Some(.Tan),
+        .Atn => .Some(.Atn),
+        .Log => .Some(.Log),
+        .Exp => .Some(.Exp),
+        _ => .None,
+    }
+}
+
+/// Which argument is the text that a function looks at.
+fn text_argument(id: Builtin, count: u64) -> u64 {
+    if id == .InStr && count > 2 { 1 } else { 0 }
 }
 
 priv fn function_name(id: Builtin, result: VbaArrayElemKind) -> Option<LibraryName> {
@@ -62,10 +125,12 @@ pub fn builtin_result_type(id: Builtin, arg: VbaArrayElemKind, declared: VbaArra
     match id {
         .Len | .InStr => .Long,
         .Sgn => .Integer,
+        .Like => .Bool,
         .Int | .Fix | .Abs => match arg {
             .Long => .Long,
             .Integer | .Bool => .Integer,
             .LongLong => .LongLong,
+            .Single => .Single,
             _ => .Double,
         },
         _ => declared,
@@ -78,7 +143,8 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
     if key.ends_with("$") {
         return match find_library_name(key[0..key.len() - 1].clone()) {
             .Some(.Function { id, result: .Variant }) => match id {
-                .Left | .Right | .Mid | .Trim | .LTrim | .RTrim | .UCase | .LCase | .Space | .Str => {
+                .Left | .Right | .Mid | .Trim | .LTrim | .RTrim | .UCase | .LCase | .Space | .Str | .Chr | .ChrW
+                | .StringOf => {
                     function_name(id, .Str)
                 },
                 _ => .None,
@@ -122,6 +188,28 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         "sgn" => function_name(.Sgn, .Variant),
         "str" => function_name(.Str, .Variant),
         "sqr" => function_name(.Sqr, .Double),
+        "csng" => .Some(.Convert { to: .Single }),
+        "array" => .Some(.MakeArray),
+        "ismissing" => function_name(.IsMissing, .Bool),
+        "iif" => function_name(.IIf, .Variant),
+        "chr" => function_name(.Chr, .Variant),
+        "chrw" => function_name(.ChrW, .Variant),
+        "asc" => function_name(.Asc, .Integer),
+        "ascw" => function_name(.AscW, .Integer),
+        "string" => function_name(.StringOf, .Variant),
+        "strreverse" => function_name(.StrReverse, .Str),
+        "instrrev" => function_name(.InStrRev, .Long),
+        "split" => function_name(.Split, .Variant),
+        "join" => function_name(.Join, .Str),
+        "sin" => function_name(.Sin, .Double),
+        "cos" => function_name(.Cos, .Double),
+        "tan" => function_name(.Tan, .Double),
+        "atn" => function_name(.Atn, .Double),
+        "log" => function_name(.Log, .Double),
+        "exp" => function_name(.Exp, .Double),
+        "round" => function_name(.Round, .Variant),
+        "rnd" => function_name(.Rnd, .Single),
+        "randomize" => function_name(.Randomize, .Variant),
         _ => .None,
     }
 }
@@ -129,7 +217,12 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
 /// Whether a function asks what a value is, and so accepts an object without a default
 /// member.
 pub fn asks_type(id: Builtin) -> bool {
-    id == .VarType || id == .IsEmpty || id == .IsNull || id == .IsError
+    id == .VarType || id == .IsEmpty || id == .IsNull || id == .IsError || id == .IsMissing
+}
+
+/// Whether a function passes on what it gets, so that an object stays an object.
+pub fn keeps_objects(id: Builtin) -> bool {
+    id == .IsObject || id == .IIf
 }
 
 /// Whether argument `i` of a function with `count` arguments is a Long.
@@ -165,6 +258,7 @@ priv fn round_whole(v: VbaValue, toward_zero: bool) -> Result<VbaValue, VbaRunti
         .Integer(n) => return .Ok(.Integer(n)),
         .Long(n) => return .Ok(.Long(n)),
         .LongLong(n) => return .Ok(.LongLong(n)),
+        .Single(x) => return .Ok(.Single((if toward_zero { vba_fix(x.to_f64()) } else { vba_int(x.to_f64()) }).to_f32())),
         .Empty | .Bool(_) => return match vba_cint(v) {
             .Ok(n) => .Ok(.Integer(n)),
             .Err(e) => .Err(e),
@@ -182,41 +276,61 @@ enum BuiltinStop {
     Raised { err: VbaRuntimeErr },
     /// The result needs more storage than there is.
     TooLong,
+    /// The call takes more steps than there are.
+    TooMuchWork,
+    /// The result has half of a surrogate pair, which UTF-8 cannot hold.
+    HalfCharacter,
 }
 
 /// Raised where the text of a result would pass the storage that is left.
 @derive(Copy)
 struct TextTooLong {}
 
+/// What the program allows a function.
+@derive(Copy)
+struct Allowance {
+    /// Bytes that the result may take.
+    room: u64,
+    /// Steps of a search.
+    work: u64,
+    is_script: bool = false,
+}
+
+const NO_LIMIT: Allowance = Allowance { room: 0xFFFF_FFFF_FFFFu64, work: 0xFFFF_FFFF_FFFFu64 }
+
 /// Whether a function reads only the part of its text that it needs.
 fn reads_part(id: Builtin) -> bool {
-    id == .Len || id == .Left || id == .Right || id == .Mid || id == .InStr
+    id == .Len || id == .Left || id == .Right || id == .Mid || id == .InStr || id == .Asc || id == .AscW
 }
 
 /// Whether the first argument of a function, or the searched one of `InStr`, is a text
 /// that the function only reads.
 fn reads_text(id: Builtin) -> bool {
     reads_part(id) || id == .Trim || id == .LTrim || id == .RTrim || id == .UCase || id == .LCase || id == .Replace
+        || id == .Split || id == .InStrRev || id == .StrReverse || id == .Like
 }
 
 /// Runs a library function. The argument count is already checked.
 pub fn call_builtin(id: Builtin, args: [VbaValue]) -> Result<VbaValue, VbaRuntimeErr> {
     let mark = TextMark.start()
-    match run_builtin(id, args, std.u64.MAX, mut mark) {
+    match run_builtin(id, args, NO_LIMIT, mut mark) {
         .Ok(v) => .Ok(move v),
         .Err(.Raised { err }) => .Err(err.clone()),
-        .Err(.TooLong) => .Err(VbaRuntimeErr.numbered(14i32)),
+        .Err(.HalfCharacter) => .Err(VbaRuntimeErr.invalid_procedure_call()),
+        .Err(_) => .Err(VbaRuntimeErr.numbered(14i32)),
     }
 }
 
-/// `call_builtin` whose result may take `room` bytes of text. `mark` belongs to the text
+/// `call_builtin` within an allowance. `mark` belongs to the text
 /// that `Len`, `Left`, `Right`, `Mid` or `InStr` reads.
-fn run_builtin(id: Builtin, args: [VbaValue], room: u64, mut mark: TextMark) -> Result<VbaValue, BuiltinStop> {
+fn run_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark: TextMark) -> Result<VbaValue, BuiltinStop> {
     try {
-        .Ok(eval_builtin(id, args, room, mut mark)?)
+        .Ok(eval_builtin(id, args, limits, mut mark)?)
     } catch {
         VbaRuntimeErr { number, message } => .Err(.Raised { err: VbaRuntimeErr { number, message } }),
         TextTooLong { .. } => .Err(.TooLong),
+        TooMuchWork { .. } => .Err(.TooMuchWork),
+        HalfCharacter { .. } => .Err(.HalfCharacter),
     }
 }
 
@@ -228,9 +342,32 @@ priv fn part_of(s: str, cut: Cut, room: u64) -> VbaValue fails { TextTooLong } {
     .Str(cut.of(s))
 }
 
-priv fn eval_builtin(id: Builtin, args: [VbaValue], room: u64, mut mark: TextMark) -> VbaValue fails { VbaRuntimeErr, TextTooLong } {
+priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark: TextMark) -> VbaValue fails { VbaRuntimeErr, TextTooLong, TooMuchWork, HalfCharacter } {
+    let room = limits.room
     let first = args[0]
     match id {
+        .IsMissing => return .Bool(first == MISSING),
+        .IIf => {
+            let is_true = !vba_is_null(first) && vba_cbool(first)?
+            let chosen = if is_true { args[1] } else { args[2] }
+            if value_text_bytes(chosen) > room {
+                fail TextTooLong {}
+            }
+            return chosen.clone()
+        },
+        .Join => return join_values(args, limits)?,
+        .Sin | .Cos | .Tan | .Atn | .Log | .Exp => {
+            return .Double(vba_math(math_function(id) ?? .Sin, vba_cdbl(first)?)?)
+        },
+        .Round => return vba_round(first, if args.len > 1 { vba_clng(args[1])? } else { 0i32 })?,
+        .Chr => return .Str(vba_chr(vba_clng(first)?)?),
+        .ChrW => return .Str(vba_chrw(vba_clng(first)?)?),
+        .StringOf => {
+            let count = vba_clng(first)?
+            return if args[1] is .Null { .Null } else { .Str(vba_string(count, args[1], room)?) }
+        },
+        .Split => return split_value(args, limits)?,
+        .InStrRev => return find_last(args, limits)?,
         .VarType => return .Long(vba_var_type(first)),
         .IsNull => return .Bool(vba_is_null(first)),
         .IsEmpty => return .Bool(vba_is_empty(first)),
@@ -252,9 +389,10 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], room: u64, mut mark: TextMar
         },
         _ => {},
     }
-    if id == .InStr && args.len == 3 && first is .Null {
+    if (id == .InStr && args.len >= 3 && first is .Null) || ((id == .Asc || id == .AscW || id == .StrReverse) && first is .Null) {
         fail VbaRuntimeErr.invalid_use_of_null()
     }
+    let compare: TextCompare = if id == .InStr && args.len == 4 { text_compare_of(args[3], id, limits.is_script)? } else { .Binary }
     // The remaining functions pass Null through, and `Replace` refuses it.
     if id != .Replace {
         for a in args {
@@ -264,10 +402,13 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], room: u64, mut mark: TextMar
         }
     }
     if id == .InStr {
-        let start = if args.len == 3 { vba_clng(first)? } else { 1i32 }
-        let made = made_text(args[args.len - 2])?
-        let wanted = made_text(args[args.len - 1])?
-        return .Long(vba_instr_from(start, text_of(args[args.len - 2], made), text_of(args[args.len - 1], wanted), mut mark)?)
+        let at = text_argument(id, args.len)
+        let start = if at == 1 { vba_clng(first)? } else { 1i32 }
+        let made = made_text(args[at])?
+        let wanted = made_text(args[at + 1])?
+        let text: view str = text_of(args[at], made)
+        let needle: view str = text_of(args[at + 1], wanted)
+        return .Long(if compare == .Binary { vba_instr_from(start, text, needle, mut mark)? } else { vba_instr_text(start, text, needle, mut mark)? })
     }
     if id == .UCase || id == .LCase || id == .Replace {
         return build_text(id, args, room)?
@@ -275,6 +416,13 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], room: u64, mut mark: TextMar
     let made = made_text(first)?
     let text: view str = text_of(first, made)
     match id {
+        .Asc => .Integer(vba_asc(text)?),
+        .AscW => .Integer(vba_ascw(text)?),
+        .StrReverse => .Str(vba_str_reverse(text)?),
+        .Like => {
+            let pattern = made_text(args[1])?
+            .Bool(vba_like(text, text_of(args[1], pattern), limits.work)?)
+        },
         .Len => .Long(mark.count(text).to_i32()),
         .Left => part_of(text, cut_text(.Left, text, vba_clng(args[1])?, .None, mut mark)?, room)?,
         .Right => part_of(text, cut_text(.Right, text, vba_clng(args[1])?, .None, mut mark)?, room)?,
@@ -293,7 +441,7 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], room: u64, mut mark: TextMar
 priv fn build_text(id: Builtin, args: [VbaValue], room: u64) -> VbaValue fails { VbaRuntimeErr, TextTooLong } {
     if !(args[0] is .Str(_)) {
         let all = args.to_vec()
-        all[0] = .Str(vba_cstr(args[0])?)
+        all[0] = .Str(made_text(args[0])?)
         return build_text(id, all.view_of(), room)?
     }
     let .Str(text) = args[0] else { return .Empty }
@@ -307,10 +455,47 @@ priv fn build_text(id: Builtin, args: [VbaValue], room: u64) -> VbaValue fails {
 
 /// The text of a value that is none, which has to be made. For a String it is "".
 priv fn made_text(v: VbaValue) -> str fails { VbaRuntimeErr } {
+    if v is .ErrVal(_) {
+        fail VbaRuntimeErr.type_mismatch()
+    }
     if v is .Str(_) { "" } else { vba_cstr(v)? }
 }
 
 /// The text of a value: its own, or the one that `made_text` made.
 priv fn text_of(v: VbaValue, made: str) -> view str {
     if v is .Str(s) { s } else { made }
+}
+
+/// `Split(text, delimiter, limit, compare)`. In a script the elements are Variants.
+priv fn split_value(args: [VbaValue], limits: Allowance) -> VbaValue fails { VbaRuntimeErr, TextTooLong } {
+    let compare: TextCompare = if args.len > 3 { text_compare_of(args[3], .Split, limits.is_script)? } else { .Binary }
+    let limit = if args.len > 2 { vba_clng(args[2])? } else { -1i32 }
+    let made = made_text(args[0])?
+    let between = if args.len > 1 { made_text(args[1])? } else { " " }
+    let delimiter: view str = if args.len > 1 { text_of(args[1], between) } else { between }
+    let parts = vba_split(text_of(args[0], made), delimiter, limit, compare, limits.room)?
+    .Arr(VbaArray.from_values(if limits.is_script { .Variant } else { .Str }, move parts))
+}
+
+/// `InStrRev(text, wanted, start, compare)`.
+priv fn find_last(args: [VbaValue], limits: Allowance) -> VbaValue fails { VbaRuntimeErr } {
+    let compare: TextCompare = if args.len > 3 { text_compare_of(args[3], .InStrRev, limits.is_script)? } else { .Binary }
+    let start = if args.len > 2 { vba_clng(args[2])? } else { -1i32 }
+    let made = made_text(args[0])?
+    let wanted = made_text(args[1])?
+    .Long(vba_instr_rev(text_of(args[0], made), text_of(args[1], wanted), start, compare)?)
+}
+
+/// `Join(array, delimiter)`. A script reports Null as a wrong type.
+priv fn join_values(args: [VbaValue], limits: Allowance) -> VbaValue fails { VbaRuntimeErr, TextTooLong } {
+    let between = if args.len > 1 { made_text(args[1])? } else { " " }
+    let delimiter: view str = if args.len > 1 { text_of(args[1], between) } else { between }
+    if limits.is_script && args[0] is .Arr(a) {
+        for item in a.elements {
+            if item is .Null {
+                fail VbaRuntimeErr.type_mismatch()
+            }
+        }
+    }
+    .Str(vba_join(args[0], delimiter, limits.room)?)
 }

@@ -38,7 +38,6 @@ struct Object {
     /// Set when `Class_Terminate` starts. Such an object gets no more events.
     is_ending: bool,
     fields: Vec<VbaValue>,
-    arrays: Vec<VbaArray>,
     /// Fields that follow the events of the object they hold.
     event_fields: Vec<u16>,
     /// Who follows the events of this object, in order.
@@ -60,20 +59,12 @@ fn Object.new(class: u16, kind: ObjectKind) -> Object {
         needs_terminate: false,
         is_ending: false,
         fields: [],
-        arrays: [],
         event_fields: [],
         listeners: [],
         items: CollectionData.new(),
         cursor: Enumerator { source: .Ended, next: 0 },
         handle: HostHandle { session_id: 0, object_id: 0u32, generation: 0u32 },
     }
-}
-
-/// Place of an array: an absolute slot of the bank, or an array field.
-@derive(Copy)
-enum ArrayAt {
-    Bank { at: u64 },
-    Field { object: u64, at: u64 },
 }
 
 /// Stores a value and returns the one that was there.
@@ -84,6 +75,11 @@ priv fn swap_value(mut values: Vec<VbaValue>, at: u64, move v: VbaValue) -> VbaV
 // ---- References ---------------------------------------------------------
 
 fn Vm.retain(mut vm: Vm, v: VbaValue) {
+    if v is .Arr(a) && may_hold_objects(a) {
+        for item in a.elements {
+            vm.retain(item)
+        }
+    }
     if v is .Obj(r) && !r.is_nothing() {
         let i = r.index.to_u64()
         vm.objects[i].refs = vm.objects[i].refs + 1u32
@@ -91,6 +87,11 @@ fn Vm.retain(mut vm: Vm, v: VbaValue) {
 }
 
 fn Vm.release(mut vm: Vm, v: VbaValue) {
+    if v is .Arr(a) && may_hold_objects(a) {
+        for item in a.elements {
+            vm.release(item)
+        }
+    }
     if v is .Obj(r) && !r.is_nothing() {
         let i = r.index.to_u64()
         vm.objects[i].refs = vm.objects[i].refs - 1u32
@@ -162,18 +163,10 @@ fn Vm.new_object(mut vm: Vm, prog: Program, class: u16) -> Result<ObjRef, Fault>
     for ty in info.fields {
         object.fields.push(default_elem_value(ty))
     }
-    for decl in info.arrays {
-        object.arrays.push(VbaArray.new_unallocated(decl.ty))
-    }
     object.event_fields = info.event_fields.clone()
     object.needs_terminate = info.initialize.is_none() && info.terminate.is_some()
     let made = vm.add_object(move object)
-    for i in 0..info.arrays.len() {
-        let decl = info.arrays[i]
-        if decl.is_fixed {
-            vm.redim(.Field { object: made.index.to_u64(), at: i }, decl.lower, decl.upper, false)?
-        }
-    }
+    vm.place_arrays(.Field { object: made.index.to_u64(), field: 0 }, info.arrays.view_of())?
     .Ok(made)
 }
 
@@ -270,7 +263,6 @@ fn Vm.free_object(mut vm: Vm, index: u64) {
         vm.forget_object(index)
     }
     let fields = std.mem.take(mut vm.objects[index].fields)
-    let arrays = std.mem.take(mut vm.objects[index].arrays)
     vm.objects[index].is_alive = false
     vm.objects[index].generation = vm.objects[index].generation + 1u32
     vm.free_objects.push(index.to_u32())
@@ -278,12 +270,6 @@ fn Vm.free_object(mut vm: Vm, index: u64) {
     for v in fields {
         freed = freed + value_text_bytes(v)
         vm.release(v)
-    }
-    for arr in arrays {
-        freed = freed + array_bytes(arr)
-        for v in arr.elements {
-            vm.release(v)
-        }
     }
     vm.live_bytes = vm.live_bytes - freed
 }
@@ -307,7 +293,14 @@ fn Vm.abandon(mut vm: Vm, prog: Program, linked: Linked) {
 // ---- Fields -------------------------------------------------------------
 
 fn Vm.store_field(mut vm: Vm, object: u64, field: u64, ty: VbaArrayElemKind, v: VbaValue) -> Result<(), Fault> {
-    let converted = match convert_elem_value(ty, v) {
+    let raw = match convert_elem_value(ty, v) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(vba_fault(e)),
+    }
+    if vm.refuse_value(vm.objects[object].fields[field]) is .Some(refused) {
+        return move refused
+    }
+    let converted = match accept_value(vm.objects[object].fields[field], move raw) {
         .Ok(x) => x,
         .Err(e) => return .Err(vba_fault(e)),
     }
@@ -341,6 +334,8 @@ fn Vm.type_name(vm: Vm, prog: Program, v: VbaValue) -> str {
         .Long(_) => "Long",
         .Double(_) => "Double",
         .LongLong(_) => "LongLong",
+        .Single(_) => "Single",
+        .Arr(a) => "${a.info.view().elem_kind.describe().0}()",
         .Str(_) => "String",
         .ErrVal(_) => "Error",
         .Bool(_) => "Boolean",
@@ -428,7 +423,7 @@ fn Vm.exec_object(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Re
         },
         .ForEachStart { dst, src } => return vm.start_each(prog, linked, dst, src),
         .ForEachArray { dst, array } => {
-            let made = vm.enumerate_array(vm.array_at(array)?)?
+            let made = vm.enumerate_array(vm.place_at(array)?)?
             return vm.store_var(b.vars + dst.to_u64(), .Obj(made))
         },
         .ForEachNext { dst, items, wants_object, target } => {

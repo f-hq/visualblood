@@ -1,0 +1,455 @@
+/// Binding of arrays: elements, bounds, whole arrays, and items of a Variant that can hold
+/// an array or an object.
+namespace engine
+
+/// How a variable was declared.
+@derive(Copy, Eq, Show)
+enum ArrayShape {
+    /// No array, though a Variant can get one.
+    Scalar,
+    Dynamic,
+    Fixed { rank: u8 },
+    /// An array of a script. Its elements are found like those of a Variant, but it never
+    /// holds anything else.
+    Script,
+}
+
+fn Variable.is_array(v: Variable) -> bool {
+    v.array != .Scalar && v.array != .Script
+}
+
+/// The variable around the array, which holds the array as its value.
+fn Variable.whole(v: Variable) -> Variable {
+    Variable { ty: .Variant, array: .Scalar, class: NO_CLASS, ..v }
+}
+
+/// Whether arguments behind the name can mean an element or an item.
+fn Variable.is_indexable(v: Variable) -> bool {
+    !v.is_array() && (v.ty == .Object || v.ty == .Variant)
+}
+
+/// A variable, and the groups of arguments behind it, as in `v(1)(2, 3)`.
+struct ItemChain {
+    v: Variable,
+    name: str,
+    groups: Vec<Vec<u32>>,
+}
+
+priv fn with_array(instr: Instr, id: ArrayId) -> Instr {
+    match instr {
+        .LoadElem { dst, index, rank, ty, .. } => .LoadElem { dst, array: id, index, rank, ty },
+        .StoreElem { index, rank, src, ty, .. } => .StoreElem { array: id, index, rank, src, ty },
+        .RefElem { dst, index, rank, .. } => .RefElem { dst, array: id, index, rank },
+        .ArrayBound { dst, is_upper, dim, .. } => .ArrayBound { dst, array: id, is_upper, dim },
+        .RedimArray { first, rank, preserve, ty, .. } => .RedimArray { array: id, first, rank, preserve, ty },
+        .EraseArray { .. } => .EraseArray { array: id },
+        .HoldsArray { dst, .. } => .HoldsArray { dst, array: id },
+        .LoadItem { dst, arg_start, groups, .. } => .LoadItem { dst, array: id, arg_start, groups },
+        .StoreItem { dst, arg_start, groups, is_set, .. } => .StoreItem { dst, array: id, arg_start, groups, is_set },
+        .RefItem { dst, arg_start, groups, .. } => .RefItem { dst, array: id, arg_start, groups },
+        .ForEachArray { dst, .. } => .ForEachArray { dst, array: id },
+        _ => instr,
+    }
+}
+
+/// Stands for the array until `emit_on` knows where the variable is.
+const SOME_ARRAY: ArrayId = ArrayId { scope: .Local, index: 0u16 }
+
+/// Emits an instruction on the array in a variable.
+fn Compiler.emit_on(mut c: Compiler, v: Variable, instr: Instr) {
+    let id: ArrayId = match v.place {
+        .Reg { reg } => ArrayId { scope: .Local, index: reg },
+        .Ref { reg } => ArrayId { scope: .Reference, index: reg },
+        .Global { slot } => ArrayId { scope: .Global, index: slot },
+        .Field { field } => ArrayId { scope: .Field, index: field },
+        .Shadow { slot, flag, reg } => {
+            let shared = with_array(instr, ArrayId { scope: .Global, index: slot })
+            c.emit_either(flag, shared, with_array(instr, ArrayId { scope: .Local, index: reg }))
+            return
+        },
+    }
+    c.emit(with_array(instr, id))
+}
+
+/// Whether a variable can hold an array. Reports it when not.
+fn Compiler.check_holds_array(mut c: Compiler, v: Variable, name: str, span: Span) -> bool {
+    if v.is_array() || v.ty == .Variant {
+        return true
+    }
+    c.invalid("VB2109", "'$name' is a variable, not a function or array", span)
+    false
+}
+
+/// Whether an item of this variable can turn out to be a default member.
+priv fn Compiler.may_hold_object(c: Compiler, v: Variable) -> bool {
+    c.has_objects && !v.is_array()
+}
+
+/// Evaluates indices into Long registers that follow each other.
+priv fn Compiler.bind_indices(mut c: Compiler, m: Module, v: Variable, name: str, args: [u32], span: Span) -> Option<u16> {
+    let is_wrong = v.array is .Fixed { rank } && rank.to_u64() != args.len
+    if is_wrong || args.len > MAX_RANK {
+        c.invalid("VB2105", "'$name' has another number of dimensions", span)
+        return .None
+    }
+    if args.len == 1 {
+        let .Some(only) = c.bind_as(m, args[0], .Long) else { return .None }
+        return .Some(only.reg)
+    }
+    let first = c.temp(.Long)
+    for _ in 1..args.len {
+        let _ = c.temp(.Long)
+    }
+    for i in 0..args.len {
+        let at = Value { ty: .Long, reg: first + i.to_u16() }
+        let .Some(bound) = c.bind_as(m, args[i], .Long) else { return .None }
+        c.emit_move(at, bound)
+    }
+    .Some(first)
+}
+
+// ---- Items --------------------------------------------------------------
+
+/// The variable and the arguments behind an expression such as `v(1)(2)`, when every
+/// group can mean an element.
+fn Compiler.item_chain(mut c: Compiler, m: Module, id: u32) -> Option<ItemChain> {
+    match m.exprs[id.to_u64()].kind {
+        .Call { name, args } => {
+            let .Some(found) = c.indexed_variable(name) else { return .None }
+            if args.is_empty() || !(found.is_array() || found.ty == .Variant) {
+                return .None
+            }
+            let v = c.shadowed(name, found)
+            .Some(ItemChain { v, name: name.clone(), groups: [args.clone()] })
+        },
+        .Member { object, name, args } => {
+            if !name.is_empty() || args.is_empty() || m.exprs[object.to_u64()].kind is .Name { .. } {
+                return .None
+            }
+            let .Some(chain) = c.item_chain(m, object) else { return .None }
+            if chain.v.is_array() && chain.v.ty != .Variant {
+                return .None
+            }
+            chain.groups.push(args.clone())
+            .Some(move chain)
+        },
+        _ => .None,
+    }
+}
+
+priv fn Compiler.report_missing(mut c: Compiler, m: Module, args: [u32]) -> bool {
+    for arg in args {
+        if m.exprs[arg.to_u64()].kind is .Missing || m.exprs[arg.to_u64()].kind is .NamedArg { .. } {
+            let _ = c.bind_expr(m, arg, .None)
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates every argument of a chain into a Ref register, and gives the table for the
+/// instruction. The caller adds what follows.
+priv fn Compiler.bind_groups(mut c: Compiler, m: Module, chain: ItemChain) -> Option<Vec<u16>> {
+    let table: Vec<u16> = []
+    for group in chain.groups {
+        if c.report_missing(m, group.view_of()) {
+            return .None
+        }
+        table.push(group.len().to_u16())
+        for arg in group {
+            let .Some(raw) = c.bind_expr(m, arg, .None) else { return .None }
+            table.push(c.late_temp(c.plain(m, arg, raw, .Operand)))
+        }
+    }
+    .Some(move table)
+}
+
+priv fn Compiler.add_table(mut c: Compiler, table: [u16]) -> u32 {
+    let start = c.call_arg_regs.len().to_u32()
+    for entry in table {
+        c.call_arg_regs.push(entry)
+    }
+    start
+}
+
+fn Compiler.bind_item_get(mut c: Compiler, m: Module, chain: ItemChain, want: Option<Value>, span: Span) -> Option<Value> {
+    let v = chain.v
+    if chain.groups.len() == 1 && !c.may_hold_object(v) {
+        let args = chain.groups[0].view_of()
+        let .Some(index) = c.bind_indices(m, v, chain.name, args, span) else { return .None }
+        let dst = c.dest(bank_of(v.ty), want)
+        c.emit_on(v, .LoadElem { dst, array: SOME_ARRAY, index, rank: args.len.to_u8(), ty: v.ty })
+        return .Some(Value { ty: v.ty, reg: dst, class: v.class })
+    }
+    let .Some(table) = c.bind_groups(m, chain) else { return .None }
+    // The register must not hold an argument, because an object goes through it.
+    let dst = c.temp(.Var)
+    let arg_start = c.add_table(table.view_of())
+    c.emit_on(v, .LoadItem { dst, array: SOME_ARRAY, arg_start, groups: chain.groups.len().to_u8() })
+    .Some(Value { ty: .Variant, reg: dst })
+}
+
+/// Assigns to an element, or to the default member of an object.
+fn Compiler.bind_item_put(mut c: Compiler, m: Module, chain: ItemChain, value: u32, is_set: bool, span: Span) {
+    let v = chain.v
+    if v.is_array() && v.ty == .Object && !is_set {
+        c.bind_object_element_put(m, chain, value, span)
+        return
+    }
+    let bound = if is_set {
+        if v.ty != .Object && v.ty != .Variant {
+            c.invalid("VB2126", "'Set' needs an object variable", span)
+            return
+        }
+        c.bind_object(m, value, v.class)
+    } else {
+        c.bind_expr(m, value, .None)
+    }
+    let .Some(raw) = bound else { return }
+    if chain.groups.len() == 1 && !c.may_hold_object(v) {
+        let args = chain.groups[0].view_of()
+        let simple = if is_set { raw } else { c.plain(m, value, raw, if v.ty == .Variant { .Assign } else { .Operand }) }
+        let src = c.hold(if is_set { simple } else { c.convert(simple, v.ty, .None) }, m, args)
+        let .Some(index) = c.bind_indices(m, v, chain.name, args, span) else { return }
+        c.emit_on(v, .StoreElem { array: SOME_ARRAY, index, rank: args.len.to_u8(), src: src.reg, ty: v.ty })
+        return
+    }
+    let new = c.late_temp(if is_set { raw } else { c.plain(m, value, raw, .Assign) })
+    let .Some(table) = c.bind_groups(m, chain) else { return }
+    table.push(new)
+    let arg_start = c.add_table(table.view_of())
+    let dst = c.temp(.Var)
+    c.emit_on(v, .StoreItem { dst, array: SOME_ARRAY, arg_start, groups: chain.groups.len().to_u8(), is_set })
+}
+
+/// Assignment without `Set` to an element of an array of objects, which goes to the
+/// default member of the object in it.
+priv fn Compiler.bind_object_element_put(mut c: Compiler, m: Module, chain: ItemChain, value: u32, span: Span) {
+    let later: Vec<u32> = []
+    for group in chain.groups {
+        for arg in group {
+            later.push(arg)
+        }
+    }
+    let .Some(bound) = c.bind_expr(m, value, .None) else { return }
+    let held = c.hold(bound, m, later.view_of())
+    let .Some(owner) = c.bind_item_get(m, chain, .None, span) else { return }
+    c.bind_default_put(m, .Value { v: Value { class: chain.v.class, ..owner } }, [], NewValue { id: value, bound: .Some(held) }, false, span)
+}
+
+/// Reference to an element. Of a Variant with an object it is a temporary with the value of
+/// the default member.
+fn Compiler.bind_item_ref(mut c: Compiler, m: Module, chain: ItemChain, span: Span) -> Option<u16> {
+    let v = chain.v
+    if chain.groups.len() == 1 && !c.may_hold_object(v) {
+        let args = chain.groups[0].view_of()
+        let .Some(index) = c.bind_indices(m, v, chain.name, args, span) else { return .None }
+        let dst = c.temp(.Ref)
+        c.emit_on(v, .RefElem { dst, array: SOME_ARRAY, index, rank: args.len.to_u8() })
+        return .Some(dst)
+    }
+    let .Some(table) = c.bind_groups(m, chain) else { return .None }
+    let arg_start = c.add_table(table.view_of())
+    let groups = chain.groups.len().to_u8()
+    let dst = c.temp(.Ref)
+    if !c.may_hold_object(v) || groups > 1u8 {
+        c.emit_on(v, .RefItem { dst, array: SOME_ARRAY, arg_start, groups })
+        return .Some(dst)
+    }
+    let is_there = c.temp(.Bool)
+    c.emit_on(v, .HoldsArray { dst: is_there, array: SOME_ARRAY })
+    let to_object = c.emit_jump_if_false(is_there)
+    c.emit_on(v, .RefItem { dst, array: SOME_ARRAY, arg_start, groups })
+    let done = c.emit_jump()
+    c.patch(to_object)
+    let copy = c.temp(.Var)
+    c.emit_on(v, .LoadItem { dst: copy, array: SOME_ARRAY, arg_start, groups })
+    c.emit(.RefLocal { dst, src: copy, ty: .Variant, is_temp: true })
+    c.patch(done)
+    .Some(dst)
+}
+
+// ---- Whole arrays -------------------------------------------------------
+
+/// The variable of an expression that is only the name of an array, with or without empty
+/// parentheses.
+fn Compiler.named_array(mut c: Compiler, m: Module, id: u32) -> Option<Variable> {
+    let found: Option<Variable> = match m.exprs[id.to_u64()].kind {
+        .Name { name } => c.find_variable(name),
+        .Call { name, args } => if args.is_empty() { c.indexed_variable(name) } else { .None },
+        .Member { object, name, args } => {
+            if !args.is_empty() || !(c.owner_of(m, whole(object)) is .Module { .. }) {
+                return .None
+            }
+            let .Module { module } = c.owner_of(m, whole(object)) else { return .None }
+            match c.module_symbol(module, name) {
+                .Some(Symbol { kind: .Var { var }, .. }) => .Some(var),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+    if found is .Some(v) && v.is_array() { found } else { .None }
+}
+
+/// The variable that holds the value of an expression: the one it names, or a temporary.
+priv fn Compiler.array_operand(mut c: Compiler, m: Module, id: u32, span: Span) -> Option<Variable> {
+    if c.named_array(m, id) is .Some(v) {
+        return .Some(v)
+    }
+    if m.exprs[id.to_u64()].kind is .Name { name } {
+        if c.use_variable(name) is .Some(v) && v.ty == .Variant && !(v.place is .Shadow { .. }) {
+            return .Some(v)
+        }
+    }
+    let .Some(value) = c.bind_expr(m, id, .None) else { return .None }
+    if value.kind() != .Var {
+        if c.is_script {
+            c.raise(13i32)
+        } else {
+            c.invalid("VB2109", "an array is needed here", span)
+        }
+        return .None
+    }
+    .Some(Variable { ty: .Variant, place: .Reg { reg: value.reg } })
+}
+
+/// `LBound` and `UBound`.
+fn Compiler.bind_bound(mut c: Compiler, m: Module, args: [u32], is_upper: bool, want: Option<Value>, span: Span) -> Option<Value> {
+    let .Some(v) = c.array_operand(m, args[0], span) else { return .None }
+    let dim: Value = if args.len > 1 {
+        let .Some(bound) = c.bind_as(m, args[1], .Long) else { return .None }
+        bound
+    } else {
+        c.emit_whole(1i32, false, .None)
+    }
+    let dst = c.dest(.Long, want)
+    c.emit_on(v, .ArrayBound { dst, array: SOME_ARRAY, is_upper, dim: dim.reg })
+    .Some(Value { ty: .Long, reg: dst })
+}
+
+fn Compiler.bind_is_array(mut c: Compiler, m: Module, id: u32, want: Option<Value>, span: Span) -> Option<Value> {
+    if c.named_array(m, id).is_some() {
+        return c.emit_const(.Bool(true), want)
+    }
+    let is_name = m.exprs[id.to_u64()].kind is .Name { .. }
+    if !is_name {
+        let .Some(value) = c.bind_expr(m, id, .None) else { return .None }
+        if value.kind() != .Var {
+            return c.emit_const(.Bool(false), want)
+        }
+        let dst = c.dest(.Bool, want)
+        c.emit(.HoldsArray { dst, array: ArrayId { scope: .Local, index: value.reg } })
+        return .Some(Value { ty: .Bool, reg: dst })
+    }
+    let .Name { name } = m.exprs[id.to_u64()].kind else { return .None }
+    let .Some(v) = c.find_or_declare(name) else { return if c.bind_expr(m, id, .None).is_some() { c.emit_const(.Bool(false), want) } else { .None } }
+    if v.ty != .Variant {
+        return c.emit_const(.Bool(false), want)
+    }
+    let dst = c.dest(.Bool, want)
+    c.emit_on(v, .HoldsArray { dst, array: SOME_ARRAY })
+    .Some(Value { ty: .Bool, reg: dst })
+}
+
+/// Declares an array in the current procedure.
+fn Compiler.add_array(mut c: Compiler, ty: VbaArrayElemKind, class: u16, move dims: Vec<Bounds>) -> Variable {
+    let reg = c.new_slot(.Var)
+    let rank = dims.len().to_u8()
+    c.arrays.push(ArrayDecl { ty, reg, dims: move dims })
+    let array: ArrayShape = if c.is_script {
+        .Script
+    } else if rank == 0u8 {
+        .Dynamic
+    } else {
+        .Fixed { rank }
+    }
+    Variable { ty, place: .Reg { reg }, class, array }
+}
+
+/// `ReDim` resizes a dynamic array, or declares one when the name is new. That is
+/// allowed even under Option Explicit.
+fn Compiler.bind_redim(mut c: Compiler, m: Module, item: RedimItem, preserve: bool) {
+    if !c.is_script && c.named_const(ascii_lower(item.name)).is_some() {
+        c.invalid("VB2113", "'${item.name}' is a constant, not an array", item.span)
+        return
+    }
+    let ty: VbaArrayElemKind = if item.ty is .Some(declared) { declared.kind } else { .Variant }
+    if c.is_script {
+        let _ = c.find_or_declare(item.name)
+    }
+    if c.find_variable(item.name).is_none() {
+        let class = if item.ty is .Some(declared) { c.class_named(declared.class_name, item.span) ?? NO_CLASS } else { NO_CLASS }
+        c.declare(item.name, c.add_array(ty, class, []), "array", item.span)
+    }
+    let .Some(v) = c.use_variable(item.name) else { return }
+    if !c.check_holds_array(v, item.name, item.span) {
+        return
+    }
+    if v.array is .Fixed { .. } {
+        c.invalid("VB2113", "array '${item.name}' has fixed bounds", item.span)
+        return
+    }
+    if v.is_array() && item.ty.is_some() && ty != v.ty {
+        c.invalid("VB2113", "ReDim cannot change the element type of '${item.name}'", item.span)
+        return
+    }
+    if item.dims.len() > MAX_RANK {
+        c.invalid("VB2105", "an array has at most $MAX_RANK dimensions", item.span)
+        return
+    }
+    let first = c.temp(.Long)
+    for _ in 1..2 * item.dims.len() {
+        let _ = c.temp(.Long)
+    }
+    for d in 0..item.dims.len() {
+        let lower = Value { ty: .Long, reg: first + (2 * d).to_u16() }
+        let upper = Value { ty: .Long, reg: first + (2 * d + 1).to_u16() }
+        let dim = item.dims[d]
+        let lo: Option<Value> = if dim.lower is .Some(id) { c.bind_as(m, id, .Long) } else { .Some(c.emit_whole(c.option_base, false, .None)) }
+        let .Some(from) = lo else { return }
+        c.emit_move(lower, from)
+        let .Some(to) = c.bind_as(m, dim.upper, .Long) else { return }
+        c.emit_move(upper, to)
+    }
+    c.emit_on(v, .RedimArray { array: SOME_ARRAY, first, rank: item.dims.len().to_u8(), preserve, ty })
+    c.mark_created(v)
+}
+
+fn Compiler.bind_erase(mut c: Compiler, name: str, span: Span) {
+    let .Some(v) = c.use_variable(name) else {
+        c.report_unknown(name, false, span)
+        return
+    }
+    if c.check_holds_array(v, name, span) {
+        c.emit_on(v, .EraseArray { array: SOME_ARRAY })
+    }
+}
+
+/// Assignment of a value to a whole array.
+fn Compiler.bind_let_array(mut c: Compiler, m: Module, dst: Variable, value: u32, span: Span) {
+    if dst.array is .Fixed { .. } {
+        c.invalid("VB2113", "a fixed array cannot be assigned to", span)
+        return
+    }
+    if c.named_array(m, value) is .Some(from) && from.ty != dst.ty {
+        c.invalid("VB2109", "the arrays have elements of different types", span)
+        return
+    }
+    let .Some(v) = c.bind_expr(m, value, .None) else { return }
+    if v.ty != .Variant {
+        c.invalid("VB2109", "only an array can be assigned to an array", span)
+        return
+    }
+    c.store_place(dst.whole(), v)
+}
+
+/// Passes a whole array to a parameter that can take one.
+fn Compiler.ref_whole_array(mut c: Compiler, v: Variable, param: ParamSig, span: Span) -> Option<u16> {
+    let fits = if param.is_array { v.ty == param.ty && (param.class == NO_CLASS || v.class == param.class) } else { param.ty == .Variant }
+    if !fits {
+        c.invalid("VB2116", "ByRef argument type mismatch: an array does not fit the parameter", span)
+        return .None
+    }
+    .Some(c.ref_variable(v.whole()))
+}

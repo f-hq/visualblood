@@ -38,7 +38,6 @@ struct Bases {
     doubles: u64,
     vars: u64,
     refs: u64,
-    arrays: u64,
 }
 
 struct Frame {
@@ -141,7 +140,6 @@ struct Vm {
     loans: Vec<Loan>,
     vars: Vec<VbaValue>,
     refs: Vec<VarRef>,
-    arrays: Vec<VbaArray>,
 
     /// Value of the outermost procedure, once it has returned.
     result: Option<VbaValue>,
@@ -157,6 +155,8 @@ struct Vm {
     /// Serial of the listener that joined last, over all sources.
     last_serial: u32,
 
+    /// Where `Rnd` is in its sequence.
+    random_state: u32,
     /// Requests to the host in this invocation.
     host_requests: u64,
     /// What the VM waits for, and the Var register for the reply.
@@ -200,10 +200,6 @@ priv fn uncaught_diag(module_name: str, line: u32, err: VbaRuntimeErr) -> Diagno
         "VB4$n"
     }
     run_diag(module_name, line, .VbaError, code, "${err.message} (Error $n)")
-}
-
-fn value_text_bytes(v: VbaValue) -> u64 {
-    if v is .Str(s) { s.len() } else { 0 }
 }
 
 /// Refuses growth by `added` bytes that would pass the storage limit.
@@ -256,7 +252,18 @@ priv fn Vm.append_str(mut vm: Vm, at: u64, from: u64) -> Result<(), Fault> {
     .Ok(())
 }
 
-fn Vm.store_var(mut vm: Vm, at: u64, move v: VbaValue) -> Result<(), Fault> {
+fn Vm.store_var(mut vm: Vm, at: u64, move raw: VbaValue) -> Result<(), Fault> {
+    let v: VbaValue = if raw is .Arr(_) || vm.vars[at] is .Arr(_) {
+        if vm.refuse_value(vm.vars[at]) is .Some(refused) {
+            return move refused
+        }
+        match accept_value(vm.vars[at], move raw) {
+            .Ok(kept) => move kept,
+            .Err(e) => return .Err(vba_fault(e)),
+        }
+    } else {
+        move raw
+    }
     let size = value_text_bytes(v)
     if size > 0 {
         vm.reserve(size)?
@@ -297,7 +304,7 @@ fn Bases.slot(b: Bases, ty: VbaArrayElemKind, reg: u16) -> u64 {
         .Bool => b.bools + r,
         .Str => b.strs + r,
         .Double => b.doubles + r,
-        .Variant | .Object | .LongLong => b.vars + r,
+        .Variant | .Object | .LongLong | .Single => b.vars + r,
     }
 }
 
@@ -308,7 +315,7 @@ fn Vm.read_slot(vm: Vm, ty: VbaArrayElemKind, at: u64) -> VbaValue {
         .Bool => .Bool(vm.bools[at]),
         .Str => .Str(vm.strs[at].clone()),
         .Double => .Double(vm.doubles[at]),
-        .Variant | .Object | .LongLong => vm.vars[at].clone(),
+        .Variant | .Object | .LongLong | .Single => vm.vars[at].clone(),
     }
 }
 
@@ -332,91 +339,7 @@ fn Vm.write_slot(mut vm: Vm, ty: VbaArrayElemKind, at: u64, v: VbaValue) -> Resu
     .Ok(())
 }
 
-// ---- Arrays and references ----------------------------------------------
-
-/// Place of an array that the current procedure names.
-fn Vm.array_at(vm: Vm, id: ArrayId) -> Result<ArrayAt, Fault> {
-    let at = id.index.to_u64()
-    let b = vm.frames[vm.top].bases
-    match id.scope {
-        .Local => .Ok(.Bank { at: b.arrays + at }),
-        .Global => .Ok(.Bank { at }),
-        .Field => .Ok(.Field { object: vm.object_in(b.vars)?, at }),
-    }
-}
-
-fn Vm.array(vm: Vm, at: ArrayAt) -> view VbaArray {
-    match at {
-        .Bank { at: i } => vm.arrays[i],
-        .Field { object, at: i } => vm.objects[object].arrays[i],
-    }
-}
-
-fn Vm.store_elem(mut vm: Vm, array: ArrayAt, index: i32, v: VbaValue) -> Result<(), Fault> {
-    let old = match vm.array(array).get(index) {
-        .Ok(x) => x,
-        .Err(e) => return .Err(vba_fault(e)),
-    }
-    let converted = match convert_elem_value(vm.array(array).elem_kind, v) {
-        .Ok(x) => x,
-        .Err(e) => return .Err(vba_fault(e)),
-    }
-    let size = value_text_bytes(converted)
-    vm.reserve(size)?
-    vm.charge_bytes(size)
-    let stored = match array {
-        .Bank { at } => vm.arrays[at].set(index, converted),
-        .Field { object, at } => vm.objects[object].arrays[at].set(index, converted),
-    }
-    if stored is .Err(e) {
-        return .Err(vba_fault(e))
-    }
-    vm.retain(converted)
-    vm.live_bytes = vm.live_bytes + size - value_text_bytes(old)
-    vm.release(old)
-    .Ok(())
-}
-
-priv fn array_bytes(arr: VbaArray) -> u64 {
-    let total = arr.elements.len() * VALUE_BYTES
-    if arr.elem_kind == .Str || arr.elem_kind == .Variant {
-        for v in arr.elements {
-            total = total + value_text_bytes(v)
-        }
-    }
-    total
-}
-
-fn Vm.redim(mut vm: Vm, array: ArrayAt, lower: i32, upper: i32, preserve: bool) -> Result<(), Fault> {
-    let count: u64 = 0
-    if upper >= lower {
-        count = (upper.to_i64() - lower.to_i64() + 1).to_u64()
-        let added = count * VALUE_BYTES
-        vm.reserve(added)?
-        vm.charge_bytes(added)
-    }
-    let old = array_bytes(vm.array(array))
-    let dropped: Vec<VbaValue> = []
-    if !vm.objects.is_empty() {
-        for i in (if preserve { count } else { 0 })..vm.array(array).elements.len() {
-            if vm.array(array).elements[i] is .Obj(r) {
-                dropped.push(.Obj(r))
-            }
-        }
-    }
-    let resized = match array {
-        .Bank { at } => vm.arrays[at].redim(lower, upper, preserve),
-        .Field { object, at } => vm.objects[object].arrays[at].redim(lower, upper, preserve),
-    }
-    if resized is .Err(e) {
-        return .Err(vba_fault(e))
-    }
-    vm.live_bytes = vm.live_bytes + array_bytes(vm.array(array)) - old
-    for v in dropped {
-        vm.release(v)
-    }
-    .Ok(())
-}
+// ---- References ---------------------------------------------------------
 
 /// Bank bases of the frame a reference points into. A reference is only passed
 /// down the call stack, so its frame is always live.
@@ -428,36 +351,17 @@ fn Vm.owner_bases(vm: Vm, r: VarRef) -> Result<Bases, Fault> {
     .Err(.Stop { kind: .InternalDefect, code: "VB5903", message: "reference to a frame that has ended" })
 }
 
-/// Array that a reference to an element points into. The object of a field stays alive,
-/// because the frame that made the reference runs one of its methods.
-fn Vm.ref_array(vm: Vm, r: VarRef) -> Result<ArrayAt, Fault> {
-    let at = r.loc.slot.to_u64()
-    if !r.object.is_nothing() {
-        return .Ok(.Field { object: r.object.index.to_u64(), at })
-    }
-    let bases = vm.owner_bases(r)?
-    .Ok(.Bank { at: bases.arrays + at })
-}
-
 fn Vm.load_ref(vm: Vm, r: VarRef) -> Result<VbaValue, Fault> {
-    let slot = r.loc.slot.to_u64()
-    if r.loc.is_array_elem {
-        return match vm.array(vm.ref_array(r)?).get(r.loc.array_index) {
-            .Ok(v) => .Ok(v),
-            .Err(e) => .Err(vba_fault(e)),
-        }
-    }
-    if !r.object.is_nothing() {
-        return .Ok(vm.objects[r.object.index.to_u64()].fields[slot].clone())
+    if r.loc.depth > 0u8 || bank_of(r.ty) == .Var || !r.object.is_nothing() {
+        return .Ok(vm.value_in(vm.ref_place(r)?).to_owned())
     }
     let bases = vm.owner_bases(r)?
     .Ok(vm.read_slot(r.ty, bases.slot(r.ty, r.loc.slot)))
 }
 
 fn Vm.store_ref(mut vm: Vm, r: VarRef, v: VbaValue) -> Result<(), Fault> {
-    if r.loc.is_array_elem {
-        let array = vm.ref_array(r)?
-        return vm.store_elem(array, r.loc.array_index, v)
+    if r.loc.depth > 0u8 {
+        return vm.store_element(vm.ref_place(r)?, v.clone())
     }
     if !r.object.is_nothing() {
         return vm.store_field(r.object.index.to_u64(), r.loc.slot.to_u64(), r.ty, v)
@@ -475,7 +379,7 @@ priv fn frame_bytes(proc: ProcCode) -> u64 {
         + proc.num_str_regs.to_u64() * 24
         + proc.num_double_regs.to_u64() * 8
         + proc.num_var_regs.to_u64() * VALUE_BYTES
-        + proc.num_ref_regs.to_u64() * 24
+        + proc.num_ref_regs.to_u64() * 32
 }
 
 priv fn frame_shape(proc: ProcCode, entry: u32) -> FrameShape {
@@ -485,8 +389,7 @@ priv fn frame_shape(proc: ProcCode, entry: u32) -> FrameShape {
         bools: proc.num_bool_regs.to_u64(),
         doubles: proc.num_double_regs.to_u64(),
         bytes: frame_bytes(proc),
-        is_plain: proc.num_str_regs == 0u16 && proc.num_var_regs == 0u16 && proc.num_ref_regs == 0u16 &&
-            proc.arrays.is_empty(),
+        is_plain: proc.num_str_regs == 0u16 && proc.num_var_regs == 0u16 && proc.num_ref_regs == 0u16,
     }
 }
 
@@ -560,7 +463,6 @@ fn Vm.next_bases(vm: Vm, cur_proc: ProcCode) -> Bases {
         strs: vm.strs.len(),
         vars: vm.vars.len(),
         refs: vm.refs.len(),
-        arrays: vm.arrays.len(),
     }
 }
 
@@ -603,20 +505,16 @@ fn Vm.open_frame(
     for reg in proc.nothing_regs {
         vm.vars[bases.vars + reg.to_u64()] = .Obj(NOTHING)
     }
+    for reg in proc.single_regs {
+        vm.vars[bases.vars + reg.to_u64()] = .Single(0.0f32)
+    }
     for reg in proc.long_long_regs {
         vm.vars[bases.vars + reg.to_u64()] = .LongLong(0)
     }
     for _ in 0..proc.num_ref_regs.to_u64() {
         vm.refs.push(VarRef { loc: RefLocation.local(0xFFFF_FFFFu32, 0u32, 0u16), ty: .Long })
     }
-    for decl in proc.arrays {
-        vm.arrays.push(VbaArray.new_unallocated(decl.ty))
-        if decl.is_fixed {
-            let at = vm.arrays.len() - 1
-            vm.redim(.Bank { at }, decl.lower, decl.upper, false)?
-        }
-    }
-    .Ok(())
+    vm.place_arrays(.Slot { at: bases.vars }, proc.arrays.view_of())
 }
 
 /// Closes the current frame's window and releases its storage.
@@ -628,9 +526,6 @@ fn Vm.close_frame(mut vm: Vm, proc: ProcCode) {
     }
     for i in b.vars..vm.vars.len() {
         freed = freed + value_text_bytes(vm.vars[i])
-    }
-    for i in b.arrays..vm.arrays.len() {
-        freed = freed + array_bytes(vm.arrays[i])
     }
     if !vm.objects.is_empty() {
         vm.release_window(proc, b)
@@ -645,22 +540,15 @@ fn Vm.close_frame(mut vm: Vm, proc: ProcCode) {
     }
     vm.vars.truncate(b.vars)
     vm.refs.truncate(b.refs)
-    vm.arrays.truncate(b.arrays)
 }
 
 /// Releases the objects of the current window. The caller has already counted its text.
 fn Vm.release_window(mut vm: Vm, proc: ProcCode, b: Bases) {
-    for slot in proc.cleanup {
-        match slot {
-            .Var { reg: at } => vm.release_slot(b.vars + at.to_u64()),
-            .Array { index } => vm.release_array(b.arrays + index.to_u64()),
-        }
+    for reg in proc.cleanup {
+        vm.release_slot(b.vars + reg.to_u64())
     }
     for i in b.vars..vm.vars.len() {
         vm.release_slot(i)
-    }
-    for i in b.arrays..vm.arrays.len() {
-        vm.release_array(i)
     }
 }
 
@@ -670,16 +558,6 @@ fn Vm.release_slot(mut vm: Vm, at: u64) {
     }
     let old = swap_value(mut vm.vars, at, .Empty)
     vm.release(old)
-}
-
-fn Vm.release_array(mut vm: Vm, at: u64) {
-    if vm.arrays[at].elem_kind != .Object && vm.arrays[at].elem_kind != .Variant {
-        return
-    }
-    let elements = std.mem.take(mut vm.arrays[at].elements)
-    for v in elements {
-        vm.release(v)
-    }
 }
 
 /// Opens a frame for `callee_id` on top of the current one. Its parameters still have
@@ -910,6 +788,7 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             return vm.store_str(b.strs + dst.to_u64(), text.clone())
         },
         .ConstEmpty { dst } => return vm.store_var(b.vars + dst.to_u64(), .Empty),
+        .ConstSingle { dst, val } => return vm.store_var(b.vars + dst.to_u64(), .Single(val)),
         .ConstLongLong { dst, val } => return vm.store_var(b.vars + dst.to_u64(), .LongLong(val)),
         .BinaryLongLong { op, dst, lhs, rhs } => {
             let result: Result<i64, VbaRuntimeErr> = match (vm.vars[b.vars + lhs.to_u64()], vm.vars[b.vars + rhs.to_u64()]) {
@@ -979,6 +858,13 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             vm.bools[b.bools + dst.to_u64()] = truth
         },
         .CallBuiltin { call } => return vm.builtin(prog, call),
+        .MathDouble { function, dst, src } => {
+            match vba_math(function, vm.doubles[b.doubles + src.to_u64()]) {
+                .Ok(x) => vm.doubles[b.doubles + dst.to_u64()] = x,
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+        },
+        .MakeArray { dst, arg_start, count } => return vm.collect_array(prog, dst, arg_start, count),
         .FindText { .. } | .CountText { .. } | .CutText { .. } => {
             let none: Vec<LentText> = []
             return vm.read_text(instr, mut none)
@@ -986,18 +872,6 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
         .RefLocal { dst, src, ty, is_temp } => {
             let loc = RefLocation.local(vm.top.to_u32(), vm.frames[vm.top].generation, src)
             vm.refs[b.refs + dst.to_u64()] = VarRef { loc, ty, is_temp }
-        },
-        .RefElem { dst, array, index } => {
-            let i = vm.longs[b.longs + index.to_u64()]
-            let arr = vm.array(vm.array_at(array)?)
-            let ty = arr.elem_kind
-            if checked_offset_1d(arr, i) is .Err(e) {
-                return .Err(vba_fault(e))
-            }
-            let owner = if array.scope == .Local { vm.top } else { 0 }
-            let object = if array.scope == .Field && vm.vars[b.vars] is .Obj(me) { me } else { NOTHING }
-            let loc = RefLocation.array_elem(owner.to_u32(), vm.frames[owner].generation, array.index, i)
-            vm.refs[b.refs + dst.to_u64()] = VarRef { loc, ty, object }
         },
         .LoadRef { dst, src, ty } => {
             let v = vm.load_ref(vm.refs[b.refs + src.to_u64()])?
@@ -1008,32 +882,9 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             let r = vm.refs[b.refs + dst.to_u64()]
             return vm.store_ref(r, v)
         },
-        .LoadElem { dst, array, index, ty } => {
-            let i = vm.longs[b.longs + index.to_u64()]
-            return match vm.array(vm.array_at(array)?).get(i) {
-                .Ok(v) => vm.write_slot(ty, b.slot(ty, dst), v),
-                .Err(e) => .Err(vba_fault(e)),
-            }
-        },
-        .StoreElem { array, index, src, ty } => {
-            let v = vm.read_slot(ty, b.slot(ty, src))
-            let i = vm.longs[b.longs + index.to_u64()]
-            let at = vm.array_at(array)?
-            return vm.store_elem(at, i, v)
-        },
-        .ArrayBound { dst, array, is_upper } => {
-            let arr = vm.array(vm.array_at(array)?)
-            let bound = if is_upper { arr.ubound() } else { arr.lbound() }
-            match bound {
-                .Ok(n) => vm.longs[b.longs + dst.to_u64()] = n,
-                .Err(e) => return .Err(vba_fault(e)),
-            }
-        },
-        .RedimArray { array, lower, upper, preserve } => {
-            let lo = vm.longs[b.longs + lower.to_u64()]
-            let hi = vm.longs[b.longs + upper.to_u64()]
-            let at = vm.array_at(array)?
-            return vm.redim(at, lo, hi, preserve)
+        .LoadElem { .. } | .StoreElem { .. } | .RefElem { .. } | .ArrayBound { .. } | .RedimArray { .. } | .EraseArray { .. }
+        | .HoldsArray { .. } | .LoadItem { .. } | .StoreItem { .. } | .RefItem { .. } => {
+            return vm.exec_array(prog, linked, instr)
         },
         .SetHandler { mode } => {
             vm.frames[vm.top].errors.set_mode(mode)
@@ -1095,6 +946,9 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             return vm.print_line(text)
         },
         .PrintVar { src } => {
+            if vm.vars[b.vars + src.to_u64()] is .Arr(_) {
+                return .Err(vba_fault(VbaRuntimeErr.type_mismatch()))
+            }
             let text = vba_display(vm.vars[b.vars + src.to_u64()])
             return vm.print_line(text)
         },
@@ -1575,7 +1429,6 @@ priv fn Vm.run_fast(mut vm: Vm, prog: Program, linked: Linked) {
                             strs: vm.strs.len(),
                             vars: vm.vars.len(),
                             refs: vm.refs.len(),
-                            arrays: vm.arrays.len(),
                         },
                         errors: FrameErrorState.new(),
                     }
@@ -1586,6 +1439,44 @@ priv fn Vm.run_fast(mut vm: Vm, prog: Program, linked: Linked) {
                     bd = nd
                     pc = callee.entry.to_u64()
                     continue
+                }
+                .Stop
+            },
+            .LoadElem { dst, array, index, rank, ty } => {
+                if array.scope == .Local || array.scope == .Global {
+                    let at = array.index.to_u64() + (if array.scope == .Local { vm.frames[top].bases.vars } else { 0 })
+                    let from = bl + index.to_u64()
+                    match number_in(vm.vars[at], longs[from..from + rank.to_u64()]) {
+                        .Some(.Long(n)) if ty == .Long || ty == .Integer => {
+                            longs[bl + dst.to_u64()] = n
+                            continue
+                        },
+                        .Some(.Double(x)) if ty == .Double => {
+                            doubles[bd + dst.to_u64()] = x
+                            continue
+                        },
+                        .Some(.Bool(x)) if ty == .Bool => {
+                            bools[bb + dst.to_u64()] = x
+                            continue
+                        },
+                        _ => {},
+                    }
+                }
+                .Stop
+            },
+            .StoreElem { array, index, rank, src, ty } => {
+                if (array.scope == .Local || array.scope == .Global) && (ty == .Long || ty == .Integer || ty == .Double || ty == .Bool) {
+                    let at = array.index.to_u64() + (if array.scope == .Local { vm.frames[top].bases.vars } else { 0 })
+                    let from = bl + index.to_u64()
+                    let n: VbaValue = match ty {
+                        .Long => .Long(longs[bl + src.to_u64()]),
+                        .Integer => .Integer(longs[bl + src.to_u64()].to_i16()),
+                        .Double => .Double(doubles[bd + src.to_u64()]),
+                        _ => .Bool(bools[bb + src.to_u64()]),
+                    }
+                    if put_number(mut vm.vars[at], longs[from..from + rank.to_u64()], n) {
+                        continue
+                    }
                 }
                 .Stop
             },
@@ -1732,7 +1623,6 @@ priv fn new_vm(limits: Limits) -> Vm {
         loans: [],
         vars: [],
         refs: [],
-        arrays: [],
         result: .None,
         objects: [],
         free_objects: [],
@@ -1742,6 +1632,7 @@ priv fn new_vm(limits: Limits) -> Vm {
         waiting: [],
         pending: [],
         last_serial: 0u32,
+        random_state: FIRST_RANDOM,
         host_requests: 0,
         host_request: .None,
         host_dst: 0u16,
@@ -1782,7 +1673,7 @@ pub fn run_with_args(
 fn open_vm(vp: VerifiedProgram, limits: Limits) -> Result<Vm, Diagnostic> {
     let vm = new_vm(limits)
     vm.is_script = vp.program.is_script
-    let bottom = Bases { longs: 0, bools: 0, doubles: 0, strs: 0, vars: 0, refs: 0, arrays: 0 }
+    let bottom = Bases { longs: 0, bools: 0, doubles: 0, strs: 0, vars: 0, refs: 0 }
     let id = vp.program.procs.len().to_u32()
     match vm.open_frame(vp.linked.globals, 0u32, id, bottom, false, 0u16) {
         .Ok(_) => .Ok(move vm),

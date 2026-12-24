@@ -201,22 +201,6 @@ priv fn flatten(m: Module, body: [u32], mut out: Vec<u32>) {
     }
 }
 
-/// Lowercased names that `ReDim` turns into arrays.
-fn redim_names(m: Module, ids: [u32]) -> Vec<str> {
-    let names: Vec<str> = []
-    for id in ids {
-        if m.stmts[id.to_u64()].kind is .ReDim { items, .. } {
-            for item in items {
-                let key = ascii_lower(item.name)
-                if !names.contains(key) {
-                    names.push(move key)
-                }
-            }
-        }
-    }
-    names
-}
-
 /// Declares the variables that the script body creates without `Dim`. A procedure sees
 /// one of them from the moment the body has given it a value; until then the name is a
 /// local variable of the procedure.
@@ -226,14 +210,6 @@ fn Compiler.add_script_names(mut c: Compiler, m: Module) {
     }
     let ids: Vec<u32> = []
     flatten(m, m.procs[m.procs.len() - 1].body.view_of(), mut ids)
-    for name in redim_names(m, ids.view_of()) {
-        if !c.scopes[c.module.to_u64()].names.contains(name) {
-            let index = c.global_arrays.len()
-            c.global_arrays.push(ArrayDecl { ty: .Variant, is_fixed: false, lower: 0i32, upper: -1i32 })
-            let place: Place = .Array { id: ArrayId { scope: .Global, index: index.to_u16() }, is_fixed: false }
-            c.add_symbol(name, true, .Var { var: Variable { ty: .Variant, place } }, "VB2104", "declaration of array", Span {})
-        }
-    }
     if c.option_explicit {
         return
     }
@@ -241,6 +217,11 @@ fn Compiler.add_script_names(mut c: Compiler, m: Module) {
     for id in ids {
         match m.stmts[id.to_u64()].kind {
             .Assign { name, .. } => names.push(name.clone()),
+            .ReDim { items, .. } => {
+                for item in items {
+                    names.push(item.name.clone())
+                }
+            },
             .For { var_name, .. } | .ForEach { var_name, .. } => names.push(var_name.clone()),
             .AssignTo { target, .. } => if m.exprs[target.to_u64()].kind is .Name { name } {
                 names.push(name.clone())
@@ -258,7 +239,7 @@ fn Compiler.add_script_names(mut c: Compiler, m: Module) {
     for name in names {
         let key = ascii_lower(name)
         let is_known = key.is_empty() || c.scopes[c.module.to_u64()].names.contains(key) || find_library_constant(key, c.profile).is_some() ||
-            c.is_missing_name(key)
+            c.is_missing_name(key) || c.library_name(key).is_some()
         if !is_known {
             let place = c.module_slot(.Variant)
             let .Global { slot: flag } = c.module_slot(.Bool) else { continue }
@@ -312,15 +293,10 @@ fn Compiler.mark_created(mut c: Compiler, v: Variable) {
 fn Compiler.hoist_dims(mut c: Compiler, m: Module, body: [u32]) {
     let ids: Vec<u32> = []
     flatten(m, body, mut ids)
-    let arrays = redim_names(m, ids.view_of())
     for id in ids {
         if m.stmts[id.to_u64()].kind is .Dim { decls, .. } {
             for d in decls {
-                if d.shape == .Scalar && arrays.contains(ascii_lower(d.name)) {
-                    c.declare(d.name, c.add_array(.Variant, NO_CLASS, false, 0i32, -1i32), "variable", d.span)
-                } else {
-                    c.declare_local(m, d, false)
-                }
+                c.declare_local(m, d, false)
             }
         }
     }
@@ -329,8 +305,8 @@ fn Compiler.hoist_dims(mut c: Compiler, m: Module, body: [u32]) {
 
 /// Order in which a procedure of a script releases its variables: the declared ones from
 /// the last to the first, then the others.
-fn script_cleanup(locals: [Variable], param_count: u64, dim_count: u64) -> Vec<CleanupSlot> {
-    let slots: Vec<CleanupSlot> = []
+fn script_cleanup(locals: [Variable], param_count: u64, dim_count: u64) -> Vec<u16> {
+    let slots: Vec<u16> = []
     let order: Vec<u64> = []
     let i = dim_count
     while i > param_count {
@@ -341,12 +317,8 @@ fn script_cleanup(locals: [Variable], param_count: u64, dim_count: u64) -> Vec<C
         order.push(k)
     }
     for k in order {
-        match locals[k].place {
-            .Reg { reg } => slots.push(.Var { reg }),
-            .Array { id, .. } => if id.scope == .Local {
-                slots.push(.Array { index: id.index })
-            },
-            _ => {},
+        if locals[k].place is .Reg { reg } {
+            slots.push(reg)
         }
     }
     slots
@@ -372,7 +344,7 @@ fn Compiler.read_late(mut c: Compiler, m: Module, id: u32, v: Value, later: [u32
     }
     let is_plain = match m.exprs[id.to_u64()].kind {
         .Name { name } => c.find_variable(name).is_some(),
-        .Call { name, args } => c.indexed_variable(name) is .Some(found) && found.place is .Array { .. } && !c.any_may_call(m, args.view_of()),
+        .Call { name, args } => c.indexed_variable(name) is .Some(found) && !(found.place is .Shadow { .. }) && (found.array == .Script || !c.has_objects) && !c.any_may_call(m, args.view_of()),
         _ => false,
     }
     if !is_plain {

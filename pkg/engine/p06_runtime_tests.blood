@@ -1,116 +1,96 @@
 namespace engine
 
-priv fn expect_arr(move res: Result<VbaArray, VbaRuntimeErr>, fallback_kind: VbaArrayElemKind) -> VbaArray {
-    match res {
-        .Ok(a) => a,
-        .Err(_) => {
-            assert false
-            VbaArray.new_unallocated(fallback_kind)
-        },
+priv fn dims(pairs: [(i32, i32)]) -> Vec<Bounds> {
+    let found: Vec<Bounds> = []
+    for p in pairs {
+        found.push(Bounds { lower: p.0, upper: p.1 })
     }
+    found
 }
 
-priv fn assert_ok_unit(res: Result<(), VbaRuntimeErr>) {
-    assert res is .Ok(())
+priv fn made(kind: VbaArrayElemKind, pairs: [(i32, i32)]) -> VbaArray {
+    let .Ok(arr) = VbaArray.from_bounds(kind, dims(pairs).view_of()) else {
+        assert false
+        return VbaArray.new_unallocated(kind)
+    }
+    arr
 }
 
-test "negative-bound integer array supports defaults, indexing, and bounds errors" {
-    let arr = expect_arr(VbaArray.new_1d(.Integer, -2i32, 3i32), .Integer)
+priv const OUT_OF_RANGE: i32 = 9i32
 
-    assert arr.lbound() == .Ok(-2i32)
-    assert arr.ubound() == .Ok(3i32)
-    assert arr.get(-2i32) == .Ok(.Integer(0i16))
-    assert arr.get(0i32) == .Ok(.Integer(0i16))
-    assert arr.get(3i32) == .Ok(.Integer(0i16))
-
-    assert arr.get(-3i32) == .Err(VbaRuntimeErr.subscript_out_of_range())
-    assert arr.get(4i32) == .Err(VbaRuntimeErr.subscript_out_of_range())
-
-    assert_ok_unit(arr.set(-2i32, .Long(42i32)))
-    assert_ok_unit(arr.set(3i32, .Bool(true)))
-    assert arr.get(-2i32) == .Ok(.Integer(42i16))
-    assert arr.get(3i32) == .Ok(.Integer(-1i16))
-
-    assert arr.set(0i32, .Long(32768i32)) is .Err(VbaRuntimeErr { number: 6i32, .. })
-    assert arr.get(0i32) == .Ok(.Integer(0i16))
-    assert arr.set(-3i32, .Integer(1i16)) is .Err(VbaRuntimeErr { number: 9i32, .. })
+test "bounds, defaults and offsets of an array" {
+    let arr = made(.Integer, [(-2i32, 3i32)])
+    assert arr.bounds(1i32) == .Ok(Bounds { lower: -2i32, upper: 3i32 })
+    assert arr.bounds(2i32) is .Err(VbaRuntimeErr { number: OUT_OF_RANGE, .. })
+    assert arr.bounds(0i32) is .Err(VbaRuntimeErr { number: OUT_OF_RANGE, .. })
+    assert arr.offset([-2i32]) == .Ok(0)
+    assert arr.offset([3i32]) == .Ok(5)
+    for wrong in [-3i32, 4i32] {
+        assert arr.offset([wrong]) is .Err(VbaRuntimeErr { number: OUT_OF_RANGE, .. })
+    }
+    assert arr.offset([0i32, 0i32]) is .Err(VbaRuntimeErr { number: OUT_OF_RANGE, .. })
+    assert arr.elements.len() == 6
+    assert arr.elements[5] == .Integer(0i16)
+    assert made(.Str, [(1i32, 2i32)]).elements[0] == .Str("")
+    assert made(.Variant, [(0i32, 0i32)]).elements[0] == .Empty
+    assert made(.Bool, [(0i32, 0i32)]).elements[0] == .Bool(false)
 }
 
-test "array defaults, invalid bounds, erase, and multi-dim linear index" {
-    assert VbaArray.new_1d(.Long, 5i32, 2i32) == .Err(VbaRuntimeErr.subscript_out_of_range())
-
-    let v = expect_arr(VbaArray.new_1d(.Variant, 0i32, 1i32), .Variant)
-    assert v.get(0i32) == .Ok(.Empty)
-
-    let s = expect_arr(VbaArray.new_1d(.Str, 1i32, 2i32), .Str)
-    assert s.get(1i32) == .Ok(.Str(""))
-    assert_ok_unit(s.set(2i32, .Long(730000i32)))
-    assert s.get(2i32) == .Ok(.Str("730000"))
-
-    let b = expect_arr(VbaArray.new_1d(.Bool, 0i32, 0i32), .Bool)
-    assert b.get(0i32) == .Ok(.Bool(false))
-    b.erase()
-    assert !b.allocated
-    assert b.lbound() == .Err(VbaRuntimeErr.subscript_out_of_range())
-    assert b.ubound() == .Err(VbaRuntimeErr.subscript_out_of_range())
-    assert b.get(0i32) == .Err(VbaRuntimeErr.subscript_out_of_range())
-
-    let unalloc = VbaArray.new_unallocated(.Double)
-    assert unalloc.get(0i32) == .Err(VbaRuntimeErr.subscript_out_of_range())
-    assert_ok_unit(unalloc.redim(1i32, 2i32, true))
-    assert unalloc.get(1i32) == .Ok(.Double(0.0))
-
-    let bounds = [(-1i32, 1i32), (10i32, 12i32)]
-    assert vba_linear_index_nd(bounds, [-1i32, 10i32]) == .Ok(0u64)
-    assert vba_linear_index_nd(bounds, [1i32, 10i32]) == .Ok(2u64)
-    assert vba_linear_index_nd(bounds, [-1i32, 11i32]) == .Ok(3u64)
-    assert vba_linear_index_nd(bounds, [2i32, 10i32]) == .Err(VbaRuntimeErr.subscript_out_of_range())
+test "the first dimension varies fastest" {
+    let arr = made(.Long, [(-1i32, 1i32), (10i32, 12i32)])
+    assert arr.offset([-1i32, 10i32]) == .Ok(0)
+    assert arr.offset([1i32, 10i32]) == .Ok(2)
+    assert arr.offset([-1i32, 11i32]) == .Ok(3)
+    assert arr.offset([2i32, 10i32]) is .Err(VbaRuntimeErr { number: OUT_OF_RANGE, .. })
+    assert made(.Long, [(1i32, 2i32), (1i32, 3i32), (0i32, 4i32)]).elements.len() == 30
 }
 
-test "redim preserve keeps overlapping values, rejects lbound change, and honors lock" {
-    let arr = expect_arr(VbaArray.new_1d(.Integer, -2i32, 3i32), .Integer)
-    assert_ok_unit(arr.set(-2i32, .Integer(10i16)))
-    assert_ok_unit(arr.set(0i32, .Integer(20i16)))
-    assert_ok_unit(arr.set(3i32, .Integer(30i16)))
-
-    assert_ok_unit(arr.redim(-2i32, 5i32, true))
-    assert arr.lbound() == .Ok(-2i32)
-    assert arr.ubound() == .Ok(5i32)
-    assert arr.get(-2i32) == .Ok(.Integer(10i16))
-    assert arr.get(0i32) == .Ok(.Integer(20i16))
-    assert arr.get(3i32) == .Ok(.Integer(30i16))
-    assert arr.get(4i32) == .Ok(.Integer(0i16))
-    assert arr.get(5i32) == .Ok(.Integer(0i16))
-
-    assert_ok_unit(arr.redim(-2i32, 1i32, true))
-    assert arr.get(-2i32) == .Ok(.Integer(10i16))
-    assert arr.get(0i32) == .Ok(.Integer(20i16))
-    assert arr.get(2i32) == .Err(VbaRuntimeErr.subscript_out_of_range())
-
-    assert arr.redim(-1i32, 3i32, true) is .Err(VbaRuntimeErr { number: 9i32, .. })
-    assert arr.lbound() == .Ok(-2i32)
-
-    arr.lock()
-    assert arr.redim(-2i32, 4i32, false) is .Err(VbaRuntimeErr { number: 10i32, .. })
-    arr.unlock()
-    assert_ok_unit(arr.redim(0i32, 2i32, false))
-    assert arr.lbound() == .Ok(0i32)
-    assert arr.get(0i32) == .Ok(.Integer(0i16))
+test "an empty or a huge size is refused" {
+    assert VbaArray.from_bounds(.Long, dims([(5i32, 2i32)]).view_of()) is .Err(VbaRuntimeErr { number: OUT_OF_RANGE, .. })
+    let most = (0i32, 2147483647i32)
+    assert count_elements(dims([most, most, most]).view_of()) is .Err(VbaRuntimeErr { number: 7i32, .. })
+    assert VbaArray.new_unallocated(.Double).offset([0i32]) is .Err(VbaRuntimeErr { number: OUT_OF_RANGE, .. })
 }
 
-test "generational RefLocation encodes frame, generation, slot, and element index" {
-    let loc_var = RefLocation.local(2u32, 7u32, 3u16)
-    assert !loc_var.is_array_elem
-    assert loc_var.owner_frame == 2u32
-    assert loc_var.slot == 3u16
-    assert loc_var.matches_generation(7u32)
-    assert !loc_var.matches_generation(8u32)
+test "ReDim Preserve keeps elements and changes the last upper bound only" {
+    let arr = made(.Long, [(0i32, 1i32), (1i32, 2i32)])
+    for i in 0..4u64 {
+        arr.elements[i] = .Long(i.to_i32())
+    }
+    assert arr.redim(dims([(0i32, 1i32), (1i32, 3i32)]).view_of(), true) is .Ok(_)
+    assert arr.elements == [.Long(0i32), .Long(1i32), .Long(2i32), .Long(3i32), .Long(0i32), .Long(0i32)]
+    assert arr.redim(dims([(0i32, 1i32), (1i32, 1i32)]).view_of(), true) is .Ok(_)
+    assert arr.elements == [.Long(0i32), .Long(1i32)]
+    for wrong in [[(0i32, 2i32), (1i32, 1i32)], [(0i32, 1i32), (0i32, 1i32)]] {
+        assert arr.redim(dims(wrong).view_of(), true) is .Err(VbaRuntimeErr { number: OUT_OF_RANGE, .. })
+    }
+    assert arr.redim(dims([(0i32, 1i32)]).view_of(), true) is .Err(VbaRuntimeErr { number: OUT_OF_RANGE, .. })
+    assert arr.redim(dims([(0i32, 1i32)]).view_of(), false) is .Ok(_)
+    assert arr.elements == [.Long(0i32), .Long(0i32)]
+}
 
-    let loc_elem = RefLocation.array_elem(1u32, 4u32, 0u16, -2i32)
-    assert loc_elem.is_array_elem
-    assert loc_elem.array_index == -2i32
-    assert loc_elem.matches_generation(4u32)
-    assert !loc_elem.matches_generation(5u32)
+test "an array in use or with fixed bounds keeps its size" {
+    let arr = made(.Integer, [(0i32, 1i32)])
+    arr.elements[0] = .Integer(7i16)
+    arr.set_locks(1u32)
+    assert arr.redim(dims([(0i32, 4i32)]).view_of(), false) is .Err(VbaRuntimeErr { number: 10i32, .. })
+    assert arr.erase() is .Err(VbaRuntimeErr { number: 10i32, .. })
+    arr.set_locks(0u32)
+    arr.set_declared(.Fixed)
+    assert arr.redim(dims([(0i32, 4i32)]).view_of(), false) is .Err(VbaRuntimeErr { number: 10i32, .. })
+    assert arr.erase() is .Ok(_)
+    assert arr.elements == [.Integer(0i16), .Integer(0i16)]
+    arr.set_declared(.Dynamic)
+    assert arr.erase() is .Ok(_)
+    assert arr.info.view().dims.is_empty()
+}
+
+test "generational RefLocation encodes frame, generation and slot" {
+    let loc = RefLocation.local(2u32, 7u32, 3u16)
+    assert loc.depth == 0u8
+    assert loc.owner_frame == 2u32 && loc.slot == 3u16
+    assert loc.matches_generation(7u32)
+    assert !loc.matches_generation(8u32)
 }
 
 test "On Error Resume Next catches Error 6 and Err.Clear resets state" {

@@ -1,0 +1,164 @@
+/// Arguments of calls: their order, names, and the ones that are left out.
+namespace engine
+
+/// The error "parameter not found" of COM. It reads as `Error 448`, but `CVErr(448)` is
+/// another value.
+const MISSING_CODE: i32 = -2147352572i32
+
+/// Value of a left-out argument for a Variant without a default, for which `IsMissing`
+/// looks.
+const MISSING: VbaValue = .ErrVal(MISSING_CODE)
+
+/// What an Optional parameter gets when its argument is left out.
+fn Compiler.left_out_value(c: Compiler, proc_id: u32, i: u64) -> VbaValue {
+    let sig = c.sigs[proc_id.to_u64()]
+    if sig.infos[i].default is .Some(v) {
+        return v.clone()
+    }
+    let ty = sig.params[i].ty
+    if ty == .Variant { MISSING.clone() } else { default_elem_value(ty) }
+}
+
+/// Adds left-out arguments until there are `count`.
+priv fn fill_up(mut slots: Vec<Option<u32>>, count: u64) {
+    if slots.len() < count {
+        slots.reserve(count - slots.len())
+        for _ in slots.len()..count {
+            slots.push(.None)
+        }
+    }
+}
+
+/// Puts arguments in the order of the parameters. `.None` stands for one that is left out.
+/// `names` is empty where names are not allowed.
+fn Compiler.order_args(
+    mut c: Compiler,
+    m: Module,
+    name: str,
+    params: [ParamSig],
+    names: [ParamInfo],
+    args: [u32],
+    span: Span,
+) -> Option<Vec<Option<u32>>> {
+    let least: u64 = 0
+    for i in 0..params.len {
+        if !params[i].is_optional {
+            least = i + 1
+        }
+    }
+    let slots: Vec<Option<u32>> = []
+    let has_names = false
+    for arg in args {
+        let expr = m.exprs[arg.to_u64()]
+        let .NamedArg { name: wanted, value } = expr.kind else {
+            if has_names {
+                c.invalid("VB2105", "an argument without a name cannot follow one with a name", expr.span)
+                return .None
+            }
+            slots.push(if expr.kind is .Missing { .None } else { .Some(arg) })
+            continue
+        }
+        has_names = true
+        let at = names.len
+        for i in 0..names.len {
+            if ascii_eq_ignore_case(names[i].name, wanted) {
+                at = i
+            }
+        }
+        if at == names.len || (at < slots.len() && slots[at].is_some()) {
+            c.invalid("VB2105", "'$name' has no free argument '$wanted'", expr.span)
+            return .None
+        }
+        fill_up(mut slots, at + 1)
+        slots[at] = .Some(value)
+    }
+    if !has_names && !c.check_arg_count(name, slots.len(), least, params.len, span) {
+        return .None
+    }
+    fill_up(mut slots, params.len)
+    for i in 0..params.len {
+        if slots[i].is_none() && !params[i].is_optional {
+            c.invalid("VB2105", "argument ${i + 1} of '$name' is not optional", span)
+            return .None
+        }
+    }
+    .Some(move slots)
+}
+
+/// The arguments behind argument `i` that are there.
+priv fn later_args(args: [Option<u32>], i: u64) -> Vec<u32> {
+    let later: Vec<u32> = []
+    for arg in args[i + 1..args.len] {
+        if arg is .Some(id) {
+            later.push(id)
+        }
+    }
+    later
+}
+
+/// Emits the value of a left-out argument.
+priv fn Compiler.emit_left_out(mut c: Compiler, param: ParamSig, v: VbaValue) -> u16 {
+    let bound: Value = match v {
+        .ErrVal(_) => {
+            let dst = c.temp(.Var)
+            c.emit(.ConstMissing { dst })
+            Value { ty: .Variant, reg: dst }
+        },
+        .Obj(_) => {
+            let dst = c.temp(.Var)
+            c.emit(.ConstNothing { dst })
+            Value { ty: .Object, reg: dst }
+        },
+        .Empty => {
+            let dst = c.temp(.Var)
+            c.emit(.ConstEmpty { dst })
+            Value { ty: .Variant, reg: dst }
+        },
+        .Null => {
+            let dst = c.temp(.Var)
+            c.emit(.ConstNull { dst })
+            Value { ty: .Variant, reg: dst }
+        },
+        _ => c.emit_const(v, .None) ?? Value { ty: .Variant, reg: 0u16 },
+    }
+    let ready = c.convert(bound, param.ty, .None)
+    if param.by_ref { c.ref_to(ready) } else { ready.reg }
+}
+
+/// Evaluates arguments left to right into registers. `callee` has the defaults of the
+/// left-out ones.
+fn Compiler.bind_arg_regs(mut c: Compiler, m: Module, callee: Option<u32>, params: [ParamSig], args: [Option<u32>]) -> Option<Vec<u16>> {
+    let regs: Vec<u16> = Vec.with_capacity(args.len + 1)
+    let failed = false
+    for i in 0..args.len {
+        let param = params[i]
+        let .Some(arg) = args[i] else {
+            if callee is .Some(proc_id) {
+                regs.push(c.emit_left_out(param, c.left_out_value(proc_id, i)))
+            }
+            continue
+        }
+        if param.by_ref {
+            match c.bind_ref_arg(m, arg, param) {
+                .Some(reg) => regs.push(reg),
+                .None => failed = true,
+            }
+            continue
+        }
+        let bound = if param.ty == .Object { c.bind_object(m, arg, param.class) } else { c.bind_as(m, arg, param.ty) }
+        match bound {
+            .Some(v) => regs.push(c.hold(v, m, later_args(args, i).view_of()).reg),
+            .None => failed = true,
+        }
+    }
+    if c.is_script && !failed {
+        for i in 0..args.len {
+            // A ByRef argument names the variable, so it is late by itself.
+            if !params[i].by_ref && args[i] is .Some(arg) {
+                let first = Value { ty: .Variant, reg: regs[i] }
+                regs[i] = c.read_late(m, arg, first, later_args(args, i).view_of()).reg
+            }
+        }
+    }
+    if failed { .None } else { .Some(move regs) }
+}

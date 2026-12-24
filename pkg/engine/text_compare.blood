@@ -1,0 +1,231 @@
+/// `InStr` with `vbTextCompare`, `InStrRev`, `Split` and `Join`.
+///
+/// `vbTextCompare` treats the 973 letter pairs of `UCase` and `LCase` as equal, and nothing
+/// else: `ß` is not `ss`, and `é` is not `e`. Excel gave this for every character.
+namespace engine
+
+/// How a function compares texts.
+@derive(Copy, Eq, Show)
+pub enum TextCompare {
+    Binary,
+    /// Without a difference between capitals and small letters.
+    IgnoreCase,
+}
+
+/// The compare argument can name a language instead, and all of them compare in the same way
+/// here. A script needs one with a country, from 1024 on.
+priv const MAX_LANGUAGE: i32 = 65535
+priv const FIRST_COUNTRY: i32 = 1024
+
+/// Compare argument of a function. `InStr` refuses `vbDatabaseCompare`.
+fn text_compare_of(v: VbaValue, id: Builtin, is_script: bool) -> TextCompare fails { VbaRuntimeErr } {
+    if v is .Null {
+        fail VbaRuntimeErr.invalid_use_of_null()
+    }
+    let n = vba_clng(v)?
+    let is_wrong = if is_script { (n > 1i32 && n < FIRST_COUNTRY) || n == MAX_LANGUAGE } else { id == .InStr && n == 2i32 }
+    if n < 0i32 || n > MAX_LANGUAGE || is_wrong {
+        fail VbaRuntimeErr.invalid_procedure_call()
+    }
+    if n == 0i32 { .Binary } else { .IgnoreCase }
+}
+
+/// A part of a text, in bytes.
+@derive(Copy, Eq, Show)
+struct Match {
+    from: u64,
+    to: u64,
+}
+
+/// Finds a needle in a text many times.
+struct Finder {
+    needle: str,
+    compare: TextCompare,
+    /// First byte of the needle, and of it with a capital letter.
+    small: u8 = 0u8,
+    capital: u8 = 0u8,
+}
+
+/// The needle is not empty.
+fn Finder.new(needle: str, compare: TextCompare) -> Finder {
+    if compare == .Binary {
+        return Finder { needle: needle.clone(), compare }
+    }
+    let folded = vba_lcase(needle)
+    let upper = vba_ucase(needle)
+    Finder { small: folded.byte(0), capital: upper.byte(0), needle: move folded, compare }
+}
+
+/// Bytes that comparisons may read for each byte of the text before the search takes the
+/// way that folds the rest of the text at once.
+priv const MAX_REREADS: u64 = 8
+
+/// First match at or after `from`, which is a scalar boundary.
+fn Finder.next(f: Finder, text: [u8], from: u64) -> Option<Match> {
+    let n = text.len
+    if f.compare == .Binary {
+        let at = std.bytes.find(text, from, n, f.needle)
+        return if at == n { .None } else { .Some(Match { from: at, to: at + f.needle.len() }) }
+    }
+    let at = from
+    let read: u64 = 0
+    while at < n {
+        let .Some(step) = std.bytes.find_any2(text[at..n], f.small, f.capital) else { return .None }
+        at = at + step
+        let (end, seen) = match_folded(text, at, f.needle)
+        if end is .Some(to) {
+            return .Some(Match { from: at, to })
+        }
+        read = read + seen
+        if read > (at - from + 64) * MAX_REREADS {
+            return find_in_folded(text, at, f.needle)
+        }
+        at = at + 1
+    }
+    .None
+}
+
+/// Compares the text at `at` with a needle in small letters. Gives the end of the match,
+/// and how many bytes of the needle it read.
+priv fn match_folded(text: [u8], at: u64, needle: [u8]) -> (Option<u64>, u64) {
+    let i = at
+    let k: u64 = 0
+    while k < needle.len {
+        if i >= text.len {
+            return (.None, k)
+        }
+        if text[i] < 0x80u8 {
+            let b = text[i]
+            if (if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }) != needle[k] {
+                return (.None, k)
+            }
+            i = i + 1
+            k = k + 1
+            continue
+        }
+        if small_letter(scalar_at(text, i)) != scalar_at(needle, k) {
+            return (.None, k)
+        }
+        i = i + utf8_scalar_bytes(text, i, text.len)
+        k = k + utf8_scalar_bytes(needle, k, needle.len)
+    }
+    (.Some(i), k)
+}
+
+/// Searches in small letters. Both texts have the same number of characters, which gives
+/// the place in the first.
+priv fn find_in_folded(text: [u8], from: u64, needle: [u8]) -> Option<Match> {
+    let folded: str = vba_lcase(owned_text(text[from..text.len]))
+    let bytes: [u8] = folded
+    let at = std.bytes.find(bytes, 0, bytes.len, needle)
+    if at == bytes.len {
+        return .None
+    }
+    let start = skip_scalars(text, from, count_scalars(bytes[0..at]))
+    .Some(Match { from: start, to: skip_scalars(text, start, count_scalars(needle)) })
+}
+
+priv fn count_scalars(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s {
+        if (b & 0xC0u8) != 0x80u8 {
+            n = n + 1
+        }
+    }
+    n
+}
+
+priv fn skip_scalars(s: [u8], from: u64, count: u64) -> u64 {
+    let at = from
+    for _ in 0..count {
+        at = at + utf8_scalar_bytes(s, at, s.len)
+    }
+    at
+}
+
+/// `InStrRev`: the last match that ends at or before unit `start`. -1 is the end.
+fn vba_instr_rev(text: str, wanted: str, start: i32, compare: TextCompare) -> Result<i32, VbaRuntimeErr> {
+    if start == 0i32 || start < -1i32 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let s: [u8] = text
+    let mark = TextMark.start()
+    let units = mark.count(s)
+    let last = if start == -1i32 { units } else { start.to_u64() }
+    if units == 0 || last > units {
+        return .Ok(0i32)
+    }
+    if wanted.is_empty() {
+        return .Ok(last.to_i32())
+    }
+    let end = mark.cut_left(s, last).to
+    if compare == .Binary {
+        let .Some(at) = std.bytes.rfind(s[0..end], wanted) else { return .Ok(0i32) }
+        return .Ok(utf16_units(s, 0, at).to_i32() + 1i32)
+    }
+    // Small letters take as many units as the letters of the text.
+    let folded: str = vba_lcase(text[0..end].clone())
+    let small: [u8] = folded
+    let .Some(at) = std.bytes.rfind(small, vba_lcase(wanted)) else { return .Ok(0i32) }
+    .Ok(utf16_units(small, 0, at).to_i32() + 1i32)
+}
+
+/// `Split`. The result may take `room` bytes. A limit of -1 is none.
+fn vba_split(text: str, delimiter: str, limit: i32, compare: TextCompare, room: u64) -> Vec<VbaValue> fails { VbaRuntimeErr, TextTooLong } {
+    if limit < -1i32 {
+        fail VbaRuntimeErr.invalid_procedure_call()
+    }
+    let parts: Vec<VbaValue> = []
+    if text.is_empty() || limit == 0i32 {
+        return move parts
+    }
+    let done: u64 = 0
+    if !delimiter.is_empty() {
+        let finder = Finder.new(delimiter, compare)
+        while limit == -1i32 || parts.len() + 1 < limit.to_u64() {
+            let .Some(hit) = finder.next(text, done) else { break }
+            if (parts.len() + 1) * VALUE_BYTES + hit.from > room {
+                fail TextTooLong {}
+            }
+            parts.push(.Str(text[done..hit.from].clone()))
+            done = hit.to
+        }
+    }
+    if (parts.len() + 1) * VALUE_BYTES + text.len() > room {
+        fail TextTooLong {}
+    }
+    parts.push(.Str(text[done..text.len()].clone()))
+    move parts
+}
+
+/// `Join`. Only an array of String or Variant with one dimension has a text.
+fn vba_join(v: VbaValue, delimiter: str, room: u64) -> str fails { VbaRuntimeErr, TextTooLong } {
+    let .Arr(a) = v else { fail VbaRuntimeErr.type_mismatch() }
+    let kind = a.info.view().elem_kind
+    if a.info.view().dims.len() > 1 || (kind != .Str && kind != .Variant) {
+        fail VbaRuntimeErr.invalid_procedure_call()
+    }
+    let size: u64 = 0
+    for item in a.elements {
+        size = size + delimiter.len() + (if item is .Str(s) { s.len() } else { 0 })
+    }
+    if size > room + delimiter.len() {
+        fail TextTooLong {}
+    }
+    let out = std.text.Builder.with_capacity(size)
+    for i in 0..a.elements.len() {
+        if i > 0 {
+            out.push_str(delimiter)
+        }
+        match a.elements[i] {
+            .Str(s) => out.push_str(s),
+            .Empty => {},
+            .ErrVal(_) => fail VbaRuntimeErr.type_mismatch(),
+            _ => out.push_str(vba_cstr(a.elements[i])?),
+        }
+        if out.len() > room {
+            fail TextTooLong {}
+        }
+    }
+    std.text.Builder.finish(move out)
+}
