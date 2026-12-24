@@ -36,5 +36,6 @@ python3 tools/diff/compare.py \
     --profile "$PROFILE" \
     --format scorecard
 python3 tools/diff/test_profile_fixtures.py
+python3 tools/diff/test_letters.py
 python3 tools/diff/test_run_conformance.py
 python3 tools/diff/run_conformance.py --profile all

@@ -331,7 +331,9 @@ def pack_conformance_xlsm(
         for entry in cases:
             for bas_path in entry.bas_paths:
                 new_name = entry.module_names[bas_path]
-                rewritten = rewrite_vb_name(bas_path.read_bytes(), new_name)
+                # Office stores source in the code page of the project, and the repository in UTF-8.
+                source = bas_path.read_bytes().decode("utf-8").encode("cp1252")
+                rewritten = rewrite_vb_name(source, new_name)
                 out_bas = tmp_dir / f"{new_name}{bas_path.suffix.lower()}"
                 out_bas.write_bytes(rewritten)
                 module_paths.append(out_bas)

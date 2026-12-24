@@ -24,6 +24,9 @@ import pack_xlsm as px  # noqa: E402
 import test_pack_xlsm as tpx  # noqa: E402
 
 CONFORMANCE_DIR = REPO_ROOT / "tests" / "conformance"
+# This case shows what happens to a name that nothing declares.
+WITHOUT_OPTION_EXPLICIT = {"const.library-names-declared"}
+
 EXPECTED_CASES = {
     "values.uninitialized-empty",
     "values.empty-string-subtype",
@@ -100,6 +103,10 @@ EXPECTED_CASES = {
     "values.variant-compare-types",
     "const.expressions-and-types",
     "const.local-hides-module",
+    "const.library-keys-and-texts",
+    "const.library-names-declared",
+    "const.library-numbers",
+    "strings.ucase-lcase-letters",
     "modules.variables-persist",
     "modules.names-across-modules",
     "classes.new-set-is-nothing",
@@ -169,7 +176,7 @@ class TestConformanceCorpusAndBatchPack(unittest.TestCase):
 
             bas_text = entry.bas_paths[0].read_text(encoding="utf-8")
             self.assertIn('Attribute VB_Name = "', bas_text)
-            self.assertIn("Option Explicit", bas_text)
+            self.assertEqual("Option Explicit" in bas_text, entry.case_id not in WITHOUT_OPTION_EXPLICIT)
             self.assertIn("Public Function Probe() As String", bas_text)
 
     def test_packs_all_modules_and_batch_runner_into_valid_xlsm(self) -> None:
@@ -206,6 +213,9 @@ class TestConformanceCorpusAndBatchPack(unittest.TestCase):
                 mod_src = px.decompress_ovba(vba[mod]).decode("cp1252")
                 self.assertIn(f'Attribute VB_Name = "{mod}"', mod_src)
                 self.assertIn("Public Function Probe() As String", mod_src)
+                # The repository stores UTF-8 and Office code page 1252.
+                original = entry.bas_paths[0].read_text(encoding="utf-8")
+                self.assertEqual([c for c in mod_src if c > "\x7f"], [c for c in original if c > "\x7f"])
 
     def test_rejects_observation_kind_in_prediction_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

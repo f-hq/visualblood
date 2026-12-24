@@ -16,7 +16,7 @@ priv const PREC_POWER: u32 = 14u32
 priv const RESERVED_WORDS: str = " addressof and any as attribute boolean byref byte byval call case const currency date debug declare dim do double each else elseif empty end endif enum eqv erase event exit false for friend function global gosub goto if imp implements in integer is let like long longlong longptr loop lset me mod new next not nothing null on open option optional or paramarray preserve print private public raiseevent redim rem resume return rset select set shared single static stop string sub then to true type typeof until variant wend while with withevents xor "
 
 /// Statement keywords that are valid VBA but not implemented.
-priv const UNSUPPORTED_STATEMENTS: str = " declare end erase event get global gosub implements lset open print put return rset stop write "
+priv const UNSUPPORTED_STATEMENTS: str = " date declare end erase event get global gosub implements lset open print put return rset stop write "
 
 /// Built-in type names that are valid VBA but not implemented.
 priv const UNSUPPORTED_TYPES: str = " any byte currency date single "
@@ -1493,9 +1493,35 @@ fn Parser.parse_elem_assign(mut p: Parser) -> Option<u32> {
     p.add_stmt(.AssignElem { name: move name, index: args[0], value }, start)
 }
 
+/// Whether `Line Input #1, text` or `Name old As new` starts here. Both words are free names.
+priv fn Parser.at_file_statement(p: Parser) -> bool {
+    if p.profile.is_script() {
+        return false
+    }
+    if p.is_word("line") {
+        return p.is_word_at(1, "input")
+    }
+    if !p.is_word("name") || p.kind_at(1) == .Eq {
+        return false
+    }
+    let i: u64 = 1
+    while p.kind_at(i) != .Newline && p.kind_at(i) != .Colon && p.kind_at(i) != .Eof {
+        if p.is_word_at(i, "as") {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
 /// Parses `name = expr` or a call without the `Call` keyword.
 fn Parser.parse_name_stmt(mut p: Parser) -> Option<u32> {
     let start = p.span()
+    if p.at_file_statement() {
+        let shown = p.toks[p.pos].lexeme.clone()
+        p.unsupported("VB2911", "statement '$shown' is not supported yet", start)
+        return .None
+    }
     if p.kind_after_index() is .Some(after) {
         if after == .Eq {
             return p.parse_elem_assign()

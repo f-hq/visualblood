@@ -12,9 +12,6 @@ priv const MAX_BIND_DIAGNOSTICS: u64 = 32
 priv const MAX_BANK_REGS: u32 = 65_535u32
 priv const ERR_LOOP_NOT_INITIALIZED: i32 = 92i32
 
-/// VBA library names that are valid but not implemented yet.
-priv const UNSUPPORTED_LIBRARY_NAMES: str = " array asc ascw atn beep cbyte ccur cdate cdec chr chr$ chrw cos createobject csng curdir date$ dateadd datediff datepart dateserial datevalue day dir doevents environ erl error exp format format$ getobject hex hex$ hour iif inputbox instrrev isdate ismissing isnumeric join log minute month msgbox now oct qbcolor randomize rgb rnd round second shell sin split strcomp strconv string$ strreverse tan time timer timeserial timevalue val weekday year "
-
 /// A register together with the declared type of what it holds.
 @derive(Copy, Eq, Show)
 struct Value {
@@ -251,12 +248,11 @@ fn Compiler.unsupported(mut c: Compiler, code: str, message: str, span: Span) {
 /// Reports an unresolved name once per procedure.
 fn Compiler.report_unknown(mut c: Compiler, name: str, is_call: bool, span: Span) {
     let key = ascii_lower(name)
-    if word_in(UNSUPPORTED_LIBRARY_NAMES, key) {
+    if is_missing_library_name(key, c.profile) {
         c.unsupported("VB2920", "library name '$name' is not supported yet", span)
         return
     }
-    if key == "clnglng" || key == "clngptr" {
-        let wanted = if key == "clnglng" { "64-bit VBA 7" } else { "VBA 7" }
+    if needed_profile(key, c.profile) is .Some(wanted) {
         c.invalid("VB2140", "'$name' needs $wanted, and the profile is ${c.profile.name()}", span)
         return
     }
@@ -274,15 +270,22 @@ fn Compiler.report_unknown(mut c: Compiler, name: str, is_call: bool, span: Span
     }
 }
 
-/// `find_library_name` for the names that the profile has.
+/// Reports the target of `name(args) = value` that does not exist.
+fn Compiler.report_unknown_target(mut c: Compiler, name: str, span: Span) {
+    if !c.is_script && ascii_eq_ignore_case(name, "mid") {
+        c.unsupported("VB2920", "the statement 'Mid' is not supported yet", span)
+        return
+    }
+    c.report_unknown(name, true, span)
+}
+
 fn Compiler.library_name(c: Compiler, key: str) -> Option<LibraryName> {
-    if key == "clngptr" {
-        return if c.profile.has_vba7() { .Some(.Convert { to: c.profile.pointer_type() }) } else { .None }
-    }
-    if key == "clnglng" && !c.profile.has_long_long() {
-        return .None
-    }
-    find_library_name(key)
+    find_profile_name(key, c.profile)
+}
+
+/// Whether the library of the dialect has the name, and the engine or the profile does not.
+fn Compiler.is_missing_name(c: Compiler, key: str) -> bool {
+    is_missing_library_name(key, c.profile) || needed_profile(key, c.profile).is_some()
 }
 
 // ---- Registers and code -------------------------------------------------
@@ -603,7 +606,7 @@ fn Compiler.find_or_declare(mut c: Compiler, name: str) -> Option<Variable> {
         return .Some(v)
     }
     let key = ascii_lower(name)
-    if c.option_explicit || c.find_symbol(key).is_some() || word_in(UNSUPPORTED_LIBRARY_NAMES, key) {
+    if c.option_explicit || c.find_symbol(key).is_some() || c.is_missing_name(key) {
         return .None
     }
     let place: Place = if c.is_static || c.in_script_body() { c.module_slot(.Variant) } else { .Reg { reg: c.new_slot(.Var) } }
@@ -1814,6 +1817,10 @@ fn Compiler.declare_local(mut c: Compiler, m: Module, d: VarDecl, is_static: boo
 /// `ReDim` resizes a dynamic array, or declares one when the name is new. That is
 /// allowed even under Option Explicit.
 fn Compiler.bind_redim(mut c: Compiler, m: Module, item: RedimItem, preserve: bool) {
+    if !c.is_script && c.named_const(ascii_lower(item.name)).is_some() {
+        c.invalid("VB2113", "'${item.name}' is a constant, not an array", item.span)
+        return
+    }
     if c.find_variable(item.name).is_none() {
         let ty: VbaArrayElemKind = .Variant
         let class = NO_CLASS
@@ -1911,7 +1918,7 @@ fn Compiler.bind_elem_assign(mut c: Compiler, m: Module, name: str, index: u32, 
         c.bind_default_put(m, .Value { v: c.bind_host_root(name) }, [index], NewValue { id: value }, false, span)
         return
     }
-    c.report_unknown(name, true, span)
+    c.report_unknown_target(name, span)
 }
 
 /// Assignment without `Set` to an array element.

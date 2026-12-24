@@ -1,0 +1,119 @@
+/// Tests of the library data: constants, names without support, and letters.
+namespace engine
+
+/// Output of a program, or the codes of its diagnostics.
+priv fn outcome_as(dialect: Dialect, target: Target, text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    match run_buffer("t.bas", raw.view_of(), .None, Profile { dialect, target }, Limits.default()) {
+        .Completed { output, .. } => move output,
+        .Failed { diagnostics } => {
+            let parts: Vec<str> = []
+            for d in diagnostics {
+                parts.push("${d.code}")
+            }
+            std.text.join(parts, " ")
+        },
+    }
+}
+
+priv fn outcome_in_main(body: str) -> str {
+    outcome_as(.Vba71, .Win64, "Sub Main()\n$body\nEnd Sub\n")
+}
+
+test "letters of other alphabets change case" {
+    assert vba_ucase("straße ωλς жђ ÿ") == "STRAßE ΩΛς ЖЂ Ÿ"
+    assert vba_lcase("ΣΟΦΟΣ ЁЖ Ÿ İ") == "σοφοσ ёж ÿ İ"
+    // These have a capital in Unicode, but not on Windows.
+    assert vba_ucase("µ ı ſ") == "µ ı ſ"
+    // The capital of U+0250 needs three bytes and the letter two.
+    assert vba_ucase("\u{250}") == "\u{2C6F}"
+    assert vba_lcase("\u{2C6F}\u{10A0}") == "\u{250}\u{2D00}"
+    assert vba_ucase("日本 \u{10428} é") == "日本 \u{10428} É"
+}
+
+test "changing the case twice gives the text back" {
+    let small = "aàāăɓάωяԁաⴀḁἀⅰⓐⰰⱡꙁꜣａ"
+    assert vba_lcase(vba_ucase(small)) == small
+    assert vba_ucase(small) != small
+}
+
+test "the reserved size holds a text that grows" {
+    let text: VbaValue = .Str("\u{250}\u{250}\u{250}")
+    assert builtin_text_bound(.UCase, [text]) >= 9
+    assert builtin_text_bound(.LCase, [.Str("abc")]) == 3
+}
+
+test "constants have the type and the value of their library" {
+    let vba = Profile.default()
+    let script = Profile { dialect: .VbScript }
+    assert find_library_constant("vbyes", vba) == .Some(.Long(6i32))
+    assert find_library_constant("vbyes", script) == .Some(.Integer(6i16))
+    assert find_library_constant("vbusedefault", vba) == .Some(.Long(-2i32))
+    assert find_library_constant("vbred", script) == .Some(.Long(255i32))
+    assert find_library_constant("vbscrollbars", vba) == .Some(.Long(-2147483648i32))
+    assert find_library_constant("vbkeyf16", vba) == .Some(.Integer(127i16))
+    assert find_library_constant("vbnullchar", vba) == .Some(.Str("\u{0}"))
+    for name in ["vbkeya", "vbback", "vbuppercase", "vblonglong"] {
+        assert find_library_constant(name, script).is_none()
+    }
+    for name in ["vbye", "vbyes=6", "yes", "vb", ""] {
+        assert find_library_constant(name, vba).is_none()
+    }
+}
+
+test "library constants work without Option Explicit" {
+    assert outcome_in_main("Debug.Print vbTextCompare & vbString & vbNo") == "187\n"
+    assert outcome_in_main("Dim a(vbYes)\nDebug.Print UBound(a)") == "6\n"
+    assert outcome_in_main("vbYes = 5") == "VB2122"
+    assert outcome_in_main("ReDim vbYes(3)") == "VB2113"
+    // As in Excel, a wrong spelling is a new variable.
+    assert outcome_in_main("Debug.Print \"[\" & vbYess & \"]\"") == "[]\n"
+    assert outcome_as(.Vba71, .Win32, "Sub Main()\nx = vbLongLong\nEnd Sub") == "VB2140"
+}
+
+test "names of the library without support stop the program" {
+    for body in [
+        "x = FreeFile",
+        "x = Command",
+        "x = Choose(1, 2)",
+        "x = LenB(\"a\")",
+        "x = Dir$(\"a\")",
+        "x = VBA.Switch(True, 1)",
+        "x = CreateObject(\"a\")",
+        "x = VbMsgBoxResult.vbYes",
+        "CallByName x, \"a\", 1",
+        "Kill \"a\"",
+        "Call MkDir(\"a\")",
+        "RmDir \"a\"",
+        "Reset",
+        "Timer = 5",
+        "Rate = 5",
+        "For Day = 1 To 2\nNext",
+        "Mid(s, 1, 1) = \"a\"",
+    ] {
+        assert outcome_in_main(body) == "VB2920"
+        assert outcome_as(.Vba6, .Win32, "Option Explicit\nDim x, s\nSub Main()\n$body\nEnd Sub") == "VB2920"
+    }
+    for body in ["Open \"a\" For Input As #1", "Name \"a\" As \"b\"", "Line Input #1, s", "Date = x"] {
+        assert outcome_in_main(body) == "VB2911"
+    }
+}
+
+test "declarations hide library names" {
+    let text = "Private Rnd\nFunction Kill(n)\nKill = n + 1\nEnd Function\nFunction Twice(Timer)\nTwice = Timer * 2\nEnd Function\n"
+    let body = "Sub Main()\nDim Choose, vbYes\nRnd = 1: Choose = 2: vbYes = 3\nDebug.Print Rnd & Choose & vbYes & Kill(3) & Twice(4)\nEnd Sub\n"
+    assert outcome_as(.Vba71, .Win64, "$text$body") == "12348\n"
+    assert outcome_in_main("Name = 1: Line = 2\nDebug.Print Name & Line") == "12\n"
+}
+
+test "VBScript does not know the names of VBA" {
+    for call in ["CVar(1)", "CVErr(1)", "IsError(1)", "Str(1)", "Format(1)", "CLngLng(1)"] {
+        let loose = "On Error Resume Next\nx = $call\nWScript.Echo Err.Number\n"
+        assert outcome_as(.VbScript, .Win64, loose) == "13\n"
+        let strict = "Option Explicit\nDim x\n$loose"
+        assert outcome_as(.VbScript, .Win64, strict) == "500\n"
+    }
+    assert outcome_as(.VbScript, .Win64, "Str = 4\nFormat = 5\nWScript.Echo Str, Format, VarType(vbKeyA)\n") == "4 5 0\n"
+    assert outcome_as(.VbScript, .Win64, "x = Eval(\"1\")\n") == "VB2920"
+    assert outcome_as(.VbScript, .Win64, "x = MsgBox(\"1\")\n") == "VB2920"
+}
