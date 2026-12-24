@@ -5,13 +5,19 @@
 Visual Blood is both a serious, production-quality classic Visual Basic engine and a showcase for what [Blood](https://blood-lang.org/) can build.
 Every benchmark in the launch video and site follows the same rule as Blood's own `bbench` suite: publish full receipts, show ties and losses, verify exact output parity before recording a timing, and let deadpan accuracy carry the humor.
 
-## Lessons from Blood's launch and community benchmarks
+## Lessons from Blood's launch video and community benchmarks
 
-Blood's launch (including Kit Langton's launch video, `blood-lang.org`, and `anomalyco/blood-benchmarks`) highlighted clear patterns in what resonates with systems programmers—and what draws immediate skepticism:
+Direct analysis of Kit Langton's official 3m 43s Blood launch video (`x.com/kitlangton/status/2135472599459320165`, also embedded in `anomalyco/blood/README.md`), `blood-lang.org`, and community reactions (`anomalyco/blood-benchmarks`, HN/Reddit/YouTube):
 
-- **What lands immediately:** crisp `Nx` speedups against recognizable incumbents (`bgrep` vs `ripgrep`, `bjq` vs `jq`, `bawk2` vs `mawk`/`gawk`, `json` vs `simdjson`), tiny gzipped WebAssembly modules (25–27% smaller than Rust), sub-second incremental `blood check`, compiler-enforced typed effects (`needs` / `provide`), built-in shrinking property tests, and interactive browser exhibits.
+- **The exact structure and comedic rhythm that worked:**
+  1. *Deadpan opener:* The Shining elevator doors open to a tiny red mascot in a Santa hat; bass-drop title reveal (`BLOOOOD`), immediately followed by *"First, some numbers."*
+  2. *Rapid-fire benchmark hits with giant red-on-black serif multipliers:* terminal engine (`60% faster than libghostty-vt`), compression (`40% faster than libdeflate`, smaller output), streaming JSON (`~20% faster than simdjson`), grep (`1.52× as fast as ripgrep`), 1 Billion Row Challenge (`0.79 s` vs Rust `fast_1brc` `1.15 s` *"with no unsafe code"*), and OpenCode TUI (`>100 MB` Bun vs `5 MB` Blood, `25× faster`, `20× less memory`).
+  3. *The absurd-but-true closer to the numbers beat:* *"And for Blood's Game Boy Advance emulator, because why not, the executable is smaller than its own icon"* (`562,848 bytes` vs `575,676 bytes`).
+  4. *Immediate self-aware honesty:* *"Take them with a grain of salt, as you would any benchmark. The point is Blood is quite fast, light on memory, and apps written in Blood are confusingly small."*
+  5. *Language superpowers shown as concrete visual receipts:* `150 ms` incremental check on 1.5M lines, zero lifetime parameters (smashing `<'a>` on Rust's `fn longest`), `needs { Clock }` fixed-noon pure test, and `39,648`-state model checker catching `7/7` deliberately injected bugs.
+  6. *The meta callout & closer:* Kit literally describes Blood's headless video engine as *"After Effects, Houdini, Final Cut Pro, Blender, and **Microsoft Excel**"* and closes on *"May 2027 be the year of the Blood rewrite."*
 - **What skeptics challenge first:** opaque methodology, hidden thread-count asymmetries (for example 4T vs 1T without labeling), missing ties or losses, and synthetic-only microbenchmarks that don't reflect real execution semantics.
-- **How Visual Blood answers both:** pair every headline speedup with exact environment metadata, ABBA interleaving, a mandatory SHA-256 + `VarType` parity gate, and published raw JSON receipts—including workloads where Microsoft VBA or another engine ties or wins.
+- **How Visual Blood answers both:** riff directly on Kit's *"Year of the Blood Rewrite"* and *"Microsoft Excel"* jokes with the exact same crisp deadpan pacing, while pairing every headline number with exact environment metadata, ABBA interleaving, a mandatory SHA-256 + `VarType` parity gate, and published raw JSON receipts—including ties and losses.
 
 ## Humor integrated from day one
 
@@ -22,7 +28,8 @@ The humor is deadpan, verifiable, and built into the real tooling rather than bo
 | **100% Faithfully Cursed scorecard** | Side-by-side table of real Microsoft Excel 7.1 vs Visual Blood agreeing on every classic VBA quirk (`True = -1`, banker's rounding `CInt(2.5) = 2` vs `CInt(3.5) = 4`, `Null + 1 = Null`, `Call Inc((n))` discarding `ByRef`, `2000 * 365` overflowing a `Long` target with Error 6, negative lower bounds `Dim a(-2 To 3)`). | R01 + P07 |
 | **Visual Basic vs Python** | Running an identical algorithm in classic `.bas` source on Visual Blood against CPython 3.13 (plus Node.js, Ruby and LibreOffice Basic where available), with verified identical checksums. | P04 / R02 |
 | **Time to `Debug.Print "Hello"`** | Cold process startup, peak RSS, and install footprint of `vb run hello.bas` versus launching desktop Microsoft Excel to execute the same module. Labeled explicitly as cold-start and footprint, separate from warm VM speed. | P03 / R02 |
-| **4 GB Office suite vs tiny WASM** | Comparing installed disk footprint against a gzipped `wasm32-unknown-unknown` build of `pkg/engine` while proving identical `VarType` + value outputs across all twelve VBA probes. | P06 / P07 |
+| **Smaller than Excel's own icon / splash screen** | Direct callback to Blood's GBA-emulator-smaller-than-its-icon gag: compare Visual Blood's native binary and gzipped `wasm32` size against a blank `.xlsm`, an Office app icon, and a 4 GB Microsoft Office installation—while proving identical `VarType` + value outputs across all twelve VBA probes. | P06 / P07 |
+| **Injected bugs caught by verifier & `std.Tape`** | Direct callback to Blood's *"39,648 states, 7 injected bugs, all 7 caught"*: deliberately inject malformed bytecode (bad register bank, bad jump, missing return, bad constant ID) and VBA overflow/rounding edge cases and show every one caught deterministically before VM dispatch. | P03 / P05 |
 | **Zero-trust `caps: []` sandbox vs modal dialog hang** | Running an infinite loop under `On Error Resume Next`: Excel wedges until killed; Visual Blood hits its instruction budget in milliseconds inside a `caps: []` Blood package and exits cleanly with status 5 and zero filesystem or network access. | P06 |
 | **Retro Win98 `MsgBox` in Blood `pkg/ui` and WASM** | A small GPU-rendered native Windows 98 dialog (`pkg/ui`) and browser WASM playground running real VBA with live microsecond timings and a `VarType` inspector—zero ActiveX required. | Post-P07 demo |
 
