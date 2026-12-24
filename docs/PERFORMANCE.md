@@ -184,3 +184,24 @@ VB_REF_HOST=my-windows-host tools/bench/run_windows_r02.py run
 VB_REF_HOST=my-windows-host tools/bench/run_windows_r02.py run
 tools/bench/run_windows_r02.py report tests/captures/windows-r02-FIRST.json tests/captures/windows-r02-SECOND.json
 ```
+
+## Single-file and multi-file search against ripgrep on Linux
+
+On Linux `aarch64`, [vbgrep.bas](../bench/cases/vbgrep/vbgrep.bas) is **head-to-head with `ripgrep 14.1.0` (`rg --no-config --no-ignore --mmap -F -c`) when it does not need to walk directories itself**.
+When searching a directory tree of many files, `ripgrep` wins by 3 to 7 times because `vbgrep.bas` runs in a capability-free engine (`caps: []`) and cannot open or walk directories, so each file requires its own process.
+
+Measured on 25 December 2026 in paired ABBA runs (40 pairs on 50 MB single-file rows, 25 pairs on 250 MB, 20 pairs on the 50-file tree), pinned to the 10 fastest homogeneous cores (3.9 GHz) in the `C` locale with all files in the page cache and exact match counts verified. The machine was under heavy competing load (load average 64 to 89), so raw times were elevated; the paired ratios below match a calmer pinned run (load 4.4, where 50 MB `NEEDLE_A` took 2.44 ms in `vb run`, 2.22 ms in `vb build`, and 3.19 ms in `rg --mmap`, and 250 MB took 9.23 ms, 8.98 ms, and 10.29 ms).
+
+| Workload | Visual Blood | Rival | Paired ratio (95% interval) | Verdict |
+|---|---|---|---:|---|
+| 50 MB single file, `NEEDLE_A` (502 hits) | `vb run` (VM) | `rg --no-config --no-ignore --mmap -F -c` | 1.21 (1.08 to 1.31) | Faster |
+| 50 MB single file, `NEEDLE_A` (502 hits) | `vb build` native (336 KB) | `rg --no-config --no-ignore --mmap -F -c` | 1.32 (1.22 to 1.43) | Faster |
+| 50 MB single file, `NEEDLE_A` (502 hits) | `vb build` native (336 KB) | GNU `grep -F -c` | 1.87 (1.64 to 1.98) | Faster |
+| 250 MB single file, `NEEDLE_A` (2,510 hits) | `vb run` (VM) | `rg --no-config --no-ignore --mmap -F -c` | 1.07 (0.87 to 1.15) | Tie |
+| 250 MB single file, `NEEDLE_A` (2,510 hits) | `vb build` native (336 KB) | `rg --no-config --no-ignore --mmap -F -c` | 1.01 (0.80 to 1.15) | Tie |
+| 250 MB single file, `NEEDLE_A` (2,510 hits) | `vb build` native (336 KB) | GNU `grep -F -c` | 2.25 (1.66 to 2.54) | Faster |
+| 50 MB single file, `ERROR` (24,926 hits) | `vb run` (VM) | `rg --no-config --no-ignore --mmap -F -c` | 0.87 (0.83 to 0.94) | Slower |
+| 50 MB single file, `ERROR` (24,926 hits) | `vb build` native (336 KB) | `rg --no-config --no-ignore --mmap -F -c` | 1.02 (0.97 to 1.11) | Tie |
+| 50 files in 5 directories (50 MB), `NEEDLE_A` | `vbgrep` (1T shell loop) | `rg -j1 --mmap -F -c dir/` | 0.14 (0.10 to 0.21) | Slower |
+| 50 files in 5 directories (50 MB), `NEEDLE_A` | `vbgrep` (`xargs -P10`) | `rg --mmap -F -c dir/` (multi-thread) | 0.34 (0.23 to 0.42) | Slower |
+| 50 files in 5 directories (50 MB), `NEEDLE_A` | `vbgrep` (`xargs -P10`) | GNU `grep -r -F -c dir/` | 0.16 (0.13 to 0.27) | Slower |
