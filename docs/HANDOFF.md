@@ -6,17 +6,13 @@ Start with the Blood workspace and make [hello.bas](../tests/examples/hello.bas)
 Keep Microsoft Office measurements separate from predictions.
 The first substantial program is [recursive Fibonacci](../tests/examples/fibonacci.bas).
 
-## Starting state
+## Current state (after P00)
 
-Use `osolmaz/visualblood-private` as the only development repository. The previous repository stays private.
-The [public export procedure](PUBLIC_SYNC.md) creates a local preview without sharing the development history.
-
-This handoff starts with a design, examples and [twelve probes](../tests/probes/VbaProbes.bas).
-There is no Blood workspace, executable, language implementation or verified Microsoft result yet.
-The repository check compares labels and files. It cannot establish whether a macro works.
-
-Read [the plan](PLAN.md) for the sequence. [Engine design](ENGINE.md) defines the compiler and VM boundaries.
-[Compatibility testing](TESTING.md) defines evidence. [Host integration](HOSTS.md) defines what may cross the application boundary.
+- **Last completed plan item:** **P00** (pinned Blood `0.0.21` workspace with `apps/cli` and `pkg/engine`, `caps: []` zero-ambient-IO enforcement in `pkg/engine/package.blood`, integrated into `Makefile` and `.github/workflows/check.yml`).
+- **Toolchain & host verified:** `blood 0.0.21 (#584b0f4c, store vintage #84dcf744)` on `aarch64-unknown-linux-gnu` with Clang `23.1.8` / LLD `23.1.8` (`blood-0.0.21-linux-arm64.tar.gz`, SHA-256 `6b64e1616218c160e4d42788cf559bff881f454b457e60e7df96f60ffa298870`).
+- **Tests passing:** `make check`, `make public-check`, `git diff --check` — `blood check`, `blood lint` (`0` findings), `blood test` (`8/8` passing across [pkg/engine/engine_tests.blood](../pkg/engine/engine_tests.blood) and [apps/cli/cli_tests.blood](../apps/cli/cli_tests.blood)), and `blood build cli.main -o target/vb`.
+- **R01 reference status (open):** [tools/reference/excel-probe.ps1](../tools/reference/excel-probe.ps1) and [tools/reference/capture-khazaddum.sh](../tools/reference/capture-khazaddum.sh) verified isolated 64-bit Excel `16.0.20729.20116` (`VBE7.DLL 7.01.1164`, locale `en-SG`) via WSL PowerShell COM without altering global Trust Center settings or touching running `WINWORD` sessions. Direct `VBComponents.Import` returns explicit `access_vbom_disabled` because `AccessVBOM` is at its secure default; awaiting owner choice (scoped Trusted Location + `-WorkbookPath` vs attended import vs test-only `AccessVBOM`) to collect the first two `en-SG` captures.
+- **Next local milestone:** **P01** (source buffer, line index, LF/CRLF normalization, line continuations, and VBA tokenizer) -> **P02** -> **P03** -> **P04**.
 
 ## First assignment
 

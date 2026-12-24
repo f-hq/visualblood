@@ -19,7 +19,7 @@ Leave an unchecked row open when only part of its evidence exists. No date or co
 
 | Work | Requires | Result that closes the item |
 |---|---|---|
-| [ ] P00 | Repository checks | Pinned Blood workspace builds from a clean checkout |
+| [x] P00 | Repository checks | Pinned Blood workspace builds from a clean checkout ([engine_tests.blood](../pkg/engine/engine_tests.blood), [cli_tests.blood](../apps/cli/cli_tests.blood)) |
 | [ ] R01 | Reviewed probes and access to Office | Two independent Office captures agree on each published observation |
 | [ ] P01 | P00 | Token ranges survive continuations and mixed line endings |
 | [ ] P02 | P01 | Module parser and diagnostics reject malformed programs without execution |

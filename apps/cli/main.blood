@@ -1,0 +1,114 @@
+/// Command-line wrapper around `engine`. Owns argument parsing, bounded file reads,
+/// stdout/stderr routing, and exit codes.
+namespace cli
+
+pub const VERSION: str = "visualblood 0.1.0-dev"
+
+priv const USAGE: str = "usage: vb <check|run> <file.bas>\n       vb --version\n       vb --help\n"
+
+priv enum Command {
+    Help,
+    Version,
+    Check { path: str },
+    Run { path: str },
+    BadArgs { message: str },
+}
+
+priv fn parse_args(args: [str]) -> Command {
+    if args.len == 0 {
+        return .BadArgs { message: "missing subcommand (expected check or run)" }
+    }
+    let first = args[0]
+    if first == "-h" || first == "--help" {
+        return .Help
+    }
+    if first == "-V" || first == "--version" {
+        return .Version
+    }
+    if first == "check" {
+        if args.len != 2 {
+            return .BadArgs { message: "check requires exactly one source file path" }
+        }
+        return .Check { path: args[1].clone() }
+    }
+    if first == "run" {
+        if args.len != 2 {
+            return .BadArgs { message: "run requires exactly one source file path" }
+        }
+        return .Run { path: args[1].clone() }
+    }
+    .BadArgs { message: "unknown command '$first'" }
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vb: failed writing stdout")
+            70u8
+        },
+    }
+}
+
+priv fn print_diagnostics(diagnostics: [engine.Diagnostic]) needs { std.sys.Stdio } {
+    for d in diagnostics {
+        std.sys.Stdio.eprintln(d.format())
+    }
+}
+
+pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let profile = engine.Profile.default()
+    let limits = engine.Limits.default()
+    match parse_args(args) {
+        .Help => write_stdout(USAGE),
+        .Version => write_stdout("$VERSION\n"),
+        .BadArgs { message } => {
+            std.sys.Stdio.eprintln("vb: $message")
+            std.sys.Stdio.eprintln(USAGE)
+            2u8
+        },
+        .Check { path } => {
+            let raw: Vec<u8> = try {
+                std.sys.Fs.read(path)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("vb: cannot read '$path'")
+                    return 3u8
+                },
+            }
+            match engine.check_buffer(path, raw.view_of(), profile, limits) {
+                .Ok => 0u8,
+                .Failed { diagnostics } => {
+                    print_diagnostics(diagnostics.view_of())
+                    engine.exit_code_for_diagnostics(diagnostics.view_of())
+                },
+            }
+        },
+        .Run { path } => {
+            let raw: Vec<u8> = try {
+                std.sys.Fs.read(path)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("vb: cannot read '$path'")
+                    return 3u8
+                },
+            }
+            match engine.run_buffer(path, raw.view_of(), profile, limits) {
+                .Completed { output } => write_stdout(output),
+                .Failed { diagnostics } => {
+                    print_diagnostics(diagnostics.view_of())
+                    engine.exit_code_for_diagnostics(diagnostics.view_of())
+                },
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        exec_args(args.view_of())
+    }
+}

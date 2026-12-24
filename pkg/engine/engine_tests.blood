@@ -1,0 +1,56 @@
+namespace engine
+
+test "check_buffer returns typed unsupported feature before P03" {
+    let src: [u8] = std.bytes.of_str("Option Explicit\nPublic Sub Main()\nEnd Sub\n").view_of()
+    let outcome = check_buffer("hello.bas", src, Profile.default(), Limits.default())
+    match outcome {
+        .Ok => assert false,
+        .Failed { diagnostics } => {
+            assert diagnostics.len() == 1
+            assert diagnostics[0].kind == .UnsupportedFeature
+            assert diagnostics[0].code == "VB0001"
+            assert exit_code_for_diagnostics(diagnostics.view_of()) == 6u8
+        },
+    }
+}
+
+test "check_buffer rejects oversized input with policy stop" {
+    let src: [u8] = std.bytes.of_str("0123456789").view_of()
+    let limits = Limits { max_source_bytes: 4, ..Limits.default() }
+    let outcome = check_buffer("big.bas", src, Profile.default(), limits)
+    match outcome {
+        .Ok => assert false,
+        .Failed { diagnostics } => {
+            assert diagnostics.len() == 1
+            assert diagnostics[0].kind == .PolicyStop
+            assert diagnostics[0].code == "VB0002"
+            assert exit_code_for_diagnostics(diagnostics.view_of()) == 5u8
+        },
+    }
+}
+
+test "check_buffer rejects invalid UTF-8 bytes" {
+    let bad: Vec<u8> = [0xFFu8, 0xFEu8, 0xFDu8]
+    let outcome = check_buffer("bad.bas", bad.view_of(), Profile.default(), Limits.default())
+    match outcome {
+        .Ok => assert false,
+        .Failed { diagnostics } => {
+            assert diagnostics.len() == 1
+            assert diagnostics[0].kind == .InvalidSource
+            assert diagnostics[0].code == "VB0003"
+            assert exit_code_for_diagnostics(diagnostics.view_of()) == 3u8
+        },
+    }
+}
+
+test "check_buffer accepts UTF-8 BOM" {
+    let bom_src: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8, 0x4Fu8]
+    let outcome = check_buffer("bom.bas", bom_src.view_of(), Profile.default(), Limits.default())
+    match outcome {
+        .Ok => assert false,
+        .Failed { diagnostics } => {
+            assert diagnostics[0].kind == .UnsupportedFeature
+            assert diagnostics[0].code == "VB0001"
+        },
+    }
+}

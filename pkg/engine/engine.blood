@@ -1,0 +1,182 @@
+/// Core public types and entry points for the Visual Blood engine.
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    Vba71,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TargetOs {
+    Windows,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TargetWidth {
+    Bits64,
+    Bits32,
+}
+
+@derive(Eq, Show)
+pub struct Profile {
+    pub dialect: Dialect = .Vba71,
+    pub os: TargetOs = .Windows,
+    pub width: TargetWidth = .Bits64,
+    pub locale: str = "en-US",
+}
+
+pub fn Profile.default() -> Profile {
+    Profile { dialect: .Vba71, os: .Windows, width: .Bits64, locale: "en-US" }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_source_bytes: u64 = 1_048_576,
+    pub max_parser_depth: u32 = 128u32,
+    pub max_call_frames: u32 = 256u32,
+    pub max_instructions: u64 = 1_000_000,
+    pub max_output_bytes: u64 = 65_536,
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_source_bytes: 1_048_576,
+        max_parser_depth: 128u32,
+        max_call_frames: 256u32,
+        max_instructions: 1_000_000,
+        max_output_bytes: 65_536,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub module_id: u32 = 0u32,
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+    pub line: u32 = 1u32,
+    pub col: u32 = 1u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Decode,
+    Lex,
+    Parse,
+    Bind,
+    Verify,
+    Run,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiagKind {
+    InvalidSource,
+    UnsupportedFeature,
+    VbaError,
+    PolicyStop,
+    InternalDefect,
+}
+
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub module_name: str,
+    pub stage: Stage,
+    pub kind: DiagKind,
+    pub code: str,
+    pub message: str,
+    pub span: Span,
+}
+
+pub fn Diagnostic.format(d: Diagnostic) -> str {
+    let stage_s = match d.stage {
+        .Decode => "decode",
+        .Lex => "lex",
+        .Parse => "parse",
+        .Bind => "bind",
+        .Verify => "verify",
+        .Run => "run",
+    }
+    "${d.module_name}:${d.span.line}:${d.span.col}: [$stage_s/${d.code}] ${d.message}"
+}
+
+pub enum CheckOutcome {
+    Ok,
+    Failed { diagnostics: Vec<Diagnostic> },
+}
+
+pub enum RunOutcome {
+    Completed { output: str },
+    Failed { diagnostics: Vec<Diagnostic> },
+}
+
+pub fn exit_code_for_kind(kind: DiagKind) -> u8 {
+    match kind {
+        .InvalidSource => 3u8,
+        .VbaError => 4u8,
+        .PolicyStop => 5u8,
+        .UnsupportedFeature => 6u8,
+        .InternalDefect => 70u8,
+    }
+}
+
+pub fn exit_code_for_diagnostics(diagnostics: [Diagnostic]) -> u8 {
+    if diagnostics.len == 0 {
+        return 70u8
+    }
+    exit_code_for_kind(diagnostics[0].kind)
+}
+
+priv fn decode_utf8_source(module_name: str, raw: [u8], limits: Limits) -> Result<str, Diagnostic> {
+    if raw.len > limits.max_source_bytes {
+        return .Err(Diagnostic {
+            module_name: module_name.clone(),
+            stage: .Decode,
+            kind: .PolicyStop,
+            code: "VB0002",
+            message: "source exceeds limit of ${limits.max_source_bytes} bytes",
+            span: Span { module_id: 0u32, start: 0, end: raw.len, line: 1u32, col: 1u32 },
+        })
+    }
+    let slice: [u8] = if raw.len >= 3 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+        raw[3..raw.len]
+    } else {
+        raw
+    }
+    try {
+        .Ok(std.text.from_utf8_slice(slice)?)
+    } catch {
+        std.Malformed { .. } => .Err(Diagnostic {
+            module_name: module_name.clone(),
+            stage: .Decode,
+            kind: .InvalidSource,
+            code: "VB0003",
+            message: "input is not valid UTF-8",
+            span: Span { module_id: 0u32, start: 0, end: raw.len, line: 1u32, col: 1u32 },
+        }),
+    }
+}
+
+/// Validates and checks a single VBA source buffer in memory without touching IO.
+pub fn check_buffer(module_name: str, raw: [u8], _profile: Profile, limits: Limits) -> CheckOutcome {
+    match decode_utf8_source(module_name, raw, limits) {
+        .Err(diag) => .Failed { diagnostics: [move diag] },
+        .Ok(_text) => {
+            let diag = Diagnostic {
+                module_name: module_name.clone(),
+                stage: .Parse,
+                kind: .UnsupportedFeature,
+                code: "VB0001",
+                message: "VBA parser and VM are not implemented yet (P00 scaffold)",
+                span: Span { module_id: 0u32, start: 0, end: 0, line: 1u32, col: 1u32 },
+            }
+            .Failed { diagnostics: [move diag] }
+        },
+    }
+}
+
+/// Compiles and runs a single VBA source buffer in memory without touching IO.
+pub fn run_buffer(module_name: str, raw: [u8], profile: Profile, limits: Limits) -> RunOutcome {
+    match check_buffer(module_name, raw, profile, limits) {
+        .Ok => .Completed { output: "" },
+        .Failed { diagnostics } => .Failed { diagnostics: move diagnostics },
+    }
+}
