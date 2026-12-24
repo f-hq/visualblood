@@ -45,8 +45,8 @@ const RECORDER = `{
     return drawImage.apply(this, all);
   };
   CanvasRenderingContext2D.prototype.fillText = () => console.error("a smooth text on the page");
-  // The empty page before the first one has no files.
-  if (location.protocol === "http:") import("/font.mjs").then(({ Pen }) => {
+  // The empty page before the first one has no files. The live site is on https.
+  if (location.protocol.startsWith("http")) import("/font.mjs").then(({ Pen }) => {
     const { write } = Pen.prototype;
     Pen.prototype.write = function (ctx, text, ...rest) {
       window.painted.push(text);
