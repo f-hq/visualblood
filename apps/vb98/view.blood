@@ -17,6 +17,7 @@ priv fn content_size(a: App, m: Metrics) -> ui.Size {
         .Mines => ui.Size { w: 272.0, h: 384.0 },
         .Probes => ui.Size { w: 388.0, h: 454.0 },
         .Grep => ui.Size { w: std.num.min(room_w, 786.0), h: 361.0 },
+        .Welcome => ui.Size { w: WELCOME_W, h: std.num.min(room_h, 512.0) },
         .Runaway => ui.Size { w: 394.0, h: 151.0 },
         .Pad => ui.Size { w: std.num.min(room_w, 934.0), h: std.num.min(room_h, 612.0) },
         .About => ui.Size { w: 394.0, h: 321.0 },
@@ -43,6 +44,7 @@ priv fn first_place(a: App) -> (f32, f32) {
         .Mines => (0.95, 0.14),
         .Probes => (0.42, 0.3),
         .Grep => (0.55, 0.35),
+        .Welcome => (0.5, 0.45),
         .Runaway => (0.5, 0.4),
         .Pad => (0.5, 0.5),
         .About => (0.5, 0.35),
@@ -74,6 +76,7 @@ priv fn content(mut v: ui.View<Msg>, s: Desktop, a: App, m: Metrics) {
         .Mines => mines(mut v, s, m),
         .Probes => probes(mut v, s, m),
         .Grep => grep(mut v, s, m),
+        .Welcome => welcome(mut v, s, m),
         .Runaway => runaway(mut v, s, m),
         .Pad => scratchpad(mut v, s, m),
         .About => about(mut v, s, m),
@@ -261,7 +264,7 @@ priv fn mines(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
         "2" => "Cleared",
         "3" => "Lost. The face starts over",
         "1" => timing(s.mines),
-        _ => if m.narrow { "Turn Flags on to mark a cell" } else if s.is_native { "Ctrl and a click mark a cell" } else { "Right click marks a cell" },
+        _ => if m.narrow { "Turn Flags on to mark a cell" } else if s.is_native && !s.hears_releases { "Ctrl and a click mark a cell" } else { "Right click marks a cell" },
     }
     status(mut v, ending, "", 0.0)
 }
@@ -524,7 +527,7 @@ priv fn grep(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
 
 priv fn runaway(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
     v.row("advice", ui.Box { gap: 14.0, pad: ui.Insets { left: 12.0, top: 14.0, right: 12.0, bottom: 10.0 } }) { mut v =>
-        icon(mut v, "skull", .Skull, 3.0)
+        icon(mut v, "skull", .Skull, 3.0, m.has_art)
         v.col("words", ui.Box {}) { mut v =>
             for i in 0..4 {
                 let line = [
@@ -548,7 +551,7 @@ priv fn runaway(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
 
 priv fn about(mut v: ui.View<Msg>, s: Desktop, m: Metrics) {
     v.row("advice", ui.Box { gap: 14.0, pad: ui.Insets { left: 12.0, top: 16.0, right: 12.0, bottom: 10.0 } }) { mut v =>
-        icon(mut v, "drop", .Drop, 3.0)
+        icon(mut v, "drop", .Drop, 3.0, m.has_art)
         v.col("words", ui.Box {}) { mut v =>
             let big = font(mut v, 20.0, SANS_BOLD, .Left, BLOOD_DEEP)
             label(mut v, "product", "Visual Blood 98", .Fill, 28.0, big)
@@ -844,27 +847,39 @@ priv fn small_letter(b: u8) -> str {
     SMALL_LETTERS[at.to_u64()..at.to_u64() + 1]
 }
 
+/// Writes a line of Visual Basic in its colours on the open box.
+priv fn paint_code(mut v: ui.View<Msg>, line: str, size: f32, letter: f32, h: f32) {
+    let bytes: [u8] = line
+    let f = ui.Font.aligned(size, CODE_FACE, .Left)
+    let from: u64 = 0
+    let column: u64 = 0
+    while from < bytes.len {
+        let (to, hex) = token(bytes, from)
+        let shown = line[from..to]
+        // Only the first byte of a letter takes a place in the line.
+        let wide: u64 = 0
+        for i in from..to {
+            if bytes[i] & 0xC0u8 != 0x80u8 {
+                wide = wide + 1
+            }
+        }
+        if shown.trim() != "" {
+            let at = ui.Rect.new(4.0 + column.to_f32() * letter, 0.0, wide.to_f32() * letter + 8.0, h)
+            let _ = v.paint_text(shown, ui.PaintText { at, color: rgb(hex), font: f })
+            if hex == 0x97081Au32 {
+                // The code font has no bold face here, so a keyword is printed twice.
+                let _ = v.paint_text(shown, ui.PaintText { at: ui.Rect.new(at.x + 0.5, 0.0, at.w, h), color: rgb(hex), font: f })
+            }
+        }
+        from = to
+        column = column + wide
+    }
+}
+
 /// A line that turns into the text field when it is pressed.
 priv fn code_line(mut v: ui.View<Msg>, i: u64, line: str, h: f32, letter: f32) {
     v.stack("code", ui.Box { h: .Fixed(h) }) { mut v =>
-        v.stack("paint", ui.Box { h: .Fill, pad: ui.Insets.zero() }) { mut v =>
-            let bytes: [u8] = line
-            let from: u64 = 0
-            while from < bytes.len {
-                let (to, hex) = token(bytes, from)
-                let f = ui.Font.aligned(CODE, CODE_FACE, .Left)
-                let shown = line[from..to]
-                if shown.trim() != "" {
-                    let at = ui.Rect.new(4.0 + from.to_f32() * letter, 0.0, (to - from).to_f32() * letter + 8.0, h)
-                    let _ = v.paint_text(shown, ui.PaintText { at, color: rgb(hex), font: f })
-                    if hex == 0x97081Au32 {
-                        // The code font has no bold face here, so a keyword is printed twice.
-                        let _ = v.paint_text(shown, ui.PaintText { at: ui.Rect.new(at.x + 0.5, 0.0, at.w, h), color: rgb(hex), font: f })
-                    }
-                }
-                from = to
-            }
-        }
+        v.stack("paint", ui.Box { h: .Fill, pad: ui.Insets.zero() }) { mut v => paint_code(mut v, line, CODE, letter, h) }
         v.decorative()
         let style = v.style(ui.Style {
             bg: .Some(ui.Color.clear()),

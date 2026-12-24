@@ -1,0 +1,86 @@
+/// What Blood 0.0.21 does not report about a window of Windows: which keys are still down, and the
+/// right mouse button. Windows is asked directly, and only while the desktop has the focus.
+/// Everywhere else these functions answer that nothing is known.
+namespace vb98_native
+
+pub shareable extern service User32 {
+    @target(os = "windows")
+    priv fn active_window() -> u64 = "GetActiveWindow";
+    /// The top bit says that the key is down. The lowest bit changes with each press.
+    @target(os = "windows")
+    priv fn key_state(key: i32) -> i16 = "GetKeyState";
+    @target(os = "windows")
+    priv fn cursor(mut at: Point) -> i32 = "GetCursorPos";
+    @target(os = "windows")
+    priv fn to_client(window: u64, mut at: Point) -> i32 = "ScreenToClient";
+    @target(os = "windows")
+    priv fn timer_step(ms: u32) -> u32 = "timeBeginPeriod";
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Point {
+    x: i32 = 0i32,
+    y: i32 = 0i32,
+}
+
+// The compiler leaves the calls out for other systems only if the check has the literal 2.
+priv const RIGHT_BUTTON: i32 = 2i32
+
+/// The keys that walk, as Windows numbers them: the arrows, and then W S A D Q E.
+priv const WALKING: [(i32, u32); 10] = [
+    (0x26i32, vb98.FORWARD), (0x28i32, vb98.BACK), (0x25i32, vb98.LEFT), (0x27i32, vb98.RIGHT),
+    (0x57i32, vb98.FORWARD), (0x53i32, vb98.BACK), (0x41i32, vb98.LEFT), (0x44i32, vb98.RIGHT),
+    (0x51i32, vb98.STEP_LEFT), (0x45i32, vb98.STEP_RIGHT),
+]
+
+/// Whether this system tells which keys are down.
+priv fn hears_releases() -> bool {
+    std.os.target_os() == 2u8
+}
+
+/// Windows rounds every wait up to 15.6 ms unless a program asks for finer steps. The dungeon draws a
+/// picture each 33 ms, so it would lose a third of them.
+priv fn ask_for_fine_timers() needs { User32 } {
+    if std.os.target_os() == 2u8 {
+        let _ = User32.timer_step(1u32)
+    }
+}
+
+/// The directions whose keys are down now, or none while another window has the focus.
+priv fn held_directions() -> u32 needs { User32 } {
+    let held = 0u32
+    if std.os.target_os() == 2u8 {
+        if User32.active_window() == 0 {
+            return 0u32
+        }
+        for k in WALKING {
+            if User32.key_state(k.0) < 0i16 {
+                held = held | k.1
+            }
+        }
+    }
+    held
+}
+
+/// Remembers the right button between two looks at it.
+@derive(Copy)
+pub struct RightButton {
+    priv last: i16 = 0i16,
+}
+
+/// Where the right button went down since the last look, in pixels of the window.
+pub fn RightButton.pressed(mut b: RightButton) -> Option<Point> needs { User32 } {
+    if std.os.target_os() == 2u8 {
+        let now = User32.key_state(RIGHT_BUTTON)
+        // The lowest bit also shows a press that is already over.
+        let is_new = (now & 1i16) != (b.last & 1i16)
+        b.last = now
+        let window = User32.active_window()
+        let at = Point {}
+        if is_new && window != 0 && User32.cursor(mut at) != 0i32 && User32.to_client(window, mut at) != 0i32 {
+            return .Some(at)
+        }
+    }
+    .None
+}

@@ -16,6 +16,7 @@ done
 [ -z "$(git ls-files '*.wasm')" ] || { echo "A .wasm file is in Git" >&2; exit 1; }
 
 python3 apps/vb98/sync_sources.py --check
+python3 tools/render_logo.py --check
 apps/vb98/build.sh --workspace-only
 (
     cd target/vb98-workspace

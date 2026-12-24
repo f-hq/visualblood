@@ -37,6 +37,7 @@ pub enum Icon { Drop, Snake, Mine, Dungeon, Sheet, Glass, Skull, Form, Computer,
 
 pub fn App.icon(a: App) -> Icon {
     match a {
+        .Welcome => .Drop,
         .Dungeon => .Dungeon,
         .Snake => .Snake,
         .Mines => .Mine,
@@ -286,10 +287,15 @@ priv fn sprite(mut c: ui.canvas.Ctx, x: f32, y: f32, unit: f32, rows: [str]) {
     }
 }
 
-/// An icon of 16 by 16 pixels.
-pub fn icon(mut v: ui.View<Msg>, key: str, which: Icon, unit: f32) {
+/// An icon of 16 by 16 pixels. A native window has it as a picture, see `art`.
+pub fn icon(mut v: ui.View<Msg>, key: str, which: Icon, unit: f32, has_art: bool) {
     let size = 16.0 * unit
-    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => sprite(mut c, 0.0, 0.0, unit, icon_rows(which)) }
+    let place = icon_art(which, unit)
+    if has_art && place is .Some(i) {
+        v.image(key, ui.Size { w: size, h: size }, ui.ImageId { raw: i.to_u32() + 1u32 })
+    } else {
+        v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => sprite(mut c, 0.0, 0.0, unit, icon_rows(which)) }
+    }
     v.decorative()
 }
 
@@ -459,29 +465,128 @@ priv fn letter_rows(letter: u8) -> [str; 7] {
     }
 }
 
-/// Writes from the bottom to the top. `x` is the left edge and `y` the lower end of the text.
-pub fn upward(mut c: ui.canvas.Ctx, x: f32, y: f32, unit: f32, words: [u8]) {
-    let at = y
+/// The bars of a text that runs from the bottom to the top: x, y, width and height, counted from
+/// the lower end of the text, so every y is negative.
+priv fn upward(words: [u8]) -> Vec<[i32; 4]> {
+    let out: Vec<[i32; 4]> = []
+    let at: i32 = 0
     for letter in words {
         let rows = letter_rows(letter)
         let width = rows[0].len()
         for column in 0..width {
-            at = at - unit
+            at = at - 1
             let from: u64 = 0
             while from < 7 {
-                let row: [u8] = rows[from]
                 let to = from + 1
-                if row[column] == 0x58u8 {
+                if std.bytes.of_str(rows[from])[column] == 0x58u8 {
                     while to < 7 && std.bytes.of_str(rows[to])[column] == 0x58u8 {
                         to = to + 1
                     }
-                    bar(mut c, x + from.to_f32() * unit, at, (to - from).to_f32() * unit, unit, rgb(0xFFFFFFu32))
+                    out.push([from.to_i32(), at, (to - from).to_i32(), 1])
                 }
                 from = to
             }
         }
-        at = at - unit
+        at = at - 1
     }
+    out
+}
+
+/// Size of the name on the spine of the Start menu, in points. Its pixels have 2.
+priv const SPINE_W: f32 = 14.0
+priv const SPINE_H: f32 = 200.0
+
+/// The name on the spine of the Start menu.
+pub fn spine(mut v: ui.View<Msg>, has_art: bool) {
+    let size = ui.Size { w: SPINE_W, h: SPINE_H }
+    if has_art {
+        v.image("name", size, ui.ImageId { raw: SPINE_ART.to_u32() + 1u32 })
+    } else {
+        v.canvas_static("name", size) { mut c =>
+            for b in upward("Visual Blood 98") {
+                bar(mut c, b[0].to_f32() * 2.0, SPINE_H + b[1].to_f32() * 2.0, b[2].to_f32() * 2.0, 2.0, rgb(0xFFFFFFu32))
+            }
+        }
+    }
+    v.decorative()
+}
+
+// ---- Art ----
+
+/// A window of Direct3D takes 4096 bars for a frame, and an icon has about 100. So a native window
+/// gets everything that never changes as pictures: each icon in each size, the logo in two sizes and
+/// the name on the spine. The number of a picture is its place here, and its `ImageId` is one more.
+priv const ICON_KINDS: [Icon; 11] = [.Drop, .Snake, .Mine, .Dungeon, .Sheet, .Glass, .Skull, .Form, .Computer, .Bin, .Info]
+priv const ICON_UNITS: [f32; 5] = [1.0, 1.25, 1.5, 2.0, 3.0]
+priv const LOGO_ART: u64 = 55
+priv const SPINE_ART: u64 = 57
+pub const ART: u64 = 58
+
+priv fn icon_art(which: Icon, unit: f32) -> Option<u64> {
+    for k in 0..ICON_KINDS.len {
+        for u in 0..ICON_UNITS.len {
+            if ICON_KINDS[k] == which && ICON_UNITS[u] == unit {
+                return .Some(k * ICON_UNITS.len + u)
+            }
+        }
+    }
+    .None
+}
+
+/// A picture of `width` by `height` pixels, four bytes each: red, green, blue and opacity.
+pub struct Art {
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<u32>,
+}
+
+priv fn Art.new(w: f32, h: f32, zoom: f32) -> Art {
+    let width = (w * zoom + 0.5).to_u64()
+    let height = (h * zoom + 0.5).to_u64()
+    Art { width, height, pixels: Vec.filled(width * height, 0u32) }
+}
+
+/// Fills a rectangle that is given in points.
+priv fn Art.fill(mut a: Art, x: f32, y: f32, w: f32, h: f32, zoom: f32, hex: u32) {
+    let ink = dot_ink(hex)
+    let right = std.num.min(((x + w) * zoom + 0.5).to_u64(), a.width)
+    let bottom = std.num.min(((y + h) * zoom + 0.5).to_u64(), a.height)
+    for py in (y * zoom + 0.5).to_u64()..bottom {
+        for px in (x * zoom + 0.5).to_u64()..right {
+            a.pixels[py * a.width + px] = ink
+        }
+    }
+}
+
+/// Paints picture `i` for a screen with `zoom` pixels for each point.
+pub fn art(i: u64, zoom: f32) -> Art {
+    if i >= SPINE_ART {
+        let a = Art.new(SPINE_W, SPINE_H, zoom)
+        for b in upward("Visual Blood 98") {
+            a.fill(b[0].to_f32() * 2.0, SPINE_H + b[1].to_f32() * 2.0, b[2].to_f32() * 2.0, 2.0, zoom, 0xFFFFFFu32)
+        }
+        return a
+    }
+    if i >= LOGO_ART {
+        let unit: f32 = if i == LOGO_ART { 2.0 } else { 1.0 }
+        let a = Art.new(LOGO_WIDTH.to_f32() * unit, LOGO_HEIGHT.to_f32() * unit, zoom)
+        for b in LOGO_BARS {
+            a.fill(b[0].to_f32() * unit, b[1].to_f32() * unit, b[2].to_f32() * unit, b[3].to_f32() * unit, zoom, LOGO_INKS[b[4].to_u64()])
+        }
+        return a
+    }
+    let unit = ICON_UNITS[i % ICON_UNITS.len]
+    let rows = icon_rows(ICON_KINDS[i / ICON_UNITS.len])
+    let a = Art.new(16.0 * unit, 16.0 * unit, zoom)
+    for y in 0..rows.len {
+        let row: [u8] = rows[y]
+        for x in 0..row.len {
+            if letter_colour(row[x]) is .Some(hex) {
+                a.fill(x.to_f32() * unit, y.to_f32() * unit, unit, unit, zoom, hex)
+            }
+        }
+    }
+    a
 }
 
 // ---- Games ----
@@ -502,23 +607,50 @@ priv fn palette(text: str) -> [ui.Color; 10] {
     out
 }
 
-/// A picture of digits, `scale` points for each pixel. Two rows share a canvas: 192 bars at most.
+/// Columns of a picture that share a canvas. Each needs 32 bars at most.
+priv const COLUMNS: u64 = 8
+
+/// The digit that a column of a picture has most often.
+priv fn most_common(p: Picture, x: u64) -> u8 {
+    let counts: [u64; 16] = [0; 16]
+    let best: u64 = 0
+    for y in 0..p.height {
+        let digit = (p.at(x, y) & 0x0Fu8).to_u64()
+        counts[digit] = counts[digit] + 1
+        if counts[digit] > counts[best] {
+            best = digit
+        }
+    }
+    best.to_u8()
+}
+
+/// A picture of digits, `scale` points for each pixel. Each column is one long bar in its most common
+/// colour and short bars on top of it. A dithered picture needs only half as many bars that way.
 pub fn pixels(mut v: ui.View<Msg>, p: Picture, scale: f32) {
     let colours = palette(p.value("PALETTE"))
     let width = std.num.min(p.width, 128)
-    for pair in 0..(p.height + 1) / 2 {
-        v.canvas_static("row$pair", ui.Size { w: width.to_f32() * scale, h: scale * 2.0 }) { mut c =>
-            for y in pair * 2..std.num.min(pair * 2 + 2, p.height) {
-                let from: u64 = 0
-                while from < width {
-                    let digit = p.at(from, y)
-                    let to = from + 1
-                    while to < width && p.at(to, y) == digit {
-                        to = to + 1
+    let height = std.num.min(p.height, 62)
+    v.row("columns", ui.Box { h: .Fill }) { mut v =>
+        for part in 0..(width + COLUMNS - 1) / COLUMNS {
+            let first = part * COLUMNS
+            let count = std.num.min(COLUMNS, width - first)
+            v.canvas_static("part$part", ui.Size { w: count.to_f32() * scale, h: height.to_f32() * scale }) { mut c =>
+                for x in first..first + count {
+                    let ground = most_common(p, x)
+                    let left = (x - first).to_f32() * scale
+                    bar(mut c, left, 0.0, scale, height.to_f32() * scale, colours[ground.to_u64() % 10])
+                    let from: u64 = 0
+                    while from < height {
+                        let digit = p.at(x, from) & 0x0Fu8
+                        let to = from + 1
+                        while to < height && p.at(x, to) & 0x0Fu8 == digit {
+                            to = to + 1
+                        }
+                        if digit != ground {
+                            bar(mut c, left, from.to_f32() * scale, scale, (to - from).to_f32() * scale, colours[digit.to_u64() % 10])
+                        }
+                        from = to
                     }
-                    let colour = colours[(digit & 0x0Fu8).to_u64() % 10]
-                    bar(mut c, from.to_f32() * scale, (y - pair * 2).to_f32() * scale, (to - from).to_f32() * scale, scale, colour)
-                    from = to
                 }
             }
         }
@@ -675,4 +807,53 @@ pub fn face(mut c: ui.canvas.Ctx, mood: str) {
         _ => [".KK...KK.", ".KK...KK.", ".........", ".........", ".........", "K.......K", ".K.....K.", "..KKKKK..", "........."],
     }
     sprite(mut c, 4.5, 5.0, 1.25, marks)
+}
+
+// ---- Logo ----
+
+/// Rectangles of the logo that one canvas takes.
+priv const LOGO_PART: u64 = 250
+
+/// Steps from one small drop of the logo to the next.
+priv const BEAD_LIFE: u64 = 46
+
+priv fn logo_bar(mut c: ui.canvas.Ctx, b: [u16; 5], down: f32, unit: f32) {
+    let ink = rgb(LOGO_INKS[b[4].to_u64()])
+    bar(mut c, b[0].to_f32() * unit, (b[1].to_f32() + down) * unit, b[2].to_f32() * unit, b[3].to_f32() * unit, ink)
+}
+
+/// The words Visual and Blood with the drop between them, `unit` points for each pixel. The small
+/// drop comes loose and falls out of `room`, unless `is_still`.
+pub fn logo(mut v: ui.View<Msg>, unit: f32, room: f32, age: u64, is_still: bool, has_art: bool) {
+    let size = ui.Size { w: LOGO_WIDTH.to_f32() * unit, h: LOGO_HEIGHT.to_f32() * unit }
+    v.stack("logo", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        if has_art {
+            let i = if unit == 2.0 { LOGO_ART } else { LOGO_ART + 1 }
+            v.image("words", size, ui.ImageId { raw: i.to_u32() + 1u32 })
+        } else {
+            for part in 0..(LOGO_BARS.len + LOGO_PART - 1) / LOGO_PART {
+                v.stack_ix(part, ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v => logo_part(mut v, part, size, unit) }
+            }
+        }
+        v.canvas_static("bead", size) { mut c =>
+            let t = if is_still { 0 } else { age % BEAD_LIFE }
+            // It hangs for a while, and then it falls faster and faster.
+            let fallen = t - std.num.min(t, 22)
+            let down = (fallen * fallen).to_f32() * 0.25
+            for b in LOGO_BEAD {
+                if (b[1].to_f32() + b[3].to_f32() + down) * unit <= room {
+                    logo_bar(mut c, b, down, unit)
+                }
+            }
+        }
+    }
+    v.decorative()
+}
+
+priv fn logo_part(mut v: ui.View<Msg>, part: u64, size: ui.Size, unit: f32) {
+    v.canvas_static("part", size) { mut c =>
+        for i in part * LOGO_PART..std.num.min((part + 1) * LOGO_PART, LOGO_BARS.len) {
+            logo_bar(mut c, LOGO_BARS[i], 0.0, unit)
+        }
+    }
 }

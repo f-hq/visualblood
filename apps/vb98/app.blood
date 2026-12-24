@@ -2,26 +2,28 @@
 namespace vb98
 
 @derive(Copy, Eq, Hash, Show)
-pub enum App { Dungeon, Snake, Mines, Probes, Grep, Runaway, Pad, About }
+pub enum App { Welcome, Dungeon, Snake, Mines, Probes, Grep, Runaway, Pad, About }
 
-pub const APPS: [App; 8] = [.Dungeon, .Snake, .Mines, .Probes, .Grep, .Runaway, .Pad, .About]
+pub const APPS: [App; 9] = [.Welcome, .Dungeon, .Snake, .Mines, .Probes, .Grep, .Runaway, .Pad, .About]
 
 pub fn App.index(a: App) -> u64 {
     match a {
-        .Dungeon => 0,
-        .Snake => 1,
-        .Mines => 2,
-        .Probes => 3,
-        .Grep => 4,
-        .Runaway => 5,
-        .Pad => 6,
-        .About => 7,
+        .Welcome => 0,
+        .Dungeon => 1,
+        .Snake => 2,
+        .Mines => 3,
+        .Probes => 4,
+        .Grep => 5,
+        .Runaway => 6,
+        .Pad => 7,
+        .About => 8,
     }
 }
 
 /// The name under the icon, in the taskbar and in the Start menu.
 pub fn App.title(a: App) -> str {
     match a {
+        .Welcome => "Visual Blood",
         .Dungeon => "Dungeon 3D",
         .Snake => "Blood Snake 98",
         .Mines => "BloodSweeper 98",
@@ -78,6 +80,12 @@ pub enum Msg {
     PickNeedle(u64)
     Search
     Launch
+    /// The tabs and the buttons of the Welcome window.
+    Tab(u64)
+    StartRace
+    Quirk(u64)
+    Attack(u64)
+    Specimen(u64)
     /// Shows the program of a window in the scratchpad.
     ViewSource(App)
     ToggleList
@@ -135,7 +143,7 @@ pub fn App.program(a: App) -> Option<u64> {
         .Probes => .Some(4),
         .Grep => .Some(5),
         .Runaway => .Some(6),
-        .Pad | .About => .None,
+        .Welcome | .Pad | .About => .None,
     }
 }
 
@@ -232,8 +240,8 @@ pub struct Offset {
 }
 
 /// The number of the Recycle Bin among the icons.
-pub const BIN: u64 = 8
-pub const ICONS: u64 = 9
+pub const BIN: u64 = 9
+pub const ICONS: u64 = 10
 
 /// The menu of a right click.
 @derive(Copy, Eq)
@@ -246,7 +254,7 @@ pub struct ContextMenu {
 
 /// A program that runs once. The page times it like a frame of a game.
 @derive(Copy, Eq)
-pub enum Job { Probes, Pad, Runaway }
+pub enum Job { Probes, Pad, Runaway, Fib, Quirk, Attack, Check, Specimen }
 
 /// What the page tells the desktop, which has no clock and cannot see its own file.
 @derive(Copy, Eq)
@@ -261,6 +269,10 @@ pub struct Facts {
 pub struct Desktop {
     /// The desktop has a window of its own and no browser around it.
     pub is_native: bool = false,
+    /// The window tells when a key goes up. A page always does.
+    pub hears_releases: bool = false,
+    /// The window has every picture of `art`.
+    pub has_art: bool = false,
     /// The picture of the wallpaper in a native window. A page keeps its own.
     pub wallpaper: ui.ImageId = ui.ImageId.none(),
     /// Windows that are open, in the order of the taskbar.
@@ -270,12 +282,12 @@ pub struct Desktop {
     pub start_open: bool = false,
     pub is_off: bool = false,
     /// Where an icon was dropped. The others stand in the grid.
-    pub spots: [Option<Offset>; 9] = [Option.None; 9],
+    pub spots: [Option<Offset>; 10] = [Option.None; 10],
     pub selected: Option<u64> = .None,
     pub menu: Option<ContextMenu> = .None,
     pub notice: Option<Notice> = .None,
     /// How far each window is from its own place, by the number of its application.
-    pub moved: [Offset; 8] = [Offset {}; 8],
+    pub moved: [Offset; 9] = [Offset {}; 9],
     /// The same for the front window while it is dragged.
     pub drag: Offset = Offset {},
     /// The scratchpad covers the whole desk.
@@ -304,6 +316,7 @@ pub struct Desktop {
     pub runaway: str = "Contained",
     pub search: Search,
     pub pad: Scratchpad,
+    pub intro: Intro,
     priv jobs: Vec<Job> = [],
     priv timed: Option<Job> = .None,
 
@@ -323,6 +336,7 @@ pub fn Desktop.new(reduced: bool) -> Desktop {
         mines: Game.new(vb98.sources.MINES),
         search: Search.new(vb98.sources.GREP),
         pad: Scratchpad.new(),
+        intro: Intro.new(),
     }
 }
 
@@ -336,7 +350,7 @@ pub fn Desktop.front(s: Desktop) -> Option<App> {
 }
 
 pub fn Desktop.has_work(s: Desktop) -> bool {
-    s.dungeon.has_work() || s.snake.has_work() || s.mines.has_work() || s.search.has_work() || !s.jobs.is_empty()
+    s.dungeon.has_work() || s.snake.has_work() || s.mines.has_work() || s.search.has_work() || s.intro.race.search.has_work() || !s.jobs.is_empty()
 }
 
 /// Makes the next VBA call that a window asked for, and nothing else. `us` is the time that the call
@@ -346,6 +360,7 @@ pub fn Desktop.work(mut s: Desktop, us: u32, now_ms: u64) -> bool {
     s.snake.time(us, now_ms)
     s.mines.time(us, now_ms)
     s.search.time(us)
+    s.intro.race.search.time(us)
     s.time_job(us)
     if s.dungeon.work() {
         s.report_game(.Dungeon)
@@ -355,6 +370,8 @@ pub fn Desktop.work(mut s: Desktop, us: u32, now_ms: u64) -> bool {
         s.report_game(.Mines)
     } else if s.search.work() {
         s.report_game(.Grep)
+    } else if s.intro.race.search.work() {
+        // The window shows what came of it.
     } else if !s.jobs.is_empty() {
         let job = s.jobs.remove(0) ?? Job.Pad
         s.timed = .Some(job)
@@ -362,6 +379,23 @@ pub fn Desktop.work(mut s: Desktop, us: u32, now_ms: u64) -> bool {
             .Probes => s.run_probes(),
             .Pad => s.run_pad(),
             .Runaway => s.run_runaway(),
+            .Fib => s.intro.race.fib = .Some(run_program(vb98.sources.FIBONACCI, .None, 100_000_000)),
+            .Quirk => {
+                let all = quirks()
+                s.intro.quirk.play(all[s.intro.quirk.which].source, s.events)
+            },
+            .Attack => {
+                let all = attacks()
+                s.intro.attack.play(all[s.intro.attack.which].source, s.events)
+            },
+            .Check => {
+                let all = specimens()
+                s.intro.specimen.errors = .Some(check_program(all[s.intro.specimen.which].source))
+            },
+            .Specimen => {
+                let all = specimens()
+                s.intro.specimen.play(all[s.intro.specimen.which].source, s.events)
+            },
         }
     } else {
         return false
@@ -376,6 +410,11 @@ priv fn Desktop.time_job(mut s: Desktop, us: u32) {
     match job {
         .Probes => s.probes_us = us,
         .Pad => s.pad.us = us,
+        .Fib => s.intro.race.fib_us = us,
+        .Quirk => s.intro.quirk.us = us,
+        .Attack => s.intro.attack.us = us,
+        .Check => s.intro.specimen.check_us = us,
+        .Specimen => s.intro.specimen.us = us,
         .Runaway => {
             let took = "${milliseconds_text(us)} ms"
             s.runaway = "${s.runaway} after $took"
@@ -451,6 +490,11 @@ priv fn Desktop.report_game(mut s: Desktop, a: App) {
 
 priv fn Desktop.walk(mut s: Desktop, keys: u32) {
     s.dungeon.ask([keys.to_i32(), 0i32])
+}
+
+/// Stops walking in every direction whose key is no longer down.
+pub fn Desktop.hold_only(mut s: Desktop, keys: u32) {
+    s.held = s.held & keys
 }
 
 /// Starts the picture timer when something moves and it is not running yet.
@@ -600,7 +644,7 @@ priv fn Desktop.wake(mut s: Desktop, mut cmds: ui.Cmds<Msg>) {
                 s.search.ask()
             }
         },
-        .Runaway | .Pad | .About => {},
+        .Welcome | .Runaway | .Pad | .About => {},
     }
     if s.drips && !s.reduced && !s.drips_running {
         s.drips_running = true
@@ -817,7 +861,7 @@ pub fn Desktop.handle(mut s: Desktop, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .CloseMenu => s.menu = .None,
         .Arrange => {
             s.menu = .None
-            s.spots = [Option.None; 9]
+            s.spots = [Option.None; 10]
         },
         .Refresh => {
             s.menu = .None
@@ -914,6 +958,25 @@ pub fn Desktop.handle(mut s: Desktop, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ToggleFlags => s.flagging = !s.flagging,
         .RunProbes => s.ask_job(.Probes),
         .Launch => s.ask_job(.Runaway),
+        .Tab(i) => s.intro.tab = i,
+        .StartRace => {
+            s.intro.race.is_asked = true
+            s.intro.race.search.ask()
+            s.ask_job(.Fib)
+        },
+        .Quirk(i) => {
+            s.intro.quirk = Outcome { which: i }
+            s.ask_job(.Quirk)
+        },
+        .Attack(i) => {
+            s.intro.attack = Outcome { which: i }
+            s.ask_job(.Attack)
+        },
+        .Specimen(i) => {
+            s.intro.specimen = Outcome { which: i }
+            s.ask_job(.Check)
+            s.ask_job(.Specimen)
+        },
         .Needle(change) => {
             let _ = s.search.field.apply_change(change)
         },

@@ -345,13 +345,15 @@ target/vb98-native
 
 | System | State |
 |---|---|
-| Windows 11 x86-64 | `vb98.exe` builds: one file of 2,938,368 bytes. Its Direct3D 12 code drew the desktop on an NVIDIA graphics card, without a window and with exit code 0. A real window is untested, because the SSH session of the test machine has no screen |
+| Windows 11 x86-64 | `vb98.exe` builds: one file of 3,158,528 bytes. Its Direct3D 12 code drew the desktop on an NVIDIA graphics card, without a window and with exit code 0. An earlier build ran in a real window. This one has not yet, because the SSH session of the test machine has no screen |
 | Linux arm64 | Builds. Without the window libraries it says so and ends with exit code 2, which is all that was tried here |
 | macOS | Untested |
 
 - **Windows** needs nothing but its own files and `VCRUNTIME140.dll`, which Microsoft's Visual C++ runtime installs. [The script](../tools/build-vb98-native.sh) builds on a Windows machine over SSH: `VB_REF_HOST=<ssh alias> tools/build-vb98-native.sh --windows`.
 - **Linux** needs `wgpu_native`, FreeType, HarfBuzz, Fontconfig, xkbcommon, and Wayland or XCB, with their headers when it is built.
-- **Mouse and keys on Windows.** Blood 0.0.21 does not report the right mouse button and the release of a key there. Ctrl and a click, or Shift and F10, open the menus of a right click. A held key walks on with each repeat of the keyboard, and only the last key that was pressed repeats.
+- **Mouse and keys on Windows.** Blood 0.0.21 does not report the right mouse button and the release of a key there. [keyboard.blood](../apps/vb98-native/keyboard.blood) asks Windows for both, and only while the desktop has the focus. This part is untested with a real mouse and keyboard. Ctrl and a click, or Shift and F10, also open the menus of a right click. On Linux a held key walks on with each repeat of the keyboard.
+- **Direct3D takes 4,096 strokes for a frame** and drops the rest, which are the topmost ones. Icons, the logo and the name on the Start menu are therefore pictures in a native window. The logo, the dungeon and the open Start menu together need at most 2,243 strokes in a test that walks through the dungeon.
+- **Stalls.** The program writes a line to the error output for each message that takes 100 ms or more: `vb98.exe 2> log.txt`.
 - **Access.** The program may read the clock and write to the terminal. The package `vb98` in it still has no capability.
 
 ## Reproducible builds

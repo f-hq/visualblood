@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/visual-blood-logo.svg" alt="Visual Blood" width="596">
+</p>
+
 # Visual Blood
 
 Visual Blood is a planned interpreter for classic Visual Basic, written in [Blood](https://blood-lang.org/).

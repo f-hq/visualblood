@@ -22,7 +22,20 @@ SOURCES = {
     "HELLO": "tests/examples/hello.bas",
     "GREP": "bench/cases/vbgrep/vbgrep.bas",
     "FIBONACCI": "bench/cases/fib_recursive/fib_batch.bas",
+    # The small programs of the Welcome window.
+    "ROUNDING": "apps/vb98/programs/rounding.bas",
+    "TRUTH": "apps/vb98/programs/truth.bas",
+    "NOTHING_KNOWN": "apps/vb98/programs/null.bas",
+    "BYREF": "apps/vb98/programs/byref.bas",
+    "OVERFLOW": "apps/vb98/programs/overflow.bas",
+    "LETTERS": "apps/vb98/programs/letters.bas",
+    "DECLARE": "apps/vb98/programs/declare.bas",
+    "SHELL": "apps/vb98/programs/shell.bas",
+    "FOREVER": "apps/vb98/programs/forever.bas",
+    "MEMORY": "apps/vb98/programs/memory.bas",
+    "FIB_TEN": "tests/examples/fibonacci.bas",
 }
+LETTER_PAIRS = "tests/fixtures/letters/pairs.json"
 EXCEL = "tests/probes/observations/vba71-win64-excel-en-SG.json"
 
 
@@ -32,6 +45,12 @@ def literal(text: str) -> str:
     while f'"{marks}' in text:
         marks += "#"
     return f'r{marks}"{text}"{marks}'
+
+
+def upper_in_excel(letter: str) -> str:
+    pairs = json.loads((ROOT / LETTER_PAIRS).read_text(encoding="utf-8"))["upper"]
+    table = dict(pair.split(">") for line in pairs for pair in line.split())
+    return chr(int(table[f"{ord(letter):X}"], 16))
 
 
 def render() -> str:
@@ -53,6 +72,9 @@ def render() -> str:
         f"pub const EXCEL_ROWS: [str; {len(rows)}] = [",
         *(f"    {literal(row)}," for row in rows),
         "]",
+        "",
+        f"/// What Excel made of `é` with `UCase`, from {LETTER_PAIRS}.",
+        f'pub const EXCEL_LETTER: str = "{upper_in_excel("é")}"',
     ]
     return "\n".join(out) + "\n"
 

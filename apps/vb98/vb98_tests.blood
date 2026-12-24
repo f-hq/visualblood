@@ -158,10 +158,10 @@ test "every window opens, waits in the taskbar and closes" {
             r.press("Minimize")
             assert r.desktop.front().is_none()
         }
-        assert r.desktop.open.len() == 8
+        assert r.desktop.open.len() == APPS.len
         r.launch(.Pad)
         r.press("Close")
-        assert r.desktop.open.len() == 7
+        assert r.desktop.open.len() == APPS.len - 1
     }
 }
 
@@ -410,7 +410,7 @@ test "an icon is selected by a click, opens by two, and can be moved" {
     let r = Rig.open(1280.0, 800.0)
     let from = r.icon("vbgrep 98")
     r.click_at(from.x + 40.0, from.y + 20.0, 0u32)
-    assert r.desktop.selected == .Some(4) && r.desktop.front().is_none()
+    assert r.desktop.selected == .Some(App.Grep.index()) && r.desktop.front().is_none()
     // Enter opens what is selected.
     r.key(13i32)
     assert r.desktop.front() == .Some(.Grep)
@@ -490,8 +490,8 @@ test "a press on a window does not reach what is under it" {
     r.desktop.moved[App.Probes.index()] = Offset { x: -5000.0, y: -5000.0 }
     r.surface.win.invalidate()
     r.wait(50)
-    // The note under the table lies over the icon of the macro.
-    let under = r.icon("Runaway Macro")
+    // The table lies over the icon of the search.
+    let under = r.icon("vbgrep 98")
     let (x, y) = (under.x + 40.0, under.y + 20.0)
     assert x < 388.0 && y < 480.0
     r.click_at(x, y, 0u32)
@@ -499,7 +499,7 @@ test "a press on a window does not reach what is under it" {
     r.click_at(x, y, 1u32)
     assert r.desktop.menu.is_none()
     r.drag(x, y, 300.0, 50.0)
-    assert r.icon("Runaway Macro").x == under.x
+    assert r.icon("vbgrep 98").x == under.x
 }
 
 test "the runaway macro halts at its budget" {
@@ -670,4 +670,162 @@ test "a search program that does not compile says so" {
     while s.work() {}
     assert s.failure.contains("Module1.bas:2:") && s.matches == ""
     assert grouped("41600") == "41,600" && grouped("42") == "42" && grouped("1234567") == "1,234,567"
+}
+
+test "the Welcome window opens on its key and shows five tabs" {
+    for size in [ui.Size { w: 1280.0, h: 800.0 }, ui.Size { w: 390.0, h: 844.0 }] {
+        let r = Rig.open(size.w, size.h)
+        r.key(WELCOME_KEY.to_i32())
+        assert r.desktop.front() == .Some(.Welcome)
+        let names = if size.w < 700.0 { SHORT_TABS } else { TABS }
+        for i in 0..names.len {
+            r.press(names[i])
+            assert r.desktop.intro.tab == i
+            for c in 0..r.surface.controls.len() {
+                let control = r.surface.controls[c]
+                assert control.x >= -0.5 && control.x + control.w <= size.w + 0.5
+            }
+        }
+        r.press("< Back")
+        assert r.desktop.intro.tab == 3
+        r.press("Next >")
+        assert r.desktop.intro.tab == 4
+        r.press("Close")
+        assert r.desktop.front().is_none() && r.desktop.open.is_empty()
+        r.launch(.Welcome)
+    }
+}
+
+test "the race of the Welcome window gives the right answers" {
+    let r = Rig.open(1280.0, 800.0)
+    r.launch(.Welcome)
+    r.press("Run Live Race")
+    let race = r.desktop.intro.race
+    assert race.search.failure == "" && race.search.matches == RACE_LINES && race.search.search_us == 1250u32
+    let .Some(fib) = race.fib else {
+        assert false
+        return
+    }
+    assert fib.ok && fib.output.trim() == RACE_SUM && race.fib_us == 1250u32
+}
+
+test "every quirk of the Welcome window gives what Excel gave" {
+    let r = Rig.open(1280.0, 800.0)
+    r.launch(.Welcome)
+    r.press("Faithfully Cursed")
+    let all = quirks()
+    for i in 0..all.len() {
+        assert all[i].excel != ""
+        r.press(all[i].name)
+        let .Some(report) = r.desktop.intro.quirk.report else {
+            assert false
+            return
+        }
+        assert report.ok && report.output.trim() == all[i].excel
+    }
+    r.press("Open the 12 Cursed Probes")
+    assert r.desktop.front() == .Some(.Probes)
+}
+
+test "every attack of the Welcome window is stopped" {
+    let r = Rig.open(1280.0, 800.0)
+    r.launch(.Welcome)
+    r.press("Sandbox")
+    let all = attacks()
+    let codes: [str; 4] = ["VB4001", "VB2920", "VB5002", "VB5004"]
+    let exits: [u8; 4] = [5u8, 6u8, 5u8, 5u8]
+    for i in 0..all.len() {
+        r.press(all[i].name)
+        let .Some(report) = r.desktop.intro.attack.report else {
+            assert false
+            return
+        }
+        assert !report.ok && report.diagnostics.contains(codes[i]) && report.code == exits[i]
+    }
+    // The desktop still answers.
+    r.press("Play")
+    r.press("Launch Dungeon 3D")
+    assert r.desktop.front() == .Some(.Dungeon)
+}
+
+test "the X-Ray checks a program and runs it" {
+    let r = Rig.open(1280.0, 800.0)
+    r.launch(.Welcome)
+    r.press("X-Ray")
+    let outputs: [str; 3] = ["Hello, Visual Blood", "2 and 4", "55"]
+    let all = specimens()
+    for i in 0..all.len() {
+        r.press(all[i].name)
+        assert r.desktop.intro.specimen.errors == .Some("") && r.desktop.intro.specimen.check_us == 1250u32
+        let .Some(report) = r.desktop.intro.specimen.report else {
+            assert false
+            return
+        }
+        assert report.ok && report.output.trim() == outputs[i]
+    }
+}
+
+test "a native window walks while a key is down, and stops with it" {
+    let r = Rig.open(1280.0, 800.0)
+    r.desktop.is_native = true
+    r.desktop.hears_releases = true
+    r.launch(.Dungeon)
+    r.key(ui.engine.HOST_KEY_RIGHT)
+    r.wait(400)
+    // No pause until the keyboard repeats the key.
+    let turning = r.desktop.dungeon.state.clone()
+    r.wait(100)
+    assert r.desktop.dungeon.state != turning
+    r.desktop.hold_only(LEFT)
+    r.wait(50)
+    let stopped = r.desktop.dungeon.state.clone()
+    r.wait(300)
+    assert r.desktop.dungeon.state == stopped
+}
+
+/// Direct3D takes 4096 strokes for a frame and drops the rest, which are the topmost ones.
+test "a native window stays far below the strokes that Direct3D takes" {
+    let r = Rig.open(1280.0, 800.0)
+    r.desktop.is_native = true
+    r.desktop.has_art = true
+    r.desktop.reduced = false
+    r.launch(.Welcome)
+    r.launch(.Dungeon)
+    // The logo, the dungeon and the Start menu together.
+    let most = 0u32
+    for i in 0..130 {
+        r.key(ui.engine.HOST_KEY_RIGHT)
+        // Every tenth step walks, so that the walls come near.
+        if i % 10 == 9 { r.key(ui.engine.HOST_KEY_UP) }
+        r.wait(33)
+        r.desktop.start_open = true
+        r.surface.win.invalidate()
+        r.wait(10)
+        most = std.num.max(most, r.strokes())
+    }
+    assert most > 1000u32
+    assert most < 2500u32
+    // Every window at once, with the dungeon in front.
+    r.desktop.start_open = false
+    r.surface.win.invalidate()
+    r.wait(10)
+    for a in APPS {
+        r.launch(a)
+    }
+    r.launch(.Dungeon)
+    assert r.strokes() < 3600u32
+}
+
+test "the pictures of a native window have their sizes at every zoom" {
+    for zoom in [1.0f32, 1.25, 1.5, 2.0] {
+        for i in 0..ART {
+            let a = art(i, zoom)
+            assert a.width > 0 && a.height > 0 && a.pixels.len() == a.width * a.height
+            let painted: u64 = 0
+            for p in a.pixels {
+                if p != 0u32 { painted = painted + 1 }
+            }
+            assert painted * 10 > a.pixels.len()
+        }
+    }
 }

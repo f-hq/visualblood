@@ -166,7 +166,9 @@ async function desktop() {
   await page.reads("0 imports \u00b7 Pure Blood");
   await page.until(`painted.some((t) => /^\\d{1,2}:\\d\\d [AP]M$/.test(t))`, "the clock");
 
-  // The dungeon is open from the start.
+  await page.reads("Welcome to Visual Blood");
+  await page.click("Play");
+  await page.click("Launch Dungeon 3D");
   await page.reads("raycaster3d.bas compiled once, in ");
   await page.shot("dungeon");
   const start = await page.picture();
@@ -218,6 +220,52 @@ async function desktop() {
   // Three windows are on the desk, and all of them can be seen.
   await page.reads("Blood Snake 98 - Sheet1");
   await page.shot("three-windows");
+}
+
+/** Opens a tab of the Welcome window and presses its buttons. Each one shows what comes of it. */
+async function tab(page, name, runs) {
+  await page.click(name);
+  for (const [button, ...words] of runs) {
+    await page.click(button);
+    for (const text of words) await page.until(`painted.includes(${JSON.stringify(text)})`, `${button} shows ${text}`);
+  }
+}
+
+/** The window that opens first: every button of its five tabs, and its way out and back. */
+async function welcome() {
+  const page = await Page.open("/", 1280, 800, false, true);
+  await ready(page);
+  await page.reads("Welcome to Visual Blood");
+  await page.reads("Classic Visual Basic, written in Blood. Zero host imports.");
+  await page.click("Run Live Race");
+  await page.reads("2,118 lines, right. ");
+  await page.reads("676,500, right. ");
+  await page.shot("welcome-speed");
+  await tab(page, "Faithfully Cursed", [
+    ["CInt(2.5) and CInt(3.5)", "2 and 4", "MATCH"], ["CInt(True)", "-1", "MATCH"], ["Null + 1", "<Null>", "MATCH"],
+    ["ByRef and (x)", "11 and 10", "MATCH"], ["2000 * 365", "Error 6", "MATCH"], [`UCase("\u00e9")`, "\u00c9", "MATCH"],
+  ]);
+  await page.reads("114/114 Excel");
+  await page.shot("welcome-cursed");
+  await tab(page, "Sandbox", [
+    ["Call Windows (Declare)", "VB4001"], ["Start a program (Shell)", "VB2920"], ["Loop forever", "VB5002"], ["Fill the memory", "VB5004"],
+  ]);
+  await page.shot("welcome-sandbox");
+  await tab(page, "X-Ray", [["Hello", "Hello, Visual Blood"], ["Banker's Round", "2 and 4"], ["Fibonacci(10)", "55"]]);
+  await page.until(`painted.some((t) => /^0 errors, \\d+\\.\\d\\d ms$/.test(t))`, "the check finds no errors");
+  await page.shot("welcome-xray");
+  await page.click("Next >");
+  await page.reads("Every window has a button that shows its source.");
+  await page.shot("welcome-play");
+  await page.click("Close");
+  await page.until(`!painted.includes("Welcome to Visual Blood")`, "the desktop is free");
+  await page.open("Visual Blood");
+  await page.reads("Welcome to Visual Blood");
+  await page.click("Close");
+  // The icon brings it back too.
+  await sleep(500);
+  await page.press(await page.icon("Visual Blood"), "left", 2);
+  await page.reads("Welcome to Visual Blood");
 }
 
 async function programs() {
@@ -379,6 +427,19 @@ async function phone() {
   const page = await Page.open("/", 390, 844, true, true);
   await ready(page);
   assert.equal(await page.eval("document.documentElement.scrollWidth"), 390);
+  await page.click("Run Live Race");
+  await page.reads("676,500, right. ");
+  await page.shot("phone-welcome-speed");
+  await tab(page, "Cursed", [["CInt(True)", "MATCH"]]);
+  await page.shot("phone-welcome-cursed");
+  await tab(page, "Sandbox", [["Loop forever", "VB5002"]]);
+  await page.shot("phone-welcome-sandbox");
+  await tab(page, "X-Ray", [["Fibonacci(10)", "55"]]);
+  await page.shot("phone-welcome-xray");
+  await page.click("Play");
+  await page.shot("phone-welcome-play");
+  await page.click("Close");
+  await page.click("Dungeon 3D");
   await page.reads("VBA frame ");
   const start = await page.picture();
   await page.click("Up");
@@ -441,12 +502,12 @@ async function play(open, inTurns) {
   try {
     browser = await open();
     const late = new Promise((_, failed) => { bell = setTimeout(() => failed(Error("the check took more than 90 seconds")), 90_000); });
-    const parts = [desktop, programs, mouse, phone];
+    const parts = [desktop, welcome, programs, mouse, phone];
     // Only the page in front gets frames and keys in Firefox.
     const all = inTurns ? (async () => { for (const part of parts) await part(); })() : Promise.all(parts.map((part) => part()));
     await Promise.race([late, all]);
     assert.deepEqual(browser.problems, [], "the console stays empty");
-    console.log(`Browser check in ${browser.version}: PASS (games, programs, mouse and phone, no console errors)`);
+    console.log(`Browser check in ${browser.version}: PASS (games, the Welcome window, programs, mouse and phone, no console errors)`);
     return true;
   } catch (error) {
     console.error(error, browser?.problems ?? []);

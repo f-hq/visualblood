@@ -45,6 +45,7 @@ The two WebAssembly modules import nothing.
 |---|---|
 | `demo/web`, the page that starts `vb98.wasm`, and the VBA programs | Our own code, MIT |
 | The two pixel fonts in [demo/web/font.mjs](demo/web/font.mjs) | Drawn for this project, MIT. They hold no data of another font |
+| The logo in [assets](assets/visual-blood-logo.svg) and in the desktop | Drawn for this project in [tools/render_logo.py](tools/render_logo.py), MIT. Its letters are from no font |
 | `abi.js`, `editor.js`, `host.js`, `render.js`, `trap.js` and `window.js` next to it | Blood package `ui.web` 0.1.0, MIT, Copyright (c) 2026 Anomaly. [apps/vb98/build.sh](apps/vb98/build.sh) adds one line to `window.js`, and the others are unchanged. [demo/web/serve.sh](demo/web/serve.sh) adds [the license](demo/web/BLOOD-LICENSE.txt) |
 
 No fonts, images or scripts are loaded from other sites.

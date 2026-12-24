@@ -10,6 +10,9 @@ priv const CODE: [str; 4] = ["Lucida Console", "Menlo", "DejaVu Sans Mono", "Lib
 priv const REGULAR: u8 = 0u8
 priv const BOLD: u8 = 3u8
 
+/// How `ui` marks the right button in an event of the pointer.
+priv const RIGHT_CLICK: u32 = 65536u32
+
 /// What the wallpaper was painted for.
 @derive(Copy, Eq)
 priv struct Painted {
@@ -45,11 +48,9 @@ priv fn set_font(mut window: ui.Window, face: u8, families: [str], weight: u8) n
     }
 }
 
-/// The wallpaper for a window of this size, as bytes of red, green, blue and opacity.
-priv fn wallpaper(p: Painted) -> Vec<u8> {
-    let pixels: Vec<u32> = Vec.filled(p.width * p.height, 0u32)
-    vb98.wallpaper(p.width, p.height, p.zoom, mut pixels)
-    let bytes = Vec.with_capacity<u8>(pixels.len() * 4)
+/// Pixels as bytes of red, green, blue and opacity.
+priv fn as_bytes(pixels: [u32]) -> Vec<u8> {
+    let bytes = Vec.with_capacity<u8>(pixels.len * 4)
     for pixel in pixels {
         bytes.push((pixel & 0xFFu32).to_u8())
         bytes.push(((pixel >> 8u32) & 0xFFu32).to_u8())
@@ -59,28 +60,57 @@ priv fn wallpaper(p: Painted) -> Vec<u8> {
     bytes
 }
 
+/// Gives the window every picture that `vb98.art` paints. The first one gets the id 1, because the
+/// window has no pictures before them.
+priv fn set_art(mut window: ui.Window, zoom: f32, is_first: bool) -> bool needs { ui.WindowHost } {
+    let fits = true
+    for i in 0..vb98.ART {
+        let a = vb98.art(i, zoom)
+        let wanted = ui.ImageId { raw: i.to_u32() + 1u32 }
+        let old = if is_first { ui.ImageId.none() } else { wanted }
+        let made = window.replace_image(old, as_bytes(a.pixels), a.width, a.height)
+        fits = fits && made == wanted
+    }
+    fits
+}
+
+/// A turn that takes longer than this is a stall that a visitor can see.
+priv const STALL_MS: u64 = 100
+
 /// Runs until the window closes. Returns 2 if this machine cannot open one.
-priv fn run() -> u8 needs { ui.WindowHost, std.sys.Clock } {
+priv fn run() -> u8 needs { ui.WindowHost, User32, std.sys.Clock, std.sys.Stdio } {
+    ask_for_fine_timers()
     let runner = ui.app.Runner.open<ui.app.Main, vb98.Msg>()
     defer runner.close()
     let desktop = vb98.Desktop.new(false)
     desktop.is_native = true
+    desktop.hears_releases = hears_releases()
     desktop.learn(1u32, minute_of_day())
     let painted = Painted {}
     let has_fonts = false
+    let button = RightButton {}
     loop {
         let goes_on = runner.next(
             mut desktop,
             |_s, mut sh| {
                 sh.window(ui.app.MAIN, "Visual Blood 98", 1280.0, 800.0)
-                sh.at("welcome", 0, .Open(.Dungeon))
+                sh.at("welcome", 0, .Open(.Welcome))
                 sh.every("clock", std.time.millis(5000), .LookAtClock)
             },
             |_w, s, mut v| vb98.draw(s, mut v),
             |mut s, move msg, mut cmds| {
+                let start = std.sys.Clock.now()
                 s.learn(1u32, minute_of_day())
+                if s.hears_releases {
+                    s.hold_only(held_directions())
+                }
                 s.handle(move msg, mut cmds)
                 work(mut s)
+                // `vb98.exe 2> log.txt` keeps these lines.
+                let ms = (std.sys.Clock.now() - start) / 1_000_000
+                if ms >= STALL_MS {
+                    std.sys.Stdio.eprintln("vb98: one message took $ms ms")
+                }
             },
         )
         // The runner would try again and again.
@@ -91,6 +121,16 @@ priv fn run() -> u8 needs { ui.WindowHost, std.sys.Clock } {
             return 0u8
         }
         let .Some(info) = runner.window(ui.app.MAIN) else { continue }
+        if button.pressed() is .Some(at) {
+            let x = std.f32.floor(at.x.to_f32() / info.scale * 16.0).to_i32()
+            let y = std.f32.floor(at.y.to_f32() / info.scale * 16.0).to_i32()
+            if x >= 0i32 && y >= 0i32 && x.to_f32() < info.w * 16.0 && y.to_f32() < info.h * 16.0 {
+                let _ = runner.with_window(ui.app.MAIN, |mut window| {
+                    let _ = window.post_event(ui.engine.EV_DOWN, RIGHT_CLICK, x, y)
+                    let _ = window.post_event(ui.engine.EV_UP, RIGHT_CLICK, x, y)
+                })
+            }
+        }
         let wanted = Painted {
             width: std.f32.floor(info.w * info.scale + 0.5).to_u64(),
             height: std.f32.floor(info.h * info.scale + 0.5).to_u64(),
@@ -99,26 +139,34 @@ priv fn run() -> u8 needs { ui.WindowHost, std.sys.Clock } {
         if wanted == painted || wanted.width == 0 || wanted.height == 0 {
             continue
         }
+        let is_new_zoom = wanted.zoom != painted.zoom
         painted = wanted
-        let picture = wallpaper(wanted)
+        let pixels: Vec<u32> = Vec.filled(wanted.width * wanted.height, 0u32)
+        vb98.wallpaper(wanted.width, wanted.height, wanted.zoom, mut pixels)
+        let picture = as_bytes(pixels)
         let old = desktop.wallpaper
         let made = old
+        let has_art = desktop.has_art
         let _ = runner.with_window(ui.app.MAIN, |mut window| {
             if !has_fonts {
                 set_font(mut window, vb98.SANS, SANS, REGULAR)
                 set_font(mut window, vb98.SANS_BOLD, SANS, BOLD)
                 set_font(mut window, vb98.CODE_FACE, CODE, REGULAR)
             }
+            if is_new_zoom {
+                has_art = set_art(mut window, wanted.zoom, !has_fonts)
+            }
             made = window.replace_image(old, picture, wanted.width, wanted.height)
         })
         has_fonts = true
         desktop.wallpaper = made
+        desktop.has_art = has_art
         runner.invalidate(ui.app.MAIN)
     }
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
-    let code = provide { ui.WindowHost } { run() }
+    let code = provide { ui.WindowHost, User32 } { run() }
     if code != 0u8 {
         std.sys.Stdio.eprintln("vb98: this machine cannot open a window. docs/COMPATIBILITY.md names what it needs.")
     }
