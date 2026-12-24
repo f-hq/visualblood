@@ -1,0 +1,266 @@
+/// Starts a compiled program with texts from the command line, shows what it did, and gives
+/// the exit code. `vb run` and the programs that `vb build` makes both go through here, so
+/// they answer alike.
+namespace launch
+
+pub const EXIT_USAGE: u8 = 2u8
+pub const EXIT_INVALID: u8 = 3u8
+pub const EXIT_LIMIT: u8 = 5u8
+pub const EXIT_FAILURE: u8 = 70u8
+
+/// One argument for the entry procedure, in command-line order.
+pub enum EntryArg {
+    Text { text: str },
+    /// The argument is the text of this file.
+    File { path: str },
+}
+
+/// Largest `--max-storage-bytes`. VBA counts text in a signed 32-bit Long.
+pub const MAX_STORAGE_BYTES: u64 = 2_147_483_647
+
+/// Value of a numeric option. The error is a message for the user.
+pub fn parse_count(name: str, text: Option<str>, max: u64) -> Result<Option<u64>, str> {
+    let .Some(digits) = text else { return .Ok(.None) }
+    let count = try {
+        std.num.parse_u64(digits)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0u64,
+    }
+    if count == 0 {
+        return .Err("$name needs a positive number, got '$digits'")
+    }
+    if count > max {
+        return .Err("$name must be at most $max")
+    }
+    .Ok(.Some(count))
+}
+
+pub fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vb: failed writing stdout")
+            EXIT_FAILURE
+        },
+    }
+}
+
+/// Text for stdout: what the program printed, then the value a Function returned.
+/// The value gets a newline unless it already ends with one.
+fn render_run(output: str, value: Option<engine.VbaValue>) -> str {
+    let text = output.clone()
+    if value is .Some(v) {
+        let shown = engine.vba_display(v)
+        text.push(shown)
+        if !shown.ends_with("\n") {
+            text.push("\n")
+        }
+    }
+    text
+}
+
+pub fn print_diagnostics(diagnostics: [engine.Diagnostic]) needs { std.sys.Stdio } {
+    for d in diagnostics {
+        std.sys.Stdio.eprintln(d.format())
+    }
+}
+
+/// Shows what a program did, and gives the exit code.
+pub fn report(outcome: engine.RunOutcome) -> u8 needs { std.sys.Stdio } {
+    match outcome {
+        .Completed { output, value } => write_stdout(render_run(output, value)),
+        .Failed { diagnostics } => {
+            print_diagnostics(diagnostics.view_of())
+            engine.exit_code_for_diagnostics(diagnostics.view_of())
+        },
+    }
+}
+
+// ---- Files --------------------------------------------------------------
+
+/// Reads at most one byte more than `limit`, so that the reader behind it can see
+/// and report an oversized file while a huge or endless one is never read whole.
+pub fn read_bounded(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer {
+        // The data is already read, so a failed close changes nothing.
+        let _ = try std.sys.Fs.close(move fd)
+    }
+    read_open(fd, limit)?
+}
+
+/// `read_bounded` for a file that is already open.
+priv fn read_open(fd: std.os.Fd, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The size is only a hint: a device or a pipe has none, and a file can grow.
+    let size = (try std.sys.Fs.size(fd)).unwrap_or(0)
+    let data = std.bytes.Bytes.with_capacity(std.num.min(size, limit) + 1)
+    while data.len() <= limit && std.sys.Fs.read_some(fd, mut data)? > 0 {}
+    data.truncate(limit + 1)
+    data
+}
+
+/// Smallest file that is mapped. Below it, a read costs less than a map.
+priv const MIN_MAPPED_BYTES: u64 = 262_144
+
+/// Maps a large regular file, and reads at most one byte over the limit of anything else.
+/// It opens the file once, because a pipe gives its bytes only once.
+priv fn map_or_read(path: str, limit: u64) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer {
+        // The map stays, and other data is already read. A failed close changes nothing.
+        let _ = try std.sys.Fs.close(move fd)
+    }
+    let size = (try std.sys.Fs.size(fd)).unwrap_or(0)
+    if size >= MIN_MAPPED_BYTES && size <= limit {
+        // A system or a file that allows no map is read like a small one.
+        if move (try std.sys.Fs.mmap_ro_fd(fd)) is .Ok(map) {
+            return move map
+        }
+    }
+    std.ReadMap.from_bytes(read_open(fd, limit)?)
+}
+
+/// Reports an argument that is not UTF-8, and gives the exit code.
+priv fn refuse_text(arg: EntryArg) -> u8 needs { std.sys.Stdio } {
+    let name = if arg is .File { path } { "'$path'" } else { "an argument" }
+    std.sys.Stdio.eprintln("vb: $name is not valid UTF-8 text")
+    EXIT_INVALID
+}
+
+// ---- Runs ---------------------------------------------------------------
+
+priv fn close_all(move maps: Vec<std.ReadMap>) {
+    for map in move maps {
+        // The outcome holds copies, so a failed close changes nothing.
+        let _ = (try std.ReadMap.close(move map)).is_ok()
+    }
+}
+
+/// Runs a program on the texts of the command line, and gives the exit code. A large file
+/// is mapped, so the program reads it where the system keeps it, without a copy. A file may
+/// be as large as the storage that the program has for its variables.
+///
+/// `run` gives the index of the first text that is not UTF-8 when there is one.
+pub fn run_on_texts(
+    args: [EntryArg],
+    limits: engine.Limits,
+    run: |[[u8]]| -> Result<engine.RunOutcome, u64>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let maps: Vec<std.ReadMap> = []
+    defer {
+        close_all(move maps)
+    }
+    for arg in args {
+        match arg {
+            .Text { text } => maps.push(std.ReadMap.from_vec(std.bytes.of_str(text))),
+            .File { path } => {
+                let problem = match try map_or_read(path, limits.max_storage_bytes) {
+                    .Ok(map) => {
+                        maps.push(move map)
+                        if std.ReadMap.len(maps[maps.len() - 1]) <= limits.max_storage_bytes {
+                            continue
+                        }
+                        maps.len() - 1
+                    },
+                    .Err(_) => maps.len(),
+                }
+                // The first bad file is the one to report, and nothing has checked the
+                // text of the earlier ones yet.
+                for i in 0..problem {
+                    if !std.bytes.is_valid_utf8(std.ReadMap.view_of(maps[i])) {
+                        return refuse_text(args[i])
+                    }
+                }
+                if problem == maps.len() {
+                    std.sys.Stdio.eprintln("vb: cannot read '$path'")
+                    return EXIT_INVALID
+                }
+                std.sys.Stdio.eprintln("vb: '$path' exceeds the storage limit of ${limits.max_storage_bytes} bytes; see --max-storage-bytes")
+                return EXIT_LIMIT
+            },
+        }
+    }
+    let texts: Vec<[u8]> = []
+    for map in maps {
+        texts.push(std.ReadMap.view_of(map))
+    }
+    match run(texts.view_of()) {
+        .Ok(outcome) => report(outcome),
+        .Err(index) => refuse_text(args[index]),
+    }
+}
+
+/// Command line of a program that `vb build` made.
+priv struct NativeArgs {
+    entry_args: Vec<EntryArg>,
+    limits: engine.Limits,
+}
+
+priv const NATIVE_USAGE: str = "usage: PROGRAM [--arg TEXT | --arg-file FILE]... [--max-instructions N] [--max-storage-bytes N]\n"
+
+/// Parses the arguments of a native program, whose limits are `defaults`. The error is a
+/// message for the user.
+priv fn parse_native(args: [str], defaults: engine.Limits) -> Result<NativeArgs, str> {
+    let entry_args: Vec<EntryArg> = []
+    let max_instructions: Option<str> = .None
+    let max_storage_bytes: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len {
+        let name = args[i]
+        if name != "--arg" && name != "--arg-file" && name != "--max-instructions" && name != "--max-storage-bytes" {
+            return .Err(if name.starts_with("-") { "unknown option '$name'" } else { "unexpected argument '$name'; use --arg TEXT or --arg-file FILE" })
+        }
+        if i + 1 >= args.len {
+            return .Err("$name needs ${if name == "--arg" { "a text" } else if name == "--arg-file" { "a file path" } else { "a number" }}")
+        }
+        let value = args[i + 1].clone()
+        i = i + 2
+        match name {
+            "--arg" => entry_args.push(.Text { text: move value }),
+            "--arg-file" => entry_args.push(.File { path: move value }),
+            _ => {
+                let is_steps = name == "--max-instructions"
+                if (if is_steps { max_instructions.is_some() } else { max_storage_bytes.is_some() }) {
+                    return .Err("$name given more than once")
+                }
+                if is_steps {
+                    max_instructions = .Some(move value)
+                } else {
+                    max_storage_bytes = .Some(move value)
+                }
+            },
+        }
+    }
+    let steps = parse_count("--max-instructions", max_instructions, std.u64.MAX)?
+    let bytes = parse_count("--max-storage-bytes", max_storage_bytes, MAX_STORAGE_BYTES)?
+    let limits = engine.Limits {
+        max_instructions: steps ?? defaults.max_instructions,
+        max_storage_bytes: bytes ?? defaults.max_storage_bytes,
+        ..defaults
+    }
+    .Ok(NativeArgs { entry_args: move entry_args, limits })
+}
+
+/// `main` of a program that `vb build` made. `run` is the program.
+pub fn run_native(
+    args: [str],
+    defaults: engine.Limits,
+    run: |[[u8]], engine.Limits| -> Result<engine.RunOutcome, u64>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len == 1 && (args[0] == "--help" || args[0] == "-h") {
+        return write_stdout(NATIVE_USAGE)
+    }
+    match parse_native(args, defaults) {
+        .Ok(parsed) => {
+            let limits = parsed.limits
+            run_on_texts(parsed.entry_args.view_of(), limits, |texts| run(texts, limits))
+        },
+        .Err(message) => {
+            std.sys.Stdio.eprintln("vb: $message")
+            std.sys.Stdio.eprintln(NATIVE_USAGE)
+            EXIT_USAGE
+        },
+    }
+}

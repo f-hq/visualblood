@@ -1,0 +1,594 @@
+/// Writes the body of one procedure: its blocks in the order of the source, with loops and
+/// branches around them.
+namespace codegen
+
+/// What all functions of a program share.
+struct Unit {
+    prog: engine.Program,
+    facts: Vec<Facts>,
+    /// Source lines of each module, or none.
+    sources: Vec<Vec<str>>,
+}
+
+/// Where control goes after an instruction or a block.
+@derive(Copy)
+enum Exit {
+    Next,
+    Goto { to: u64 },
+    /// The Boolean decides. Its text is in `cond`, and the opposite in `unless`.
+    Branch { yes: u64, no: u64 },
+    /// The function has returned, or the text jumps already.
+    Gone,
+}
+
+/// Something that the text around a place opened.
+@derive(Copy)
+priv enum Around {
+    /// The current part of a list of parts.
+    Part { list: u64 },
+    Loop { header: u64, key: u64 },
+    /// A `loop` that runs once, so that `break` can jump over the parts up to `label`.
+    Skip { label: u64, key: u64 },
+}
+
+/// Parts that follow one another. Each starts with the block that names it.
+priv struct Parts {
+    labels: Vec<u64>,
+    at: u64,
+}
+
+/// A `Skip` from the part `start` up to the part `label`.
+@derive(Copy)
+priv struct SkipRange {
+    label: u64,
+    start: u64,
+}
+
+/// How the text gets from one place to a block.
+@derive(Copy)
+priv enum Way {
+    /// It is what comes next anyway.
+    Falls,
+    Continue,
+    Break { key: u64 },
+    /// `break`, and what comes behind the loop looks where to go on.
+    Leave { key: u64 },
+    /// Needs a `Skip` from the part `start` on.
+    Missing { start: u64 },
+}
+
+struct Body {
+    id: u64,
+    out: Writer,
+    form: Form,
+    /// What an early `return` gives, with a blank in front, or nothing for a Sub.
+    zero: str,
+    temps: u64,
+    /// Last source line that a comment showed.
+    line: u32,
+    used: Banks,
+    written: Banks,
+    /// Whether the function asks for its level.
+    has_level: bool,
+    cond: str,
+    unless: str,
+
+    lists: Vec<Parts>,
+    around: Vec<Around>,
+    skips: Vec<SkipRange>,
+    has_new_skip: bool,
+    /// Order in which the parts appear in the text, by label.
+    placed: Vec<u64>,
+    count: u64,
+    /// For each loop of the text, by key: the blocks that `leave` can name, whether a
+    /// `break` ends it, and the line for its variable.
+    leaves: Vec<Vec<u64>>,
+    breaks: Vec<bool>,
+    holes: Vec<u64>,
+    has_failed: bool,
+}
+
+fn Body.new(u: Unit, id: u64, form: Form) -> Body {
+    let proc = u.prog.procs[id]
+    Body {
+        id,
+        out: Writer { lines: [], depth: 1 },
+        form,
+        zero: match proc.return_kind {
+            .Integer | .Long => " 0",
+            .Double => " 0.0",
+            .Bool => " false",
+            _ => "",
+        },
+        temps: 0,
+        line: 0u32,
+        used: Banks.new(proc),
+        written: Banks.new(proc),
+        has_level: false,
+        cond: "",
+        unless: "",
+        lists: [],
+        around: [],
+        skips: [],
+        has_new_skip: false,
+        placed: [],
+        count: 0,
+        leaves: [],
+        breaks: [],
+        holes: [],
+        has_failed: false,
+    }
+}
+
+// ---- Blocks -------------------------------------------------------------
+
+/// Shows the source line of an instruction above its code.
+priv fn Body.show_line(mut b: Body, u: Unit, at: u64) {
+    let proc = u.prog.procs[b.id]
+    let line = proc.stmt_lines[at]
+    if line == b.line {
+        return
+    }
+    b.line = line
+    let module = proc.module.to_u64()
+    if module < u.sources.len() && line > 0u32 && line.to_u64() <= u.sources[module].len() {
+        let text = comment_text(u.sources[module][line.to_u64() - 1].trim())
+        if !text.is_empty() {
+            b.out.line("// $line: $text")
+        }
+    }
+}
+
+/// Writes the instructions of a block. Those up to one that can fail count together.
+priv fn Body.block(mut b: Body, u: Unit, block: Block) -> Exit {
+    let code = u.prog.procs[b.id].code.view_of()
+    let i = block.from
+    while i < block.to {
+        let end = i
+        while is_simple(code[end]) && end + 1 < block.to {
+            end = end + 1
+        }
+        b.show_line(u, i)
+        b.out.line("if rt.spend(${b.address(u, i)}, ${end + 1 - i}) { return${b.zero} }")
+        while i <= end {
+            b.show_line(u, i)
+            let exit = b.instruction(u, code[i], i)
+            if !(exit is .Next) {
+                return exit
+            }
+            i = i + 1
+        }
+    }
+    .Goto { to: block.to }
+}
+
+fn Body.address(b: Body, u: Unit, at: u64) -> u32 {
+    u.facts[b.id].entry + at.to_u32()
+}
+
+// ---- Loops and branches -------------------------------------------------
+
+/// Writes a procedure with loops and branches. Gives false when its flow does not nest.
+fn Body.structured(mut b: Body, u: Unit, f: Flow) -> bool {
+    if !f.is_nested {
+        return false
+    }
+    // Each round finds the jumps over other parts that need a loop around them. Most
+    // procedures have none.
+    for _ in 0..MAX_ROUNDS {
+        let skips = b.skips.clone()
+        b = Body { skips: move skips, ..Body.new(u, b.id, b.form) }
+        for _ in 0..f.blocks.len() {
+            b.placed.push(0)
+        }
+        let _ = b.parts(u, f, 0, false)
+        if b.has_failed {
+            return false
+        }
+        if !b.has_new_skip {
+            return true
+        }
+        b.order_skips()
+    }
+    false
+}
+
+priv const MAX_ROUNDS: u64 = 12
+
+/// Makes ranges nest that overlap: the one that ends later starts first.
+priv fn Body.order_skips(mut b: Body) {
+    let has_changed = true
+    while has_changed {
+        has_changed = false
+        for i in 0..b.skips.len() {
+            for k in 0..b.skips.len() {
+                let inner = b.skips[i]
+                let outer = b.skips[k]
+                let ends_later = b.placed[outer.label] > b.placed[inner.label]
+                if ends_later && b.placed[outer.start] > b.placed[inner.start] && b.placed[outer.start] < b.placed[inner.label] {
+                    b.skips[k].start = inner.start
+                    has_changed = true
+                }
+            }
+        }
+    }
+    // `placed_before` needs them in the order of their ends.
+    let sorted: Vec<SkipRange> = []
+    while sorted.len() < b.skips.len() {
+        let next: Option<SkipRange> = .None
+        for skip in b.skips {
+            let is_later = sorted.is_empty() || b.placed[skip.label] > b.placed[sorted[sorted.len() - 1].label]
+            let is_sooner = if next is .Some(best) { b.placed[skip.label] < b.placed[best.label] } else { true }
+            if is_later && is_sooner {
+                next = .Some(skip)
+            }
+        }
+        let .Some(found) = next else { break }
+        sorted.push(found)
+    }
+    b.skips = move sorted
+}
+
+/// Writes parts from the block `first` on, with all that follows them. Gives whether the
+/// text never gets to its end.
+priv fn Body.parts(mut b: Body, u: Unit, f: Flow, first: u64, is_loop: bool) -> bool {
+    let list = b.lists.len()
+    b.lists.push(Parts { labels: [first], at: 0 })
+    let ends = false
+    let i: u64 = 0
+    while i < b.lists[list].labels.len() {
+        let label = b.lists[list].labels[i]
+        while b.around.len() > 0 && b.around[b.around.len() - 1] is .Skip { label: until, key } && until == label {
+            if !ends {
+                b.out.line("break")
+            }
+            b.close_loop(key, .Some(list))
+            ends = false
+        }
+        b.lists[list].at = i
+        b.open_skips(label)
+        b.placed[label] = b.count
+        b.count = b.count + 1
+        b.around.push(.Part { list })
+        ends = b.part(u, f, label, is_loop && i == 0)
+        b.around.truncate(b.around.len() - 1)
+        i = i + 1
+    }
+    b.lists.truncate(list)
+    ends
+}
+
+/// Opens the skips that start at a part, the one that ends last first.
+priv fn Body.open_skips(mut b: Body, start: u64) {
+    let labels: Vec<u64> = []
+    for skip in b.skips {
+        if skip.start == start {
+            labels.push(skip.label)
+        }
+    }
+    while !labels.is_empty() {
+        let last: u64 = 0
+        for i in 0..labels.len() {
+            if b.placed_before(labels[last], labels[i]) {
+                last = i
+            }
+        }
+        let label = labels[last]
+        labels.remove(last) ?? 0
+        let key = b.open_loop()
+        b.around.push(.Skip { label, key })
+    }
+}
+
+/// Whether a part came before another one in the last round.
+priv fn Body.placed_before(b: Body, x: u64, y: u64) -> bool {
+    for skip in b.skips {
+        // The ranges are in the order of their ends.
+        if skip.label == x {
+            return true
+        }
+        if skip.label == y {
+            return false
+        }
+    }
+    false
+}
+
+priv fn Body.open_loop(mut b: Body) -> u64 {
+    let hole = b.out.reserve()
+    b.out.open("loop {")
+    b.leaves.push([])
+    b.breaks.push(false)
+    b.holes.push(hole)
+    b.leaves.len() - 1
+}
+
+/// Closes a loop of the text, and sends on what left it for a place further away. `skipped`
+/// is the list with the parts that follow, for a `Skip`.
+priv fn Body.close_loop(mut b: Body, key: u64, skipped: Option<u64>) {
+    b.out.close("}")
+    b.around.truncate(b.around.len() - 1)
+    let targets = b.leaves[key].clone()
+    if targets.is_empty() {
+        return
+    }
+    b.out.fill(b.holes[key], "let leave$key: u64 = 0")
+    if skipped is .Some(list) {
+        b.around.push(.Part { list })
+    }
+    for to in targets {
+        b.out.open("if leave$key == ${to + 1} {")
+        let way = b.way(to, b.around.len(), skipped.is_some())
+        let _ = b.go(to, way)
+        b.out.close("}")
+    }
+    if skipped.is_some() {
+        b.around.truncate(b.around.len() - 1)
+    }
+}
+
+/// Puts blocks behind the current part of the innermost list.
+priv fn Body.follow_with(mut b: Body, blocks: [u64]) {
+    if blocks.len == 0 {
+        return
+    }
+    let list = b.lists.len() - 1
+    let at = b.lists[list].at + 1
+    let old = b.lists[list].labels.clone()
+    let labels: Vec<u64> = []
+    for i in 0..at {
+        labels.push(old[i])
+    }
+    for block in blocks {
+        labels.push(block)
+    }
+    for i in at..old.len() {
+        labels.push(old[i])
+    }
+    b.lists[list].labels = move labels
+}
+
+/// Writes one part. Gives whether its text never gets to its end.
+priv fn Body.part(mut b: Body, u: Unit, f: Flow, first: u64, is_loop: bool) -> bool {
+    let label = first
+    let is_open = is_loop
+    loop {
+        if f.is_header[label] && !is_open {
+            b.follow_with(f.after_loop[label].view_of())
+            let key = b.open_loop()
+            b.around.push(.Loop { header: label, key })
+            let _ = b.parts(u, f, label, true)
+            b.close_loop(key, .None)
+            return !b.breaks[key]
+        }
+        is_open = false
+        b.follow_with(f.after_block[label].view_of())
+        let next: u64 = match b.block(u, f.blocks[label]) {
+            .Gone | .Next => return true,
+            .Goto { to } => f.block_at.get_cloned(to) ?? 0,
+            .Branch { yes, no } => {
+                let y = f.block_at.get_cloned(yes) ?? 0
+                let n = f.block_at.get_cloned(no) ?? 0
+                match b.branch(u, f, y, n) {
+                    .Some(rest) => rest,
+                    .None => return false,
+                }
+            },
+        }
+        if !b.stands_here(f, next) {
+            let way = b.way(next, b.around.len(), false)
+            return b.go(next, way)
+        }
+        label = next
+    }
+}
+
+/// Writes `if` for two ways. Gives the block that goes on behind it at the same depth.
+priv fn Body.branch(mut b: Body, u: Unit, f: Flow, yes: u64, no: u64) -> Option<u64> {
+    let yes_falls = !b.stands_here(f, yes) && b.way(yes, b.around.len(), false) is .Falls
+    let no_falls = !b.stands_here(f, no) && b.way(no, b.around.len(), false) is .Falls
+    if yes_falls && no_falls {
+        return .None
+    }
+    // The short way out comes first, and the rest needs no `else`.
+    let swaps = yes_falls || (!no_falls && b.is_short(f, no) && !b.is_short(f, yes))
+    let cond = if swaps { b.unless.clone() } else { b.cond.clone() }
+    let first = if swaps { no } else { yes }
+    let second = if swaps { yes } else { no }
+    b.out.open("if $cond {")
+    let ends = b.arm(u, f, first)
+    if yes_falls || no_falls {
+        b.out.close("}")
+        return .None
+    }
+    if ends {
+        b.out.close("}")
+        return .Some(second)
+    }
+    b.out.close("} else {")
+    b.out.depth = b.out.depth + 1
+    let _ = b.arm(u, f, second)
+    b.out.close("}")
+    .None
+}
+
+/// Whether a block stands at its only jump, which is here. The jump back to the start of a
+/// loop is none.
+priv fn Body.stands_here(b: Body, f: Flow, to: u64) -> bool {
+    if f.is_header[to] {
+        for a in b.around {
+            if a is .Loop { header, .. } && header == to {
+                return false
+            }
+        }
+    }
+    f.is_inline[to]
+}
+
+/// Whether the way to a block is only a jump or a return.
+priv fn Body.is_short(b: Body, f: Flow, to: u64) -> bool {
+    !b.stands_here(f, to) || (f.next[to].is_empty() && f.blocks[to].to - f.blocks[to].from <= 2)
+}
+
+priv fn Body.arm(mut b: Body, u: Unit, f: Flow, to: u64) -> bool {
+    if b.stands_here(f, to) {
+        // The line above belongs to the other way too.
+        let line = b.line
+        let ends = b.parts(u, f, to, false)
+        b.line = line
+        return ends
+    }
+    let way = b.way(to, b.around.len(), false)
+    b.go(to, way)
+}
+
+/// How to get to a block from inside the first `depth` things around this place. `has_more`
+/// tells whether other text follows before the end of the innermost of them.
+priv fn Body.way(b: Body, to: u64, depth: u64, has_more: bool) -> Way {
+    let is_blocked = has_more
+    let i = depth
+    while i > 0 {
+        i = i - 1
+        match b.around[i] {
+            .Part { list } => {
+                let labels = b.lists[list].labels.view_of()
+                let at = b.lists[list].at
+                let found = NONE
+                for k in at + 1..labels.len {
+                    if labels[k] == to {
+                        found = k
+                    }
+                }
+                if found == at + 1 && !is_blocked {
+                    return .Falls
+                }
+                if found != NONE && !b.has_skip(to, i) {
+                    return .Missing { start: labels[at] }
+                }
+                is_blocked = is_blocked || at + 1 < labels.len
+            },
+            .Loop { header, key } => {
+                if header == to {
+                    return if is_blocked { .Continue } else { .Falls }
+                }
+                return match b.way(to, i, false) {
+                    .Falls => .Break { key },
+                    .Missing { start } => .Missing { start },
+                    _ => .Leave { key },
+                }
+            },
+            .Skip { label, key } => {
+                if label == to {
+                    return .Break { key }
+                }
+                return match b.way(to, i, true) {
+                    .Missing { start } => .Missing { start },
+                    _ => .Leave { key },
+                }
+            },
+        }
+    }
+    .Missing { start: NONE }
+}
+
+priv fn Body.has_skip(b: Body, to: u64, depth: u64) -> bool {
+    for i in 0..depth {
+        if b.around[i] is .Skip { label, .. } && label == to {
+            return true
+        }
+    }
+    false
+}
+
+/// Writes the jump. Gives whether the text ends there.
+priv fn Body.go(mut b: Body, to: u64, way: Way) -> bool {
+    match way {
+        .Falls => return false,
+        .Continue => b.out.line("continue"),
+        .Break { key } => {
+            b.breaks[key] = true
+            b.out.line("break")
+        },
+        .Leave { key } => {
+            if !b.leaves[key].contains(to) {
+                b.leaves[key].push(to)
+            }
+            b.breaks[key] = true
+            b.out.line("leave$key = ${to + 1}")
+            b.out.line("break")
+        },
+        .Missing { start } => {
+            if start == NONE {
+                b.has_failed = true
+                return true
+            }
+            b.has_new_skip = true
+            for i in 0..b.skips.len() {
+                if b.skips[i].label == to {
+                    // The first jump comes first in the text.
+                    if b.placed[start] < b.placed[b.skips[i].start] {
+                        b.skips[i].start = start
+                    }
+                    return true
+                }
+            }
+            b.skips.push(SkipRange { label: to, start })
+        },
+    }
+    true
+}
+
+// ---- Steps --------------------------------------------------------------
+
+/// Writes a procedure as a loop over its blocks, for errors and jumps that go anywhere.
+fn Body.stepped(mut b: Body, u: Unit) {
+    let proc = u.prog.procs[b.id]
+    let blocks = find_blocks(proc.code.view_of(), resume_places(proc).view_of())
+    b.out.line("let pc: u32 = ${b.address(u, 0)}")
+    b.out.open("loop {")
+    b.out.open("match pc {")
+    for block in blocks {
+        b.out.open("${b.address(u, block.from)} => {")
+        b.line = 0u32
+        match b.block(u, block) {
+            .Gone | .Next => {},
+            .Goto { to } => b.out.line("pc = ${b.address(u, to)}"),
+            .Branch { yes, no } => {
+                let line = "pc = if ${b.cond} { ${b.address(u, yes)} } else { ${b.address(u, no)} }"
+                b.out.line(line)
+            },
+        }
+        b.out.close("},")
+    }
+    b.out.line("_ => return${b.zero},")
+    b.out.close("}")
+    b.out.close("}")
+}
+
+/// Places where `Resume` or `On Error Resume Next` can go on.
+priv fn resume_places(proc: engine.ProcCode) -> Vec<bool> {
+    let places: Vec<bool> = []
+    let retries = false
+    for instr in proc.code {
+        places.push(false)
+        retries = retries || instr is .ResumeRetry
+    }
+    for k in 0..proc.stmt_starts.len() {
+        let from = proc.stmt_starts[k].to_u64()
+        // The last instruction ends the procedure, so it is where the last statement goes on.
+        let to = if k + 1 < proc.stmt_starts.len() { proc.stmt_starts[k + 1].to_u64() } else { proc.code.len() - 1 }
+        let can_fail = false
+        for i in from..std.num.max(to, from + 1) {
+            can_fail = can_fail || !is_simple(proc.code[i])
+        }
+        if can_fail {
+            places[to] = true
+            places[from] = places[from] || retries
+        }
+    }
+    // Code in front of the first statement counts to it.
+    if !proc.stmt_starts.is_empty() {
+        places[proc.stmt_starts[0].to_u64()] = true
+    }
+    places
+}

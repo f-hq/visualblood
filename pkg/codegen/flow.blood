@@ -1,0 +1,308 @@
+/// Control flow of a procedure: its blocks, and how loops and branches nest in it.
+namespace codegen
+
+/// Instructions that run one after another, `[from, to)`.
+@derive(Copy)
+struct Block {
+    from: u64,
+    to: u64,
+}
+
+struct Flow {
+    blocks: Vec<Block>,
+    /// Block that starts at an instruction.
+    block_at: Map<u64, u64>,
+    /// Blocks that a block goes to: at most two.
+    next: Vec<Vec<u64>>,
+    /// Place of each reachable block in an order where a block comes before those it goes to,
+    /// apart from jumps back. `NONE` for a block that nothing reaches.
+    rank: Vec<u64>,
+    /// Blocks in that order.
+    order: Vec<u64>,
+    /// Nearest block that every way to a block passes.
+    above: Vec<u64>,
+    /// First block of the innermost loop around a block, or `NONE`.
+    loop_of: Vec<u64>,
+    /// Loop around a loop, by first block.
+    outer: Vec<u64>,
+    is_header: Vec<bool>,
+    /// Blocks that follow a block, or a loop, with all its branches.
+    after_block: Vec<Vec<u64>>,
+    after_loop: Vec<Vec<u64>>,
+    /// Blocks that stand where the only jump to them is.
+    is_inline: Vec<bool>,
+    /// Whether loops have one way in, so that the source can show them.
+    is_nested: bool,
+}
+
+const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Whether an instruction never goes on.
+fn is_end(instr: engine.Instr) -> bool {
+    match instr {
+        .ReturnVoid | .ReturnLong { .. } | .ReturnBool { .. } | .ReturnStr { .. } | .ReturnDouble { .. } | .ReturnVar { .. }
+        | .RaiseError { .. } | .ErrRaise { .. } | .DenyNative { .. } | .ResumeRetry | .ResumeNext | .ResumeLabel { .. } => true,
+        _ => false,
+    }
+}
+
+/// Splits code into blocks. `also` marks more places where a block has to start.
+fn find_blocks(code: [engine.Instr], also: [bool]) -> Vec<Block> {
+    let starts: Vec<bool> = []
+    for i in 0..code.len {
+        starts.push(i == 0 || (i < also.len && also[i]))
+    }
+    for i in 0..code.len {
+        if engine.jump_target(code[i]) is .Some(target) {
+            starts[target.to_u64()] = true
+        }
+        let ends = is_end(code[i]) || (engine.jump_target(code[i]).is_some() && !(code[i] is .SetHandler { .. }))
+        if ends && i + 1 < code.len {
+            starts[i + 1] = true
+        }
+    }
+    let blocks: Vec<Block> = []
+    let from: u64 = 0
+    for i in 1..code.len + 1 {
+        if i == code.len || starts[i] {
+            blocks.push(Block { from, to: i })
+            from = i
+        }
+    }
+    blocks
+}
+
+/// Works out how the blocks of a procedure nest.
+fn study_flow(code: [engine.Instr]) -> Flow {
+    let blocks = find_blocks(code, [])
+    let block_at = Map.new<u64, u64>()
+    for i in 0..blocks.len() {
+        block_at.insert(blocks[i].from, i)
+    }
+    let next: Vec<Vec<u64>> = []
+    for block in blocks {
+        let last = code[block.to - 1]
+        let targets: Vec<u64> = []
+        if !is_end(last) {
+            if !(last is .Jump { .. }) {
+                targets.push(block_at.get_cloned(block.to) ?? 0)
+            }
+            if !(last is .SetHandler { .. }) && engine.jump_target(last) is .Some(target) {
+                targets.push(block_at.get_cloned(target.to_u64()) ?? 0)
+            }
+        }
+        next.push(move targets)
+    }
+    let count = blocks.len()
+    let f = Flow {
+        blocks: move blocks,
+        block_at: move block_at,
+        next: move next,
+        rank: filled(count),
+        order: [],
+        above: filled(count),
+        loop_of: filled(count),
+        outer: filled(count),
+        is_header: [],
+        after_block: [],
+        after_loop: [],
+        is_inline: [],
+        is_nested: true,
+    }
+    for _ in 0..count {
+        f.is_header.push(false)
+        f.is_inline.push(false)
+        f.after_block.push([])
+        f.after_loop.push([])
+    }
+    f.rank_blocks()
+    let before = f.find_before()
+    f.find_above(before)
+    f.find_loops(before)
+    if f.is_nested {
+        f.place_blocks(code, before)
+    }
+    f
+}
+
+priv fn filled(count: u64) -> Vec<u64> {
+    let all: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count {
+        all.push(NONE)
+    }
+    all
+}
+
+/// Orders the reachable blocks, without recursion.
+priv fn Flow.rank_blocks(mut f: Flow) {
+    let seen: Vec<bool> = []
+    let taken: Vec<u64> = []
+    for _ in 0..f.blocks.len() {
+        seen.push(false)
+        taken.push(0)
+    }
+    let path: Vec<u64> = [0]
+    let done: Vec<u64> = []
+    seen[0] = true
+    while !path.is_empty() {
+        let at = path[path.len() - 1]
+        // The jump comes before the next instruction, so that the latter gets the lower rank.
+        let left = f.next[at].len() - taken[at]
+        if left == 0 {
+            done.push(at)
+            path.truncate(path.len() - 1)
+            continue
+        }
+        taken[at] = taken[at] + 1
+        let to = f.next[at][left - 1]
+        if !seen[to] {
+            seen[to] = true
+            path.push(to)
+        }
+    }
+    for i in 0..done.len() {
+        let block = done[done.len() - 1 - i]
+        f.rank[block] = i
+        f.order.push(block)
+    }
+}
+
+/// Reachable blocks that go to each block.
+priv fn Flow.find_before(f: Flow) -> Vec<Vec<u64>> {
+    let before: Vec<Vec<u64>> = []
+    for _ in 0..f.blocks.len() {
+        before.push([])
+    }
+    for from in f.order {
+        for to in f.next[from] {
+            if !before[to].contains(from) {
+                before[to].push(from)
+            }
+        }
+    }
+    before
+}
+
+/// The usual fixed point over the order.
+priv fn Flow.find_above(mut f: Flow, before: Vec<Vec<u64>>) {
+    f.above[0] = 0
+    let has_changed = true
+    while has_changed {
+        has_changed = false
+        for i in 1..f.order.len() {
+            let block = f.order[i]
+            let found = NONE
+            for from in before[block] {
+                if f.above[from] == NONE {
+                    continue
+                }
+                found = if found == NONE { from } else { f.meet(found, from) }
+            }
+            if f.above[block] != found {
+                f.above[block] = found
+                has_changed = true
+            }
+        }
+    }
+}
+
+priv fn Flow.meet(f: Flow, a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while x != y {
+        while f.rank[x] > f.rank[y] {
+            x = f.above[x]
+        }
+        while f.rank[y] > f.rank[x] {
+            y = f.above[y]
+        }
+    }
+    x
+}
+
+priv fn Flow.is_above(f: Flow, a: u64, b: u64) -> bool {
+    let x = b
+    while f.rank[x] > f.rank[a] {
+        x = f.above[x]
+    }
+    x == a
+}
+
+/// Finds the loops: a jump back goes to a block that is above it.
+priv fn Flow.find_loops(mut f: Flow, before: Vec<Vec<u64>>) {
+    // Outer loops come first, so an inner one overwrites the blocks that it holds.
+    for i in 0..f.order.len() {
+        let header = f.order[i]
+        let left: Vec<u64> = []
+        for from in before[header] {
+            if f.rank[from] >= i {
+                if !f.is_above(header, from) {
+                    f.is_nested = false
+                    return
+                }
+                left.push(from)
+            }
+        }
+        if left.is_empty() {
+            continue
+        }
+        f.is_header[header] = true
+        f.outer[header] = f.loop_of[header]
+        f.loop_of[header] = header
+        while !left.is_empty() {
+            let block = left[left.len() - 1]
+            left.truncate(left.len() - 1)
+            if f.loop_of[block] == header {
+                continue
+            }
+            f.loop_of[block] = header
+            for from in before[block] {
+                left.push(from)
+            }
+        }
+    }
+}
+
+priv fn Flow.is_in_loop(f: Flow, block: u64, header: u64) -> bool {
+    let at = f.loop_of[block]
+    while at != NONE {
+        if at == header {
+            return true
+        }
+        at = f.outer[at]
+    }
+    false
+}
+
+/// Decides for each block whether it stands at its only jump, or behind the block or the loop
+/// from which all ways to it come.
+priv fn Flow.place_blocks(mut f: Flow, code: [engine.Instr], before: Vec<Vec<u64>>) {
+    for i in 1..f.order.len() {
+        let block = f.order[i]
+        let ahead: u64 = 0
+        for from in before[block] {
+            if f.rank[from] < i {
+                ahead = ahead + 1
+            }
+        }
+        let parent = f.above[block]
+        // The outermost loop that holds the parent and not the block.
+        let left_loop = NONE
+        let at = f.loop_of[parent]
+        while at != NONE && !f.is_in_loop(block, at) {
+            left_loop = at
+            at = f.outer[at]
+        }
+        // A bare return is as short as a jump to it.
+        let is_return = f.blocks[block].to - f.blocks[block].from == 1 && is_end(code[f.blocks[block].from])
+        // So is what leaves the procedure from inside a loop.
+        let is_way_out = ahead == 1 && is_end(code[f.blocks[block].to - 1])
+        if is_return || is_way_out || (ahead == 1 && left_loop == NONE) {
+            f.is_inline[block] = true
+        } else if left_loop != NONE {
+            f.after_loop[left_loop].push(block)
+        } else {
+            f.after_block[parent].push(block)
+        }
+    }
+}

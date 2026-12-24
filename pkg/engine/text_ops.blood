@@ -292,18 +292,17 @@ priv fn Vm.put_value(mut vm: Vm, place: TextPlace, move v: VbaValue) {
 }
 
 /// Runs a library function. Its arguments move out of their places and back, so that none
-/// is copied.
-fn Vm.builtin(mut vm: Vm, prog: Program, call: BuiltinCall) -> Result<(), Fault> {
+/// is copied. `regs` has the register of each argument.
+fn Vm.library(mut vm: Vm, call: BuiltinCall, regs: [u16]) -> Result<(), Fault> {
     let b = vm.frames[vm.top].bases
     if call.id == .Rnd || call.id == .Randomize {
-        return vm.random(prog, call)
+        return vm.random(call, regs)
     }
-    let regs = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs.view_of()
-    let count = call.arg_count.to_u64()
+    let count = regs.len
     // No function takes more than 4 arguments, so nothing here needs the heap.
     let places: [Option<TextPlace>; 4] = [.None, .None, .None, .None]
     for i in 0..count {
-        places[i] = vm.place_of(TextSource { bank: call.bank(i), reg: regs[call.arg_start.to_u64() + i] })?
+        places[i] = vm.place_of(TextSource { bank: call.bank(i), reg: regs[i] })?
     }
     let args: [VbaValue; 4] = [.Empty, .Empty, .Empty, .Empty]
     let text_at = text_argument(call.id, count)
@@ -314,7 +313,7 @@ fn Vm.builtin(mut vm: Vm, prog: Program, call: BuiltinCall) -> Result<(), Fault>
             let twin = first_twin(places, i)
             if twin < i { args[twin].clone() } else { vm.take_value(place) }
         } else {
-            vm.load_ref(vm.refs[b.refs + regs[call.arg_start.to_u64() + i].to_u64()])?
+            vm.load_ref(vm.refs[b.refs + regs[i].to_u64()])?
         }
         read = read + value_text_bytes(v)
         args[i] = move v
@@ -364,11 +363,10 @@ fn Vm.builtin(mut vm: Vm, prog: Program, call: BuiltinCall) -> Result<(), Fault>
 }
 
 /// `Rnd` and `Randomize`. The state belongs to the VM, so it stays between calls.
-priv fn Vm.random(mut vm: Vm, prog: Program, call: BuiltinCall) -> Result<(), Fault> {
+priv fn Vm.random(mut vm: Vm, call: BuiltinCall, regs: [u16]) -> Result<(), Fault> {
     let b = vm.frames[vm.top].bases
-    if call.arg_count > 0u8 {
-        let regs = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs.view_of()
-        let reg = regs[call.arg_start.to_u64()].to_u64()
+    if regs.len > 0 {
+        let reg = regs[0].to_u64()
         let v: VbaValue = if call.bank(0) == .Text { .Str(vm.strs[b.strs + reg].clone()) } else { vm.vars[b.vars + reg].clone() }
         let changed: Result<u32, VbaRuntimeErr> = if call.id == .Rnd {
             match vba_csng(v) {
@@ -395,18 +393,17 @@ priv fn Vm.random(mut vm: Vm, prog: Program, call: BuiltinCall) -> Result<(), Fa
     vm.store_var(b.vars + call.dst.to_u64(), .Single(random_value(vm.random_state)))
 }
 
-/// `Array`.
-fn Vm.collect_array(mut vm: Vm, prog: Program, dst: u16, arg_start: u32, count: u16) -> Result<(), Fault> {
+/// `Array` of the values in these Var registers.
+fn Vm.collect_array(mut vm: Vm, dst: u16, regs: [u16]) -> Result<(), Fault> {
     let b = vm.frames[vm.top].bases
-    let regs = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs.view_of()
-    let size = count.to_u64() * VALUE_BYTES
-    for i in 0..count.to_u64() {
-        size = size + value_text_bytes(vm.vars[b.vars + regs[arg_start.to_u64() + i].to_u64()])
+    let size = regs.len * VALUE_BYTES
+    for reg in regs {
+        size = size + value_text_bytes(vm.vars[b.vars + reg.to_u64()])
     }
     vm.reserve(size)?
-    let elements: Vec<VbaValue> = Vec.with_capacity(count.to_u64())
-    for i in 0..count.to_u64() {
-        match accept_value(.Empty, vm.vars[b.vars + regs[arg_start.to_u64() + i].to_u64()].clone()) {
+    let elements: Vec<VbaValue> = Vec.with_capacity(regs.len)
+    for reg in regs {
+        match accept_value(.Empty, vm.vars[b.vars + reg.to_u64()].clone()) {
             .Ok(v) => elements.push(v.clone()),
             .Err(e) => return .Err(vba_fault(e)),
         }

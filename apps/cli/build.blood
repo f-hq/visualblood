@@ -1,0 +1,300 @@
+/// `vb build`: turns a program into a native one.
+///
+/// `codegen` writes the program as Blood source into a new folder, the Blood compiler makes
+/// an executable from it, and that takes its place at the end in one step. So a build that
+/// fails leaves nothing behind.
+namespace cli
+
+/// The build failed for a reason that is not in the program.
+priv const EXIT_BUILD: u8 = 1u8
+
+/// Compiler version for the generated code. It is the one that the engine needs.
+priv const TOOLCHAIN: str = "0.0.21"
+
+priv const BUILD_OPTIONS: [str; 7] = ["--module", "--entry", "--max-instructions", "--max-storage-bytes", "-o", "--output", "--opt"]
+
+/// Files and options of `vb build`.
+priv struct BuildArgs {
+    file: FileArgs,
+    /// Folder for the Blood source, or "" for one with the name of the program.
+    emit_dir: Option<str>,
+}
+
+/// Whether a path names something that `vb build` reads.
+priv fn is_source_file(path: str) -> bool {
+    is_office_file(path) || has_extension(path, ".bas") || has_extension(path, ".cls") || has_extension(path, ".vbp") || has_extension(path, ".vbs")
+}
+
+/// Parses the arguments of `vb build`. The error is a message for the user.
+priv fn parse_build_args(args: [str]) -> Result<BuildArgs, str> {
+    let rest: Vec<str> = []
+    let emit_dir: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len {
+        if args[i] != "--emit-blood" {
+            rest.push(args[i].clone())
+            i = i + 1
+            continue
+        }
+        if emit_dir.is_some() {
+            return .Err("--emit-blood given more than once")
+        }
+        // The folder is optional, and a source file is none.
+        let has_dir = i + 1 < args.len && !args[i + 1].starts_with("-") && !is_source_file(args[i + 1])
+        emit_dir = .Some(if has_dir { args[i + 1].clone() } else { "" })
+        i = i + (if has_dir { 2 } else { 1 })
+    }
+    let file = parse_file_args("build", rest.view_of(), BUILD_OPTIONS)?
+    if file.opt is .Some(level) && level != "0" && level != "2" && level != "3" {
+        return .Err("--opt must be 0, 2 or 3, got '$level'")
+    }
+    .Ok(BuildArgs { file: move file, emit_dir })
+}
+
+/// Name of the program: the first file without its folder and its extension.
+priv fn program_name(path: str) -> str {
+    let name = path[folder_of(path).len()..path.len()].clone()
+    let end = name.len()
+    for i in 1..name.len() {
+        if name.byte(i) == 0x2Eu8 {
+            end = i
+        }
+    }
+    name[0..end].clone()
+}
+
+priv fn is_windows() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("OS") == .Some("Windows_NT")
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(path)).unwrap_or(false)
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.list(path)).is_ok()
+}
+
+// ---- Folders of the engine ----------------------------------------------
+
+/// Folder above a path, or `.None` at the top.
+priv fn parent_of(path: str) -> Option<str> {
+    let end: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == 0x2Fu8 || path.byte(i) == 0x5Cu8 {
+            end = i
+        }
+    }
+    if end == 0 { .None } else { .Some(path[0..end].clone()) }
+}
+
+/// Finds the source of the engine: `VB_ENGINE_DIR`, or `pkg/engine` in a folder above the
+/// program `vb` or above the current folder.
+priv fn find_engine() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("VB_ENGINE_DIR") is .Some(dir) && !dir.is_empty() {
+        let whole = (try std.sys.Fs.resolve(dir)).unwrap_or(dir.clone())
+        return if has_engine(whole) { .Some(move whole) } else { .None }
+    }
+    let starts: Vec<str> = [
+        (try std.sys.Process.self_path()).unwrap_or(""),
+        (try std.sys.Fs.resolve(".")).unwrap_or(""),
+    ]
+    for start in starts {
+        let at: Option<str> = .Some(start.clone())
+        while at is .Some(dir) {
+            let found = "$dir/pkg/engine"
+            if !dir.is_empty() && has_engine(found) {
+                return .Some(found)
+            }
+            at = parent_of(dir)
+        }
+    }
+    .None
+}
+
+/// Whether a folder has the engine, with the launcher beside it.
+priv fn has_engine(dir: str) -> bool needs { std.sys.Fs } {
+    exists("$dir/native.blood") && exists("$dir/../launch/launch.blood")
+}
+
+/// Copies the source files of a package. Its tests stay behind.
+priv fn copy_package(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(to)?
+    for entry in std.sys.Fs.list(from)? {
+        if entry.name.ends_with(".blood") && !entry.name.ends_with("_tests.blood") {
+            let _ = std.sys.Fs.copy_file("$from/${entry.name}", "$to/${entry.name}")?
+        }
+    }
+}
+
+// ---- Build --------------------------------------------------------------
+
+/// Writes the generated workspace with copies of the engine and the launcher.
+priv fn write_workspace(files: [codegen.File], engine_dir: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    copy_package(engine_dir, "$to/engine")?
+    copy_package("$engine_dir/../launch", "$to/launch")?
+    for file in files {
+        std.sys.Fs.make_dir_all("$to/${folder_of(file.path)}")?
+        std.sys.Fs.write("$to/${file.path}", std.bytes.of_str(file.text))?
+    }
+}
+
+/// Makes a new folder of its own among the temporary files of the system.
+priv fn make_temp_dir() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let base = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"
+    let (pid, nonce) = std.sys.Fs.temp_seed("vb-build")
+    let path = "$base/vb-build-$pid-$nonce"
+    std.sys.Fs.create_dir_mode(path, 448u32)?
+    path
+}
+
+/// Says that a folder cannot be used, and gives the exit code.
+priv fn refuse_folder(dir: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vb: '${printable(dir)}' is not empty and has no program from --emit-blood; choose a new folder")
+    EXIT_USAGE
+}
+
+priv const EXIT_USAGE: u8 = 2u8
+
+/// Runs `vb build`, and gives the exit code.
+priv fn build_program(args: BuildArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let file = args.file
+    let first = file.paths[0]
+    let defaults = engine.Limits.default()
+    let limits = engine.Limits {
+        max_instructions: file.max_instructions ?? defaults.max_instructions,
+        max_storage_bytes: file.max_storage_bytes ?? defaults.max_storage_bytes,
+        ..defaults
+    }
+    let sources = match load_sources(file, true) {
+        .Ok(loaded) => move loaded,
+        .Err(code) => return code,
+    }
+    let program = match compile_sources(sources, limits) {
+        .Ok(compiled) => move compiled,
+        .Err(code) => return code,
+    }
+    let shown: Vec<codegen.Source> = []
+    for module in sources.modules {
+        shown.push(codegen.Source { label: module.label.clone(), text: std.bytes.Bytes.from_vec(module.bytes.clone()).into_str_lossy() })
+    }
+    let options = codegen.Options { entry: file.entry.clone(), limits, toolchain: TOOLCHAIN.clone() }
+    let files = match codegen.generate(program, shown.view_of(), options) {
+        .Ok(made) => move made,
+        .Err(message) => return launch.report(engine.entry_failure(program, message)),
+    }
+    let .Some(engine_dir) = find_engine() else {
+        std.sys.Stdio.eprintln("vb: cannot find the source of the engine; set VB_ENGINE_DIR to the folder pkg/engine of Visual Blood")
+        return EXIT_BUILD
+    }
+
+    if args.emit_dir is .Some(named) {
+        let dir = if named.is_empty() { "${program_name(first)}-blood" } else { named.clone() }
+        let held = (try std.sys.Fs.list(dir)).unwrap_or([])
+        if !held.is_empty() && !exists("$dir/vba_prog/tables.blood") {
+            return refuse_folder(dir)
+        }
+        let code = try {
+            for part in ["engine", "launch", "vba_prog", "app_main"] {
+                if exists("$dir/$part") {
+                    std.sys.Fs.remove_tree("$dir/$part")?
+                }
+            }
+            std.sys.Fs.make_dir_all(dir)?
+            write_workspace(files.view_of(), engine_dir, dir)?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("vb: cannot write the Blood source to '${printable(dir)}'")
+                EXIT_BUILD
+            },
+        }
+        if code != 0u8 || file.output.is_none() {
+            return if code == 0u8 { launch.write_stdout("wrote $dir\n") } else { code }
+        }
+    }
+
+    let output = file.output ?? "${program_name(first)}${if is_windows() { ".exe" } else { "" }}"
+    for path in file.paths {
+        if path == output {
+            std.sys.Stdio.eprintln("vb: the output '${printable(output)}' is a source file; choose another name with -o")
+            return EXIT_USAGE
+        }
+    }
+    let folder = folder_of(output)
+    if is_folder(output) || (!folder.is_empty() && !is_folder(folder)) {
+        std.sys.Stdio.eprintln("vb: cannot write '${printable(output)}': ${if is_folder(output) { "it is a folder" } else { "its folder does not exist" }}")
+        return EXIT_USAGE
+    }
+    let dir = match try make_temp_dir() {
+        .Ok(made) => move made,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("vb: cannot make a temporary folder; set TMPDIR to one that can be written")
+            return EXIT_BUILD
+        },
+    }
+    let code = compile_workspace(files.view_of(), engine_dir, dir, file.opt ?? "3", output)
+    if (try std.sys.Fs.remove_tree(dir)).is_err() {
+        std.sys.Stdio.eprintln("vb: warning: the temporary folder '$dir' is still there")
+    }
+    if code == 0u8 { launch.write_stdout("built $output\n") } else { code }
+}
+
+/// Builds the program in a temporary folder and puts it in its place.
+priv fn compile_workspace(files: [codegen.File], engine_dir: str, dir: str, level: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if (try write_workspace(files, engine_dir, dir)).is_err() {
+        std.sys.Stdio.eprintln("vb: cannot write to the temporary folder '$dir'")
+        return EXIT_BUILD
+    }
+    let made = "$dir/program"
+    let options: Vec<str> = ["build", "app_main.main", "--opt", level.clone()]
+    if level != "0" {
+        options.push("--lto")
+        options.push("thin")
+    }
+    for option in ["--db", "$dir/db", "-o", made.clone()] {
+        options.push(option.clone())
+    }
+    let command = std.sys.Command { args: move options, cwd: dir.clone(), stdout: .Capture, stderr: .Capture, ..std.sys.command("blood") }
+    let result = match try std.sys.Process.run_status(command) {
+        .Ok(ended) => move ended,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("vb: cannot run 'blood'; vb build needs the Blood compiler $TOOLCHAIN on PATH")
+            return EXIT_BUILD
+        },
+    }
+    if result.status != .Code(0) || !exists(made) {
+        std.sys.Stdio.eprintln("vb: the Blood compiler refused the generated program:")
+        std.sys.Stdio.eprintln(first_lines("${result.stdout}${result.stderr}", 20))
+        return EXIT_BUILD
+    }
+    place_program(made, output)
+}
+
+priv fn first_lines(text: str, count: u64) -> str {
+    let lines: Vec<str> = []
+    for line in text.lines() {
+        if lines.len() < count {
+            lines.push(line.clone())
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Copies the program beside its place and then gives it its name, so nobody ever sees half
+/// of it.
+priv fn place_program(made: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("vb-build")
+    let near = "$output.$pid-$nonce.tmp"
+    try {
+        let _ = std.sys.Fs.copy_file(made, near)?
+        std.sys.Fs.rename(near, output)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = (try std.sys.Fs.remove(near)).is_ok()
+            std.sys.Stdio.eprintln("vb: cannot write '${printable(output)}'")
+            EXIT_BUILD
+        },
+    }
+}

@@ -7,19 +7,15 @@ pub const VERSION: str = "visualblood 0.1.0-dev"
 priv const USAGE: str = r#"usage: vb check [PROFILE] [--module NAME] <file.bas|file.cls>... | <file.xlsm|file.docm|app.vbp|script.vbs>
        vb run [PROFILE] [--module NAME] [--entry NAME] [--max-instructions N] [--max-storage-bytes N]
               [--arg TEXT | --arg-file FILE]... <file.bas|file.cls>... | <file.xlsm|file.docm|app.vbp|script.vbs>
+       vb build [PROFILE] [--module NAME] [--entry NAME] [-o FILE] [--opt 0|2|3] [--emit-blood [DIR]]
+              [--max-instructions N] [--max-storage-bytes N]
+              <file.bas|file.cls>... | <file.xlsm|file.docm|app.vbp|script.vbs>
        vb inspect [PROFILE] <file.xlsm|file.docm|vbaProject.bin|app.vbp>
        vb --version
        vb --help
 
 PROFILE: --dialect vba71|vba6|vb6|vbscript  --target win64|win32  --locale en-US|en-SG
 "#
-
-/// One argument for the entry procedure, in command-line order.
-priv enum EntryArg {
-    Text { text: str },
-    /// The argument is the text of this file.
-    File { path: str },
-}
 
 /// File and options of one command. An option the command does not take is
 /// rejected while parsing.
@@ -30,7 +26,11 @@ priv struct FileArgs {
     entry: Option<str>,
     max_instructions: Option<u64>,
     max_storage_bytes: Option<u64>,
-    entry_args: Vec<EntryArg>,
+    entry_args: Vec<launch.EntryArg>,
+    /// Where `vb build` puts the program.
+    output: Option<str>,
+    /// How much `vb build` optimizes.
+    opt: Option<str>,
     profile: engine.Profile,
 }
 
@@ -40,27 +40,8 @@ priv enum Command {
     Check { args: FileArgs },
     Run { args: FileArgs },
     Inspect { args: FileArgs },
+    Build { args: BuildArgs },
     BadArgs { message: str },
-}
-
-/// Largest `--max-storage-bytes`. VBA counts text in a signed 32-bit Long.
-priv const MAX_STORAGE_BYTES: u64 = 2_147_483_647
-
-/// Value of a numeric option. The error is a message for the user.
-priv fn parse_count(name: str, text: Option<str>, max: u64) -> Result<Option<u64>, str> {
-    let .Some(digits) = text else { return .Ok(.None) }
-    let count = try {
-        std.num.parse_u64(digits)?
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => 0u64,
-    }
-    if count == 0 {
-        return .Err("$name needs a positive number, got '$digits'")
-    }
-    if count > max {
-        return .Err("$name must be at most $max")
-    }
-    .Ok(.Some(count))
 }
 
 /// Parses the arguments after a subcommand. Options may stand before or after the
@@ -68,7 +49,7 @@ priv fn parse_count(name: str, text: Option<str>, max: u64) -> Result<Option<u64
 priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<FileArgs, str> {
     let paths: Vec<str> = []
     let values = Map.new<str, str>()
-    let entry_args: Vec<EntryArg> = []
+    let entry_args: Vec<launch.EntryArg> = []
     let i: u64 = 0
     while i < args.len {
         let arg = args[i]
@@ -93,11 +74,11 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
         if i + 1 >= args.len {
             let what = if arg == "--dialect" || arg == "--target" || arg == "--locale" {
                 "a value"
-            } else if arg.starts_with("--max-") {
+            } else if arg.starts_with("--max-") || arg == "--opt" {
                 "a number"
             } else if arg == "--arg" {
                 "a text"
-            } else if arg == "--arg-file" {
+            } else if arg == "--arg-file" || arg == "-o" || arg == "--output" {
                 "a file path"
             } else {
                 "a name"
@@ -123,8 +104,11 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
     if has_office && paths.len() > 1 {
         return .Err("an Office file is a project of its own and takes no other files")
     }
-    let max_instructions = parse_count("--max-instructions", values.lookup("--max-instructions"), std.u64.MAX)?
-    let max_storage_bytes = parse_count("--max-storage-bytes", values.lookup("--max-storage-bytes"), MAX_STORAGE_BYTES)?
+    if values.contains("-o") && values.contains("--output") {
+        return .Err("-o given more than once")
+    }
+    let max_instructions = launch.parse_count("--max-instructions", values.lookup("--max-instructions"), std.u64.MAX)?
+    let max_storage_bytes = launch.parse_count("--max-storage-bytes", values.lookup("--max-storage-bytes"), launch.MAX_STORAGE_BYTES)?
     let module = values.lookup("--module")
     if module.is_some() && !has_office {
         return .Err("--module needs an .xlsm or .docm file")
@@ -143,6 +127,8 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
         max_instructions,
         max_storage_bytes,
         entry_args: move entry_args,
+        output: values.lookup(if values.contains("-o") { "-o" } else { "--output" }),
+        opt: values.lookup("--opt"),
         profile: move profile,
     })
 }
@@ -151,7 +137,7 @@ priv const RUN_OPTIONS: [str; 6] = ["--module", "--entry", "--max-instructions",
 
 priv fn parse_args(args: [str]) -> Command {
     if args.len == 0 {
-        return .BadArgs { message: "missing subcommand (expected check, run or inspect)" }
+        return .BadArgs { message: "missing subcommand (expected check, run, build or inspect)" }
     }
     let first = args[0]
     let rest = args[1..args.len]
@@ -173,6 +159,12 @@ priv fn parse_args(args: [str]) -> Command {
             .Err(message) => .BadArgs { message: move message },
         }
     }
+    if first == "build" {
+        return match parse_build_args(rest) {
+            .Ok(parsed) => .Build { args: move parsed },
+            .Err(message) => .BadArgs { message: move message },
+        }
+    }
     if first == "inspect" {
         return match parse_file_args(first, rest, []) {
             .Ok(parsed) => .Inspect { args: move parsed },
@@ -182,83 +174,44 @@ priv fn parse_args(args: [str]) -> Command {
     .BadArgs { message: "unknown command '$first'" }
 }
 
-priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?
-        0u8
-    } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("vb: failed writing stdout")
-            70u8
-        },
-    }
+/// What a program is compiled from.
+priv struct Sources {
+    modules: Vec<engine.ModuleSource>,
+    profile: engine.Profile,
 }
 
-/// Text for stdout: what the program printed, then the value a Function returned.
-/// The value gets a newline unless it already ends with one.
-priv fn render_run(output: str, value: Option<engine.VbaValue>) -> str {
-    let text = output.clone()
-    if value is .Some(v) {
-        let shown = engine.vba_display(v)
-        text.push(shown)
-        if !shown.ends_with("\n") {
-            text.push("\n")
+/// Reads the sources of the program, or returns the exit code after an error was printed.
+/// `starts` tells whether the program has to have a start.
+priv fn load_sources(args: FileArgs, starts: bool) -> Result<Sources, u8> needs { std.sys.Fs, std.sys.Stdio } {
+    let profile = args.profile.clone()
+    if !has_extension(args.paths[0], ".vbp") {
+        return .Ok(Sources { modules: load_modules(args)?, profile })
+    }
+    let Vb6Program { modules, constants, other_startup } = load_vb6(args.paths[0])?
+    if starts && args.entry.is_none() {
+        if other_startup is .Some(name) {
+            std.sys.Stdio.eprintln("vb: ${args.paths[0]}: the project starts with '${printable(name)}'; only Sub Main can start, or a procedure given with --entry")
+            return .Err(EXIT_UNSUPPORTED)
         }
     }
-    text
-}
-
-priv fn print_diagnostics(diagnostics: [engine.Diagnostic]) needs { std.sys.Stdio } {
-    for d in diagnostics {
-        std.sys.Stdio.eprintln(d.format())
-    }
-}
-
-/// Reads at most one byte more than `limit`, so that the reader behind it can see
-/// and report an oversized file while a huge or endless one is never read whole.
-priv fn read_bounded(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Read)?
-    defer {
-        // The data is already read, so a failed close changes nothing.
-        let _ = try std.sys.Fs.close(move fd)
-    }
-    read_open(fd, limit)?
-}
-
-/// `read_bounded` for a file that is already open.
-priv fn read_open(fd: std.os.Fd, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
-    // The size is only a hint: a device or a pipe has none, and a file can grow.
-    let size = (try std.sys.Fs.size(fd)).unwrap_or(0)
-    let data = std.bytes.Bytes.with_capacity(std.num.min(size, limit) + 1)
-    while data.len() <= limit && std.sys.Fs.read_some(fd, mut data)? > 0 {}
-    data.truncate(limit + 1)
-    data
+    profile.constants = move constants
+    .Ok(Sources { modules: move modules, profile })
 }
 
 /// Compiles the program, or returns the exit code after an error was printed.
-priv fn load_program(args: FileArgs, limits: engine.Limits, starts: bool) -> Result<engine.VerifiedProgram, u8> needs { std.sys.Fs, std.sys.Stdio } {
-    let modules: Vec<engine.ModuleSource> = []
-    let profile = args.profile.clone()
-    if has_extension(args.paths[0], ".vbp") {
-        let Vb6Program { modules: found, constants, other_startup } = load_vb6(args.paths[0])?
-        if starts && args.entry.is_none() {
-            if other_startup is .Some(name) {
-                std.sys.Stdio.eprintln("vb: ${args.paths[0]}: the project starts with '${printable(name)}'; only Sub Main can start, or a procedure given with --entry")
-                return .Err(EXIT_UNSUPPORTED)
-            }
-        }
-        modules = move found
-        profile.constants = move constants
-    } else {
-        modules = load_modules(args)?
-    }
-    match engine.compile_project(modules.view_of(), profile, limits) {
+priv fn compile_sources(sources: Sources, limits: engine.Limits) -> Result<engine.VerifiedProgram, u8> needs { std.sys.Stdio } {
+    match engine.compile_project(sources.modules.view_of(), sources.profile, limits) {
         .Ok(program) => .Ok(move program),
         .Err(diagnostics) => {
-            print_diagnostics(diagnostics.view_of())
+            launch.print_diagnostics(diagnostics.view_of())
             .Err(engine.exit_code_for_diagnostics(diagnostics.view_of()))
         },
     }
+}
+
+priv fn load_program(args: FileArgs, limits: engine.Limits, starts: bool) -> Result<engine.VerifiedProgram, u8> needs { std.sys.Fs, std.sys.Stdio } {
+    let sources = load_sources(args, starts)?
+    compile_sources(sources, limits)
 }
 
 /// Reads the modules of the project, or returns the exit code after an error was printed.
@@ -296,7 +249,7 @@ priv fn load_modules(args: FileArgs) -> Result<Vec<engine.ModuleSource>, u8> nee
 
 priv fn read_file(path: str, limit: u64) -> Result<Vec<u8>, u8> needs { std.sys.Fs, std.sys.Stdio } {
     try {
-        .Ok(std.bytes.Bytes.into_vec(read_bounded(path, limit)?))
+        .Ok(std.bytes.Bytes.into_vec(launch.read_bounded(path, limit)?))
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("vb: cannot read '$path'")
@@ -305,97 +258,18 @@ priv fn read_file(path: str, limit: u64) -> Result<Vec<u8>, u8> needs { std.sys.
     }
 }
 
-/// Smallest file that is mapped. Below it, a read costs less than a map.
-priv const MIN_MAPPED_BYTES: u64 = 262_144
-
-/// Runs the entry procedure on the texts of the command line. A large file is mapped, so
-/// the program reads it where the system keeps it, without a copy. A file may be as large
-/// as the storage that the program has for its variables.
-priv fn run_on_args(program: engine.VerifiedProgram, args: FileArgs, limits: engine.Limits) -> Result<engine.RunOutcome, u8> needs { std.sys.Fs, std.sys.Stdio } {
-    let maps: Vec<std.ReadMap> = []
-    defer {
-        for map in move maps {
-            // The outcome holds copies, so a failed close changes nothing.
-            let _ = try std.ReadMap.close(move map)
-        }
-    }
-    for arg in args.entry_args {
-        match arg {
-            .Text { text } => maps.push(std.ReadMap.from_vec(std.bytes.of_str(text))),
-            .File { path } => {
-                let problem = match try map_or_read(path, limits.max_storage_bytes) {
-                    .Ok(map) => {
-                        maps.push(move map)
-                        if std.ReadMap.len(maps[maps.len() - 1]) <= limits.max_storage_bytes {
-                            continue
-                        }
-                        maps.len() - 1
-                    },
-                    .Err(_) => maps.len(),
-                }
-                // The first bad file is the one to report, and nothing has checked the
-                // text of the earlier ones yet.
-                for i in 0..problem {
-                    if !std.bytes.is_valid_utf8(std.ReadMap.view_of(maps[i])) {
-                        return .Err(refuse_text(args.entry_args[i]))
-                    }
-                }
-                if problem == maps.len() {
-                    std.sys.Stdio.eprintln("vb: cannot read '$path'")
-                    return .Err(EXIT_INVALID)
-                }
-                std.sys.Stdio.eprintln("vb: '$path' exceeds the storage limit of ${limits.max_storage_bytes} bytes; see --max-storage-bytes")
-                return .Err(EXIT_LIMIT)
-            },
-        }
-    }
-    let texts: Vec<[u8]> = []
-    for map in maps {
-        texts.push(std.ReadMap.view_of(map))
-    }
-    match engine.run_entry_lent(program, args.entry ?? "Main", texts.view_of(), limits) {
-        .Ok(outcome) => .Ok(move outcome),
-        .Err(index) => .Err(refuse_text(args.entry_args[index])),
-    }
-}
-
-/// Reports an argument that is not UTF-8, and gives the exit code.
-priv fn refuse_text(arg: EntryArg) -> u8 needs { std.sys.Stdio } {
-    let name = if arg is .File { path } { "'$path'" } else { "an argument" }
-    std.sys.Stdio.eprintln("vb: $name is not valid UTF-8 text")
-    EXIT_INVALID
-}
-
-/// Maps a large regular file, and reads at most one byte over the limit of anything else.
-/// It opens the file once, because a pipe gives its bytes only once.
-priv fn map_or_read(path: str, limit: u64) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Read)?
-    defer {
-        // The map stays, and other data is already read. A failed close changes nothing.
-        let _ = try std.sys.Fs.close(move fd)
-    }
-    let size = (try std.sys.Fs.size(fd)).unwrap_or(0)
-    if size >= MIN_MAPPED_BYTES && size <= limit {
-        // A system or a file that allows no map is read like a small one.
-        if move (try std.sys.Fs.mmap_ro_fd(fd)) is .Ok(map) {
-            return move map
-        }
-    }
-    std.ReadMap.from_bytes(read_open(fd, limit)?)
-}
-
 priv fn inspect_file(args: FileArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let path = args.paths[0]
     if has_extension(path, ".vbp") {
         return match read_project(path) {
-            .Ok(project) => write_stdout(describe_vb6(project, args.profile)),
+            .Ok(project) => launch.write_stdout(describe_vb6(project, args.profile)),
             .Err(code) => code,
         }
     }
     match read_file(path, ovba.Limits {}.max_input_bytes) {
         .Err(code) => code,
         .Ok(raw) => match open_project(raw.view_of(), has_extension(path, ".bin")) {
-            .Ok(project) => write_stdout(describe_project(project)),
+            .Ok(project) => launch.write_stdout(describe_project(project)),
             .Err(problem) => {
                 std.sys.Stdio.eprintln("vb: $path: ${problem.message}")
                 problem.exit_code
@@ -404,16 +278,17 @@ priv fn inspect_file(args: FileArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     match parse_args(args) {
-        .Help => write_stdout(USAGE),
-        .Version => write_stdout("$VERSION\n"),
+        .Help => launch.write_stdout(USAGE),
+        .Version => launch.write_stdout("$VERSION\n"),
         .BadArgs { message } => {
             std.sys.Stdio.eprintln("vb: $message")
             std.sys.Stdio.eprintln(USAGE)
             2u8
         },
         .Inspect { args: file } => inspect_file(file),
+        .Build { args: wanted } => build_program(wanted),
         .Check { args: file } => match load_program(file, engine.Limits.default(), false) {
             .Ok(_) => 0u8,
             .Err(code) => code,
@@ -427,21 +302,11 @@ pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 .Ok(compiled) => move compiled,
                 .Err(code) => return code,
             }
-            let outcome = if file.entry.is_none() && file.entry_args.is_empty() {
-                engine.run_main(program, limits)
-            } else {
-                match run_on_args(program, file, limits) {
-                    .Ok(ended) => move ended,
-                    .Err(code) => return code,
-                }
+            if file.entry.is_none() && file.entry_args.is_empty() {
+                return launch.report(engine.run_main(program, limits))
             }
-            match outcome {
-                .Completed { output, value } => write_stdout(render_run(output, value)),
-                .Failed { diagnostics } => {
-                    print_diagnostics(diagnostics.view_of())
-                    engine.exit_code_for_diagnostics(diagnostics.view_of())
-                },
-            }
+            let entry = file.entry ?? "Main"
+            launch.run_on_texts(file.entry_args.view_of(), limits, |texts| engine.run_entry_lent(program, entry, texts, limits))
         },
     }
 }

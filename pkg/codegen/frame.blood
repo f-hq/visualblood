@@ -1,0 +1,238 @@
+/// Writes the instructions on what lives in a frame: texts, Variants, references, arrays,
+/// objects and errors.
+namespace codegen
+
+/// An expression for a reference: a parameter, or a register of the frame.
+priv fn Body.reference(mut b: Body, reg: u16) -> str {
+    if b.form == .Plain {
+        return "r$reg"
+    }
+    let t = b.temp()
+    b.out.line("let $t = rt.ref_in($reg)")
+    t
+}
+
+/// Name of the class of an object, for a comment.
+priv fn class_name(u: Unit, class: u16) -> str {
+    if class.to_u64() < u.prog.classes.len() { u.prog.classes[class.to_u64()].name.clone() } else { "" }
+}
+
+fn Body.frame_instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) {
+    let here = b.address(u, at)
+    let proc = u.prog.procs[b.id]
+    match instr {
+        .ConstStr { dst, const_id } => b.check(u, at, "rt.set_text($here, $dst, ${quoted(u.prog.string_consts[const_id.to_u64()])})", ""),
+        .MoveStr { dst, src } => b.check(u, at, "rt.copy_text($here, $dst, $src)", ""),
+        .ConcatStr { dst, lhs, rhs } => b.check(u, at, "rt.join_text($here, $dst, $lhs, $rhs)", ""),
+        .CmpStr { op, dst, lhs, rhs } => b.set(u, .Bool, dst, "rt.compare_texts(${case_of("$op")}, $lhs, $rhs)"),
+        .CmpStrConst { op, dst, lhs, const_id } => {
+            b.set(u, .Bool, dst, "rt.compare_text_with(${case_of("$op")}, $lhs, ${quoted(u.prog.string_consts[const_id.to_u64()])})")
+        },
+        .StrToLong { dst, src } => {
+            let t = b.value(u, at, "rt.text_to_long($here, $src)")
+            b.set(u, .Long, dst, t)
+        },
+        .LongToStr { dst, src } => {
+            let x = b.num(u, .Long, src)
+            b.check(u, at, "rt.long_to_text($here, $dst, $x)", "")
+        },
+        .BoolToStr { dst, src } => {
+            let x = b.num(u, .Bool, src)
+            b.check(u, at, "rt.bool_to_text($here, $dst, $x)", "")
+        },
+        .ConstEmpty { dst } => b.set_value(u, at, dst, ".Empty"),
+        .ConstNull { dst } => b.set_value(u, at, dst, ".Null"),
+        .ConstNothing { dst } => b.set_value(u, at, dst, ".Obj(engine.NOTHING)"),
+        .ConstMissing { dst } => b.set_value(u, at, dst, "engine.left_out()"),
+        .ConstLongLong { dst, val } => b.set_value(u, at, dst, ".LongLong($val)"),
+        .ConstSingle { dst, val } => b.set_value(u, at, dst, ".Single($val)"),
+        .MoveVar { dst, src } => b.check(u, at, "rt.copy_value($here, $dst, $src)", ""),
+        .ToVar { dst, src, ty } => match engine.bank_of(ty) {
+            .Str => b.check(u, at, "rt.text_to_value($here, $dst, $src)", ""),
+            .Var | .Ref => b.check(u, at, "rt.copy_value($here, $dst, $src)", ""),
+            _ => {
+                let v = b.boxed_value(u, src, ty)
+                b.set_value(u, at, dst, v)
+            },
+        },
+        .FromVar { dst, src, ty } => match engine.bank_of(ty) {
+            .Str | .Var | .Ref => b.check(u, at, "rt.convert_value($here, $dst, $src, ${case_of("$ty")})", ""),
+            kind => {
+                let name = if ty == .Integer { "integer" } else { word(kind) }
+                let t = b.value(u, at, "rt.value_to_$name($here, $src)")
+                b.set(u, kind, dst, t)
+            },
+        },
+        .BinaryVar { op, dst, lhs, rhs } => b.check(u, at, "rt.value_op($here, ${case_of("$op")}, $dst, $lhs, $rhs)", ""),
+        .CompareVar { op, mode, dst, lhs, rhs } => {
+            b.check(u, at, "rt.compare_values($here, ${case_of("$op")}, ${case_of("$mode")}, $dst, $lhs, $rhs)", "")
+        },
+        .BinaryLongLong { op, dst, lhs, rhs } => b.check(u, at, "rt.long_long_op($here, ${case_of("$op")}, $dst, $lhs, $rhs)", ""),
+        .NotVar { dst, src } => b.check(u, at, "rt.not_value($here, $dst, $src)", ""),
+        .TruthVar { dst, src } => {
+            let t = b.value(u, at, "rt.is_true($here, $src)")
+            b.set(u, .Bool, dst, t)
+        },
+        .CallBuiltin { call } => {
+            let args: Vec<str> = []
+            for i in 0..call.arg_count.to_u64() {
+                args.push(source_text(engine.TextSource { bank: call.bank(i), reg: proc.call_arg_regs[call.arg_start.to_u64() + i] }))
+            }
+            b.check(u, at, "rt.library($here, ${case_of("${call.id}")}, ${call.dst}, ${call.is_text}, [${std.text.join(args, ", ")}])", "")
+        },
+        .MakeArray { dst, arg_start, count } => {
+            let regs = reg_list(proc.call_arg_regs.view_of()[arg_start.to_u64()..arg_start.to_u64() + count.to_u64()])
+            b.check(u, at, "rt.array_of($here, $dst, $regs)", "")
+        },
+        .FindText { dst, start, text, needle } => {
+            let from = b.num(u, .Long, start)
+            let t = b.value(u, at, "rt.find_text($here, $from, ${source_text(text)}, $needle)")
+            b.set(u, .Long, dst, t)
+        },
+        .CountText { dst, text } => {
+            let t = b.value(u, at, "rt.count_text($here, ${source_text(text)})")
+            b.set(u, .Long, dst, t)
+        },
+        .CutText { op, dst, text, first, count, has_count } => {
+            let from = b.num(u, .Long, first)
+            let length = if has_count { ".Some(${b.num(u, .Long, count)})" } else { ".None" }
+            b.check(u, at, "rt.cut_text($here, ${case_of("$op")}, $dst, ${source_text(text)}, $from, $length)", "")
+        },
+        .RefLocal { dst, src, ty, is_temp } => b.out.line("rt.refer_local($dst, $src, ${case_of("$ty")}, $is_temp)"),
+        .RefGlobal { dst, slot, ty } => b.out.line("rt.refer_global($dst, $slot, ${case_of("$ty")})"),
+        .RefField { dst, field, ty } => b.check(u, at, "rt.refer_field($here, $dst, $field, ${case_of("$ty")})", ""),
+        .RefElem { dst, array, index, rank } => {
+            let indices = b.numbers(u, index, rank.to_u64())
+            b.check(u, at, "rt.refer_element($here, $dst, ${local_name(array)}, $indices)", "")
+        },
+        .LoadRef { dst, src, ty } => {
+            let kind = engine.bank_of(ty)
+            if !is_number(kind) {
+                return b.check(u, at, "rt.load_behind($here, $dst, $src, ${case_of("$ty")})", "")
+            }
+            let r = b.reference(src)
+            let t = b.value(u, at, "rt.${word(kind)}_behind($here, $r)")
+            b.set(u, kind, dst, t)
+        },
+        .StoreRef { dst, src, ty } => {
+            let kind = engine.bank_of(ty)
+            if !is_number(kind) {
+                return b.check(u, at, "rt.store_behind($here, $dst, $src, ${case_of("$ty")})", "")
+            }
+            let r = b.reference(dst)
+            let x = b.num(u, kind, src)
+            b.check(u, at, "rt.put_${if ty == .Integer { "integer" } else { word(kind) }}_behind($here, $r, $x)", "")
+        },
+        .LoadElem { dst, array, index, rank, ty } => {
+            let indices = b.numbers(u, index, rank.to_u64())
+            let kind = engine.bank_of(ty)
+            if !is_number(kind) {
+                return b.check(u, at, "rt.load_elem($here, $dst, ${local_name(array)}, $indices, ${case_of("$ty")})", "")
+            }
+            let t = b.value(u, at, "rt.${word(kind)}_elem($here, ${local_name(array)}, $indices)")
+            b.set(u, kind, dst, t)
+        },
+        .StoreElem { array, index, rank, src, ty } => {
+            let indices = b.numbers(u, index, rank.to_u64())
+            if !is_number(engine.bank_of(ty)) {
+                return b.check(u, at, "rt.store_elem($here, ${local_name(array)}, $indices, $src, ${case_of("$ty")})", "")
+            }
+            let v = b.boxed_value(u, src, ty)
+            b.check(u, at, "rt.put_elem($here, ${local_name(array)}, $indices, $v)", "")
+        },
+        .ArrayBound { dst, array, is_upper, dim } => {
+            let x = b.num(u, .Long, dim)
+            let t = b.value(u, at, "rt.bound($here, ${local_name(array)}, $is_upper, $x)")
+            b.set(u, .Long, dst, t)
+        },
+        .RedimArray { array, first, rank, preserve, ty } => {
+            let bounds = b.numbers(u, first, rank.to_u64() * 2)
+            b.check(u, at, "rt.redim($here, ${local_name(array)}, $bounds, $preserve, ${case_of("$ty")})", "")
+        },
+        .EraseArray { array } => b.check(u, at, "rt.erase($here, ${local_name(array)})", ""),
+        .HoldsArray { dst, array } => {
+            let t = b.value(u, at, "rt.holds_array($here, ${local_name(array)})")
+            b.set(u, .Bool, dst, t)
+        },
+        .LoadItem { dst, array, arg_start, groups } => {
+            let table = group_table(proc, arg_start, groups, false)
+            b.repeat(u, at, "rt.load_item($here, $dst, ${local_name(array)}, $table, $groups)", "")
+        },
+        .StoreItem { dst, array, arg_start, groups, is_set } => {
+            let table = group_table(proc, arg_start, groups, true)
+            b.repeat(u, at, "rt.store_item($here, $dst, ${local_name(array)}, $table, $groups, ${if is_set { ".Set" } else { ".Let" }})", "")
+        },
+        .RefItem { dst, array, arg_start, groups } => {
+            let table = group_table(proc, arg_start, groups, false)
+            b.check(u, at, "rt.refer_item($here, $dst, ${local_name(array)}, $table, $groups)", "")
+        },
+        .LoadField { dst, obj, class, field, ty } => {
+            let kind = engine.bank_of(ty)
+            if !is_number(kind) {
+                return b.check(u, at, "rt.load_field($here, $dst, $obj, $class, $field, ${case_of("$ty")})", "")
+            }
+            let t = b.value(u, at, "rt.${word(kind)}_field($here, $obj, $class, $field)")
+            b.set(u, kind, dst, t)
+        },
+        .StoreField { obj, class, field, src, ty } => {
+            if !is_number(engine.bank_of(ty)) {
+                return b.check(u, at, "rt.store_field($here, $obj, $class, $field, $src, ${case_of("$ty")})", "")
+            }
+            let v = b.boxed_value(u, src, ty)
+            b.check(u, at, "rt.put_field($here, $obj, $class, $field, $v, ${case_of("$ty")})", "")
+        },
+        .NewObject { dst, class } => b.check(u, at, "rt.new_object($here, $dst, $class)", "New ${class_name(u, class)}"),
+        .ObjectReady { src } => b.check(u, at, "rt.ready_object($here, $src)", ""),
+        .RequireObject { src } => b.check(u, at, "rt.need_object($here, $src)", ""),
+        .CheckObject { src, class } => b.check(u, at, "rt.check_class($here, $src, $class)", class_name(u, class)),
+        .PlainValue { dst, src, how } => b.repeat(u, at, "rt.plain_value($here, $dst, $src, ${case_of("$how")})", ""),
+        .IsSame { dst, lhs, rhs } => {
+            let t = b.value(u, at, "rt.is_same($here, $lhs, $rhs)")
+            b.set(u, .Bool, dst, t)
+        },
+        .IsNothing { dst, src } => b.set(u, .Bool, dst, "rt.is_nothing($src)"),
+        .IsClass { dst, src, class } => {
+            let t = b.value(u, at, "rt.is_class($here, $src, $class)")
+            b.set(u, .Bool, dst, t)
+        },
+        .TypeNameOf { dst, src } => b.check(u, at, "rt.type_name($here, $dst, $src)", ""),
+        .CallMember { obj, name, mode, arg_count, dst, arg_start } => {
+            let args = reg_list(proc.call_arg_regs.view_of()[arg_start.to_u64()..arg_start.to_u64() + arg_count.to_u64()])
+            let shown = if name.to_u64() < u.prog.member_names.len() { ".${u.prog.member_names[name.to_u64()]}" } else { "default member" }
+            b.repeat(u, at, "rt.member($here, $obj, $name, ${case_of("$mode")}, $args, $dst)", shown)
+        },
+        .ForEachStart { dst, src } => b.repeat(u, at, "rt.each_object($here, $dst, $src)", ""),
+        .ForEachArray { dst, array } => b.check(u, at, "rt.each_element($here, $dst, ${local_name(array)})", ""),
+        .RaiseEvent { event, cursor, arg_count, arg_start } => {
+            let args = reg_list(proc.call_arg_regs.view_of()[arg_start.to_u64()..arg_start.to_u64() + arg_count.to_u64()])
+            b.repeat(u, at, "rt.raise_event($here, $event, $cursor, $args)", "")
+        },
+        .HostRoot { dst, name } => b.repeat(u, at, "rt.host_root($here, $dst, ${quoted(u.prog.host_roots[name.to_u64()])})", ""),
+        .DropVars { first, count } => b.check(u, at, "rt.drop_values($here, $first, $count)", ""),
+        .SetHandler { mode } => {
+            let shown = match mode {
+                .GoToLabel { target_ip } => ".GoToLabel { target_ip: ${b.address(u, target_ip.to_u64())} }",
+                .Disabled => ".Disabled",
+                .ResumeNext => ".ResumeNext",
+            }
+            b.out.line("rt.on_error($shown)")
+        },
+        .EndHandler => b.out.line("rt.end_handler()"),
+        .ErrNumber { dst } => b.set(u, .Long, dst, "rt.err_number()"),
+        .ErrText { dst, is_source } => b.check(u, at, "rt.err_text($here, $dst, $is_source)", ""),
+        .ErrClear => b.out.line("rt.clear_err()"),
+        .EchoText { dst, src } => b.check(u, at, "rt.echo_text($here, $dst, $src)", ""),
+        .PrintStr { src } => b.check(u, at, "rt.print_text($here, $src)", ""),
+        .PrintLong { src } => {
+            let x = b.num(u, .Long, src)
+            b.check(u, at, "rt.print_long($here, $x)", "")
+        },
+        .PrintVar { src } => b.check(u, at, "rt.print_value($here, $src)", ""),
+        // `Body.instruction` writes the others.
+        _ => {},
+    }
+}
+
+priv fn Body.set_value(mut b: Body, u: Unit, at: u64, dst: u16, value: str) {
+    b.check(u, at, "rt.set_value(${b.address(u, at)}, $dst, $value)", "")
+}

@@ -364,25 +364,33 @@ fn Vm.store_in_slot(mut vm: Vm, slot: u64, at: u64, move v: VbaValue) -> Result<
     .Ok(())
 }
 
-fn Vm.load_element(mut vm: Vm, dst: u16, array: ArrayId, first: u16, rank: u8, ty: VbaArrayElemKind) -> Result<(), Fault> {
+/// A copy of an element.
+fn Vm.element_of(vm: Vm, array: ArrayId, indices: [i32]) -> Result<VbaValue, Fault> {
     let slot = vm.slot_of(array)
     let whole: view VbaValue = if slot is .Some(at) { vm.vars[at] } else { vm.value_in(vm.place_at(array)?) }
     let .Arr(a) = whole else { return .Err(vba_fault(not_an_array())) }
-    match a.offset(vm.indices(first, rank)) {
-        .Ok(at) => {
-            let v: VbaValue = a.elements[at].clone()
-            let to = vm.frames[vm.top].bases.slot(ty, dst)
-            if ty == .Variant {
-                return vm.store_var(to, move v)
-            }
-            if ty == .Str && v is .Str(_) {
-                let .Str(text) = move v else { return .Ok(()) }
-                return vm.store_str(to, move text)
-            }
-            vm.write_slot(ty, to, v)
-        },
+    match a.offset(indices) {
+        .Ok(at) => .Ok(a.elements[at].clone()),
         .Err(e) => .Err(vba_fault(e)),
     }
+}
+
+/// Stores an element in a register of declared type `ty`.
+fn Vm.keep_element(mut vm: Vm, dst: u16, move v: VbaValue, ty: VbaArrayElemKind) -> Result<(), Fault> {
+    let to = vm.frames[vm.top].bases.slot(ty, dst)
+    if ty == .Variant {
+        return vm.store_var(to, move v)
+    }
+    if ty == .Str && v is .Str(_) {
+        let .Str(text) = move v else { return .Ok(()) }
+        return vm.store_str(to, move text)
+    }
+    vm.write_slot(ty, to, v)
+}
+
+/// Reference to an element.
+fn Vm.element_ref(vm: Vm, array: ArrayId, indices: [i32]) -> Result<VarRef, Fault> {
+    .Ok(vm.refer(array, vm.element_place(vm.place_at(array)?, indices)?))
 }
 
 /// Reference to an element that `place` names. `array` is the variable around it.
@@ -457,7 +465,7 @@ fn Vm.redim(mut vm: Vm, place: ValuePlace, dims: [Bounds], preserve: bool, ty: V
     .Ok(())
 }
 
-priv fn Vm.erase(mut vm: Vm, place: ValuePlace) -> Result<(), Fault> {
+fn Vm.erase(mut vm: Vm, place: ValuePlace) -> Result<(), Fault> {
     let before = value_text_bytes(vm.value_in(place))
     let dropped: Vec<VbaValue> = []
     if !vm.objects.is_empty() && vm.value_in(place) is .Arr(a) {
@@ -543,77 +551,87 @@ priv fn deep_member_stop() -> Fault {
     .Stop { kind: .UnsupportedFeature, code: "VB2903", message: "more arguments behind an object in an array are not supported yet" }
 }
 
-/// Runs an instruction on items. An object at the end of the way answers with its default
-/// member, for which `call_member` does the rest.
-fn Vm.run_item(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<(), Fault> {
-    let b = vm.frames[vm.top].bases
-    let table = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs.view_of()
-    match instr {
-        .LoadItem { dst, array, arg_start, groups } => {
-            if vm.frames[vm.top].is_redirected {
-                // The default member gave an object, whose own default comes next.
-                let last = vm.walk_items(array, table, arg_start.to_u64(), groups.to_u64())?.next
-                let group = read_group(table, last)
-                return vm.call_member(prog, linked, dst, DEFAULT_NAME, .Get, table[group.start..group.start + group.count], dst)
-            }
-            let walk = vm.walk_items(array, table, arg_start.to_u64(), groups.to_u64())?
-            let v: VbaValue = vm.value_in(walk.place).to_owned()
-            vm.store_var(b.vars + dst.to_u64(), move v)?
-            if walk.used == groups.to_u64() {
-                return .Ok(())
-            }
-            if walk.used + 1 < groups.to_u64() {
-                return .Err(if vm.vars[b.vars + dst.to_u64()] is .Obj(_) { deep_member_stop() } else { vba_fault(not_an_array()) })
-            }
-            let group = read_group(table, walk.next)
-            vm.call_member(prog, linked, dst, DEFAULT_NAME, .Get, table[group.start..group.start + group.count], dst)
-        },
-        .StoreItem { dst, array, arg_start, groups, is_set } => {
-            let end = arg_start.to_u64()
-            for _ in 0..groups.to_u64() {
-                end = end + 1 + table[end].to_u64()
-            }
-            let mode: MemberMode = if is_set { .Set } else { .Let }
-            let walk = vm.walk_items(array, table, arg_start.to_u64(), groups.to_u64())?
-            if vm.frames[vm.top].is_redirected {
-                let group = read_group(table, walk.next)
-                return vm.call_member(prog, linked, dst, DEFAULT_NAME, mode, table[group.start..end + 1], dst)
-            }
-            if walk.used == groups.to_u64() {
-                let v = vm.load_ref(vm.refs[b.refs + table[end].to_u64()])?
-                return vm.store_element(walk.place, move v)
-            }
-            if walk.used + 1 < groups.to_u64() {
-                return .Err(if vm.value_in(walk.place) is .Obj(_) { deep_member_stop() } else { vba_fault(not_an_array()) })
-            }
-            let v: VbaValue = vm.value_in(walk.place).to_owned()
-            vm.store_var(b.vars + dst.to_u64(), move v)?
-            let group = read_group(table, walk.next)
-            vm.call_member(prog, linked, dst, DEFAULT_NAME, mode, table[group.start..end + 1], dst)
-        },
-        .RefItem { dst, array, arg_start, groups } => {
-            let walk = vm.walk_items(array, table, arg_start.to_u64(), groups.to_u64())?
-            if walk.used < groups.to_u64() {
-                return .Err(vba_fault(not_an_array()))
-            }
-            vm.refs[b.refs + dst.to_u64()] = vm.refer(array, walk.place)
-            .Ok(())
-        },
-        _ => .Ok(()),
+/// The groups of arguments of an instruction on items: each one's size, and then its Ref
+/// registers. The new value of an assignment follows the last group.
+@derive(Copy)
+struct ItemArgs {
+    table: [u16],
+    groups: u64,
+}
+
+/// Reads an item. An object at the end of the way answers with its default member, for
+/// which `call_member` does the rest.
+fn Vm.load_item(mut vm: Vm, prog: Program, linked: Linked, dst: u16, array: ArrayId, args: ItemArgs) -> Result<(), Fault> {
+    let table = args.table
+    let walk = vm.walk_items(array, table, 0, args.groups)?
+    if vm.frames[vm.top].is_redirected {
+        // The default member gave an object, whose own default comes next.
+        let group = read_group(table, walk.next)
+        return vm.call_member(prog, linked, dst, DEFAULT_NAME, .Get, table[group.start..group.start + group.count], dst)
     }
+    let at = vm.frames[vm.top].bases.vars + dst.to_u64()
+    let v: VbaValue = vm.value_in(walk.place).to_owned()
+    vm.store_var(at, move v)?
+    if walk.used == args.groups {
+        return .Ok(())
+    }
+    if walk.used + 1 < args.groups {
+        return .Err(if vm.vars[at] is .Obj(_) { deep_member_stop() } else { vba_fault(not_an_array()) })
+    }
+    let group = read_group(table, walk.next)
+    vm.call_member(prog, linked, dst, DEFAULT_NAME, .Get, table[group.start..group.start + group.count], dst)
+}
+
+/// Assigns to an item. `dst` is a spare register.
+fn Vm.store_item(mut vm: Vm, prog: Program, linked: Linked, dst: u16, array: ArrayId, args: ItemArgs, mode: MemberMode) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let table = args.table
+    let end: u64 = 0
+    for _ in 0..args.groups {
+        end = end + 1 + table[end].to_u64()
+    }
+    let walk = vm.walk_items(array, table, 0, args.groups)?
+    if vm.frames[vm.top].is_redirected {
+        let group = read_group(table, walk.next)
+        return vm.call_member(prog, linked, dst, DEFAULT_NAME, mode, table[group.start..end + 1], dst)
+    }
+    if walk.used == args.groups {
+        let v = vm.load_ref(vm.refs[b.refs + table[end].to_u64()])?
+        return vm.store_element(walk.place, move v)
+    }
+    if walk.used + 1 < args.groups {
+        return .Err(if vm.value_in(walk.place) is .Obj(_) { deep_member_stop() } else { vba_fault(not_an_array()) })
+    }
+    let v: VbaValue = vm.value_in(walk.place).to_owned()
+    vm.store_var(b.vars + dst.to_u64(), move v)?
+    let group = read_group(table, walk.next)
+    vm.call_member(prog, linked, dst, DEFAULT_NAME, mode, table[group.start..end + 1], dst)
+}
+
+fn Vm.refer_item(mut vm: Vm, dst: u16, array: ArrayId, args: ItemArgs) -> Result<(), Fault> {
+    let walk = vm.walk_items(array, args.table, 0, args.groups)?
+    if walk.used < args.groups {
+        return .Err(vba_fault(not_an_array()))
+    }
+    vm.refs[vm.frames[vm.top].bases.refs + dst.to_u64()] = vm.refer(array, walk.place)
+    .Ok(())
 }
 
 // ---- Instructions on arrays ---------------------------------------------
+
+priv fn Program.item_args(prog: Program, proc_id: u32, start: u32, groups: u8) -> ItemArgs {
+    let table = prog.procs[proc_id.to_u64()].call_arg_regs.view_of()
+    ItemArgs { table: table[start.to_u64()..table.len], groups: groups.to_u64() }
+}
 
 /// Executes any instruction on arrays.
 fn Vm.exec_array(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<(), Fault> {
     let b = vm.frames[vm.top].bases
     match instr {
-        .LoadElem { dst, array, index, rank, ty } => return vm.load_element(dst, array, index, rank, ty),
+        .LoadElem { dst, array, index, rank, ty } => return vm.keep_element(dst, vm.element_of(array, vm.indices(index, rank))?, ty),
         .StoreElem { array, index, rank, src, ty } => return vm.put_element(array, vm.indices(index, rank).to_vec().view_of(), vm.read_slot(ty, b.slot(ty, src))),
         .RefElem { dst, array, index, rank } => {
-            let place = vm.element_place(vm.place_at(array)?, vm.indices(index, rank))?
-            vm.refs[b.refs + dst.to_u64()] = vm.refer(array, place)
+            vm.refs[b.refs + dst.to_u64()] = vm.element_ref(array, vm.indices(index, rank))?
         },
         .ArrayBound { dst, array, is_upper, dim } => vm.longs[b.longs + dst.to_u64()] = vm.bound_of(array, is_upper, vm.longs[b.longs + dim.to_u64()])?,
         .RedimArray { array, first, rank, preserve, ty } => return vm.redim_to(array, vm.indices(first, rank * 2u8).to_vec().view_of(), preserve, ty),
@@ -621,7 +639,17 @@ fn Vm.exec_array(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Res
         .HoldsArray { dst, array } => {
             vm.bools[b.bools + dst.to_u64()] = vm.value_in(vm.place_at(array)?) is .Arr(_)
         },
-        _ => return vm.run_item(prog, linked, instr),
+        .LoadItem { dst, array, arg_start, groups } => {
+            return vm.load_item(prog, linked, dst, array, prog.item_args(vm.frames[vm.top].proc_id, arg_start, groups))
+        },
+        .StoreItem { dst, array, arg_start, groups, is_set } => {
+            let args = prog.item_args(vm.frames[vm.top].proc_id, arg_start, groups)
+            return vm.store_item(prog, linked, dst, array, args, if is_set { .Set } else { .Let })
+        },
+        .RefItem { dst, array, arg_start, groups } => {
+            return vm.refer_item(dst, array, prog.item_args(vm.frames[vm.top].proc_id, arg_start, groups))
+        },
+        _ => {},
     }
     .Ok(())
 }

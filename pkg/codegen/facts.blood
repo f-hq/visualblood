@@ -1,0 +1,244 @@
+/// What the generator needs to know about each procedure before it writes any of them.
+namespace codegen
+
+/// How a procedure becomes a function.
+@derive(Copy, Eq, Show)
+enum Form {
+    /// Only numbers and Booleans, so the function needs no frame in the engine.
+    Plain,
+    /// Loops and branches as in the source. An error always leaves the procedure.
+    Structured,
+    /// `On Error`, `Resume` and some `GoTo` can go to many places, so the function is a loop
+    /// over numbered steps.
+    Stepped,
+}
+
+struct Facts {
+    /// Name of the function.
+    name: str,
+    form: Form,
+    /// Address of the first instruction.
+    entry: u32,
+    /// Storage that a call counts for its registers.
+    bytes: u64,
+    /// Number registers that stay in the frame, because a reference can name them.
+    boxed: Banks,
+}
+
+/// Marks on number registers.
+struct Banks {
+    longs: Vec<bool>,
+    bools: Vec<bool>,
+    doubles: Vec<bool>,
+}
+
+fn Banks.new(proc: engine.ProcCode) -> Banks {
+    Banks { longs: unmarked(proc.num_long_regs), bools: unmarked(proc.num_bool_regs), doubles: unmarked(proc.num_double_regs) }
+}
+
+priv fn unmarked(count: u16) -> Vec<bool> {
+    let marks: Vec<bool> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count.to_u64() {
+        marks.push(false)
+    }
+    marks
+}
+
+fn Banks.mark(mut b: Banks, kind: engine.RegKind, reg: u16) {
+    match kind {
+        .Long => b.longs[reg.to_u64()] = true,
+        .Bool => b.bools[reg.to_u64()] = true,
+        .Double => b.doubles[reg.to_u64()] = true,
+        _ => {},
+    }
+}
+
+fn Banks.has(b: Banks, kind: engine.RegKind, reg: u16) -> bool {
+    match kind {
+        .Long => b.longs[reg.to_u64()],
+        .Bool => b.bools[reg.to_u64()],
+        .Double => b.doubles[reg.to_u64()],
+        _ => false,
+    }
+}
+
+fn is_number(kind: engine.RegKind) -> bool {
+    kind == .Long || kind == .Bool || kind == .Double
+}
+
+/// Works out the facts of all procedures.
+fn study(prog: engine.Program) -> Vec<Facts> {
+    let all: Vec<Facts> = []
+    let names = Map.new<str, u64>()
+    let entry: u32 = 0u32
+    for i in 0..prog.procs.len() {
+        let proc = prog.procs[i]
+        let is_plain = is_plain_proc(prog, proc)
+        all.push(Facts {
+            name: function_name(prog, proc, i, mut names),
+            form: if is_plain { .Plain } else if can_catch(proc) { .Stepped } else { .Structured },
+            entry,
+            bytes: engine.frame_bytes(proc),
+            boxed: boxed_registers(prog, proc),
+        })
+        entry = entry + proc.code.len().to_u32()
+    }
+    // A procedure without a frame can only call others without one.
+    let has_changed = true
+    while has_changed {
+        has_changed = false
+        for i in 0..all.len() {
+            if all[i].form == .Plain && !calls_only_plain(prog.procs[i], all.view_of()) {
+                all[i].form = .Structured
+                has_changed = true
+            }
+        }
+    }
+    all
+}
+
+/// A name that no other function has: that of the procedure, behind the one of its class.
+priv fn function_name(prog: engine.Program, proc: engine.ProcCode, id: u64, mut names: Map<str, u64>) -> str {
+    let class = proc.class.to_u64()
+    let base = if class < prog.classes.len() {
+        "vba_${plain_name(prog.classes[class].name)}_${plain_name(proc.name)}"
+    } else {
+        "vba_${plain_name(proc.name)}"
+    }
+    let name = if names.contains(base) { "${base}_$id" } else { move base }
+    names.insert(name.clone(), id)
+    name
+}
+
+priv fn can_catch(proc: engine.ProcCode) -> bool {
+    for instr in proc.code {
+        match instr {
+            .SetHandler { mode: .Disabled } => {},
+            .SetHandler { .. } | .ResumeRetry | .ResumeNext | .ResumeLabel { .. } => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Whether a procedure works on numbers alone, as far as its own instructions tell.
+priv fn is_plain_proc(prog: engine.Program, proc: engine.ProcCode) -> bool {
+    if proc.num_str_regs > 0u16 || proc.num_var_regs > 0u16 || proc.class != engine.NO_CLASS || !proc.arrays.is_empty() {
+        return false
+    }
+    let refs: u64 = 0
+    for i in 0..proc.param_kinds.len() {
+        if proc.param_kinds[i] == .Ref {
+            refs = refs + 1
+            if i >= proc.param_types.len() || !is_number(engine.bank_of(proc.param_types[i].ty)) {
+                return false
+            }
+        }
+    }
+    if refs != proc.num_ref_regs.to_u64() {
+        return false
+    }
+    for instr in proc.code {
+        let ok = match instr {
+            .LoadElem { array, ty, .. } | .StoreElem { array, ty, .. } => is_number_array(prog, array, ty),
+            .LoadGlobal { ty, .. } | .StoreGlobal { ty, .. } | .LoadRef { ty, .. } | .StoreRef { ty, .. } => is_number(engine.bank_of(ty)),
+            .Call { .. } | .AddLong { .. } | .SubLong { .. } | .MulLong { .. } | .NegLong { .. } | .AddLongImm { .. } | .MulLongImm { .. }
+            | .DivLong { .. } | .ModLong { .. } | .CheckInteger { .. } | .BinaryDouble { .. } | .MathDouble { .. } | .NextLong { .. }
+            | .NextInteger { .. } => true,
+            .RefLocal { .. } | .RefGlobal { .. } | .SetHandler { .. } | .ErrNumber { .. } | .ErrClear | .EndHandler | .IsNothing { .. }
+            | .ReturnStr { .. } | .ReturnVar { .. } => false,
+            _ => is_simple(instr),
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a module-level array is declared with this type of number.
+priv fn is_number_array(prog: engine.Program, array: engine.ArrayId, ty: engine.VbaArrayElemKind) -> bool {
+    if array.scope != .Global || !is_number(engine.bank_of(ty)) {
+        return false
+    }
+    let .Some(globals) = prog.globals else { return false }
+    for decl in globals.arrays {
+        if decl.reg == array.index {
+            return decl.ty == ty && !decl.is_loose
+        }
+    }
+    false
+}
+
+priv fn calls_only_plain(proc: engine.ProcCode, all: [Facts]) -> bool {
+    for instr in proc.code {
+        if instr is .Call { proc_id, .. } && all[proc_id.to_u64()].form != .Plain {
+            return false
+        }
+    }
+    true
+}
+
+/// Registers that a reference names, or that an event reads from the frame.
+priv fn boxed_registers(prog: engine.Program, proc: engine.ProcCode) -> Banks {
+    let boxed = Banks.new(proc)
+    for instr in proc.code {
+        match instr {
+            .RefLocal { src, ty, .. } => boxed.mark(engine.bank_of(ty), src),
+            .RaiseEvent { event, cursor, arg_count, arg_start } => {
+                boxed.mark(.Long, cursor)
+                let kinds = prog.classes[proc.class.to_u64()].events[event.to_u64()].param_kinds.view_of()
+                for i in 0..arg_count.to_u64() {
+                    boxed.mark(kinds[i], proc.call_arg_regs[arg_start.to_u64() + i])
+                }
+            },
+            _ => {},
+        }
+    }
+    boxed
+}
+
+/// Whether an instruction always goes on to the next one and changes nothing that the
+/// instruction limit could show. Several of them count together.
+fn is_simple(instr: engine.Instr) -> bool {
+    match instr {
+        .ConstLong { .. } | .ConstBool { .. } | .MoveLong { .. } | .MoveBool { .. } | .CmpLongLt { .. } | .CmpLongLe { .. }
+        | .CmpLongEq { .. } | .CmpLongNe { .. } | .CmpLongGt { .. } | .CmpLongGe { .. } | .AndLong { .. } | .OrLong { .. }
+        | .XorLong { .. } | .NotLong { .. } | .NotBool { .. } | .AndBool { .. } | .OrBool { .. } | .ModLongImm { .. }
+        | .ConstDouble { .. } | .MoveDouble { .. } | .NegDouble { .. } | .LongToDouble { .. } | .CmpDouble { .. }
+        | .BoolToLong { .. } | .LongToBool { .. } | .Jump { .. } | .JumpIfFalse { .. } | .JumpUnlessLt { .. } | .JumpUnlessLe { .. }
+        | .JumpUnlessEq { .. } | .JumpUnlessNe { .. } | .JumpUnlessLtImm { .. } | .JumpUnlessGtImm { .. } | .JumpUnlessEqImm { .. }
+        | .JumpUnlessNeImm { .. } | .RefLocal { .. } | .RefGlobal { .. } | .SetHandler { .. } | .ErrNumber { .. } | .ErrClear
+        | .EndHandler | .IsNothing { .. } | .ReturnVoid | .ReturnLong { .. } | .ReturnBool { .. } | .ReturnDouble { .. }
+        | .ReturnStr { .. } | .ReturnVar { .. } => true,
+        .LoadGlobal { ty, .. } | .StoreGlobal { ty, .. } => is_number(engine.bank_of(ty)),
+        _ => false,
+    }
+}
+
+/// Procedures that the program can reach from its entry. An object can call any method of
+/// its class, so all methods count once there is a class.
+fn reachable(prog: engine.Program, entry: u32) -> Vec<bool> {
+    let seen: Vec<bool> = []
+    let left: Vec<u32> = [entry]
+    for proc in prog.procs {
+        if proc.class != engine.NO_CLASS {
+            left.push(seen.len().to_u32())
+        }
+        seen.push(false)
+    }
+    while !left.is_empty() {
+        let id = left[left.len() - 1].to_u64()
+        left.truncate(left.len() - 1)
+        if seen[id] {
+            continue
+        }
+        seen[id] = true
+        for instr in prog.procs[id].code {
+            if instr is .Call { proc_id, .. } {
+                left.push(proc_id)
+            }
+        }
+    }
+    seen
+}

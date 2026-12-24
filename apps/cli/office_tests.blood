@@ -10,7 +10,7 @@ priv fn workbook(base64: str) -> Vec<u8> fails { std.Malformed } {
 }
 
 /// Runs `args` with both workbooks on disk and checks all three results.
-priv fn expect_office(args: [str], exit: u8, stdout: str, stderr_part: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+priv fn expect_office(args: [str], exit: u8, stdout: str, stderr_part: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.write("one.xlsm", workbook(ONE_XLSM)?)?
     std.sys.Fs.write("TWO.XLSM", workbook(TWO_XLSM)?)?
     let rc = exec_args(args)
@@ -21,28 +21,28 @@ priv fn expect_office(args: [str], exit: u8, stdout: str, stderr_part: str) need
 }
 
 test "inspect lists the project and runs nothing" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
         expect_office(["inspect", "one.xlsm"], 0u8, "project: VBAProject\ncode page: 1252\nmodules: 3\nmodule: document 305 bytes ThisWorkbook\nmodule: document 299 bytes Sheet1\nmodule: standard 75 bytes Alpha\nnote: only source text was read; Office may run cached compiled code that differs from it\n", "")?
     }
 }
 
 test "run executes the only standard module" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
         expect_office(["run", "one.xlsm"], 0u8, "alpha\n", "")?
     }
 }
 
 test "check accepts a workbook and prints nothing" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
         expect_office(["check", "one.xlsm"], 0u8, "", "")?
     }
 }
 
 test "all modules of a workbook form one project" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
         expect_office(["run", "TWO.XLSM"], 0u8, "alpha\n", "")?
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
         expect_office(["check", "TWO.XLSM"], 0u8, "", "")?
     }
 }
@@ -53,16 +53,16 @@ test "document modules with code are named in a warning" {
 }
 
 test "the module comes from --module or from --entry" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
         expect_office(["run", "TWO.XLSM", "--module", "ALPHA"], 0u8, "alpha\n", "")?
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
         expect_office(["run", "TWO.XLSM", "--entry", "beta.probe"], 0u8, "café\n", "")?
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
         expect_office(["run", "TWO.XLSM", "--module", "Beta", "--entry", "Probe"], 0u8, "café\n", "")?
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
         expect_office(["check", "--module", "Beta", "TWO.XLSM"], 0u8, "", "")?
     }
 }
@@ -81,7 +81,7 @@ test "an unclear or unusable module choice runs nothing" {
         (["check", "m.bas", "--entry", "Main"], 2u8, "unknown option '--entry'"),
     ]
     for case in cases {
-        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
             expect_office(case.0, case.1, "", case.2)?
         }
     }
@@ -95,7 +95,7 @@ test "files that hold no readable project are refused" {
         ("empty.bin", [], 3u8, "not a VBA project file"),
     ]
     for case in cases {
-        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
             std.sys.Fs.write(case.0, case.1.to_vec())?
             let args: Vec<str> = ["inspect", case.0.clone()]
             assert exec_args(args.view_of()) == case.2
@@ -118,10 +118,10 @@ test "limits and protection map to their exit codes" {
 }
 
 test "a read stops just past its limit" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
         std.sys.write_text("big", "0123456789")?
-        assert read_bounded("big", 4)?.len() == 5
-        assert read_bounded("big", 10)?.len() == 10
+        assert launch.read_bounded("big", 4)?.len() == 5
+        assert launch.read_bounded("big", 10)?.len() == 10
     }
 }
 

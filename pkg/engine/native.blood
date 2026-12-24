@@ -1,0 +1,1632 @@
+/// Run time of the native programs that `vb build` makes.
+///
+/// `pkg/codegen` turns each VBA procedure into a Blood function. Numbers and Booleans are
+/// its local variables. Strings, Variants, arrays and references stay in the frame of the
+/// procedure, and the functions here work on them with the code that the interpreter uses
+/// too. Nothing here reads bytecode.
+///
+/// Each function that can fail takes `at`, the address of its instruction in the verified
+/// program. From it come the line of a diagnostic and the place where `Resume` goes on.
+/// Such a function gives true, or sets `busy`, when the program cannot simply go on: an
+/// error looks for its handler, an object ends, or a member that was found at run time has
+/// to run. The generated `settle` then does that work with `next_frame`.
+namespace engine
+
+/// State of a native program.
+pub struct Native {
+    vm: Vm,
+    vp: VerifiedProgram,
+    lent: Vec<LentText>,
+    /// Why the program stopped before its end.
+    ended: Option<Diagnostic>,
+    /// Whether something comes before the next instruction.
+    pub busy: bool,
+    /// Address of the last instruction that failed.
+    failed_at: u32,
+}
+
+/// Who gets the value of a procedure that was found at run time.
+@derive(Copy)
+pub struct ResultPlace {
+    has_dst: bool,
+    dst: u16,
+}
+
+/// An argument that a call copies from a register of the caller to one of the callee.
+@derive(Copy)
+pub enum Give {
+    Text { reg: u16 },
+    Value { reg: u16 },
+    Ref { reg: u16 },
+}
+
+// ---- Names for places ---------------------------------------------------
+
+pub fn local(index: u16) -> ArrayId {
+    ArrayId { scope: .Local, index }
+}
+
+pub fn global(index: u16) -> ArrayId {
+    ArrayId { scope: .Global, index }
+}
+
+pub fn behind(index: u16) -> ArrayId {
+    ArrayId { scope: .Reference, index }
+}
+
+pub fn own(index: u16) -> ArrayId {
+    ArrayId { scope: .Field, index }
+}
+
+pub fn text_in(bank: TextBank, reg: u16) -> TextSource {
+    TextSource { bank, reg }
+}
+
+/// Source lines of `count` instructions. `runs` has pairs of a first instruction and the
+/// line that holds from there on.
+pub fn lines_of(count: u64, runs: [u32]) -> Vec<u32> {
+    let lines: Vec<u32> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < runs.len {
+        let end = if i + 2 < runs.len { runs[i + 2].to_u64() } else { count }
+        for _ in lines.len()..end {
+            lines.push(runs[i + 1])
+        }
+        i = i + 2
+    }
+    lines
+}
+
+// ---- Start and end ------------------------------------------------------
+
+/// Opens a native program at its entry. `program` has no code. `drops` tells where its
+/// statements release their temporaries. Without an entry it starts at `Sub Main`.
+pub fn Native.start(
+    move program: Program,
+    move drops: Vec<DropSite>,
+    entry: Option<str>,
+    texts: [[u8]],
+    limits: Limits,
+) -> Result<Native, RunOutcome> {
+    let linked = link_tables(program, move drops)
+    let vp = VerifiedProgram { program: move program, linked: move linked }
+    let lent: Vec<LentText> = []
+    for bytes in texts {
+        lent.push(LentText { bytes, mark: TextMark.start() })
+    }
+    let is_main = entry.is_none() && texts.len == 0
+    let found = if is_main { vp.main_arguments() } else { vp.lent_arguments(entry ?? "Main", lent.view_of()) }
+    let (id, values) = match move found {
+        .Ok(pair) => move pair,
+        .Err(message) => return .Err(entry_failure(vp, message)),
+    }
+    let vm = match open_vm(vp, limits) {
+        .Ok(opened) => move opened,
+        .Err(diag) => return .Err(.Failed { diagnostics: [move diag] }),
+    }
+    if vm.start_lent(vp, id, move values, lent.view_of()) is .Err(diag) {
+        return .Err(.Failed { diagnostics: [diag.clone()] })
+    }
+    .Ok(Native { vm: move vm, vp: move vp, lent: move lent, ended: .None, busy: false, failed_at: 0u32 })
+}
+
+priv fn VerifiedProgram.main_arguments(vp: VerifiedProgram) -> Result<(u32, Vec<VbaValue>), str> {
+    match vp.entry() {
+        .Some(id) => .Ok((id, [])),
+        .None => .Err(NO_MAIN.clone()),
+    }
+}
+
+/// What the program did, once `next_frame(0)` gives nothing more. The error is the index of
+/// the first text that is not UTF-8.
+pub fn Native.finish(move rt: Native) -> Result<RunOutcome, u64> {
+    if first_malformed(rt.lent) is .Some(index) {
+        return .Err(index)
+    }
+    let Native { vm, ended, .. } = move rt
+    .Ok(match move ended {
+        .Some(diag) => .Failed { diagnostics: [move diag] },
+        .None => .Completed { output: std.mem.take(mut vm.output), value: std.mem.take(mut vm.result) },
+    })
+}
+
+// ---- Between two instructions -------------------------------------------
+
+/// Does what comes before the next instruction of the frame at level `me`: objects end, and
+/// an error moves to its handler. Gives a procedure that has to run first. When it gives
+/// none, `busy` tells whether the frame has ended.
+pub fn Native.next_frame(mut rt: Native, me: u64) -> Option<u32> {
+    loop {
+        if rt.ended.is_some() || rt.vm.top < me {
+            rt.busy = true
+            return .None
+        }
+        let id = rt.vm.frames[rt.vm.top].proc_id
+        let ip = rt.vm.frames[rt.vm.top].ip
+        if rt.vm.host_request is .Some(request) {
+            let message = "no host offers '${request_name(request)}'"
+            rt.stop(id, rt.vm.line_of(rt.vp.program, rt.vp.linked, ip - 1u32), .PolicyStop, "VB4001", message)
+            return .None
+        }
+        let is_settling = rt.vm.resume_waiting()
+        let has_error = !is_settling && rt.vm.pending.len() > 0 && rt.vm.pending[rt.vm.pending.len() - 1].top == rt.vm.top
+        if !is_settling && !has_error {
+            if rt.vm.top > me {
+                rt.busy = false
+                return .Some(id)
+            }
+            if rt.vm.top == 0 && rt.vm.is_script && rt.vm.end_next_object(rt.vp.program, rt.vp.linked) {
+                continue
+            }
+            rt.busy = false
+            return .None
+        }
+        if rt.vm.steps >= rt.vm.limits.max_instructions {
+            rt.stop_at_limit(id, rt.vm.line_of(rt.vp.program, rt.vp.linked, ip))
+            return .None
+        }
+        rt.vm.steps = rt.vm.steps + 1
+        let done = if is_settling {
+            rt.vm.settle_next(rt.vp.program, rt.vp.linked, true)
+        } else {
+            let last = rt.vm.pending.len() - 1
+            let p = rt.vm.pending[last].clone()
+            rt.vm.pending.truncate(last)
+            rt.vm.pass_error(rt.vp.program, rt.vp.linked, move p)
+        }
+        if done is .Err(fault) {
+            rt.raise_in(id, rt.vm.line_of(rt.vp.program, rt.vp.linked, ip), fault)
+        }
+    }
+}
+
+/// Stops a program whose table of procedures does not have `id`.
+pub fn Native.miss_procedure(mut rt: Native, id: u32) {
+    let message = "procedure $id was left out of the program"
+    rt.stop(id, 1u32, .InternalDefect, "VB5906", message)
+}
+
+/// Whether instruction `at` of the current frame has to run once more.
+pub fn Native.is_again(rt: Native, at: u32) -> bool {
+    !rt.busy && rt.vm.frames[rt.vm.top].ip == at
+}
+
+/// Whether the current procedure goes on anywhere else than at `next`.
+pub fn Native.has_moved(rt: Native, next: u32) -> bool {
+    rt.busy || rt.vm.frames[rt.vm.top].ip != next
+}
+
+/// Address where the current procedure goes on, or `ENDED`.
+pub fn Native.place(rt: Native) -> u32 {
+    if rt.busy { ENDED } else { rt.vm.frames[rt.vm.top].ip }
+}
+
+/// The place of a procedure that has ended.
+pub const ENDED: u32 = 0xFFFF_FFFFu32
+
+/// Level of the current frame.
+pub fn Native.level(rt: Native) -> u64 {
+    rt.vm.top
+}
+
+// ---- Limits and errors --------------------------------------------------
+
+/// Counts `n` instructions from `at` on. Gives true when the limit lies before their end.
+/// Only the last of them may fail or have an effect that lasts.
+@inline(always)
+@overflow(wrap)
+pub fn Native.spend(mut rt: Native, at: u32, n: u64) -> bool {
+    rt.vm.steps = rt.vm.steps + n
+    if rt.vm.steps <= rt.vm.limits.max_instructions {
+        return false
+    }
+    rt.run_over(at, n)
+    true
+}
+
+@inline(never)
+priv fn Native.run_over(mut rt: Native, at: u32, n: u64) {
+    let before = rt.vm.steps - n
+    let max = rt.vm.limits.max_instructions
+    let stop = at + (if max > before { (max - before).to_u32() } else { 0u32 })
+    rt.stop_at_limit(rt.proc_at(stop), rt.line_at(stop))
+}
+
+priv fn Native.stop_at_limit(mut rt: Native, id: u32, line: u32) {
+    let max = rt.vm.limits.max_instructions
+    let message = "instruction count exceeds limit of $max"
+    rt.stop(id, line, .PolicyStop, "VB5002", message)
+}
+
+priv fn Native.stop(mut rt: Native, id: u32, line: u32, kind: DiagKind, code: str, message: str) {
+    rt.busy = true
+    rt.ended = .Some(run_diag(rt.vp.program.label_of(id), line, kind, code, message))
+}
+
+/// Procedure with the instruction at this address.
+priv fn Native.proc_at(rt: Native, at: u32) -> u32 {
+    let shapes = rt.vp.linked.shapes.view_of()
+    let lo: u64 = 0
+    let hi = shapes.len
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if shapes[mid].entry <= at {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo.to_u32()
+}
+
+priv fn Native.line_at(rt: Native, at: u32) -> u32 {
+    let id = rt.proc_at(at).to_u64()
+    let lines = rt.vp.program.procs[id].stmt_lines.view_of()
+    lines[std.num.min((at - rt.vp.linked.shapes[id].entry).to_u64(), lines.len - 1)]
+}
+
+/// Sends an error to its handler, or ends the program.
+@inline(never)
+priv fn Native.raise(mut rt: Native, at: u32, fault: Fault) {
+    rt.raise_in(rt.proc_at(at), rt.line_at(at), fault)
+}
+
+priv fn Native.raise_in(mut rt: Native, id: u32, line: u32, fault: Fault) {
+    rt.busy = true
+    match fault {
+        .Vba { err } => {
+            let p = rt.vm.pending_error(err)
+            if rt.vm.is_handled() {
+                rt.vm.pending.push(move p)
+                return
+            }
+            rt.vm.abandon(rt.vp.program, rt.vp.linked)
+            rt.ended = .Some(uncaught_diag(rt.vp.program.label_of(id), line, p.err))
+        },
+        .Stop { kind, code, message } => rt.stop(id, line, kind, code, message),
+    }
+}
+
+/// The error of an instruction on numbers, which has not told the frame where it is.
+@inline(never)
+priv fn Native.raise_number(mut rt: Native, at: u32, err: VbaRuntimeErr) {
+    rt.note_place(at)
+    rt.raise(at, vba_fault(err))
+}
+
+/// Remembers the instruction that failed. It belongs to the current frame, or to a call
+/// above it that has none.
+priv fn Native.note_place(mut rt: Native, at: u32) {
+    rt.failed_at = at
+    if rt.vm.frames[rt.vm.top].proc_id == rt.proc_at(at) {
+        rt.vm.frames[rt.vm.top].ip = at + 1u32
+    }
+}
+
+pub fn Native.overflow(mut rt: Native, at: u32) {
+    rt.raise_number(at, VbaRuntimeErr.overflow())
+}
+
+/// The error of `\` or `Mod` on these numbers.
+pub fn Native.division_error(mut rt: Native, at: u32, a: i32, b: i32) {
+    rt.raise_number(at, match vba_int_div_i32(a, b) {
+        .Err(e) => e.clone(),
+        .Ok(_) => VbaRuntimeErr.overflow(),
+    })
+}
+
+pub fn Native.double_error(mut rt: Native, at: u32, op: BinaryOp, a: f64, b: f64) {
+    rt.raise_number(at, match vba_f64_binary(op, a, b) {
+        .Err(e) => e.clone(),
+        .Ok(_) => VbaRuntimeErr.overflow(),
+    })
+}
+
+pub fn Native.math_error(mut rt: Native, at: u32, function: MathFunction, x: f64) {
+    rt.raise_number(at, match vba_math(function, x) {
+        .Err(e) => e.clone(),
+        .Ok(_) => VbaRuntimeErr.overflow(),
+    })
+}
+
+// ---- Numbers ------------------------------------------------------------
+
+/// `\`, or `.None` for an error.
+@inline(always)
+pub fn divide(a: i32, b: i32) -> Option<i32> {
+    if b == 0i32 || (b == -1i32 && a == std.i32.MIN) { .None } else { .Some(a / b) }
+}
+
+/// `Mod`, or `.None` for an error.
+@inline(always)
+pub fn remainder(a: i32, b: i32) -> Option<i32> {
+    if b == 0i32 || (b == -1i32 && a == std.i32.MIN) { .None } else { .Some(a % b) }
+}
+
+/// `+`, `-`, `*`, `/` or `^` of Doubles, or `.None` for an error.
+@inline(always)
+pub fn double_op(op: BinaryOp, a: f64, b: f64) -> Option<f64> {
+    match vba_f64_binary(op, a, b) {
+        .Ok(x) => .Some(x),
+        .Err(_) => .None,
+    }
+}
+
+/// `Sin`, `Log` and so on, or `.None` for an error.
+pub fn math(function: MathFunction, x: f64) -> Option<f64> {
+    match vba_math(function, x) {
+        .Ok(y) => .Some(y),
+        .Err(_) => .None,
+    }
+}
+
+/// Counter of a `For` loop with an Integer after its step, or `.None` for an overflow.
+@inline(always)
+pub fn next_integer(n: i32, step: i32) -> Option<i32> {
+    let next = n.to_i64() + step.to_i64()
+    if next >= -32768 && next <= 32767 { .Some(next.to_i32()) } else { .None }
+}
+
+/// Whether a number fits a 16-bit Integer.
+@inline(always)
+pub fn is_integer(n: i32) -> bool {
+    n >= -32768i32 && n <= 32767i32
+}
+
+/// The value of an argument that the caller left out.
+pub fn left_out() -> VbaValue {
+    MISSING.clone()
+}
+
+// ---- Calls --------------------------------------------------------------
+
+/// Counts a call of a procedure that needs no frame. Its registers take `bytes`. Gives
+/// true when the call cannot start.
+@inline(always)
+@overflow(wrap)
+pub fn Native.call(mut rt: Native, at: u32, bytes: u64) -> bool {
+    let live = rt.vm.live_bytes + bytes
+    if rt.vm.top + rt.vm.plain_calls < rt.vm.limits.max_call_frames.to_u64() && live <= rt.vm.limits.max_storage_bytes {
+        rt.vm.plain_calls = rt.vm.plain_calls + 1
+        rt.vm.live_bytes = live
+        return false
+    }
+    rt.refuse_call(at)
+    true
+}
+
+@inline(never)
+priv fn Native.refuse_call(mut rt: Native, at: u32) {
+    let fault = if rt.vm.top + rt.vm.plain_calls + 1 > rt.vm.limits.max_call_frames.to_u64() { rt.vm.depth_stop() } else { rt.vm.storage_stop() }
+    rt.raise(at, fault)
+}
+
+/// Ends such a call. After an error in it, `busy` stays set.
+@inline(always)
+@overflow(wrap)
+pub fn Native.back(mut rt: Native, at: u32, bytes: u64) {
+    rt.vm.plain_calls = rt.vm.plain_calls - 1
+    rt.vm.live_bytes = rt.vm.live_bytes - bytes
+    if rt.busy {
+        rt.leave_failed(at)
+    }
+}
+
+/// An error leaves the procedure that instruction `at` called, which is one step.
+@inline(never)
+priv fn Native.leave_failed(mut rt: Native, at: u32) {
+    if rt.ended.is_some() {
+        return
+    }
+    if rt.vm.steps >= rt.vm.limits.max_instructions {
+        rt.stop_at_limit(rt.proc_at(rt.failed_at), rt.line_after(rt.failed_at))
+        return
+    }
+    rt.vm.steps = rt.vm.steps + 1
+    rt.note_place(at)
+}
+
+/// Line of the instruction behind `at` in the same procedure.
+priv fn Native.line_after(rt: Native, at: u32) -> u32 {
+    let id = rt.proc_at(at).to_u64()
+    let lines = rt.vp.program.procs[id].stmt_lines.view_of()
+    lines[std.num.min((at + 1u32 - rt.vp.linked.shapes[id].entry).to_u64(), lines.len - 1)]
+}
+
+/// Opens the frame of a procedure and copies the arguments that are no numbers. A text or
+/// a Variant that it returns goes to register `dst` of the caller. Gives true on an error.
+pub fn Native.open(mut rt: Native, at: u32, id: u32, args: [Give], dst: Option<u16>) -> bool {
+    rt.begin(at)
+    let r = rt.open_frame(id, args, dst)
+    rt.done(at, move r)
+}
+
+priv fn Native.open_frame(mut rt: Native, id: u32, args: [Give], dst: Option<u16>) -> Result<(), Fault> {
+    let from = rt.vm.frames[rt.vm.top].bases
+    rt.vm.enter(rt.vp.program, rt.vp.linked, id, dst.is_some(), dst ?? 0u16)?
+    let start = rt.vm.frames[rt.vm.top].bases
+    let to = start
+    for arg in args {
+        match arg {
+            .Text { reg } => {
+                let text = rt.vm.strs[from.strs + reg.to_u64()].clone()
+                rt.vm.store_str(to.strs, move text)?
+                to.strs = to.strs + 1
+            },
+            .Value { reg } => {
+                let v = rt.vm.vars[from.vars + reg.to_u64()].clone()
+                rt.vm.store_var(to.vars, move v)?
+                to.vars = to.vars + 1
+            },
+            .Ref { reg } => {
+                rt.vm.refs[to.refs] = rt.vm.refs[from.refs + reg.to_u64()]
+                to.refs = to.refs + 1
+            },
+        }
+    }
+    if !rt.vm.loans.is_empty() {
+        let slot = start.strs
+        for arg in args {
+            if arg is .Text { reg } {
+                if rt.vm.loan_at(from.strs + reg.to_u64()) is .Some(loan) {
+                    rt.vm.lend(slot, loan.text, loan.size)?
+                }
+                slot = slot + 1
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Closes the frame of a procedure that ends normally.
+pub fn Native.leave(mut rt: Native) {
+    rt.vm.leave(rt.vp.program)
+    rt.busy = !rt.vm.dying.is_empty()
+}
+
+/// `leave` with a text or a Variant for the caller.
+pub fn Native.return_text(mut rt: Native, at: u32, src: u16) {
+    let slot = rt.text_slot(src)
+    rt.own_slot(slot)
+    let v: VbaValue = .Str(rt.vm.strs[slot].clone())
+    rt.return_value(at, move v)
+}
+
+pub fn Native.return_variant(mut rt: Native, at: u32, src: u16) {
+    let v = rt.vm.vars[rt.value_slot(src)].clone()
+    rt.return_value(at, move v)
+}
+
+priv fn Native.return_value(mut rt: Native, at: u32, move v: VbaValue) {
+    let outcome = rt.vm.return_value(rt.vp.program, move v)
+    rt.busy = !rt.vm.dying.is_empty()
+    if outcome is .Failed { fault } {
+        rt.raise(at, fault)
+    }
+}
+
+/// Reads, before a procedure runs that was found at run time, who gets its value.
+pub fn Native.result_place(rt: Native) -> ResultPlace {
+    let frame = rt.vm.frames[rt.vm.top]
+    ResultPlace { has_dst: frame.has_dst, dst: frame.dst }
+}
+
+/// Gives the number that such a procedure returned to its caller.
+pub fn Native.deliver(mut rt: Native, to: ResultPlace, move v: VbaValue) {
+    if rt.ended.is_some() || (rt.vm.pending.len() > 0 && rt.vm.pending[rt.vm.pending.len() - 1].top == rt.vm.top) {
+        return
+    }
+    if rt.vm.top == 0 {
+        rt.vm.result = .Some(move v)
+        return
+    }
+    if to.has_dst {
+        let r = rt.vm.store_var(rt.value_slot(to.dst), move v)
+        let _ = rt.done(rt.vm.frames[rt.vm.top].ip - 1u32, move r)
+    }
+}
+
+/// `leave` for a procedure that needs no frame and got one from the caller.
+pub fn Native.close_plain(mut rt: Native) {
+    if !rt.busy {
+        rt.leave()
+    }
+}
+
+/// Number parameters of the current frame.
+pub fn Native.long_in(rt: Native, i: u16) -> i32 {
+    rt.vm.longs[rt.vm.frames[rt.vm.top].bases.longs + i.to_u64()]
+}
+
+pub fn Native.bool_in(rt: Native, i: u16) -> bool {
+    rt.vm.bools[rt.vm.frames[rt.vm.top].bases.bools + i.to_u64()]
+}
+
+pub fn Native.double_in(rt: Native, i: u16) -> f64 {
+    rt.vm.doubles[rt.vm.frames[rt.vm.top].bases.doubles + i.to_u64()]
+}
+
+pub fn Native.ref_in(rt: Native, i: u16) -> VarRef {
+    rt.vm.refs[rt.vm.frames[rt.vm.top].bases.refs + i.to_u64()]
+}
+
+/// Number registers of the frame, for variables that a reference can name.
+pub fn Native.set_long(mut rt: Native, i: u16, n: i32) {
+    rt.vm.longs[rt.vm.frames[rt.vm.top].bases.longs + i.to_u64()] = n
+}
+
+pub fn Native.set_bool(mut rt: Native, i: u16, x: bool) {
+    rt.vm.bools[rt.vm.frames[rt.vm.top].bases.bools + i.to_u64()] = x
+}
+
+pub fn Native.set_double(mut rt: Native, i: u16, x: f64) {
+    rt.vm.doubles[rt.vm.frames[rt.vm.top].bases.doubles + i.to_u64()] = x
+}
+
+// ---- Module-level numbers -----------------------------------------------
+
+@inline(always)
+pub fn Native.global_long(rt: Native, slot: u64) -> i32 {
+    rt.vm.longs[slot]
+}
+
+@inline(always)
+pub fn Native.global_bool(rt: Native, slot: u64) -> bool {
+    rt.vm.bools[slot]
+}
+
+@inline(always)
+pub fn Native.global_double(rt: Native, slot: u64) -> f64 {
+    rt.vm.doubles[slot]
+}
+
+@inline(always)
+pub fn Native.set_global_long(mut rt: Native, slot: u64, n: i32) {
+    rt.vm.longs[slot] = n
+}
+
+@inline(always)
+pub fn Native.set_global_bool(mut rt: Native, slot: u64, x: bool) {
+    rt.vm.bools[slot] = x
+}
+
+@inline(always)
+pub fn Native.set_global_double(mut rt: Native, slot: u64, x: f64) {
+    rt.vm.doubles[slot] = x
+}
+
+// ---- How an instruction starts and ends ---------------------------------
+
+/// Tells the frame which instruction runs.
+priv fn Native.begin(mut rt: Native, at: u32) {
+    rt.vm.frames[rt.vm.top].ip = at + 1u32
+}
+
+/// Ends an instruction that may fail or let objects end.
+priv fn Native.done(mut rt: Native, at: u32, move r: Result<(), Fault>) -> bool {
+    if r is .Err(fault) {
+        rt.raise(at, fault)
+        return true
+    }
+    if rt.vm.dying.is_empty() {
+        return false
+    }
+    rt.busy = true
+    true
+}
+
+/// `done` for an instruction that may also open a frame or run again.
+priv fn Native.done_call(mut rt: Native, at: u32, me: u64, move r: Result<(), Fault>) -> bool {
+    if rt.done(at, move r) {
+        return true
+    }
+    rt.busy = rt.vm.top != me || rt.vm.frames[me].ip != at + 1u32 || rt.vm.host_request.is_some()
+    rt.busy
+}
+
+/// Ends an instruction that gives a number. An error gives `other`.
+priv fn Native.done_with<T: std.Copy>(mut rt: Native, at: u32, r: Result<T, Fault>, other: T) -> T {
+    match r {
+        .Ok(x) => {
+            if !rt.vm.dying.is_empty() {
+                rt.busy = true
+            }
+            x
+        },
+        .Err(fault) => {
+            rt.raise(at, fault)
+            other
+        },
+    }
+}
+
+priv fn Native.text_slot(rt: Native, reg: u16) -> u64 {
+    rt.vm.frames[rt.vm.top].bases.strs + reg.to_u64()
+}
+
+priv fn Native.value_slot(rt: Native, reg: u16) -> u64 {
+    rt.vm.frames[rt.vm.top].bases.vars + reg.to_u64()
+}
+
+priv fn Native.room(rt: Native) -> TextRoom {
+    TextRoom { live_bytes: rt.vm.live_bytes, max_bytes: rt.vm.limits.max_storage_bytes }
+}
+
+/// Gives a slot its own copy when it stands for a text of the caller.
+priv fn Native.own_slot(mut rt: Native, slot: u64) {
+    if !rt.vm.loans.is_empty() {
+        rt.vm.own_text(slot, rt.lent)
+    }
+}
+
+/// Keeps the storage count of a quick operation. Gives whether there was one.
+@inline(always)
+priv fn Native.is_quick(mut rt: Native, live: Option<u64>) -> bool {
+    if live is .Some(bytes) {
+        rt.vm.live_bytes = bytes
+        return true
+    }
+    false
+}
+
+// ---- Texts --------------------------------------------------------------
+
+pub fn Native.set_text(mut rt: Native, at: u32, dst: u16, text: str) -> bool {
+    let to = rt.text_slot(dst)
+    if rt.vm.loans.is_empty() && rt.is_quick(quick_copy(mut rt.vm.strs, rt.vm.marks, rt.room(), to, text)) {
+        return false
+    }
+    rt.begin(at)
+    let r = rt.vm.store_str(to, text.clone())
+    rt.done(at, move r)
+}
+
+pub fn Native.copy_text(mut rt: Native, at: u32, dst: u16, src: u16) -> bool {
+    let from = rt.text_slot(src)
+    let to = rt.text_slot(dst)
+    if rt.vm.loans.is_empty() && rt.is_quick(quick_move(mut rt.vm.strs, rt.vm.marks, rt.room(), to, from)) {
+        return false
+    }
+    rt.begin(at)
+    let r = if rt.vm.loan_at(from) is .Some(loan) { rt.vm.lend(to, loan.text, loan.size) } else { rt.vm.copy_text(dst, src) }
+    rt.done(at, move r)
+}
+
+/// `&` on Strings.
+pub fn Native.join_text(mut rt: Native, at: u32, dst: u16, lhs: u16, rhs: u16) -> bool {
+    let l = rt.text_slot(lhs)
+    let r = rt.text_slot(rhs)
+    let to = rt.text_slot(dst)
+    if rt.vm.loans.is_empty() && rt.is_quick(quick_join(mut rt.vm.strs, rt.vm.marks, rt.room(), to, l, r)) {
+        return false
+    }
+    rt.begin(at)
+    rt.own_slot(l)
+    rt.own_slot(r)
+    let done = rt.vm.join_text(dst, lhs, rhs)
+    rt.done(at, move done)
+}
+
+/// A comparison of two Strings.
+pub fn Native.compare_texts(mut rt: Native, op: BinaryOp, lhs: u16, rhs: u16) -> bool {
+    let found = compare_bytes(op, rt.vm.text_bytes(rt.text_slot(lhs), rt.lent), rt.vm.text_bytes(rt.text_slot(rhs), rt.lent))
+    rt.vm.charge_bytes(found.read)
+    found.holds
+}
+
+/// A comparison of a String with a text of the program.
+pub fn Native.compare_text_with(mut rt: Native, op: BinaryOp, lhs: u16, text: str) -> bool {
+    let found = compare_bytes(op, rt.vm.text_bytes(rt.text_slot(lhs), rt.lent), text)
+    rt.vm.charge_bytes(found.read)
+    found.holds
+}
+
+pub fn Native.text_to_long(mut rt: Native, at: u32, src: u16) -> i32 {
+    let slot = rt.text_slot(src)
+    if rt.vm.loans.is_empty() && quick_number(rt.vm.strs[slot]) is .Some(n) {
+        return n
+    }
+    rt.begin(at)
+    rt.own_slot(slot)
+    let r = rt.vm.text_to_long(src)
+    rt.done_with(at, r, 0i32)
+}
+
+pub fn Native.long_to_text(mut rt: Native, at: u32, dst: u16, n: i32) -> bool {
+    let text = "$n"
+    rt.set_text(at, dst, text)
+}
+
+pub fn Native.bool_to_text(mut rt: Native, at: u32, dst: u16, x: bool) -> bool {
+    rt.set_text(at, dst, if x { "True" } else { "False" })
+}
+
+/// `InStr` on Strings.
+pub fn Native.find_text(mut rt: Native, at: u32, start: i32, text: TextSource, needle: u16) -> i32 {
+    rt.begin(at)
+    let r = rt.vm.find_text(start, text, needle, mut rt.lent)
+    rt.done_with(at, r, 0i32)
+}
+
+/// `Len` of a String.
+pub fn Native.count_text(mut rt: Native, at: u32, text: TextSource) -> i32 {
+    if rt.quick_slot(text) is .Some(slot) {
+        if quick_length(rt.vm.strs, mut rt.vm.marks, slot) is .Some(n) {
+            return n
+        }
+    }
+    rt.begin(at)
+    let r = rt.vm.count_text(text, mut rt.lent)
+    rt.done_with(at, r, 0i32)
+}
+
+/// `Left`, `Right` or `Mid` of a String.
+pub fn Native.cut_text(mut rt: Native, at: u32, op: CutOp, dst: u16, text: TextSource, first: i32, count: Option<i32>) -> bool {
+    if rt.quick_slot(text) is .Some(slot) {
+        if rt.is_quick(quick_part(mut rt.vm.strs, mut rt.vm.marks, rt.room(), slot, op, rt.text_slot(dst), first, count)) {
+            return false
+        }
+    }
+    rt.begin(at)
+    let r = rt.vm.cut_text(op, dst, text, first, count, mut rt.lent)
+    rt.done(at, move r)
+}
+
+priv fn Native.quick_slot(rt: Native, text: TextSource) -> Option<u64> {
+    if !rt.vm.loans.is_empty() {
+        return .None
+    }
+    quick_text_slot(rt.vm.frames.view_of(), rt.vm.refs.view_of(), rt.vm.top, text)
+}
+
+/// A function of the VBA library. Its result goes to a String register, or to a Var one.
+pub fn Native.library(mut rt: Native, at: u32, id: Builtin, dst: u16, is_text: bool, args: [TextSource]) -> bool {
+    let banks: [TextBank; 3] = [.Variant, .Variant, .Variant]
+    // No function of the library takes more than 4 arguments.
+    let regs: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+    for i in 0..args.len {
+        if i < banks.len {
+            banks[i] = args[i].bank
+        }
+        regs[i] = args[i].reg
+    }
+    rt.begin(at)
+    let r = rt.run_library(BuiltinCall { id, is_text, arg_count: args.len.to_u8(), banks, dst, arg_start: 0u32 }, regs[0..args.len])
+    rt.done(at, move r)
+}
+
+priv fn Native.run_library(mut rt: Native, call: BuiltinCall, regs: [u16]) -> Result<(), Fault> {
+    if !rt.vm.loans.is_empty() {
+        rt.vm.own_arguments(call, regs, rt.lent)?
+    }
+    rt.vm.library(call, regs)
+}
+
+pub fn Native.echo_text(mut rt: Native, at: u32, dst: u16, src: u16) -> bool {
+    rt.begin(at)
+    let r = rt.vm.echo(dst, src)
+    rt.done(at, move r)
+}
+
+/// `Debug.Print`.
+pub fn Native.print_text(mut rt: Native, at: u32, src: u16) -> bool {
+    rt.begin(at)
+    rt.own_slot(rt.text_slot(src))
+    let r = rt.vm.print_text(src)
+    rt.done(at, move r)
+}
+
+pub fn Native.print_long(mut rt: Native, at: u32, n: i32) -> bool {
+    rt.begin(at)
+    let r = rt.vm.print_line("$n")
+    rt.done(at, move r)
+}
+
+pub fn Native.print_value(mut rt: Native, at: u32, src: u16) -> bool {
+    rt.begin(at)
+    let r = rt.vm.print_value(src)
+    rt.done(at, move r)
+}
+
+// ---- Variants -----------------------------------------------------------
+
+/// Puts a value that owns nothing in a Variant.
+pub fn Native.set_value(mut rt: Native, at: u32, dst: u16, move v: VbaValue) -> bool {
+    let to = rt.value_slot(dst)
+    if is_simple(rt.vm.vars[to]) && is_simple(v) {
+        rt.vm.vars[to] = move v
+        return false
+    }
+    rt.begin(at)
+    let r = rt.vm.store_var(to, move v)
+    rt.done(at, move r)
+}
+
+pub fn Native.copy_value(mut rt: Native, at: u32, dst: u16, src: u16) -> bool {
+    if copy_simple(mut rt.vm.vars, rt.value_slot(dst), rt.value_slot(src)) {
+        return false
+    }
+    rt.begin(at)
+    let r = rt.vm.copy_value(dst, src)
+    rt.done(at, move r)
+}
+
+/// Wraps a String in a Variant.
+pub fn Native.text_to_value(mut rt: Native, at: u32, dst: u16, src: u16) -> bool {
+    rt.begin(at)
+    rt.own_slot(rt.text_slot(src))
+    let r = rt.vm.box_register(dst, src, .Str)
+    rt.done(at, move r)
+}
+
+/// Converts a Variant to a type that is no number.
+pub fn Native.convert_value(mut rt: Native, at: u32, dst: u16, src: u16, ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    let r = rt.vm.unbox_register(dst, src, ty)
+    rt.done(at, move r)
+}
+
+pub fn Native.value_to_long(mut rt: Native, at: u32, src: u16) -> i32 {
+    let v = rt.vm.vars[rt.value_slot(src)]
+    match v {
+        .Long(n) => return n,
+        .Integer(n) => return n.to_i32(),
+        _ => {},
+    }
+    let r = to_long(v, .Long)
+    rt.begin(at)
+    rt.done_with(at, r, 0i32)
+}
+
+pub fn Native.value_to_integer(mut rt: Native, at: u32, src: u16) -> i32 {
+    let v = rt.vm.vars[rt.value_slot(src)]
+    if v is .Integer(n) {
+        return n.to_i32()
+    }
+    let r = to_long(v, .Integer)
+    rt.begin(at)
+    rt.done_with(at, r, 0i32)
+}
+
+pub fn Native.value_to_double(mut rt: Native, at: u32, src: u16) -> f64 {
+    let v = rt.vm.vars[rt.value_slot(src)]
+    if v is .Double(x) {
+        return x
+    }
+    let r = to_double(v)
+    rt.begin(at)
+    rt.done_with(at, r, 0.0)
+}
+
+pub fn Native.value_to_bool(mut rt: Native, at: u32, src: u16) -> bool {
+    let v = rt.vm.vars[rt.value_slot(src)]
+    if v is .Bool(x) {
+        return x
+    }
+    let r = to_bool(v)
+    rt.begin(at)
+    rt.done_with(at, r, false)
+}
+
+/// A value as a variable of type Long or Integer takes it.
+priv fn to_long(v: VbaValue, ty: VbaArrayElemKind) -> Result<i32, Fault> {
+    match convert_elem_value(ty, v) {
+        .Ok(.Long(n)) => .Ok(n),
+        .Ok(.Integer(n)) => .Ok(n.to_i32()),
+        .Ok(_) => .Err(vba_fault(VbaRuntimeErr.type_mismatch())),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+priv fn to_double(v: VbaValue) -> Result<f64, Fault> {
+    match convert_elem_value(.Double, v) {
+        .Ok(.Double(x)) => .Ok(x),
+        .Ok(_) => .Err(vba_fault(VbaRuntimeErr.type_mismatch())),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+priv fn to_bool(v: VbaValue) -> Result<bool, Fault> {
+    match convert_elem_value(.Bool, v) {
+        .Ok(.Bool(x)) => .Ok(x),
+        .Ok(_) => .Err(vba_fault(VbaRuntimeErr.type_mismatch())),
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
+/// An operator on Variants.
+pub fn Native.value_op(mut rt: Native, at: u32, op: BinaryOp, dst: u16, lhs: u16, rhs: u16) -> bool {
+    if quick_value_op(op, mut rt.vm.vars, rt.value_slot(dst), rt.value_slot(lhs), rt.value_slot(rhs)) {
+        return false
+    }
+    rt.begin(at)
+    let r = rt.vm.value_op(op, dst, lhs, rhs)
+    rt.done(at, move r)
+}
+
+pub fn Native.compare_values(mut rt: Native, at: u32, op: BinaryOp, mode: CompareMode, dst: u16, lhs: u16, rhs: u16) -> bool {
+    rt.begin(at)
+    let r = rt.vm.value_compare(op, mode, dst, lhs, rhs)
+    rt.done(at, move r)
+}
+
+pub fn Native.long_long_op(mut rt: Native, at: u32, op: BinaryOp, dst: u16, lhs: u16, rhs: u16) -> bool {
+    rt.begin(at)
+    let r = rt.vm.long_long_op(op, dst, lhs, rhs)
+    rt.done(at, move r)
+}
+
+pub fn Native.not_value(mut rt: Native, at: u32, dst: u16, src: u16) -> bool {
+    rt.begin(at)
+    let r = rt.vm.value_not(dst, src)
+    rt.done(at, move r)
+}
+
+/// Condition value of a Variant.
+pub fn Native.is_true(mut rt: Native, at: u32, src: u16) -> bool {
+    if rt.vm.vars[rt.value_slot(src)] is .Bool(x) {
+        return x
+    }
+    rt.begin(at)
+    let r = rt.vm.value_is_true(src)
+    rt.done_with(at, r, false)
+}
+
+/// `Array` of the values in these registers.
+pub fn Native.array_of(mut rt: Native, at: u32, dst: u16, regs: [u16]) -> bool {
+    rt.begin(at)
+    let r = rt.vm.collect_array(dst, regs)
+    rt.done(at, move r)
+}
+
+/// Empties registers at the end of a statement.
+pub fn Native.drop_values(mut rt: Native, at: u32, first: u16, count: u64) -> bool {
+    rt.begin(at)
+    let r = rt.vm.drop_vars(rt.value_slot(first), count)
+    rt.done(at, move r)
+}
+
+// ---- References ---------------------------------------------------------
+
+/// Points a reference at a variable of the current procedure. `is_temp` marks the value of
+/// an expression.
+pub fn Native.refer_local(mut rt: Native, dst: u16, src: u16, ty: VbaArrayElemKind, is_temp: bool) {
+    let frame = rt.vm.frames[rt.vm.top]
+    let loc = RefLocation.local(rt.vm.top.to_u32(), frame.generation, src)
+    rt.vm.refs[frame.bases.refs + dst.to_u64()] = VarRef { loc, ty, is_temp }
+}
+
+pub fn Native.refer_global(mut rt: Native, dst: u16, slot: u16, ty: VbaArrayElemKind) {
+    let loc = RefLocation.local(0u32, rt.vm.frames[0].generation, slot)
+    rt.vm.refs[rt.vm.frames[rt.vm.top].bases.refs + dst.to_u64()] = VarRef { loc, ty }
+}
+
+/// Points a reference at a field of the object whose method runs.
+pub fn Native.refer_field(mut rt: Native, at: u32, dst: u16, field: u16, ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    rt.keep_ref(at, dst, rt.vm.own_field(field, ty))
+}
+
+pub fn Native.refer_element(mut rt: Native, at: u32, dst: u16, array: ArrayId, indices: [i32]) -> bool {
+    rt.begin(at)
+    rt.keep_ref(at, dst, rt.vm.element_ref(array, indices))
+}
+
+priv fn Native.keep_ref(mut rt: Native, at: u32, dst: u16, found: Result<VarRef, Fault>) -> bool {
+    match found {
+        .Ok(r) => {
+            rt.vm.refs[rt.vm.frames[rt.vm.top].bases.refs + dst.to_u64()] = r
+            false
+        },
+        .Err(fault) => {
+            rt.raise(at, fault)
+            true
+        },
+    }
+}
+
+/// The number behind a reference.
+pub fn Native.long_behind(mut rt: Native, at: u32, r: VarRef) -> i32 {
+    if r.ty == .Long || r.ty == .Integer {
+        if target_bases(rt.vm.frames.view_of(), rt.vm.top, r) is .Some(b) {
+            return rt.vm.longs[b.longs + r.loc.slot.to_u64()]
+        }
+        if element_home(rt.vm.frames.view_of(), rt.vm.top, r) is .Some(slot) {
+            if long_at(rt.vm.vars[slot], r.loc.path[0].to_u64()) is .Some(n) {
+                return n
+            }
+        }
+    }
+    let loaded: Result<i32, Fault> = match rt.vm.load_ref(r) {
+        .Ok(v) => to_long(v, .Long),
+        .Err(fault) => .Err(fault.clone()),
+    }
+    rt.note_place(at)
+    rt.done_with(at, loaded, 0i32)
+}
+
+pub fn Native.double_behind(mut rt: Native, at: u32, r: VarRef) -> f64 {
+    if r.ty == .Double {
+        if target_bases(rt.vm.frames.view_of(), rt.vm.top, r) is .Some(b) {
+            return rt.vm.doubles[b.doubles + r.loc.slot.to_u64()]
+        }
+        if element_home(rt.vm.frames.view_of(), rt.vm.top, r) is .Some(slot) {
+            if double_at(rt.vm.vars[slot], r.loc.path[0].to_u64()) is .Some(x) {
+                return x
+            }
+        }
+    }
+    let loaded: Result<f64, Fault> = match rt.vm.load_ref(r) {
+        .Ok(v) => to_double(v),
+        .Err(fault) => .Err(fault.clone()),
+    }
+    rt.note_place(at)
+    rt.done_with(at, loaded, 0.0)
+}
+
+pub fn Native.bool_behind(mut rt: Native, at: u32, r: VarRef) -> bool {
+    if r.ty == .Bool {
+        if target_bases(rt.vm.frames.view_of(), rt.vm.top, r) is .Some(b) {
+            return rt.vm.bools[b.bools + r.loc.slot.to_u64()]
+        }
+    }
+    let loaded: Result<bool, Fault> = match rt.vm.load_ref(r) {
+        .Ok(v) => to_bool(v),
+        .Err(fault) => .Err(fault.clone()),
+    }
+    rt.note_place(at)
+    rt.done_with(at, loaded, false)
+}
+
+/// Assigns a number to what a reference names. Gives true on an error.
+pub fn Native.put_long_behind(mut rt: Native, at: u32, r: VarRef, n: i32) -> bool {
+    if r.ty == .Long {
+        if target_bases(rt.vm.frames.view_of(), rt.vm.top, r) is .Some(b) {
+            rt.vm.longs[b.longs + r.loc.slot.to_u64()] = n
+            return false
+        }
+        if element_home(rt.vm.frames.view_of(), rt.vm.top, r) is .Some(slot) {
+            if put_number(mut rt.vm.vars[slot], r.loc.path[0].to_u64(), .Long(n)) {
+                return false
+            }
+        }
+    }
+    rt.put_behind(at, r, .Long(n))
+}
+
+pub fn Native.put_integer_behind(mut rt: Native, at: u32, r: VarRef, n: i32) -> bool {
+    if r.ty == .Integer {
+        if target_bases(rt.vm.frames.view_of(), rt.vm.top, r) is .Some(b) {
+            rt.vm.longs[b.longs + r.loc.slot.to_u64()] = n
+            return false
+        }
+    }
+    rt.put_behind(at, r, .Integer(n.to_i16()))
+}
+
+pub fn Native.put_double_behind(mut rt: Native, at: u32, r: VarRef, x: f64) -> bool {
+    if r.ty == .Double {
+        if target_bases(rt.vm.frames.view_of(), rt.vm.top, r) is .Some(b) {
+            rt.vm.doubles[b.doubles + r.loc.slot.to_u64()] = x
+            return false
+        }
+        if element_home(rt.vm.frames.view_of(), rt.vm.top, r) is .Some(slot) {
+            if put_number(mut rt.vm.vars[slot], r.loc.path[0].to_u64(), .Double(x)) {
+                return false
+            }
+        }
+    }
+    rt.put_behind(at, r, .Double(x))
+}
+
+pub fn Native.put_bool_behind(mut rt: Native, at: u32, r: VarRef, x: bool) -> bool {
+    rt.put_behind(at, r, .Bool(x))
+}
+
+@inline(never)
+priv fn Native.put_behind(mut rt: Native, at: u32, r: VarRef, v: VbaValue) -> bool {
+    rt.note_place(at)
+    let done = rt.vm.store_ref(r, v)
+    rt.done(at, move done)
+}
+
+/// Loads a String or a Variant through a reference.
+pub fn Native.load_behind(mut rt: Native, at: u32, dst: u16, src: u16, ty: VbaArrayElemKind) -> bool {
+    let from = rt.ref_in(src)
+    if from.ty == ty && rt.vm.loans.is_empty() {
+        if target_bases(rt.vm.frames.view_of(), rt.vm.top, from) is .Some(b) {
+            let slot = from.loc.slot.to_u64()
+            if ty == .Str && rt.is_quick(quick_move(mut rt.vm.strs, rt.vm.marks, rt.room(), rt.text_slot(dst), b.strs + slot)) {
+                return false
+            }
+            if ty == .Variant && copy_simple(mut rt.vm.vars, rt.value_slot(dst), b.vars + slot) {
+                return false
+            }
+        }
+    }
+    rt.begin(at)
+    if from.ty == .Str && !rt.vm.loans.is_empty() {
+        rt.vm.own_all(rt.lent)
+    }
+    let r = rt.load_ref_to(from, dst, ty)
+    rt.done(at, move r)
+}
+
+priv fn Native.load_ref_to(mut rt: Native, from: VarRef, dst: u16, ty: VbaArrayElemKind) -> Result<(), Fault> {
+    let v = rt.vm.load_ref(from)?
+    rt.vm.write_slot(ty, rt.vm.frames[rt.vm.top].bases.slot(ty, dst), v)
+}
+
+/// Stores a String or a Variant through a reference.
+pub fn Native.store_behind(mut rt: Native, at: u32, dst: u16, src: u16, ty: VbaArrayElemKind) -> bool {
+    let to = rt.ref_in(dst)
+    if to.ty == ty && rt.vm.loans.is_empty() {
+        if target_bases(rt.vm.frames.view_of(), rt.vm.top, to) is .Some(b) {
+            let slot = to.loc.slot.to_u64()
+            if ty == .Str && rt.is_quick(quick_move(mut rt.vm.strs, rt.vm.marks, rt.room(), b.strs + slot, rt.text_slot(src))) {
+                return false
+            }
+            if ty == .Variant && copy_simple(mut rt.vm.vars, b.vars + slot, rt.value_slot(src)) {
+                return false
+            }
+        }
+    }
+    rt.begin(at)
+    let v = rt.read_register(src, ty)
+    let r = rt.vm.store_ref(to, v)
+    rt.done(at, move r)
+}
+
+/// A copy of a String or a Var register.
+priv fn Native.read_register(mut rt: Native, src: u16, ty: VbaArrayElemKind) -> VbaValue {
+    if ty == .Str {
+        rt.own_slot(rt.text_slot(src))
+    }
+    rt.vm.read_slot(ty, rt.vm.frames[rt.vm.top].bases.slot(ty, src))
+}
+
+// ---- Arrays -------------------------------------------------------------
+
+/// Var slot of the array that a name stands for, when it is in a variable.
+@inline(always)
+priv fn Native.array_slot(rt: Native, array: ArrayId) -> Option<u64> {
+    array_home(rt.vm.frames.view_of(), rt.vm.refs.view_of(), rt.vm.top, array)
+}
+
+/// An element of an array as a number.
+pub fn Native.long_elem(mut rt: Native, at: u32, array: ArrayId, indices: [i32]) -> i32 {
+    if rt.array_slot(array) is .Some(slot) {
+        if offset_in(rt.vm.vars[slot], indices) is .Some(i) {
+            if long_at(rt.vm.vars[slot], i) is .Some(n) {
+                return n
+            }
+        }
+    }
+    let r: Result<i32, Fault> = match rt.vm.element_of(array, indices) {
+        .Ok(v) => to_long(v, .Long),
+        .Err(fault) => .Err(fault.clone()),
+    }
+    rt.note_place(at)
+    rt.done_with(at, r, 0i32)
+}
+
+pub fn Native.double_elem(mut rt: Native, at: u32, array: ArrayId, indices: [i32]) -> f64 {
+    if rt.array_slot(array) is .Some(slot) {
+        if offset_in(rt.vm.vars[slot], indices) is .Some(i) {
+            if double_at(rt.vm.vars[slot], i) is .Some(x) {
+                return x
+            }
+        }
+    }
+    let r: Result<f64, Fault> = match rt.vm.element_of(array, indices) {
+        .Ok(v) => to_double(v),
+        .Err(fault) => .Err(fault.clone()),
+    }
+    rt.note_place(at)
+    rt.done_with(at, r, 0.0)
+}
+
+pub fn Native.bool_elem(mut rt: Native, at: u32, array: ArrayId, indices: [i32]) -> bool {
+    if rt.array_slot(array) is .Some(slot) {
+        if offset_in(rt.vm.vars[slot], indices) is .Some(i) {
+            if bool_at(rt.vm.vars[slot], i) is .Some(x) {
+                return x
+            }
+        }
+    }
+    let r: Result<bool, Fault> = match rt.vm.element_of(array, indices) {
+        .Ok(v) => to_bool(v),
+        .Err(fault) => .Err(fault.clone()),
+    }
+    rt.note_place(at)
+    rt.done_with(at, r, false)
+}
+
+/// Assigns a number to an element. The array has elements of the type of `v`, or Variants.
+pub fn Native.put_elem(mut rt: Native, at: u32, array: ArrayId, indices: [i32], move v: VbaValue) -> bool {
+    if rt.array_slot(array) is .Some(slot) {
+        if offset_in(rt.vm.vars[slot], indices) is .Some(i) {
+            if elem_kind_of(rt.vm.vars[slot]) == kind_of_number(v) {
+                let _ = put_number(mut rt.vm.vars[slot], i, move v)
+                return false
+            }
+        }
+    }
+    rt.note_place(at)
+    let r = rt.vm.put_element(array, indices, move v)
+    rt.done(at, move r)
+}
+
+@inline(always)
+priv fn kind_of_number(v: VbaValue) -> VbaArrayElemKind {
+    match v {
+        .Long(_) => .Long,
+        .Integer(_) => .Integer,
+        .Double(_) => .Double,
+        .Bool(_) => .Bool,
+        _ => .Object,
+    }
+}
+
+/// Loads an element that is a text or a Variant.
+pub fn Native.load_elem(mut rt: Native, at: u32, dst: u16, array: ArrayId, indices: [i32], ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    let r = rt.load_element(dst, array, indices, ty)
+    rt.done(at, move r)
+}
+
+priv fn Native.load_element(mut rt: Native, dst: u16, array: ArrayId, indices: [i32], ty: VbaArrayElemKind) -> Result<(), Fault> {
+    let v = rt.vm.element_of(array, indices)?
+    rt.vm.keep_element(dst, move v, ty)
+}
+
+pub fn Native.store_elem(mut rt: Native, at: u32, array: ArrayId, indices: [i32], src: u16, ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    let v = rt.read_register(src, ty)
+    let r = rt.vm.put_element(array, indices, move v)
+    rt.done(at, move r)
+}
+
+/// `LBound` or `UBound` of a dimension.
+pub fn Native.bound(mut rt: Native, at: u32, array: ArrayId, is_upper: bool, dim: i32) -> i32 {
+    rt.begin(at)
+    let r = rt.vm.bound_of(array, is_upper, dim)
+    rt.done_with(at, r, 0i32)
+}
+
+/// `ReDim`. `bounds` has a lower and an upper one for each dimension.
+pub fn Native.redim(mut rt: Native, at: u32, array: ArrayId, bounds: [i32], preserve: bool, ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    let r = rt.vm.redim_to(array, bounds, preserve, ty)
+    rt.done(at, move r)
+}
+
+pub fn Native.erase(mut rt: Native, at: u32, array: ArrayId) -> bool {
+    rt.begin(at)
+    let r: Result<(), Fault> = match rt.vm.place_at(array) {
+        .Ok(place) => rt.vm.erase(place),
+        .Err(fault) => .Err(fault.clone()),
+    }
+    rt.done(at, move r)
+}
+
+pub fn Native.holds_array(mut rt: Native, at: u32, array: ArrayId) -> bool {
+    rt.begin(at)
+    let r: Result<bool, Fault> = match rt.vm.place_at(array) {
+        .Ok(place) => .Ok(rt.vm.value_in(place) is .Arr(_)),
+        .Err(fault) => .Err(fault.clone()),
+    }
+    rt.done_with(at, r, false)
+}
+
+/// Gives every lent text its own copy, before an instruction that may read any of them.
+priv fn Native.own_all(mut rt: Native) {
+    if !rt.vm.loans.is_empty() {
+        rt.vm.own_all(rt.lent)
+    }
+}
+
+/// `name(args)(args)...` on a value that is known only at run time. `table` has the size of
+/// each of the `groups` and then its references.
+pub fn Native.load_item(mut rt: Native, at: u32, dst: u16, array: ArrayId, table: [u16], groups: u64) -> bool {
+    rt.begin(at)
+    rt.own_all()
+    let me = rt.vm.top
+    let r = rt.vm.load_item(rt.vp.program, rt.vp.linked, dst, array, ItemArgs { table, groups })
+    rt.done_call(at, me, move r)
+}
+
+pub fn Native.store_item(mut rt: Native, at: u32, dst: u16, array: ArrayId, table: [u16], groups: u64, mode: MemberMode) -> bool {
+    rt.begin(at)
+    rt.own_all()
+    let me = rt.vm.top
+    let r = rt.vm.store_item(rt.vp.program, rt.vp.linked, dst, array, ItemArgs { table, groups }, mode)
+    rt.done_call(at, me, move r)
+}
+
+pub fn Native.refer_item(mut rt: Native, at: u32, dst: u16, array: ArrayId, table: [u16], groups: u64) -> bool {
+    rt.begin(at)
+    rt.own_all()
+    let r = rt.vm.refer_item(dst, array, ItemArgs { table, groups })
+    rt.done(at, move r)
+}
+
+// ---- Module-level variables and fields ----------------------------------
+
+pub fn Native.load_global(mut rt: Native, at: u32, dst: u16, slot: u64, ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    let v = rt.vm.read_slot(ty, slot)
+    let r = rt.vm.write_slot(ty, rt.vm.frames[rt.vm.top].bases.slot(ty, dst), v)
+    rt.done(at, move r)
+}
+
+pub fn Native.store_global(mut rt: Native, at: u32, slot: u64, src: u16, ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    let v = rt.read_register(src, ty)
+    let r = rt.vm.write_slot(ty, slot, v)
+    rt.done(at, move r)
+}
+
+/// Variables of the object in a register, whose class the compiler knows.
+pub fn Native.long_field(mut rt: Native, at: u32, obj: u16, class: u16, field: u16) -> i32 {
+    rt.begin(at)
+    let r: Result<i32, Fault> = match rt.vm.instance_in(rt.value_slot(obj), class) {
+        .Ok(object) => to_long(rt.vm.objects[object].fields[field.to_u64()], .Long),
+        .Err(fault) => .Err(fault.clone()),
+    }
+    rt.done_with(at, r, 0i32)
+}
+
+pub fn Native.double_field(mut rt: Native, at: u32, obj: u16, class: u16, field: u16) -> f64 {
+    rt.begin(at)
+    let r: Result<f64, Fault> = match rt.vm.instance_in(rt.value_slot(obj), class) {
+        .Ok(object) => to_double(rt.vm.objects[object].fields[field.to_u64()]),
+        .Err(fault) => .Err(fault.clone()),
+    }
+    rt.done_with(at, r, 0.0)
+}
+
+pub fn Native.bool_field(mut rt: Native, at: u32, obj: u16, class: u16, field: u16) -> bool {
+    rt.begin(at)
+    let r: Result<bool, Fault> = match rt.vm.instance_in(rt.value_slot(obj), class) {
+        .Ok(object) => to_bool(rt.vm.objects[object].fields[field.to_u64()]),
+        .Err(fault) => .Err(fault.clone()),
+    }
+    rt.done_with(at, r, false)
+}
+
+pub fn Native.load_field(mut rt: Native, at: u32, dst: u16, obj: u16, class: u16, field: u16, ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    let r: Result<(), Fault> = match rt.vm.field_of(obj, class, field) {
+        .Ok(v) => rt.vm.write_slot(ty, rt.vm.frames[rt.vm.top].bases.slot(ty, dst), v),
+        .Err(fault) => .Err(fault.clone()),
+    }
+    rt.done(at, move r)
+}
+
+/// Assigns a number to a field of its own type.
+pub fn Native.put_field(mut rt: Native, at: u32, obj: u16, class: u16, field: u16, move v: VbaValue, ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    let r: Result<(), Fault> = match rt.vm.instance_in(rt.value_slot(obj), class) {
+        .Ok(object) => {
+            if is_simple(rt.vm.objects[object].fields[field.to_u64()]) {
+                rt.vm.objects[object].fields[field.to_u64()] = move v
+                return false
+            }
+            rt.vm.put_field(obj, class, field, v, ty)
+        },
+        .Err(fault) => .Err(fault.clone()),
+    }
+    rt.done(at, move r)
+}
+
+pub fn Native.store_field(mut rt: Native, at: u32, obj: u16, class: u16, field: u16, src: u16, ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    let v = rt.read_register(src, ty)
+    let r = rt.vm.put_field(obj, class, field, v, ty)
+    rt.done(at, move r)
+}
+
+// ---- Objects ------------------------------------------------------------
+
+pub fn Native.new_object(mut rt: Native, at: u32, dst: u16, class: u16) -> bool {
+    rt.begin(at)
+    let r: Result<(), Fault> = match rt.vm.new_object(rt.vp.program, class) {
+        .Ok(made) => rt.vm.store_var(rt.value_slot(dst), .Obj(made)),
+        .Err(fault) => .Err(fault.clone()),
+    }
+    rt.done(at, move r)
+}
+
+/// Lets `Class_Terminate` run for an object from now on.
+pub fn Native.ready_object(mut rt: Native, at: u32, src: u16) -> bool {
+    rt.begin(at)
+    let r = rt.vm.ready_object(rt.vp.program, src)
+    rt.done(at, move r)
+}
+
+/// Raises an error for a value that is no object.
+pub fn Native.need_object(mut rt: Native, at: u32, src: u16) -> bool {
+    let slot = rt.value_slot(src)
+    if rt.vm.object_in(slot) is .Err(fault) {
+        rt.begin(at)
+        rt.raise(at, fault)
+        return true
+    }
+    false
+}
+
+/// Raises an error for an object of another class.
+pub fn Native.check_class(mut rt: Native, at: u32, src: u16, class: u16) -> bool {
+    rt.begin(at)
+    let r = rt.vm.check_object(rt.vm.vars[rt.value_slot(src)], class)
+    rt.done(at, move r)
+}
+
+/// Copies a Variant and turns an object into the value of its default member.
+pub fn Native.plain_value(mut rt: Native, at: u32, dst: u16, src: u16, how: PlainUse) -> bool {
+    if !rt.vm.frames[rt.vm.top].is_redirected && copy_simple(mut rt.vm.vars, rt.value_slot(dst), rt.value_slot(src)) {
+        // An earlier round of this instruction may have moved the frame's place.
+        rt.begin(at)
+        return false
+    }
+    rt.begin(at)
+    let me = rt.vm.top
+    let r = rt.vm.plain_value(rt.vp.program, rt.vp.linked, dst, src, how)
+    rt.done_call(at, me, move r)
+}
+
+/// `Is`.
+pub fn Native.is_same(mut rt: Native, at: u32, lhs: u16, rhs: u16) -> bool {
+    rt.begin(at)
+    let r = rt.vm.is_same_object(lhs, rhs)
+    rt.done_with(at, r, false)
+}
+
+pub fn Native.is_nothing(rt: Native, src: u16) -> bool {
+    rt.vm.vars[rt.value_slot(src)] == .Obj(NOTHING)
+}
+
+/// `TypeOf`.
+pub fn Native.is_class(mut rt: Native, at: u32, src: u16, class: u16) -> bool {
+    rt.begin(at)
+    let r = rt.vm.has_class(src, class)
+    rt.done_with(at, r, false)
+}
+
+pub fn Native.type_name(mut rt: Native, at: u32, dst: u16, src: u16) -> bool {
+    rt.begin(at)
+    let text = rt.vm.type_name(rt.vp.program, rt.vm.vars[rt.value_slot(src)])
+    let r = rt.vm.store_str(rt.text_slot(dst), move text)
+    rt.done(at, move r)
+}
+
+/// Access to a member that is found at run time. `args` are references.
+pub fn Native.member(mut rt: Native, at: u32, obj: u16, name: u16, mode: MemberMode, args: [u16], dst: u16) -> bool {
+    rt.begin(at)
+    rt.own_all()
+    let me = rt.vm.top
+    let r = rt.vm.call_member(rt.vp.program, rt.vp.linked, obj, name, mode, args, dst)
+    rt.done_call(at, me, move r)
+}
+
+/// Starts `For Each` over an object, or over an array.
+pub fn Native.each_object(mut rt: Native, at: u32, dst: u16, src: u16) -> bool {
+    rt.begin(at)
+    let me = rt.vm.top
+    let r = rt.vm.start_each(rt.vp.program, rt.vp.linked, dst, src)
+    rt.done_call(at, me, move r)
+}
+
+pub fn Native.each_element(mut rt: Native, at: u32, dst: u16, array: ArrayId) -> bool {
+    rt.begin(at)
+    let r = rt.start_elements(dst, array)
+    rt.done(at, move r)
+}
+
+priv fn Native.start_elements(mut rt: Native, dst: u16, array: ArrayId) -> Result<(), Fault> {
+    let made = rt.vm.enumerate_array(rt.vm.place_at(array)?)?
+    rt.vm.store_var(rt.value_slot(dst), .Obj(made))
+}
+
+/// Takes the next item of a `For Each` loop. Without one the frame goes on at `after`, and
+/// the function gives false.
+pub fn Native.next_item(mut rt: Native, at: u32, dst: u16, items: u16, wants_object: bool, after: u32) -> bool {
+    rt.begin(at)
+    let r = rt.vm.next_item(dst, items, wants_object)
+    let has_item = rt.done_with(at, r, false)
+    if !has_item && !(r is .Err(_)) {
+        rt.vm.frames[rt.vm.top].ip = after
+    }
+    has_item
+}
+
+/// `RaiseEvent`: runs the handler of the next listener.
+pub fn Native.raise_event(mut rt: Native, at: u32, event: u16, cursor: u16, args: [u16]) -> bool {
+    rt.begin(at)
+    rt.own_all()
+    let me = rt.vm.top
+    let r = rt.vm.raise_event(rt.vp.program, rt.vp.linked, event, cursor, args)
+    rt.done_call(at, me, move r)
+}
+
+/// Asks the host for the object behind a global name.
+pub fn Native.host_root(mut rt: Native, at: u32, dst: u16, name: str) -> bool {
+    rt.begin(at)
+    let me = rt.vm.top
+    let r = rt.vm.ask_host(.Root { name: name.clone() }, dst)
+    rt.done_call(at, me, move r)
+}
+
+/// Stops the program, because it called code outside of it.
+pub fn Native.deny_native(mut rt: Native, at: u32, name: str) -> bool {
+    rt.begin(at)
+    rt.raise(at, native_code_stop(name))
+    true
+}
+
+// ---- Errors of the program ----------------------------------------------
+
+/// `On Error`.
+pub fn Native.on_error(mut rt: Native, mode: ErrorHandlerMode) {
+    rt.vm.set_handler(mode)
+}
+
+/// `On Error GoTo -1`.
+pub fn Native.end_handler(mut rt: Native) {
+    rt.vm.end_handler()
+}
+
+/// `Resume` moves the frame to another place, or raises an error.
+pub fn Native.resume(mut rt: Native, at: u32) {
+    rt.begin(at)
+    let target = rt.vm.frames[rt.vm.top].errors.resume_retry(mut rt.vm.err)
+    let r = rt.vm.resume_at(move target)
+    let _ = rt.done(at, move r)
+}
+
+pub fn Native.resume_next(mut rt: Native, at: u32) {
+    rt.begin(at)
+    let target = rt.vm.frames[rt.vm.top].errors.resume_next(mut rt.vm.err)
+    let r = rt.vm.resume_at(move target)
+    let _ = rt.done(at, move r)
+}
+
+pub fn Native.resume_label(mut rt: Native, at: u32, label: u32) {
+    rt.begin(at)
+    let target = rt.vm.frames[rt.vm.top].errors.resume_label(mut rt.vm.err, label)
+    let r = rt.vm.resume_at(move target)
+    let _ = rt.done(at, move r)
+}
+
+pub fn Native.err_number(rt: Native) -> i32 {
+    rt.vm.err.number
+}
+
+/// `Err.Source` or `Err.Description`.
+pub fn Native.err_text(mut rt: Native, at: u32, dst: u16, is_source: bool) -> bool {
+    rt.begin(at)
+    let r = rt.vm.err_text(dst, is_source)
+    rt.done(at, move r)
+}
+
+pub fn Native.clear_err(mut rt: Native) {
+    rt.vm.err.clear()
+}
+
+/// Raises an error of the language.
+pub fn Native.raise_error(mut rt: Native, at: u32, number: i32) -> bool {
+    rt.begin(at)
+    rt.raise(at, vba_fault(VbaRuntimeErr.numbered(number)))
+    true
+}
+
+/// `Err.Raise`.
+pub fn Native.raise_user(mut rt: Native, at: u32, number: i32, source: u16, description: u16) -> bool {
+    rt.begin(at)
+    rt.own_slot(rt.text_slot(source))
+    rt.own_slot(rt.text_slot(description))
+    let fault = rt.vm.raise_user(number, source, description)
+    rt.raise(at, fault)
+    true
+}

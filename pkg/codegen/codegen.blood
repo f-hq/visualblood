@@ -1,0 +1,366 @@
+/// Turns a verified program into the source of a native one.
+///
+/// Each VBA procedure becomes a Blood function. The package that comes out has no access to
+/// files or anything else outside, like the engine that it calls. The same program always
+/// gives the same text.
+namespace codegen
+
+/// Source of a module, for comments in the generated code.
+pub struct Source {
+    /// Name of the module for diagnostics.
+    pub label: str,
+    pub text: str,
+}
+
+pub struct File {
+    /// Path from the folder of the workspace, with `/` between its parts.
+    pub path: str,
+    pub text: str,
+}
+
+pub struct Options {
+    /// `Proc` or `Module.Proc`, or `.None` for `Sub Main`.
+    pub entry: Option<str>,
+    /// Limits of the program when its command line gives none.
+    pub limits: engine.Limits,
+    /// Compiler version that the workspace asks for.
+    pub toolchain: str,
+}
+
+/// Writes a workspace that builds the program: the package `vba_prog` and `app_main`, which
+/// starts it. `engine` and `launch` have to stand beside them. The error is a message about
+/// the entry.
+pub fn generate(vp: engine.VerifiedProgram, sources: [Source], options: Options) -> Result<Vec<File>, str> {
+    let entry = match options.entry {
+        .Some(name) => vp.resolve_entry(name)?,
+        .None => match vp.entry() {
+            .Some(id) => id,
+            .None => return .Err(engine.NO_MAIN.clone()),
+        },
+    }
+    let prog = vp.program()
+    let u = Unit { facts: study(prog), sources: lines_by_module(prog, sources), prog: move prog }
+    let used = reachable(u.prog, entry)
+    let files: Vec<File> = [
+        File { path: "workspace.blood", text: workspace_file(options.toolchain) },
+        File { path: "app_main/package.blood", text: APP_PACKAGE.clone() },
+        File { path: "app_main/main.blood", text: main_file(options.limits) },
+        File { path: "vba_prog/package.blood", text: PROGRAM_PACKAGE.clone() },
+        File { path: "vba_prog/program.blood", text: program_file(u, used.view_of(), entry, options.entry) },
+        File { path: "vba_prog/tables.blood", text: tables_file(u) },
+    ]
+    let names = Map.new<str, u64>()
+    for m in 0..u.prog.modules.len() {
+        if module_file(u, m, used.view_of()) is .Some(text) {
+            // The end of the name keeps it from meaning a test or a system.
+            let base = "${engine.ascii_lower(plain_name(u.prog.modules[m].name))}_module"
+            let name = if names.contains(base) { "${plain_name("$m")}_$base" } else { move base }
+            names.insert(name.clone(), m)
+            files.push(File { path: "vba_prog/m_$name.blood", text: text.clone() })
+        }
+    }
+    .Ok(move files)
+}
+
+/// Lines of each module of the program, or none for one without a source.
+priv fn lines_by_module(prog: engine.Program, sources: [Source]) -> Vec<Vec<str>> {
+    let all: Vec<Vec<str>> = []
+    for m in prog.modules {
+        let lines: Vec<str> = []
+        for source in sources {
+            if source.label == m.label && lines.is_empty() {
+                for line in source.text.lines() {
+                    lines.push(line.clone())
+                }
+            }
+        }
+        all.push(move lines)
+    }
+    all
+}
+
+// ---- Functions ----------------------------------------------------------
+
+priv fn type_of(kind: engine.RegKind) -> str {
+    match kind {
+        .Long => "i32",
+        .Bool => "bool",
+        .Double => "f64",
+        _ => "engine.VarRef",
+    }
+}
+
+/// Type that a function returns, with the arrow, or nothing.
+priv fn result_type(kind: engine.ReturnKind) -> str {
+    match kind {
+        .Integer | .Long => " -> i32",
+        .Bool => " -> bool",
+        .Double => " -> f64",
+        // Texts and Variants go to the frame of the caller.
+        .Str | .Var | .Void => "",
+    }
+}
+
+/// Parameters of a function that are numbers, or references of one without a frame.
+priv fn passed_params(proc: engine.ProcCode, form: Form) -> Vec<(engine.RegKind, u16)> {
+    let all: Vec<(engine.RegKind, u16)> = []
+    let longs: u16 = 0u16
+    let bools: u16 = 0u16
+    let doubles: u16 = 0u16
+    let refs: u16 = 0u16
+    for kind in proc.param_kinds {
+        match kind {
+            .Long => {
+                all.push((kind, longs))
+                longs = longs + 1u16
+            },
+            .Bool => {
+                all.push((kind, bools))
+                bools = bools + 1u16
+            },
+            .Double => {
+                all.push((kind, doubles))
+                doubles = doubles + 1u16
+            },
+            .Ref => {
+                if form == .Plain {
+                    all.push((kind, refs))
+                }
+                refs = refs + 1u16
+            },
+            .Str | .Var => {},
+        }
+    }
+    all
+}
+
+/// Writes one procedure as a function.
+priv fn write_function(mut out: Writer, u: Unit, id: u64) {
+    let proc = u.prog.procs[id]
+    let form = u.facts[id].form
+    let b = Body.new(u, id, form)
+    if form != .Stepped {
+        let flow = study_flow(proc.code.view_of())
+        if !b.structured(u, flow) {
+            b = Body.new(u, id, if form == .Plain { .Plain } else { .Stepped })
+            b.stepped(u)
+        }
+    } else {
+        b.stepped(u)
+    }
+
+    let head = Writer { lines: [], depth: 1 }
+    if b.has_level {
+        head.line("let me = rt.level()")
+    }
+    let given: Vec<str> = ["mut rt: engine.Native"]
+    let params = passed_params(proc, form)
+    for (kind, reg) in params {
+        if kind == .Ref {
+            given.push("r$reg: ${type_of(kind)}")
+            continue
+        }
+        let name = "${letter(kind)}$reg"
+        let is_boxed = u.facts[id].boxed.has(kind, reg)
+        let is_changed = !is_boxed && b.written.has(kind, reg)
+        given.push("${if is_changed { "given_" } else { "" }}$name: ${type_of(kind)}")
+        if is_boxed {
+            head.line("rt.set_${word(kind)}($reg, $name)")
+        } else if is_changed {
+            head.line("let $name = given_$name")
+        }
+    }
+    let kinds: [engine.RegKind; 3] = [.Long, .Bool, .Double]
+    let counts: [u16; 3] = [proc.num_long_regs, proc.num_bool_regs, proc.num_double_regs]
+    for k in 0..kinds.len {
+        for i in 0..counts[k].to_u64() {
+            let reg = i.to_u16()
+            let is_param = false
+            for (kind, at) in params {
+                is_param = is_param || (kind == kinds[k] && at == reg)
+            }
+            if b.used.has(kinds[k], reg) && !is_param {
+                head.line("let ${letter(kinds[k])}$reg: ${type_of(kinds[k])} = ${start_value(kinds[k])}")
+            }
+        }
+    }
+
+    out.line("")
+    out.line("/// `${comment_text(proc.name)}`")
+    out.open("fn ${u.facts[id].name}(${std.text.join(given, ", ")})${result_type(proc.return_kind)} {")
+    out.depth = 0
+    out.append(move head)
+    let Body { out: text, .. } = move b
+    out.append(move text)
+    out.line("}")
+}
+
+priv fn start_value(kind: engine.RegKind) -> str {
+    match kind {
+        .Long => "0",
+        .Bool => "false",
+        _ => "0.0",
+    }
+}
+
+/// File with the procedures of a module that the program can reach.
+priv fn module_file(u: Unit, module: u64, used: [bool]) -> Option<str> {
+    let out = Writer.new()
+    out.line("/// Procedures of ${comment_text(u.prog.modules[module].label)}.")
+    out.line("namespace vba_prog")
+    let has_any = false
+    for id in 0..u.prog.procs.len() {
+        if u.prog.procs[id].module.to_u64() == module && used[id] {
+            write_function(mut out, u, id)
+            has_any = true
+        }
+    }
+    if has_any { .Some(out.finish()) } else { .None }
+}
+
+// ---- The other files ----------------------------------------------------
+
+priv const PROGRAM_PACKAGE: str = r#"/// A Visual Basic program as Blood code. It has no access to anything outside.
+Package {
+    name: "vba_prog"
+    src: "."
+    deps: [Dep { name: "engine", caps: [] }]
+    caps: []
+}
+"#
+
+priv const APP_PACKAGE: str = r#"/// Starts the program: reads its arguments, and writes what it prints.
+Package {
+    name: "app_main"
+    src: "."
+    entry: "app_main.main"
+    deps: [
+        Dep { name: "engine", caps: [] },
+        Dep { name: "launch", caps: [.Fs, .Stdio] },
+        Dep { name: "vba_prog", caps: [] },
+    ]
+    caps: [.Fs, .Env, .Stdio]
+}
+"#
+
+priv fn workspace_file(toolchain: str) -> str {
+    let out = Writer.new()
+    out.open("Workspace {")
+    out.line("toolchain: ${quoted(toolchain)}")
+    out.line("members: [\"app_main\", \"engine\", \"launch\", \"vba_prog\"]")
+    out.close("}")
+    out.finish()
+}
+
+priv fn main_file(limits: engine.Limits) -> str {
+    let out = Writer.new()
+    out.line("namespace app_main")
+    out.line("")
+    out.open("pub fn main() -> u8 {")
+    out.open("provide { std.sys.Host } {")
+    out.line("let args = std.os.args()")
+    out.open("let limits = engine.Limits {")
+    out.line("max_instructions: ${limits.max_instructions},")
+    out.line("max_storage_bytes: ${limits.max_storage_bytes},")
+    out.line("..engine.Limits.default()")
+    out.close("}")
+    out.line("launch.run_native(args.view_of(), limits, |texts, chosen| vba_prog.run(texts, chosen))")
+    out.close("}")
+    out.close("}")
+    out.finish()
+}
+
+/// The file with the start of the program and what runs between two instructions.
+priv fn program_file(u: Unit, used: [bool], entry: u32, name: Option<str>) -> str {
+    let out = Writer.new()
+    out.line("namespace vba_prog")
+    out.line("")
+    out.line("/// Runs the program on one text for each parameter of its entry. The error is the index of")
+    out.line("/// the first text that is not UTF-8.")
+    out.open("pub fn run(texts: [[u8]], limits: engine.Limits) -> Result<engine.RunOutcome, u64> {")
+    let start = if name is .Some(text) { ".Some(${quoted(text)})" } else { ".None" }
+    out.open("match engine.Native.start(program(), drops(), $start, texts, limits) {")
+    out.open(".Ok(started) => {")
+    out.line("let rt = move started")
+    out.line("settle(mut rt, 0)")
+    out.line("rt.finish()")
+    out.close("},")
+    out.line(".Err(outcome) => .Ok(move outcome),")
+    out.close("}")
+    out.close("}")
+    out.line("")
+    out.line("/// Does what comes before the next instruction of the frame at level `me`: errors look for")
+    out.line("/// their handlers, objects end, and members that were found at run time run.")
+    out.open("fn settle(mut rt: engine.Native, me: u64) {")
+    out.open("while rt.next_frame(me) is .Some(id) {")
+    out.line("run_frame(mut rt, id)")
+    out.close("}")
+    out.close("}")
+    out.line("")
+    out.line("/// `settle`, and whether the procedure has ended.")
+    out.open("fn gone(mut rt: engine.Native, me: u64) -> bool {")
+    out.line("settle(mut rt, me)")
+    out.line("rt.busy")
+    out.close("}")
+    out.line("")
+    out.line("/// `settle`, and whether the instruction has to run once more.")
+    out.open("fn again(mut rt: engine.Native, me: u64, at: u32) -> bool {")
+    out.line("settle(mut rt, me)")
+    out.line("rt.is_again(at)")
+    out.close("}")
+    out.line("")
+    out.line("/// `settle`, and whether the procedure goes on anywhere else than at `next`.")
+    out.open("fn moved(mut rt: engine.Native, me: u64, next: u32) -> bool {")
+    out.line("settle(mut rt, me)")
+    out.line("rt.has_moved(next)")
+    out.close("}")
+    out.line("")
+    out.line("/// `settle`, and the place where the procedure goes on.")
+    out.open("fn resolve(mut rt: engine.Native, me: u64) -> u32 {")
+    out.line("settle(mut rt, me)")
+    out.line("rt.place()")
+    out.close("}")
+    out.line("")
+    out.line("/// Runs the procedure whose frame was opened last: the entry, or a member of a class.")
+    out.open("fn run_frame(mut rt: engine.Native, id: u32) {")
+    out.line("let to = rt.result_place()")
+    out.open("match id {")
+    for id in 0..u.prog.procs.len() {
+        if used[id] && (id == entry.to_u64() || u.prog.procs[id].class != engine.NO_CLASS) {
+            write_frame_call(mut out, u, id)
+        }
+    }
+    out.line("_ => rt.miss_procedure(id),")
+    out.close("}")
+    out.close("}")
+    out.finish()
+}
+
+/// Calls a procedure whose arguments are in its frame already.
+priv fn write_frame_call(mut out: Writer, u: Unit, id: u64) {
+    let proc = u.prog.procs[id]
+    let form = u.facts[id].form
+    out.open("$id => {")
+    let given: Vec<str> = ["mut rt"]
+    for (kind, reg) in passed_params(proc, form) {
+        let name = "${if kind == .Ref { "r" } else { letter(kind) }}$reg"
+        out.line("let $name = rt.${if kind == .Ref { "ref" } else { word(kind) }}_in($reg)")
+        given.push(move name)
+    }
+    let run = "${u.facts[id].name}(${std.text.join(given, ", ")})"
+    let ty: Option<engine.VbaArrayElemKind> = match proc.return_kind {
+        .Integer => .Some(.Integer),
+        .Long => .Some(.Long),
+        .Bool => .Some(.Bool),
+        .Double => .Some(.Double),
+        .Str | .Var | .Void => .None,
+    }
+    out.line(if ty.is_some() { "let value = $run" } else { move run })
+    if form == .Plain {
+        out.line("rt.close_plain()")
+    }
+    if ty is .Some(kind) {
+        out.line("rt.deliver(to, ${boxed_text("value", kind)})")
+    }
+    out.close("},")
+}

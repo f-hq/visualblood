@@ -34,13 +34,18 @@ pub fn run_entry_lent(vp: VerifiedProgram, entry: str, texts: [[u8]], limits: Li
         lent.push(LentText { bytes, mark: TextMark.start() })
     }
     let outcome = run_on_texts(vp, entry, mut lent, limits)
+    if first_malformed(lent) is .Some(index) { .Err(index) } else { .Ok(move outcome) }
+}
+
+/// Index of the first text that is not UTF-8.
+fn first_malformed(lent: Vec<LentText>) -> Option<u64> {
     for i in 0..lent.len() {
         // The searches have already seen that the first part is ASCII.
         if !std.bytes.is_valid_utf8(lent[i].bytes[lent[i].mark.ascii_to..lent[i].bytes.len]) {
-            return .Err(i)
+            return .Some(i)
         }
     }
-    .Ok(move outcome)
+    .None
 }
 
 priv fn run_on_texts(vp: VerifiedProgram, entry: str, mut lent: Vec<LentText>, limits: Limits) -> RunOutcome {
@@ -144,7 +149,7 @@ fn Vm.end_loans(mut vm: Vm, from: u64, to: u64) {
 }
 
 /// Gives a slot its own copy of the text it stands for.
-fn Vm.own_text(mut vm: Vm, slot: u64, lent: [LentText]) {
+fn Vm.own_text(mut vm: Vm, slot: u64, lent: Vec<LentText>) {
     if vm.loan_at(slot) is .Some(loan) {
         vm.end_loans(slot, slot + 1)
         let text = owned_text(lent[loan.text].bytes)
@@ -154,7 +159,7 @@ fn Vm.own_text(mut vm: Vm, slot: u64, lent: [LentText]) {
 }
 
 /// Gives every slot its own copy.
-fn Vm.own_all(mut vm: Vm, lent: [LentText]) {
+fn Vm.own_all(mut vm: Vm, lent: Vec<LentText>) {
     while !vm.loans.is_empty() {
         let slot = vm.loans[0].slot
         vm.own_text(slot, lent)
@@ -162,11 +167,9 @@ fn Vm.own_all(mut vm: Vm, lent: [LentText]) {
 }
 
 /// Gives the arguments of a library function that reads all of its text their own copies.
-fn Vm.own_arguments(mut vm: Vm, prog: Program, call: BuiltinCall, lent: [LentText]) -> Result<(), Fault> {
-    let start = call.arg_start.to_u64()
-    for i in 0..call.arg_count.to_u64() {
-        let reg = prog.procs[vm.frames[vm.top].proc_id.to_u64()].call_arg_regs[start + i]
-        if vm.place_of(TextSource { bank: call.bank(i), reg })? is .Some(.Text { slot }) {
+fn Vm.own_arguments(mut vm: Vm, call: BuiltinCall, regs: [u16], lent: Vec<LentText>) -> Result<(), Fault> {
+    for i in 0..regs.len {
+        if vm.place_of(TextSource { bank: call.bank(i), reg: regs[i] })? is .Some(.Text { slot }) {
             vm.own_text(slot, lent)
         }
     }
@@ -226,7 +229,7 @@ fn Vm.step_lent(mut vm: Vm, prog: Program, linked: Linked, instr: Instr, mut len
     match instr {
         .FindText { .. } | .CountText { .. } | .CutText { .. } => return stepped(vm.read_text(instr, mut lent)),
         .CallBuiltin { call } => {
-            if vm.own_arguments(prog, call, lent) is .Err(fault) {
+            if vm.own_arguments(call, prog.args_of(vm.frames[vm.top].proc_id, call.arg_start, call.arg_count.to_u64()), lent) is .Err(fault) {
                 return .Failed { fault: fault.clone() }
             }
             return vm.step(prog, linked, instr)

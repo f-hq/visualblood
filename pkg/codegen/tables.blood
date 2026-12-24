@@ -1,0 +1,218 @@
+/// Writes what a native program keeps of the verified one: names, types, lines and classes.
+/// There is no code in it.
+namespace codegen
+
+priv fn list_of(items: Vec<str>) -> str {
+    if items.is_empty() { "[]" } else { "[${std.text.join(items, ", ")}]" }
+}
+
+priv fn case_list<T: std.Show>(items: [T]) -> str {
+    let all: Vec<str> = []
+    for item in items {
+        all.push(case_of("$item"))
+    }
+    list_of(all)
+}
+
+priv fn number_list<T: std.Show>(items: [T]) -> str {
+    let all: Vec<str> = []
+    for item in items {
+        all.push("$item")
+    }
+    list_of(all)
+}
+
+priv fn text_list(items: [str]) -> str {
+    let all: Vec<str> = []
+    for item in items {
+        all.push(quoted(item))
+    }
+    list_of(all)
+}
+
+priv fn param_text(p: engine.ParamType) -> str {
+    if p.class == engine.NO_CLASS { "{ ty: ${case_of("${p.ty}")} }" } else { "{ ty: ${case_of("${p.ty}")}, class: ${p.class} }" }
+}
+
+priv fn param_list(params: [engine.ParamType]) -> str {
+    let all: Vec<str> = []
+    for p in params {
+        all.push("engine.ParamType ${param_text(p)}")
+    }
+    list_of(all)
+}
+
+priv fn array_list(decls: [engine.ArrayDecl]) -> str {
+    let all: Vec<str> = []
+    for decl in decls {
+        let dims: Vec<str> = []
+        for d in decl.dims {
+            dims.push("engine.Bounds { lower: ${d.lower}, upper: ${d.upper} }")
+        }
+        all.push("engine.ArrayDecl { ty: ${case_of("${decl.ty}")}, reg: ${decl.reg}, dims: ${list_of(dims)}, is_loose: ${decl.is_loose} }")
+    }
+    list_of(all)
+}
+
+/// Pairs of a first instruction and its line, for each change of the line.
+priv fn line_runs(lines: [u32]) -> str {
+    let runs: Vec<str> = []
+    for i in 0..lines.len {
+        if i == 0 || lines[i] != lines[i - 1] {
+            runs.push("$i")
+            runs.push("${lines[i]}")
+        }
+    }
+    "engine.lines_of(${lines.len}, ${list_of(runs)})"
+}
+
+/// Writes the fields of a procedure that have another value than usual.
+priv fn proc_table(mut out: Writer, proc: engine.ProcCode) {
+    out.open("engine.ProcCode {")
+    out.line("name: ${quoted(proc.name)},")
+    out.line("param_kinds: ${case_list(proc.param_kinds.view_of())},")
+    out.line("return_kind: ${case_of("${proc.return_kind}")},")
+    out.line("num_long_regs: ${proc.num_long_regs},")
+    out.line("num_bool_regs: ${proc.num_bool_regs},")
+    out.line("num_str_regs: ${proc.num_str_regs},")
+    out.line("num_double_regs: ${proc.num_double_regs},")
+    out.line("num_var_regs: ${proc.num_var_regs},")
+    out.line("num_ref_regs: ${proc.num_ref_regs},")
+    out.line("code: [],")
+    out.line("stmt_lines: ${line_runs(proc.stmt_lines.view_of())},")
+    out.line("stmt_starts: ${number_list(proc.stmt_starts.view_of())},")
+    out.line("call_arg_regs: [],")
+    out.line("arrays: ${array_list(proc.arrays.view_of())},")
+    out.line("is_public: ${proc.is_public},")
+    out.line("module: ${proc.module},")
+    out.line("class: ${proc.class},")
+    out.line("param_types: ${param_list(proc.param_types.view_of())},")
+    let defaults: Vec<str> = []
+    for value in proc.param_defaults {
+        defaults.push(if value is .Some(v) { ".Some(${value_text(v)})" } else { ".None" })
+    }
+    out.line("param_defaults: ${list_of(defaults)},")
+    out.line("nothing_regs: ${number_list(proc.nothing_regs.view_of())},")
+    out.line("single_regs: ${number_list(proc.single_regs.view_of())},")
+    out.line("long_long_regs: ${number_list(proc.long_long_regs.view_of())},")
+    out.line("cleanup: ${number_list(proc.cleanup.view_of())},")
+    out.close("}")
+}
+
+priv fn option_number(n: Option<u32>) -> str {
+    if n is .Some(id) { ".Some($id)" } else { ".None" }
+}
+
+priv fn target_text(target: engine.MemberTarget) -> str {
+    match target {
+        .Field { field, ty, class, is_new } => ".Field { field: $field, ty: ${case_of("$ty")}, class: $class, is_new: $is_new }",
+        .Method { proc_id } => ".Method { proc_id: $proc_id }",
+        .Property { get_proc, let_proc, set_proc } => {
+            ".Property { get_proc: ${option_number(get_proc)}, let_proc: ${option_number(let_proc)}, set_proc: ${option_number(set_proc)} }"
+        },
+        .Collection { op } => ".Collection { op: ${case_of("$op")} }",
+    }
+}
+
+priv fn option_target(target: Option<engine.MemberTarget>) -> str {
+    if target is .Some(found) { ".Some(${target_text(found)})" } else { ".None" }
+}
+
+priv fn class_table(mut out: Writer, class: engine.ClassInfo) {
+    out.open("engine.ClassInfo {")
+    out.line("name: ${quoted(class.name)},")
+    out.line("fields: ${case_list(class.fields.view_of())},")
+    out.line("arrays: ${array_list(class.arrays.view_of())},")
+    out.open("members: [")
+    for member in class.members {
+        out.line("engine.ClassMember { name: ${member.name}, target: ${target_text(member.target)} },")
+    }
+    out.close("],")
+    out.line("initialize: ${option_number(class.initialize)},")
+    out.line("terminate: ${option_number(class.terminate)},")
+    out.line("kind: ${case_of("${class.kind}")},")
+    out.line("default_member: ${option_target(class.default_member)},")
+    out.line("enum_member: ${option_target(class.enum_member)},")
+    out.open("events: [")
+    for event in class.events {
+        let kinds = case_list(event.param_kinds.view_of())
+        out.line("engine.EventInfo { name: ${quoted(event.name)}, param_kinds: $kinds, param_types: ${param_list(event.param_types.view_of())} },")
+    }
+    out.close("],")
+    out.open("handlers: [")
+    for h in class.handlers {
+        out.line("engine.EventHandler { field: ${h.field}, source: ${h.source}, event: ${h.event}, proc_id: ${h.proc_id} },")
+    }
+    out.close("],")
+    out.line("event_fields: ${number_list(class.event_fields.view_of())},")
+    out.close("}")
+}
+
+/// The file with the tables.
+fn tables_file(u: Unit) -> str {
+    let prog = u.prog
+    let out = Writer.new()
+    out.line("/// Names, types and source lines of the program. Errors, late binding and objects need")
+    out.line("/// them. The code is in the other files.")
+    out.line("namespace vba_prog")
+    out.line("")
+    out.open("fn program() -> engine.Program {")
+    out.open("engine.Program {")
+    out.line("module_name: ${quoted(prog.module_name)},")
+    // The functions have the texts themselves.
+    out.line("string_consts: [],")
+    out.open("procs: [")
+    for i in 0..prog.procs.len() {
+        out.line("proc_$i(),")
+    }
+    out.close("],")
+    out.line("entry_proc: ${option_number(prog.entry_proc)},")
+    out.open("modules: [")
+    for m in prog.modules {
+        out.line("engine.ModuleInfo { name: ${quoted(m.name)}, label: ${quoted(m.label)}, is_class: ${m.is_class} },")
+    }
+    out.close("],")
+    out.open("classes: [")
+    for i in 0..prog.classes.len() {
+        out.line("class_$i(),")
+    }
+    out.close("],")
+    out.line("member_names: ${text_list(prog.member_names.view_of())},")
+    out.line("globals: ${if prog.globals.is_some() { ".Some(module_variables())" } else { ".None" }},")
+    out.line("host_roots: ${text_list(prog.host_roots.view_of())},")
+    out.line("is_script: ${prog.is_script},")
+    out.close("}")
+    out.close("}")
+    for i in 0..prog.procs.len() {
+        out.line("")
+        out.open("priv fn proc_$i() -> engine.ProcCode {")
+        proc_table(mut out, prog.procs[i])
+        out.close("}")
+    }
+    for i in 0..prog.classes.len() {
+        out.line("")
+        out.open("priv fn class_$i() -> engine.ClassInfo {")
+        class_table(mut out, prog.classes[i])
+        out.close("}")
+    }
+    if prog.globals is .Some(globals) {
+        out.line("")
+        out.open("priv fn module_variables() -> engine.ProcCode {")
+        proc_table(mut out, globals)
+        out.close("}")
+    }
+    out.line("")
+    out.line("/// Where statements release their temporaries, which an error in front of it must do too.")
+    out.open("fn drops() -> Vec<engine.DropSite> {")
+    let sites: Vec<str> = []
+    for i in 0..prog.procs.len() {
+        for at in 0..prog.procs[i].code.len() {
+            if prog.procs[i].code[at] is .DropVars { first, count } {
+                sites.push("engine.DropSite { at: ${u.facts[i].entry + at.to_u32()}, first: $first, count: $count }")
+            }
+        }
+    }
+    out.line(list_of(sites))
+    out.close("}")
+    out.finish()
+}

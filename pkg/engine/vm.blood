@@ -196,7 +196,7 @@ fn vba_fault(e: VbaRuntimeErr) -> Fault {
     .Vba { err: e.clone() }
 }
 
-priv fn run_diag(module_name: str, line: u32, kind: DiagKind, code: str, message: str) -> Diagnostic {
+fn run_diag(module_name: str, line: u32, kind: DiagKind, code: str, message: str) -> Diagnostic {
     Diagnostic {
         module_name: module_name.clone(),
         stage: .Run,
@@ -209,7 +209,7 @@ priv fn run_diag(module_name: str, line: u32, kind: DiagKind, code: str, message
 
 /// Reports an error that no handler caught. The code holds the VBA error number from 5
 /// to 998. The codes below that belong to the host boundary.
-priv fn uncaught_diag(module_name: str, line: u32, err: VbaRuntimeErr) -> Diagnostic {
+fn uncaught_diag(module_name: str, line: u32, err: VbaRuntimeErr) -> Diagnostic {
     let n = err.number
     let code = if n < 5i32 || n > 998i32 {
         "VB4999"
@@ -238,6 +238,10 @@ fn Vm.storage_stop(vm: Vm) -> Fault {
         code: "VB5004",
         message: "variable storage exceeds limit of ${vm.limits.max_storage_bytes} bytes",
     }
+}
+
+fn Vm.depth_stop(vm: Vm) -> Fault {
+    .Stop { kind: .PolicyStop, code: "VB5001", message: "call depth exceeds limit of ${vm.limits.max_call_frames} frames" }
 }
 
 fn Vm.charge_bytes(mut vm: Vm, bytes: u64) {
@@ -393,7 +397,7 @@ fn Vm.store_ref(mut vm: Vm, r: VarRef, v: VbaValue) -> Result<(), Fault> {
 
 // ---- Frames -------------------------------------------------------------
 
-priv fn frame_bytes(proc: ProcCode) -> u64 {
+fn frame_bytes(proc: ProcCode) -> u64 {
     64
         + proc.num_long_regs.to_u64() * 4
         + proc.num_bool_regs.to_u64()
@@ -497,6 +501,11 @@ fn link_tables(prog: Program, move drops: Vec<DropSite>) -> Linked {
         entry = entry + proc.stmt_lines.len().to_u32()
     }
     Linked { code: [], args: [], shapes: move shapes, drops: move drops, globals: globals_of(prog) }
+}
+
+/// The registers that an instruction of a procedure lists in `call_arg_regs`.
+fn Program.args_of(prog: Program, proc_id: u32, start: u32, count: u64) -> [u16] {
+    prog.procs[proc_id.to_u64()].call_arg_regs.view_of()[start.to_u64()..start.to_u64() + count]
 }
 
 /// Layout of the module-level frame.
@@ -646,11 +655,7 @@ fn Vm.release_slot(mut vm: Vm, at: u64) {
 /// their defaults.
 fn Vm.enter(mut vm: Vm, prog: Program, linked: Linked, callee_id: u32, has_dst: bool, dst: u16) -> Result<(), Fault> {
     if vm.top + vm.plain_calls + 1 > vm.limits.max_call_frames.to_u64() {
-        return .Err(.Stop {
-            kind: .PolicyStop,
-            code: "VB5001",
-            message: "call depth exceeds limit of ${vm.limits.max_call_frames} frames",
-        })
+        return .Err(vm.depth_stop())
     }
     let bases = vm.next_bases(layout_of(prog, linked, vm.frames[vm.top].proc_id))
     vm.top = vm.top + 1
@@ -827,6 +832,10 @@ fn Vm.resume_at(mut vm: Vm, move target: Result<u32, VbaRuntimeErr>) -> Result<(
     }
 }
 
+fn native_code_stop(name: str) -> Fault {
+    host_stop(.PolicyStop, "VB4001", "native code in '$name' is not available")
+}
+
 // ---- Instructions outside the hot loop ----------------------------------
 
 /// Stores the result of a comparison in an absolute Boolean slot and charges for it.
@@ -861,7 +870,7 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
         .ConstLongLong { dst, val } => return vm.store_var(b.vars + dst.to_u64(), .LongLong(val)),
         .BinaryLongLong { op, dst, lhs, rhs } => return vm.long_long_op(op, dst, lhs, rhs),
         .DenyNative { name } => {
-            return .Err(host_stop(.PolicyStop, "VB4001", "native code in '${prog.string_consts[name.to_u64()]}' is not available"))
+            return .Err(native_code_stop(prog.string_consts[name.to_u64()]))
         },
         .ConstNull { dst } => return vm.store_var(b.vars + dst.to_u64(), .Null),
         .MoveVar { dst, src } => return vm.copy_value(dst, src),
@@ -875,14 +884,14 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             vm.keep_order(b.bools + dst.to_u64(), compare_bytes(op, vm.strs[b.strs + lhs.to_u64()], prog.string_consts[const_id.to_u64()]))
         },
         .StrToLong { dst, src } => vm.longs[b.longs + dst.to_u64()] = vm.text_to_long(src)?,
-        .CallBuiltin { call } => return vm.builtin(prog, call),
+        .CallBuiltin { call } => return vm.library(call, prog.args_of(vm.frames[vm.top].proc_id, call.arg_start, call.arg_count.to_u64())),
         .MathDouble { function, dst, src } => {
             match vba_math(function, vm.doubles[b.doubles + src.to_u64()]) {
                 .Ok(x) => vm.doubles[b.doubles + dst.to_u64()] = x,
                 .Err(e) => return .Err(vba_fault(e)),
             }
         },
-        .MakeArray { dst, arg_start, count } => return vm.collect_array(prog, dst, arg_start, count),
+        .MakeArray { dst, arg_start, count } => return vm.collect_array(dst, prog.args_of(vm.frames[vm.top].proc_id, arg_start, count.to_u64())),
         .FindText { .. } | .CountText { .. } | .CutText { .. } => {
             let none: Vec<LentText> = []
             return vm.read_text(instr, mut none)

@@ -1,0 +1,501 @@
+/// Writes single instructions. Numbers are Blood variables: `n` for Long and Integer, `b`
+/// for Boolean and `d` for Double, with the number of the register behind. Everything else
+/// is a call of the engine on a register of the frame.
+namespace codegen
+
+// ---- Registers ----------------------------------------------------------
+
+fn letter(kind: engine.RegKind) -> str {
+    match kind {
+        .Long => "n",
+        .Bool => "b",
+        _ => "d",
+    }
+}
+
+/// Word in the names of the engine functions for a kind of number.
+fn word(kind: engine.RegKind) -> str {
+    match kind {
+        .Long => "long",
+        .Bool => "bool",
+        _ => "double",
+    }
+}
+
+fn Body.temp(mut b: Body) -> str {
+    b.temps = b.temps + 1
+    "t${b.temps}"
+}
+
+/// The value of a number register.
+fn Body.num(mut b: Body, u: Unit, kind: engine.RegKind, reg: u16) -> str {
+    if u.facts[b.id].boxed.has(kind, reg) {
+        let t = b.temp()
+        b.out.line("let $t = rt.${word(kind)}_in($reg)")
+        return t
+    }
+    b.used.mark(kind, reg)
+    "${letter(kind)}$reg"
+}
+
+fn Body.set(mut b: Body, u: Unit, kind: engine.RegKind, reg: u16, value: str) {
+    if u.facts[b.id].boxed.has(kind, reg) {
+        let given = value.clone()
+        if value.contains("rt.") {
+            given = b.temp()
+            b.out.line("let $given = $value")
+        }
+        b.out.line("rt.set_${word(kind)}($reg, $given)")
+        return
+    }
+    b.used.mark(kind, reg)
+    b.written.mark(kind, reg)
+    b.out.line("${letter(kind)}$reg = $value")
+}
+
+/// The numbers in `count` registers from `first` on, as a list.
+fn Body.numbers(mut b: Body, u: Unit, first: u16, count: u64) -> str {
+    let all: Vec<str> = []
+    for i in 0..count {
+        all.push(b.num(u, .Long, first + i.to_u16()))
+    }
+    "[${std.text.join(all, ", ")}]"
+}
+
+/// A number register as a Variant of its declared type.
+fn Body.boxed_value(mut b: Body, u: Unit, reg: u16, ty: engine.VbaArrayElemKind) -> str {
+    let value = b.num(u, engine.bank_of(ty), reg)
+    boxed_text(value, ty)
+}
+
+/// A number of a declared type as a Variant.
+fn boxed_text(value: str, ty: engine.VbaArrayElemKind) -> str {
+    match ty {
+        .Integer => ".Integer($value.to_i16())",
+        .Long => ".Long($value)",
+        .Bool => ".Bool($value)",
+        _ => ".Double($value)",
+    }
+}
+
+// ---- What follows a call of the engine ----------------------------------
+
+/// Looks whether something comes before the next instruction, after a call that tells so.
+fn Body.check(mut b: Body, u: Unit, at: u64, call: str, note: str) {
+    let tail = if note.is_empty() { "" } else { " // ${comment_text(note)}" }
+    match b.form {
+        .Plain => b.out.line("if $call { return${b.zero} }$tail"),
+        .Structured => {
+            b.has_level = true
+            b.out.line("if $call && gone(mut rt, me) { return${b.zero} }$tail")
+        },
+        .Stepped => {
+            b.has_level = true
+            let next = b.address(u, at) + 1u32
+            b.out.line("if $call && moved(mut rt, me, $next) { pc = rt.place(); continue }$tail")
+        },
+    }
+}
+
+/// The value of a call that sets `busy` when something comes first.
+fn Body.value(mut b: Body, u: Unit, at: u64, call: str) -> str {
+    let t = b.temp()
+    b.out.line("let $t = $call")
+    b.check(u, at, "rt.busy", "")
+    t
+}
+
+/// A call that runs again as long as members of objects have to run for it.
+fn Body.repeat(mut b: Body, u: Unit, at: u64, call: str, note: str) {
+    b.has_level = true
+    let tail = if note.is_empty() { "" } else { " // ${comment_text(note)}" }
+    let here = b.address(u, at)
+    b.out.line("while $call && again(mut rt, me, $here) {}$tail")
+    if b.form == .Stepped {
+        b.out.line("if rt.has_moved(${here + 1u32}) { pc = rt.place(); continue }")
+    } else {
+        b.out.line("if rt.busy { return${b.zero} }")
+    }
+}
+
+/// How a block ends in which an instruction has failed, for the inside of braces.
+priv fn Body.way_out(mut b: Body) -> str {
+    if b.form == .Stepped {
+        b.has_level = true
+        "pc = resolve(mut rt, me); continue"
+    } else {
+        "return${b.zero}"
+    }
+}
+
+/// A call after which nothing goes on here.
+priv fn Body.fail(mut b: Body, call: str) -> Exit {
+    b.out.line("let _ = $call")
+    let way = b.way_out()
+    if b.form == .Stepped {
+        b.out.line("pc = resolve(mut rt, me)")
+        b.out.line("continue")
+    } else {
+        b.out.line(way)
+    }
+    .Gone
+}
+
+/// Sets a register to a number that can be missing, which is the error `error`.
+priv fn Body.checked(mut b: Body, u: Unit, reg: u16, kind: engine.RegKind, value: str, error: str) {
+    let way = b.way_out()
+    if !u.facts[b.id].boxed.has(kind, reg) {
+        b.set(u, kind, reg, "$value ?? { rt.$error; $way }")
+        return
+    }
+    let t = b.temp()
+    b.out.line("let $t = $value ?? { rt.$error; $way }")
+    b.set(u, kind, reg, t)
+}
+
+// ---- Instructions -------------------------------------------------------
+
+fn local_name(array: engine.ArrayId) -> str {
+    let place = match array.scope {
+        .Local => "local",
+        .Reference => "behind",
+        .Global => "global",
+        .Field => "own",
+    }
+    "engine.$place(${array.index})"
+}
+
+fn source_text(text: engine.TextSource) -> str {
+    "engine.text_in(${case_of("${text.bank}")}, ${text.reg})"
+}
+
+fn reg_list(regs: [u16]) -> str {
+    let all: Vec<str> = []
+    for reg in regs {
+        all.push("$reg")
+    }
+    "[${std.text.join(all, ", ")}]"
+}
+
+/// Sign of a comparison, and that of its opposite. No Double is a NaN here.
+priv fn signs(op: engine.BinaryOp) -> (str, str) {
+    match op {
+        .Lt => ("<", ">="),
+        .Le => ("<=", ">"),
+        .Eq => ("==", "!="),
+        .Ne => ("!=", "=="),
+        .Gt => (">", "<="),
+        _ => (">=", "<"),
+    }
+}
+
+/// Jumps to `target` unless the comparison holds.
+priv fn Body.jump_unless(mut b: Body, op: engine.BinaryOp, lhs: str, rhs: str, at: u64, target: u32) -> Exit {
+    let (sign, opposite) = signs(op)
+    b.cond = "$lhs $sign $rhs"
+    b.unless = "$lhs $opposite $rhs"
+    .Branch { yes: at + 1, no: target.to_u64() }
+}
+
+priv fn Body.compare_longs(mut b: Body, u: Unit, op: engine.BinaryOp, dst: u16, lhs: u16, rhs: u16) {
+    let x = b.num(u, .Long, lhs)
+    let y = b.num(u, .Long, rhs)
+    b.set(u, .Bool, dst, "$x ${signs(op).0} $y")
+}
+
+/// Number of registers and the groups of an instruction on items.
+fn group_table(proc: engine.ProcCode, start: u32, groups: u8, has_value: bool) -> str {
+    let table = proc.call_arg_regs.view_of()
+    let end = start.to_u64()
+    for _ in 0..groups.to_u64() {
+        end = end + 1 + table[end].to_u64()
+    }
+    reg_list(table[start.to_u64()..end + (if has_value { 1 } else { 0 })])
+}
+
+/// A number plus a constant, as one would write it.
+priv fn sum_text(x: str, n: i32) -> str {
+    if n < 0i32 && n > std.i32.MIN { "$x.checked_sub(${0i32 - n})" } else { "$x.checked_add($n)" }
+}
+
+/// Writes one instruction.
+fn Body.instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) -> Exit {
+    let here = b.address(u, at)
+    let proc = u.prog.procs[b.id]
+    match instr {
+        .ConstLong { dst, val } => b.set(u, .Long, dst, "$val"),
+        .ConstBool { dst, val } => b.set(u, .Bool, dst, "$val"),
+        .ConstDouble { dst, val } => b.set(u, .Double, dst, "$val"),
+        .MoveLong { dst, src } => {
+            let x = b.num(u, .Long, src)
+            b.set(u, .Long, dst, x)
+        },
+        .MoveBool { dst, src } => {
+            let x = b.num(u, .Bool, src)
+            b.set(u, .Bool, dst, x)
+        },
+        .MoveDouble { dst, src } => {
+            let x = b.num(u, .Double, src)
+            b.set(u, .Double, dst, x)
+        },
+        .AddLong { dst, lhs, rhs } => b.long_op(u, dst, lhs, rhs, "checked_add", here),
+        .SubLong { dst, lhs, rhs } => b.long_op(u, dst, lhs, rhs, "checked_sub", here),
+        .MulLong { dst, lhs, rhs } => b.long_op(u, dst, lhs, rhs, "checked_mul", here),
+        .AddLongImm { dst, src, imm } => {
+            let x = b.num(u, .Long, src)
+            b.checked(u, dst, .Long, sum_text(x, imm), "overflow($here)")
+        },
+        .MulLongImm { dst, src, imm } => {
+            let x = b.num(u, .Long, src)
+            b.checked(u, dst, .Long, "$x.checked_mul($imm)", "overflow($here)")
+        },
+        .NegLong { dst, src } => {
+            let x = b.num(u, .Long, src)
+            b.checked(u, dst, .Long, "0i32.checked_sub($x)", "overflow($here)")
+        },
+        .DivLong { dst, lhs, rhs } | .ModLong { dst, lhs, rhs } => {
+            let x = b.num(u, .Long, lhs)
+            let y = b.num(u, .Long, rhs)
+            let name = if instr is .DivLong { .. } { "divide" } else { "remainder" }
+            b.checked(u, dst, .Long, "engine.$name($x, $y)", "division_error($here, $x, $y)")
+        },
+        .ModLongImm { dst, src, imm } => {
+            let x = b.num(u, .Long, src)
+            b.set(u, .Long, dst, "$x % $imm")
+        },
+        .AndLong { dst, lhs, rhs } | .OrLong { dst, lhs, rhs } | .XorLong { dst, lhs, rhs } => {
+            let x = b.num(u, .Long, lhs)
+            let y = b.num(u, .Long, rhs)
+            let sign = if instr is .AndLong { .. } { "&" } else if instr is .OrLong { .. } { "|" } else { "^" }
+            b.set(u, .Long, dst, "$x $sign $y")
+        },
+        .NotLong { dst, src } => {
+            let x = b.num(u, .Long, src)
+            b.set(u, .Long, dst, "$x ^ -1")
+        },
+        .CheckInteger { src } => {
+            let x = b.num(u, .Long, src)
+            let way = b.way_out()
+            b.out.line("if !engine.is_integer($x) { rt.overflow($here); $way }")
+        },
+        .CmpLongLt { dst, lhs, rhs } => b.compare_longs(u, .Lt, dst, lhs, rhs),
+        .CmpLongLe { dst, lhs, rhs } => b.compare_longs(u, .Le, dst, lhs, rhs),
+        .CmpLongEq { dst, lhs, rhs } => b.compare_longs(u, .Eq, dst, lhs, rhs),
+        .CmpLongNe { dst, lhs, rhs } => b.compare_longs(u, .Ne, dst, lhs, rhs),
+        .CmpLongGt { dst, lhs, rhs } => b.compare_longs(u, .Gt, dst, lhs, rhs),
+        .CmpLongGe { dst, lhs, rhs } => b.compare_longs(u, .Ge, dst, lhs, rhs),
+        .NotBool { dst, src } => {
+            let x = b.num(u, .Bool, src)
+            b.set(u, .Bool, dst, "!$x")
+        },
+        .AndBool { dst, lhs, rhs } | .OrBool { dst, lhs, rhs } => {
+            let x = b.num(u, .Bool, lhs)
+            let y = b.num(u, .Bool, rhs)
+            b.set(u, .Bool, dst, if instr is .AndBool { .. } { "$x && $y" } else { "$x || $y" })
+        },
+        .BoolToLong { dst, src } => {
+            let x = b.num(u, .Bool, src)
+            b.set(u, .Long, dst, "if $x { -1 } else { 0 }")
+        },
+        .LongToBool { dst, src } => {
+            let x = b.num(u, .Long, src)
+            b.set(u, .Bool, dst, "$x != 0")
+        },
+        .NegDouble { dst, src } => {
+            let x = b.num(u, .Double, src)
+            b.set(u, .Double, dst, "-$x")
+        },
+        .LongToDouble { dst, src } => {
+            let x = b.num(u, .Long, src)
+            b.set(u, .Double, dst, "$x.to_f64()")
+        },
+        .BinaryDouble { op, dst, lhs, rhs } => {
+            let x = b.num(u, .Double, lhs)
+            let y = b.num(u, .Double, rhs)
+            let name = case_of("$op")
+            b.checked(u, dst, .Double, "engine.double_op($name, $x, $y)", "double_error($here, $name, $x, $y)")
+        },
+        .CmpDouble { op, dst, lhs, rhs } => {
+            let x = b.num(u, .Double, lhs)
+            let y = b.num(u, .Double, rhs)
+            b.set(u, .Bool, dst, "$x ${signs(op).0} $y")
+        },
+        .MathDouble { function, dst, src } => {
+            let x = b.num(u, .Double, src)
+            let name = case_of("$function")
+            b.checked(u, dst, .Double, "engine.math($name, $x)", "math_error($here, $name, $x)")
+        },
+        .Jump { target } => return .Goto { to: target.to_u64() },
+        .JumpIfFalse { cond, target } => {
+            let x = b.num(u, .Bool, cond)
+            b.unless = "!$x"
+            b.cond = move x
+            return .Branch { yes: at + 1, no: target.to_u64() }
+        },
+        .JumpUnlessLt { lhs, rhs, target } | .JumpUnlessLe { lhs, rhs, target } | .JumpUnlessEq { lhs, rhs, target }
+        | .JumpUnlessNe { lhs, rhs, target } => {
+            let x = b.num(u, .Long, lhs)
+            let y = b.num(u, .Long, rhs)
+            let op: engine.BinaryOp = match instr {
+                .JumpUnlessLt { .. } => .Lt,
+                .JumpUnlessLe { .. } => .Le,
+                .JumpUnlessEq { .. } => .Eq,
+                _ => .Ne,
+            }
+            return b.jump_unless(op, x, y, at, target)
+        },
+        .JumpUnlessLtImm { lhs, imm, target } | .JumpUnlessGtImm { lhs, imm, target } | .JumpUnlessEqImm { lhs, imm, target }
+        | .JumpUnlessNeImm { lhs, imm, target } => {
+            let x = b.num(u, .Long, lhs)
+            let op: engine.BinaryOp = match instr {
+                .JumpUnlessLtImm { .. } => .Lt,
+                .JumpUnlessGtImm { .. } => .Gt,
+                .JumpUnlessEqImm { .. } => .Eq,
+                _ => .Ne,
+            }
+            return b.jump_unless(op, x, "$imm", at, target)
+        },
+        .NextLong { counter, limit, step, target } | .NextInteger { counter, limit, step, target } => {
+            let x = b.num(u, .Long, counter)
+            let next = if instr is .NextLong { .. } { sum_text(x, step) } else { "engine.next_integer($x, $step)" }
+            b.checked(u, counter, .Long, next, "overflow($here)")
+            let now = b.num(u, .Long, counter)
+            let end = b.num(u, .Long, limit)
+            b.cond = "$now ${if step >= 0i32 { "<=" } else { ">=" }} $end"
+            b.unless = "$now ${if step >= 0i32 { ">" } else { "<" }} $end"
+            return .Branch { yes: target.to_u64(), no: at + 1 }
+        },
+        .Call { proc_id, arg_start, arg_count, has_dst, dst } => {
+            let args = proc.call_arg_regs.view_of()[arg_start.to_u64()..arg_start.to_u64() + arg_count.to_u64()]
+            b.call(u, at, proc_id.to_u64(), args, if has_dst { .Some(dst) } else { .None })
+        },
+        .ReturnVoid => {
+            if b.form != .Plain {
+                b.out.line("rt.leave()")
+            }
+            b.out.line("return")
+            return .Gone
+        },
+        .ReturnLong { src } => return b.return_number(u, .Long, src),
+        .ReturnBool { src } => return b.return_number(u, .Bool, src),
+        .ReturnDouble { src } => return b.return_number(u, .Double, src),
+        .ReturnStr { src } => {
+            b.out.line("rt.return_text($here, $src)")
+            b.out.line("return")
+            return .Gone
+        },
+        .ReturnVar { src } => {
+            b.out.line("rt.return_variant($here, $src)")
+            b.out.line("return")
+            return .Gone
+        },
+        .LoadGlobal { dst, slot, ty } => {
+            let kind = engine.bank_of(ty)
+            if is_number(kind) {
+                b.set(u, kind, dst, "rt.global_${word(kind)}($slot)")
+            } else {
+                b.check(u, at, "rt.load_global($here, $dst, $slot, ${case_of("$ty")})", "")
+            }
+        },
+        .StoreGlobal { slot, src, ty } => {
+            let kind = engine.bank_of(ty)
+            if is_number(kind) {
+                let x = b.num(u, kind, src)
+                b.out.line("rt.set_global_${word(kind)}($slot, $x)")
+            } else {
+                b.check(u, at, "rt.store_global($here, $slot, $src, ${case_of("$ty")})", "")
+            }
+        },
+        .RaiseError { number } => return b.fail("rt.raise_error($here, $number)"),
+        .ErrRaise { number, source, description } => {
+            let n = b.num(u, .Long, number)
+            return b.fail("rt.raise_user($here, $n, $source, $description)")
+        },
+        .DenyNative { name } => return b.fail("rt.deny_native($here, ${quoted(u.prog.string_consts[name.to_u64()])})"),
+        .ResumeRetry => return b.resume("resume($here)"),
+        .ResumeNext => return b.resume("resume_next($here)"),
+        .ResumeLabel { target } => return b.resume("resume_label($here, ${b.address(u, target.to_u64())})"),
+        .ForEachNext { dst, items, wants_object, target } => {
+            let has_item = b.value(u, at, "rt.next_item($here, $dst, $items, $wants_object, ${b.address(u, target.to_u64())})")
+            b.unless = "!$has_item"
+            b.cond = move has_item
+            return .Branch { yes: at + 1, no: target.to_u64() }
+        },
+        _ => b.frame_instruction(u, instr, at),
+    }
+    .Next
+}
+
+priv fn Body.long_op(mut b: Body, u: Unit, dst: u16, lhs: u16, rhs: u16, name: str, here: u32) {
+    let x = b.num(u, .Long, lhs)
+    let y = b.num(u, .Long, rhs)
+    b.checked(u, dst, .Long, "$x.$name($y)", "overflow($here)")
+}
+
+priv fn Body.return_number(mut b: Body, u: Unit, kind: engine.RegKind, src: u16) -> Exit {
+    let x = b.num(u, kind, src)
+    if b.form != .Plain {
+        b.out.line("rt.leave()")
+    }
+    b.out.line("return $x")
+    .Gone
+}
+
+priv fn Body.resume(mut b: Body, call: str) -> Exit {
+    b.has_level = true
+    b.out.line("rt.$call")
+    b.out.line("pc = resolve(mut rt, me)")
+    .Gone
+}
+
+/// A call of a procedure of the program.
+priv fn Body.call(mut b: Body, u: Unit, at: u64, id: u64, args: [u16], dst: Option<u16>) {
+    let here = b.address(u, at)
+    let callee = u.prog.procs[id]
+    let to = u.facts[id]
+    let is_plain = to.form == .Plain
+    // Numbers go to parameters of the function, and the rest from frame to frame.
+    let given: Vec<str> = ["mut rt"]
+    let moved: Vec<str> = []
+    for i in 0..args.len {
+        let reg = args[i]
+        match callee.param_kinds[i] {
+            .Long | .Bool | .Double => given.push(b.num(u, callee.param_kinds[i], reg)),
+            .Str => moved.push(".Text { reg: $reg }"),
+            .Var => moved.push(".Value { reg: $reg }"),
+            .Ref => if !is_plain {
+                moved.push(".Ref { reg: $reg }")
+            } else if b.form == .Plain {
+                given.push("r$reg")
+            } else {
+                let t = b.temp()
+                b.out.line("let $t = rt.ref_in($reg)")
+                given.push(move t)
+            },
+        }
+    }
+    let kind: engine.RegKind = match callee.return_kind {
+        .Integer | .Long => .Long,
+        .Bool => .Bool,
+        .Double => .Double,
+        .Str => .Str,
+        .Var | .Void => .Var,
+    }
+    let is_kept = dst.is_some() && is_number(kind)
+    if is_plain {
+        b.check(u, at, "rt.call($here, ${to.bytes})", "")
+    } else {
+        let place = if dst is .Some(reg) && !is_kept { ".Some($reg)" } else { ".None" }
+        b.check(u, at, "rt.open($here, $id, [${std.text.join(moved, ", ")}], $place)", "")
+    }
+    let run = "${to.name}(${std.text.join(given, ", ")})"
+    let t = if is_kept { b.temp() } else { "_" }
+    b.out.line(if callee.return_kind == .Void || !is_number(kind) { move run } else { "let $t = $run" })
+    if is_plain {
+        b.out.line("rt.back($here, ${to.bytes})")
+    }
+    b.check(u, at, "rt.busy", "")
+    if is_kept && dst is .Some(reg) {
+        b.set(u, kind, reg, t)
+    }
+}
