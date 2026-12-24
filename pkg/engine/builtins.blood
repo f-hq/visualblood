@@ -26,6 +26,7 @@ pub enum Builtin {
     Abs,
     Sgn,
     Sqr,
+    Str,
 }
 
 /// What a library name stands for.
@@ -51,13 +52,29 @@ priv fn function_name(id: Builtin, result: VbaArrayElemKind) -> Option<LibraryNa
     .Some(.Function { id, result })
 }
 
+/// Type of a result when no argument is a Variant. Excel compiles these functions
+/// with the type of their argument, so `Int(200) * 200` overflows an Integer.
+/// `arg` is the type of the first argument, and `declared` that of the type library.
+pub fn builtin_result_type(id: Builtin, arg: VbaArrayElemKind, declared: VbaArrayElemKind) -> VbaArrayElemKind {
+    match id {
+        .Len | .InStr => .Long,
+        .Sgn => .Integer,
+        .Int | .Fix | .Abs => match arg {
+            .Long => .Long,
+            .Integer | .Bool => .Integer,
+            _ => .Double,
+        },
+        _ => declared,
+    }
+}
+
 /// Looks up a lowercased function name. The result type is the declared one from
 /// the VBA type library: `Left` returns a Variant and `Left$` a String.
 pub fn find_library_name(key: str) -> Option<LibraryName> {
     if key.ends_with("$") {
         return match find_library_name(key[0..key.len() - 1].clone()) {
             .Some(.Function { id, result: .Variant }) => match id {
-                .Left | .Right | .Mid | .Trim | .LTrim | .RTrim | .UCase | .LCase | .Space => {
+                .Left | .Right | .Mid | .Trim | .LTrim | .RTrim | .UCase | .LCase | .Space | .Str => {
                     function_name(id, .Str)
                 },
                 _ => .None,
@@ -95,6 +112,7 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         "fix" => function_name(.Fix, .Variant),
         "abs" => function_name(.Abs, .Variant),
         "sgn" => function_name(.Sgn, .Variant),
+        "str" => function_name(.Str, .Variant),
         "sqr" => function_name(.Sqr, .Double),
         _ => .None,
     }
@@ -186,10 +204,14 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue]) -> VbaValue fails { VbaRunti
         .Fix => return round_whole(first, true)?,
         .Abs => return vba_abs(first)?,
         .Sgn => return .Integer(vba_sgn(vba_cdbl(first)?)),
+        .Str => return vba_str(first)?,
         .Sqr => return .Double(vba_sqr(vba_cdbl(first)?)?),
         .Space => return .Str(vba_space(vba_clng(first)?)?),
         .Replace => return .Str(vba_replace(vba_cstr(first)?, vba_cstr(args[1])?, vba_cstr(args[2])?)),
         _ => {},
+    }
+    if id == .InStr && args.len == 3 && first is .Null {
+        fail VbaRuntimeErr.invalid_use_of_null()
     }
     // The remaining functions pass Null through.
     for a in args {

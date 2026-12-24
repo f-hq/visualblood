@@ -5,11 +5,19 @@ namespace cli
 pub const VERSION: str = "visualblood 0.1.0-dev"
 
 priv const USAGE: str = r#"usage: vb check [--module NAME] <file.bas|file.xlsm|file.docm>
-       vb run [--module NAME] [--entry NAME] [--max-instructions N] <file.bas|file.xlsm|file.docm>
+       vb run [--module NAME] [--entry NAME] [--max-instructions N] [--max-storage-bytes N]
+              [--arg TEXT | --arg-file FILE]... <file.bas|file.xlsm|file.docm>
        vb inspect <file.xlsm|file.docm|vbaProject.bin>
        vb --version
        vb --help
 "#
+
+/// One argument for the entry procedure, in command-line order.
+priv enum EntryArg {
+    Text { text: str },
+    /// The argument is the text of this file.
+    File { path: str },
+}
 
 /// File and options of one command. An option the command does not take is
 /// rejected while parsing.
@@ -18,6 +26,8 @@ priv struct FileArgs {
     module: Option<str>,
     entry: Option<str>,
     max_instructions: Option<u64>,
+    max_storage_bytes: Option<u64>,
+    entry_args: Vec<EntryArg>,
 }
 
 priv enum Command {
@@ -29,11 +39,32 @@ priv enum Command {
     BadArgs { message: str },
 }
 
+/// Largest `--max-storage-bytes`. VBA counts text in a signed 32-bit Long.
+priv const MAX_STORAGE_BYTES: u64 = 2_147_483_647
+
+/// Value of a numeric option. The error is a message for the user.
+priv fn parse_count(name: str, text: Option<str>, max: u64) -> Result<Option<u64>, str> {
+    let .Some(digits) = text else { return .Ok(.None) }
+    let count = try {
+        std.num.parse_u64(digits)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0u64,
+    }
+    if count == 0 {
+        return .Err("$name needs a positive number, got '$digits'")
+    }
+    if count > max {
+        return .Err("$name must be at most $max")
+    }
+    .Ok(.Some(count))
+}
+
 /// Parses the arguments after a subcommand. Options may stand before or after the
 /// path. The error is a message for the user.
 priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<FileArgs, str> {
     let paths: Vec<str> = []
     let values = Map.new<str, str>()
+    let entry_args: Vec<EntryArg> = []
     let i: u64 = 0
     while i < args.len {
         let arg = args[i]
@@ -53,7 +84,22 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
             return .Err("$arg given more than once")
         }
         if i + 1 >= args.len {
-            return .Err("$arg needs ${if arg == "--max-instructions" { "a number" } else { "a name" }}")
+            let what = if arg.starts_with("--max-") {
+                "a number"
+            } else if arg == "--arg" {
+                "a text"
+            } else if arg == "--arg-file" {
+                "a file path"
+            } else {
+                "a name"
+            }
+            return .Err("$arg needs $what")
+        }
+        if arg == "--arg" || arg == "--arg-file" {
+            let value = args[i + 1].clone()
+            entry_args.push(if arg == "--arg" { .Text { text: move value } } else { .File { path: move value } })
+            i = i + 2
+            continue
         }
         values.insert(arg.clone(), args[i + 1].clone())
         i = i + 2
@@ -61,24 +107,23 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
     if paths.len() != 1 {
         return .Err("$command requires exactly one file path")
     }
-    let max_instructions: Option<u64> = .None
-    if values.lookup("--max-instructions") is .Some(text) {
-        let count = try {
-            std.num.parse_u64(text)?
-        } catch {
-            std.Malformed { .. } | std.Overflow { .. } => 0u64,
-        }
-        if count == 0 {
-            return .Err("--max-instructions needs a positive number, got '$text'")
-        }
-        max_instructions = .Some(count)
-    }
+    let max_instructions = parse_count("--max-instructions", values.lookup("--max-instructions"), std.u64.MAX)?
+    let max_storage_bytes = parse_count("--max-storage-bytes", values.lookup("--max-storage-bytes"), MAX_STORAGE_BYTES)?
     let module = values.lookup("--module")
     if module.is_some() && !is_office_file(paths[0]) {
         return .Err("--module needs an .xlsm or .docm file")
     }
-    .Ok(FileArgs { path: paths[0].clone(), module: move module, entry: values.lookup("--entry"), max_instructions })
+    .Ok(FileArgs {
+        path: paths[0].clone(),
+        module: move module,
+        entry: values.lookup("--entry"),
+        max_instructions,
+        max_storage_bytes,
+        entry_args: move entry_args,
+    })
 }
+
+priv const RUN_OPTIONS: [str; 6] = ["--module", "--entry", "--max-instructions", "--max-storage-bytes", "--arg", "--arg-file"]
 
 priv fn parse_args(args: [str]) -> Command {
     if args.len == 0 {
@@ -99,7 +144,7 @@ priv fn parse_args(args: [str]) -> Command {
         }
     }
     if first == "run" {
-        return match parse_file_args(first, rest, ["--module", "--entry", "--max-instructions"]) {
+        return match parse_file_args(first, rest, RUN_OPTIONS) {
             .Ok(parsed) => .Run { args: move parsed },
             .Err(message) => .BadArgs { message: move message },
         }
@@ -147,16 +192,18 @@ priv fn print_diagnostics(diagnostics: [engine.Diagnostic]) needs { std.sys.Stdi
 
 /// Reads at most one byte more than `limit`, so that the reader behind it can see
 /// and report an oversized file while a huge or endless one is never read whole.
-priv fn read_bounded(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn read_bounded(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer {
         // The data is already read, so a failed close changes nothing.
         let _ = try std.sys.Fs.close(move fd)
     }
-    let data = std.bytes.Bytes.new()
+    // The size is only a hint: a device or a pipe has none, and a file can grow.
+    let size = (try std.sys.Fs.size(fd)).unwrap_or(0)
+    let data = std.bytes.Bytes.with_capacity(std.num.min(size, limit) + 1)
     while data.len() <= limit && std.sys.Fs.read_some(fd, mut data)? > 0 {}
     data.truncate(limit + 1)
-    std.bytes.Bytes.into_vec(move data)
+    data
 }
 
 /// Source text ready for the engine, or the exit code after an error was printed.
@@ -196,13 +243,45 @@ priv fn load_source(args: FileArgs) -> Result<Source, u8> needs { std.sys.Fs, st
 
 priv fn read_file(path: str, limit: u64) -> Result<Vec<u8>, u8> needs { std.sys.Fs, std.sys.Stdio } {
     try {
-        .Ok(read_bounded(path, limit)?)
+        .Ok(std.bytes.Bytes.into_vec(read_bounded(path, limit)?))
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("vb: cannot read '$path'")
             .Err(3u8)
         },
     }
+}
+
+/// Reads the texts for the entry procedure. A file may be as large as the storage
+/// that the program has for its variables.
+priv fn load_entry_args(args: [EntryArg], limit: u64) -> Result<Vec<str>, u8> needs { std.sys.Fs, std.sys.Stdio } {
+    let texts: Vec<str> = []
+    for arg in args {
+        match arg {
+            .Text { text } => texts.push(text.clone()),
+            .File { path } => {
+                let text = try {
+                    let data = read_bounded(path, limit)?
+                    if data.len() > limit {
+                        std.sys.Stdio.eprintln("vb: '$path' exceeds the storage limit of $limit bytes; see --max-storage-bytes")
+                        return .Err(EXIT_LIMIT)
+                    }
+                    data.into_str()?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("vb: cannot read '$path'")
+                        return .Err(EXIT_INVALID)
+                    },
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("vb: '$path' is not valid UTF-8 text")
+                        return .Err(EXIT_INVALID)
+                    },
+                }
+                texts.push(move text)
+            },
+        }
+    }
+    .Ok(move texts)
 }
 
 priv fn inspect_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -249,8 +328,25 @@ pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
             let defaults = engine.Limits.default()
             let max_instructions = file.max_instructions ?? defaults.max_instructions
-            let limits = engine.Limits { max_instructions, ..defaults }
-            match engine.run_buffer(source.label, source.bytes.view_of(), source.entry, profile, limits) {
+            let max_storage_bytes = file.max_storage_bytes ?? defaults.max_storage_bytes
+            let limits = engine.Limits { max_instructions, max_storage_bytes, ..defaults }
+            let program = match engine.compile_buffer(source.label, source.bytes.view_of(), profile, limits) {
+                .Ok(compiled) => move compiled,
+                .Err(diagnostics) => {
+                    print_diagnostics(diagnostics.view_of())
+                    return engine.exit_code_for_diagnostics(diagnostics.view_of())
+                },
+            }
+            let texts = match load_entry_args(file.entry_args.view_of(), max_storage_bytes) {
+                .Ok(loaded) => move loaded,
+                .Err(code) => return code,
+            }
+            let outcome = if source.entry.is_none() && texts.is_empty() {
+                engine.run_main(program, limits)
+            } else {
+                engine.run_entry(program, source.entry ?? "Main", move texts, limits)
+            }
+            match outcome {
                 .Completed { output, value } => write_stdout(render_run(output, value)),
                 .Failed { diagnostics } => {
                     print_diagnostics(diagnostics.view_of())

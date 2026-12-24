@@ -148,3 +148,53 @@ test "without VB_Name the file name qualifies an entry" {
         expect_cli("Function F()\nF = 1.5\nEnd Function", ["run", "--entry", "M.F", "m.bas"], 0u8, "1.5\n", "")?
     }
 }
+
+priv const GREP: str = "Function Main(ByVal text As String, ByVal needle As String) As Long\nMain = InStr(text, needle)\nEnd Function\nFunction Echo(ByVal text As String) As String\nEcho = text\nEnd Function\n"
+
+test "arguments keep their order, and Main is the default entry" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("log.txt", "aé-x\n")?
+        expect_cli(GREP, ["run", "m.bas", "--arg-file", "log.txt", "--arg", "-x"], 0u8, "3\n", "")?
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("log.txt", "x")?
+        expect_cli(GREP, ["run", "--arg", "aax", "--arg-file", "log.txt", "m.bas"], 0u8, "3\n", "")?
+    }
+}
+
+test "an argument file is read as it is" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("log.txt", "a\r\nb\n")?
+        expect_cli(GREP, ["run", "m.bas", "--entry", "Echo", "--arg-file", "log.txt"], 0u8, "a\r\nb\n", "")?
+    }
+}
+
+test "an argument file may be as large as the storage limit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("log.txt", "0123456789")?
+        expect_cli(GREP, ["run", "m.bas", "--entry", "Echo", "--arg-file", "log.txt", "--max-storage-bytes", "9"], 5u8, "", "exceeds the storage limit of 9 bytes")?
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("log.txt", "0123456789")?
+        expect_cli(GREP, ["run", "m.bas", "--entry", "Echo", "--arg-file", "log.txt", "--max-storage-bytes", "1000"], 0u8, "0123456789\n", "")?
+    }
+}
+
+test "unusable arguments run nothing" {
+    let cases: [([str], u8, str)] = [
+        (["run", "m.bas", "--arg-file", "none.txt"], 3u8, "cannot read 'none.txt'"),
+        (["run", "m.bas", "--arg-file", "bad.txt"], 3u8, "not valid UTF-8"),
+        (["run", "m.bas", "--arg", "a"], 3u8, "has 2 parameters, got 1"),
+        (["run", "m.bas", "--arg"], 2u8, "--arg needs a text"),
+        (["run", "m.bas", "--max-storage-bytes", "0"], 2u8, "needs a positive number"),
+        (["run", "m.bas", "--max-storage-bytes", "4294967296"], 2u8, "must be at most 2147483647"),
+        (["check", "m.bas", "--arg", "a"], 2u8, "unknown option '--arg'"),
+    ]
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let bad: Vec<u8> = [0xC3u8, 0x28u8]
+            std.sys.Fs.write("bad.txt", bad)?
+            expect_cli(GREP, case.0, case.1, "", case.2)?
+        }
+    }
+}

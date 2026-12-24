@@ -12,7 +12,7 @@ priv const MAX_BANK_REGS: u32 = 65_535u32
 priv const ERR_LOOP_NOT_INITIALIZED: i32 = 92i32
 
 /// VBA library names that are valid but not implemented yet.
-priv const UNSUPPORTED_LIBRARY_NAMES: str = " array asc ascw atn beep cbyte ccur cdate cdec chr chr$ chrw clnglng clngptr cos createobject csng curdir date$ dateadd datediff datepart dateserial datevalue day dir doevents environ erl error exp format format$ getobject hex hex$ hour iif inputbox instrrev isarray isdate ismissing isnumeric isobject join log minute month msgbox now oct qbcolor randomize rgb rnd round second shell sin split str str$ strcomp strconv string$ strreverse tan time timer timeserial timevalue typename val weekday year "
+priv const UNSUPPORTED_LIBRARY_NAMES: str = " array asc ascw atn beep cbyte ccur cdate cdec chr chr$ chrw clnglng clngptr cos createobject csng curdir date$ dateadd datediff datepart dateserial datevalue day dir doevents environ erl error exp format format$ getobject hex hex$ hour iif inputbox instrrev isarray isdate ismissing isnumeric isobject join log minute month msgbox now oct qbcolor randomize rgb rnd round second shell sin split strcomp strconv string$ strreverse tan time timer timeserial timevalue typename val weekday year "
 
 /// A register together with the declared type of what it holds.
 @derive(Copy, Eq, Show)
@@ -407,7 +407,14 @@ priv fn Compiler.truth(mut c: Compiler, v: Value, want: Option<Value>) -> Value 
 
 /// Binds an expression and leaves its value, converted, in exactly `dst`.
 priv fn Compiler.bind_into(mut c: Compiler, m: Module, id: u32, dst: Value) {
-    let .Some(v) = c.bind_expr(m, id, .Some(dst)) else { return }
+    // An Integer is range-checked only after the value is computed, so a wider value
+    // must not reach `dst` before the check.
+    let hint: Option<Value> = if dst.ty != .Integer || m.exprs[id.to_u64()].kind is .IntLit { is_integer: true, .. } {
+        .Some(dst)
+    } else {
+        .None
+    }
+    let .Some(v) = c.bind_expr(m, id, hint) else { return }
     c.move_into(v, dst)
 }
 
@@ -706,18 +713,38 @@ priv fn Compiler.bind_library_call(
                 c.unsupported("VB2920", "'Len' of a declared number is not supported yet", span)
                 return .None
             }
+            if !any_variant {
+                if id == .InStr {
+                    return .Some(c.emit_find(values.view_of(), want))
+                }
+                let first = values[0]
+                if (id == .Int || id == .Fix) && (is_whole(first.ty) || first.ty == .Bool) {
+                    return .Some(if first.ty == .Bool { c.convert(first, .Integer, want) } else { first })
+                }
+            }
             let start = c.call_arg_regs.len().to_u32()
             for v in values {
                 let boxed = c.convert(v, .Variant, .None)
                 c.call_arg_regs.push(boxed.reg)
             }
-            // `Len` of text is a Long. Only a Variant argument can make it Null.
-            let ty: VbaArrayElemKind = if id == .Len && !any_variant { .Long } else { result }
+            let ty = if any_variant { result } else { builtin_result_type(id, values[0].ty, result) }
             let raw = c.dest(.Var, if ty == .Variant { want } else { .None })
             c.emit(.CallBuiltin { id, dst: raw, arg_start: start, arg_count: args.len.to_u16() })
             .Some(c.convert(Value { ty: .Variant, reg: raw }, ty, want))
         },
     }
+}
+
+/// `InStr` without a Variant argument works on the registers themselves, so a search
+/// in a long text does not copy it.
+priv fn Compiler.emit_find(mut c: Compiler, args: [Value], want: Option<Value>) -> Value {
+    let has_start = args.len == 3
+    let start = if has_start { c.convert(args[0], .Long, .None) } else { c.emit_whole(1i32, false, .None) }
+    let text = c.convert(args[args.len - 2], .Str, .None)
+    let needle = c.convert(args[args.len - 1], .Str, .None)
+    let dst = c.dest(.Long, want)
+    c.emit(.FindText { dst, start: start.reg, text: text.reg, needle: needle.reg })
+    Value { ty: .Long, reg: dst }
 }
 
 priv fn Compiler.bind_unary(mut c: Compiler, m: Module, op: UnaryOp, operand: u32, want: Option<Value>) -> Option<Value> {
@@ -834,6 +861,13 @@ priv fn is_whole(ty: VbaArrayElemKind) -> bool {
 
 /// Puts a literal operand into the instruction itself where one exists for that.
 priv fn Compiler.apply_literal(mut c: Compiler, op: BinaryOp, a: Value, k: Literal, want: Option<Value>) -> Option<Value> {
+    if op == .Mod && a.ty == .Integer && k.is_integer && k.val > 0i32 {
+        // Only a divisor of -1 can overflow, so this needs no check.
+        let rhs = c.emit_whole(k.val, true, .None).reg
+        let dst = c.dest(.Long, want)
+        c.emit(.ModLong { dst, lhs: a.reg, rhs })
+        return .Some(Value { ty: .Integer, reg: dst })
+    }
     if !is_whole(a.ty) || (op != .Add && op != .Sub && op != .Mul) {
         return .None
     }
@@ -916,6 +950,17 @@ priv fn Compiler.apply_whole(
             }
             return c.check_integer(Value { ty, reg: dst })
         },
+        .Mod => {
+            if ty == .Integer {
+                // Excel overflows on -32768 Mod -1, because the quotient does not fit.
+                let quotient = c.temp(.Long)
+                c.emit(.DivLong { dst: quotient, lhs, rhs })
+                c.emit(.CheckInteger { src: quotient })
+            }
+            let dst = c.dest(.Long, want)
+            c.emit(.ModLong { dst, lhs, rhs })
+            return Value { ty, reg: dst }
+        },
         .Imp => {
             let inverted = c.temp(.Long)
             c.emit(.NotLong { dst: inverted, src: lhs })
@@ -934,7 +979,6 @@ priv fn Compiler.apply_whole(
     }
     let dst = c.dest(.Long, want)
     match op {
-        .Mod => c.emit(.ModLong { dst, lhs, rhs }),
         .And => c.emit(.AndLong { dst, lhs, rhs }),
         .Or => c.emit(.OrLong { dst, lhs, rhs }),
         _ => c.emit(.XorLong { dst, lhs, rhs }),
@@ -1529,7 +1573,12 @@ priv fn Compiler.bind_counter(mut c: Compiler, name: str, span: Span) -> Variabl
     Variable { ty: .Long, place: .Reg { reg: 0u16 } }
 }
 
-/// The start, limit and step are evaluated once, in that order.
+/// The start, limit and step are evaluated once, in that order, and the counter is
+/// assigned last.
+///
+/// `On Error Resume Next` or `GoTo` can reach the body without that. Excel then uses
+/// what the loop's own limit and step hold: values of an earlier pass, or 0. A loop
+/// without a `Step` clause always adds 1. Only a loop on a Variant raises Error 92.
 priv fn Compiler.bind_for(
     mut c: Compiler,
     m: Module,
@@ -1552,30 +1601,31 @@ priv fn Compiler.bind_for(
     let more = c.temp_of(.Bool)
     c.keep_temps()
 
-    if c.has_jumps {
+    let needs_ready = c.has_jumps && ty == .Variant
+    // With jumps around, an explicit step may still be 0 when the body runs.
+    let step_varies = c.has_jumps && step.is_some()
+    if needs_ready {
         c.emit(.ConstBool { dst: ready.reg, val: false })
+    }
+    if step.is_none() {
+        let one = c.emit_whole(1i32, true, .Some(step_by))
+        c.move_into(one, step_by)
     }
     c.bind_into(m, from, start)
     c.bind_into(m, to, limit)
     if step is .Some(id) {
         c.bind_into(m, id, step_by)
-    } else {
-        let one = c.emit_whole(1i32, true, .Some(step_by))
-        c.move_into(one, step_by)
     }
     c.write_variable(counter, start)
-    let direction = literal_direction(m, step)
-    if direction.is_none() {
-        let zero = c.emit_whole(0i32, true, .None)
-        let up = c.compare(.Ge, step_by, zero, .Some(ascending))
-        let truth = c.truth(up, .Some(ascending))
-        c.emit_move(ascending, truth)
+    let direction: Option<bool> = if step_varies { .None } else { literal_direction(m, step) }
+    if direction.is_none() && !step_varies {
+        c.emit_direction(step_by, ascending)
     }
-    if c.has_jumps {
+    if needs_ready {
         c.emit(.ConstBool { dst: ready.reg, val: true })
     }
 
-    let whole_step = whole_counter_step(m, counter, step)
+    let whole_step: Option<WholeStep> = if step_varies { .None } else { whole_counter_step(m, counter, step) }
     let top = c.here()
     c.release_temps()
     if whole_step is .Some(w) {
@@ -1586,7 +1636,6 @@ priv fn Compiler.bind_for(
         c.bind_block(m, body)
         c.line = end_line
         c.mark_stmt()
-        c.emit_ready_check(ready)
         c.emit(if ty == .Integer {
             .NextInteger { counter: w.reg, limit: limit.reg, step: w.by, target: body_start }
         } else {
@@ -1598,6 +1647,9 @@ priv fn Compiler.bind_for(
     if direction is .Some(is_up) {
         c.emit_limit_test(counter, if is_up { .Le } else { .Ge }, limit, more, span)
     } else {
+        if step_varies {
+            c.emit_direction(step_by, ascending)
+        }
         let to_down = c.emit_jump_if_false(ascending.reg)
         c.emit_limit_test(counter, .Le, limit, more, span)
         let to_check = c.emit_jump()
@@ -1612,7 +1664,9 @@ priv fn Compiler.bind_for(
     c.bind_block(m, body)
     c.line = end_line
     c.mark_stmt()
-    c.emit_ready_check(ready)
+    if needs_ready {
+        c.emit_ready_check(ready)
+    }
     if c.read_variable(counter, var_name, .None, span) is .Some(current) {
         let hint: Option<Value> = if counter.place is .Reg { reg } { .Some(Value { ty, reg }) } else { .None }
         let sum = c.apply_binary(.Add, current, step_by, hint)
@@ -1650,11 +1704,16 @@ priv fn whole_counter_step(m: Module, counter: Variable, step: Option<u32>) -> O
     .Some(WholeStep { reg, by })
 }
 
-/// A jump or a failed header can reach the body without a valid limit.
+/// Sets `ascending` when the step counts up. A zero step does.
+priv fn Compiler.emit_direction(mut c: Compiler, step_by: Value, ascending: Value) {
+    let zero = c.emit_whole(0i32, true, .None)
+    let up = c.compare(.Ge, step_by, zero, .Some(ascending))
+    let truth = c.truth(up, .Some(ascending))
+    c.emit_move(ascending, truth)
+}
+
+/// Raises Error 92 when the loop header did not complete.
 priv fn Compiler.emit_ready_check(mut c: Compiler, ready: Value) {
-    if !c.has_jumps {
-        return
-    }
     let bad = c.temp_of(.Bool)
     c.emit(.NotBool { dst: bad.reg, src: ready.reg })
     let skip = c.emit_jump_if_false(bad.reg)
@@ -1731,6 +1790,13 @@ priv fn Compiler.bind_select(mut c: Compiler, m: Module, selector: u32, arms: [C
     }
     c.keep_temps()
     let done: Vec<u32> = []
+    if c.has_jumps {
+        // When the selector fails, the next statement is the one after End Select.
+        let to_cases = c.emit_jump()
+        c.mark_stmt()
+        done.push(c.emit_jump())
+        c.patch(to_cases)
+    }
     for arm in arms {
         let matched: Vec<u32> = []
         c.mark_stmt()

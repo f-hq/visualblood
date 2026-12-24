@@ -28,14 +28,17 @@ priv fn utf8_scalar_bytes(s: str, pos: u64, n: u64) -> u64 {
     }
 }
 
-/// Counts UTF-16 code units in `s[0..limit]`.
-priv fn utf16_units_up_to(s: str, limit: u64) -> u64 {
-    let n = s.len()
-    let end = if limit > n { n } else { limit }
-    let pos: u64 = 0
+/// Counts UTF-16 code units in the byte range `[from, to)`, which starts and ends
+/// on scalar boundaries. A range without non-ASCII bytes needs no decoding.
+priv fn utf16_units(s: str, from: u64, to: u64) -> u64 {
+    let bytes: [u8] = s
+    if std.bytes.is_ascii(bytes[from..to]) {
+        return to - from
+    }
+    let pos = from
     let units: u64 = 0
-    while pos < end {
-        let step = utf8_scalar_bytes(s, pos, end)
+    while pos < to {
+        let step = utf8_scalar_bytes(s, pos, to)
         units = units + (if step == 4 { 2 } else { 1 })
         pos = pos + step
     }
@@ -43,7 +46,7 @@ priv fn utf16_units_up_to(s: str, limit: u64) -> u64 {
 }
 
 priv fn utf16_len(s: str) -> u64 {
-    utf16_units_up_to(s, s.len())
+    utf16_units(s, 0, s.len())
 }
 
 /// Extracts the UTF-16 code-unit range `[unit_start, unit_end)` as a valid UTF-8 string.
@@ -204,44 +207,79 @@ pub fn vba_mid(s: str, start: i32, length: Option<i32>) -> Result<str, VbaRuntim
     .Ok(slice_utf16_range(s, u0, u1))
 }
 
-/// Binary substring search returning a 1-based UTF-16 offset (`InStr`).
-/// `start < 1` raises Error 5. An empty `needle` returns `start` if `start <= Len(haystack)`, else `0`.
-pub fn vba_instr(start: i32, haystack: str, needle: str) -> Result<i32, VbaRuntimeErr> {
+/// A scalar boundary in a text, in both UTF-16 units and bytes. A search that
+/// starts at or after it need not count from the beginning, so a loop that searches
+/// forward through a text reads each byte a fixed number of times.
+@derive(Copy, Eq, Show)
+pub struct TextMark {
+    units: u64,
+    bytes: u64,
+    /// Bytes read by the last search, for the instruction budget.
+    pub scanned: u64,
+}
+
+pub fn TextMark.start() -> TextMark {
+    TextMark { units: 0, bytes: 0, scanned: 0 }
+}
+
+/// Moves to the first scalar boundary at or after `target` units, or to the end.
+priv fn TextMark.advance(mut mark: TextMark, s: str, target: u64) {
+    let n = s.len()
+    let ahead = std.num.min(target - mark.units, n - mark.bytes)
+    let bytes: [u8] = s
+    if std.bytes.is_ascii(bytes[mark.bytes..mark.bytes + ahead]) {
+        mark.units = mark.units + ahead
+        mark.bytes = mark.bytes + ahead
+    }
+    while mark.bytes < n && mark.units < target {
+        let step = utf8_scalar_bytes(s, mark.bytes, n)
+        mark.units = mark.units + (if step == 4 { 2 } else { 1 })
+        mark.bytes = mark.bytes + step
+    }
+}
+
+/// `InStr` that starts from `mark`, a position in the same `haystack`, and leaves it
+/// where the search ended.
+pub fn vba_instr_from(start: i32, haystack: str, needle: str, mut mark: TextMark) -> Result<i32, VbaRuntimeErr> {
+    mark.scanned = 0
     if start < 1i32 {
         return .Err(VbaRuntimeErr.invalid_procedure_call())
     }
-    let h_len = haystack.len()
-    let total = utf16_len(haystack)
+    let n = haystack.len()
+    if n == 0 {
+        return .Ok(0i32)
+    }
     if needle.len() == 0 {
-        if start.to_u64() <= total {
-            return .Ok(start)
-        }
-        return .Ok(0i32)
+        // Excel returns the start even when it lies past the end of the text.
+        return .Ok(start)
     }
-    let start_u0 = (start - 1i32).to_u64()
-    if start_u0 >= total {
-        return .Ok(0i32)
+    let target = (start - 1i32).to_u64()
+    if target < mark.units {
+        mark.units = 0
+        mark.bytes = 0
     }
-    // Advance to the first scalar boundary at or after `start_u0`.
-    let pos: u64 = 0
-    let cur_u: u64 = 0
-    while pos < h_len && cur_u < start_u0 {
-        let step = utf8_scalar_bytes(haystack, pos, h_len)
-        cur_u = cur_u + (if step == 4 { 2 } else { 1 })
-        pos = pos + step
-    }
-    if pos >= h_len {
-        return .Ok(0i32)
-    }
-    let found_byte: Option<u64> = try {
-        .Some(std.text.find_from(haystack, needle, pos)?)
+    let from = mark.bytes
+    mark.advance(haystack, target)
+    let found = try {
+        std.text.find_from(haystack, needle, mark.bytes)?
     } catch {
-        std.NotFound { .. } => .None,
+        std.NotFound { .. } => {
+            mark.scanned = n - from
+            return .Ok(0i32)
+        },
     }
-    match found_byte {
-        .Some(b_idx) => .Ok(utf16_units_up_to(haystack, b_idx).to_i32() + 1i32),
-        .None => .Ok(0i32),
-    }
+    mark.units = mark.units + utf16_units(haystack, mark.bytes, found)
+    mark.bytes = found
+    mark.scanned = found + needle.len() - from
+    .Ok(mark.units.to_i32() + 1i32)
+}
+
+/// Binary substring search returning a 1-based UTF-16 offset (`InStr`).
+/// `start < 1` raises Error 5. An empty `needle` returns `start`, unless the haystack
+/// is empty too.
+pub fn vba_instr(start: i32, haystack: str, needle: str) -> Result<i32, VbaRuntimeErr> {
+    let mark = TextMark.start()
+    vba_instr_from(start, haystack, needle, mut mark)
 }
 
 /// Converts ASCII letters in `s` to uppercase (`UCase`).
@@ -372,4 +410,32 @@ pub fn vba_sqr(x: f64) -> Result<f64, VbaRuntimeErr> {
     } else {
         .Ok(std.f64.sqrt(x))
     }
+}
+
+/// Number as text with a leading space in place of a plus sign (`Str`). Unlike
+/// `CStr` it writes no zero before the decimal point. Null gives Null, and a Boolean
+/// gives its name.
+pub fn vba_str(v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    let number: VbaValue = match v {
+        .Null => return .Ok(.Null),
+        .Str(s) => match parse_vba_number_str(s) {
+            .Ok(x) => .Double(x),
+            .Err(e) => return .Err(e),
+        },
+        .Empty => .Integer(0i16),
+        _ => v.clone(),
+    }
+    let text = match vba_cstr(number) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if number is .Bool(_) || number is .ErrVal(_) {
+        return .Ok(.Str(text))
+    }
+    let negative = text.starts_with("-")
+    let digits = if negative { text[1..text.len()].clone() } else { text }
+    if digits.starts_with("0.") {
+        digits = digits[1..digits.len()].clone()
+    }
+    .Ok(.Str("${if negative { "-" } else { " " }}$digits"))
 }

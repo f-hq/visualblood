@@ -199,8 +199,8 @@ priv fn entry_diag(vp: VerifiedProgram, message: str) -> RunOutcome {
     .Failed { diagnostics: [move diag] }
 }
 
-priv fn run_proc(vp: VerifiedProgram, proc_id: u32, limits: Limits) -> RunOutcome {
-    match run_verified(vp, proc_id, [], limits) {
+priv fn run_proc(vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaValue>, limits: Limits) -> RunOutcome {
+    match run_with_args(vp, proc_id, move args, limits) {
         .Ok(result) => .Completed { output: result.output.clone(), value: result.value.clone() },
         .Err(diag) => .Failed { diagnostics: [move diag] },
     }
@@ -209,7 +209,7 @@ priv fn run_proc(vp: VerifiedProgram, proc_id: u32, limits: Limits) -> RunOutcom
 /// Runs the public parameterless `Sub Main` of a compiled program in fresh state.
 pub fn run_main(vp: VerifiedProgram, limits: Limits) -> RunOutcome {
     match vp.entry() {
-        .Some(id) => run_proc(vp, id, limits),
+        .Some(id) => run_proc(vp, id, [], limits),
         .None => entry_diag(vp, "module has no public parameterless Sub Main to run"),
     }
 }
@@ -234,8 +234,9 @@ priv fn qualifier_of(prog: Program) -> str {
     path[start..std.num.max(start, end)].clone()
 }
 
-/// Runs a public parameterless procedure, named as `Proc` or `Module.Proc`.
-pub fn run_entry(vp: VerifiedProgram, entry: str, limits: Limits) -> RunOutcome {
+/// Runs a public procedure, named as `Proc` or `Module.Proc`, with one text for each
+/// of its parameters. Those must be `ByVal` and a String or a Variant.
+pub fn run_entry(vp: VerifiedProgram, entry: str, move texts: Vec<str>, limits: Limits) -> RunOutcome {
     let parts = entry.split(".")
     let proc_name = parts[parts.len() - 1].clone()
     let qualifier = qualifier_of(vp.program)
@@ -249,10 +250,24 @@ pub fn run_entry(vp: VerifiedProgram, entry: str, limits: Limits) -> RunOutcome 
     if !proc.is_public {
         return entry_diag(vp, "entry '$proc_name' is Private")
     }
-    if proc.param_kinds.len() > 0 {
-        return entry_diag(vp, "entry '$proc_name' has parameters")
+    let wanted = proc.param_kinds.len()
+    if texts.len() != wanted {
+        return entry_diag(vp, if texts.is_empty() {
+            "entry '$proc_name' has parameters"
+        } else {
+            "entry '$proc_name' has $wanted parameters, got ${texts.len()} arguments"
+        })
     }
-    run_proc(vp, id, limits)
+    for i in 0..wanted {
+        if proc.param_kinds[i] != .Str && proc.param_kinds[i] != .Var {
+            return entry_diag(vp, "parameter ${i + 1} of entry '$proc_name' must be ByVal, and a String or a Variant")
+        }
+    }
+    let args: Vec<VbaValue> = Vec.with_capacity(wanted)
+    for text in move texts {
+        args.push(.Str(move text))
+    }
+    run_proc(vp, id, move args, limits)
 }
 
 /// Compiles and runs a single VBA source buffer in memory without touching IO.
@@ -260,7 +275,7 @@ pub fn run_entry(vp: VerifiedProgram, entry: str, limits: Limits) -> RunOutcome 
 pub fn run_buffer(module_name: str, raw: [u8], entry: Option<str>, profile: Profile, limits: Limits) -> RunOutcome {
     match compile_buffer(module_name, raw, profile, limits) {
         .Ok(vp) => match entry {
-            .Some(name) => run_entry(vp, name, limits),
+            .Some(name) => run_entry(vp, name, [], limits),
             .None => run_main(vp, limits),
         },
         .Err(diagnostics) => .Failed { diagnostics: move diagnostics },

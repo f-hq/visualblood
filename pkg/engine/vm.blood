@@ -102,6 +102,10 @@ priv struct Vm {
     doubles: Vec<f64>,
     /// These end where the current window ends.
     strs: Vec<str>,
+    /// Where the last `FindText` ended, and the slot of its text. Any change of that
+    /// slot forgets it.
+    found_in: Option<u64>,
+    found_at: TextMark,
     vars: Vec<VbaValue>,
     refs: Vec<VarRef>,
     arrays: Vec<VbaArray>,
@@ -167,6 +171,9 @@ priv fn Vm.store_str(mut vm: Vm, at: u64, move text: str) -> Result<(), Fault> {
     vm.reserve(size)?
     vm.charge_bytes(size)
     vm.live_bytes = vm.live_bytes + size - vm.strs[at].len()
+    if vm.found_in == .Some(at) {
+        vm.found_in = .None
+    }
     vm.strs[at] = move text
     .Ok(())
 }
@@ -457,6 +464,9 @@ priv fn Vm.close_frame(mut vm: Vm, proc: ProcCode) {
     }
     vm.live_bytes = vm.live_bytes - freed
     vm.strs.truncate(b.strs)
+    if vm.found_in is .Some(slot) && slot >= b.strs {
+        vm.found_in = .None
+    }
     vm.vars.truncate(b.vars)
     vm.refs.truncate(b.refs)
     vm.arrays.truncate(b.arrays)
@@ -700,6 +710,19 @@ priv fn Vm.exec(mut vm: Vm, prog: Program, instr: Instr) -> Result<(), Fault> {
         },
         .CallBuiltin { id, dst, arg_start, arg_count } => {
             return vm.builtin(prog, id, dst, arg_start.to_u64(), arg_count.to_u64())
+        },
+        .FindText { dst, start, text, needle } => {
+            let slot = b.strs + text.to_u64()
+            let mark = if vm.found_in == .Some(slot) { vm.found_at } else { TextMark.start() }
+            let from = vm.longs[b.longs + start.to_u64()]
+            let result = vba_instr_from(from, vm.strs[slot], vm.strs[b.strs + needle.to_u64()], mut mark)
+            vm.found_in = .Some(slot)
+            vm.found_at = mark
+            vm.charge_bytes(mark.scanned)
+            match result {
+                .Ok(n) => vm.longs[b.longs + dst.to_u64()] = n,
+                .Err(e) => return .Err(vba_fault(e)),
+            }
         },
         .RefLocal { dst, src, ty } => {
             let loc = RefLocation.local(vm.top.to_u32(), vm.frames[vm.top].generation, src)
@@ -1344,6 +1367,35 @@ priv fn loop_goes_on(n: i64, step: i32, limit: i32) -> bool {
     if step >= 0i32 { n <= limit.to_i64() } else { n >= limit.to_i64() }
 }
 
+/// Moves the arguments of the outermost procedure into its first registers.
+priv fn Vm.store_args(mut vm: Vm, proc: ProcCode, move args: Vec<VbaValue>) -> Result<(), Fault> {
+    let next = Bases { longs: 0, bools: 0, doubles: 0, strs: 0, vars: 0, refs: 0, arrays: 0 }
+    let i: u64 = 0
+    for arg in move args {
+        match (proc.param_kinds[i], move arg) {
+            (.Long, .Long(n)) => {
+                vm.longs[next.longs] = n
+                next.longs = next.longs + 1
+            },
+            (.Str, .Str(text)) => {
+                vm.store_str(next.strs, move text)?
+                next.strs = next.strs + 1
+            },
+            (.Var, value) => {
+                vm.store_var(next.vars, move value)?
+                next.vars = next.vars + 1
+            },
+            _ => return .Err(.Stop {
+                kind: .InternalDefect,
+                code: "VB5902",
+                message: "entry procedure '${proc.name}' cannot take argument $i",
+            }),
+        }
+        i = i + 1
+    }
+    .Ok(())
+}
+
 priv fn new_vm(limits: Limits) -> Vm {
     Vm {
         limits,
@@ -1358,6 +1410,8 @@ priv fn new_vm(limits: Limits) -> Vm {
         bools: [],
         doubles: [],
         strs: [],
+        found_in: .None,
+        found_at: TextMark.start(),
         vars: [],
         refs: [],
         arrays: [],
@@ -1369,12 +1423,27 @@ priv fn Vm.finish(mut vm: Vm, value: Option<VbaValue>) -> VmResult {
     VmResult { value: value.clone(), output: std.mem.take(mut vm.output), instructions_executed: vm.steps }
 }
 
-/// Runs a procedure on an immutable `VerifiedProgram` with fresh VM state.
-/// Calling this multiple times on the same `VerifiedProgram` never shares state.
+/// Runs a procedure whose parameters are all `ByVal Long`.
 pub fn run_verified(
     vp: VerifiedProgram,
     proc_id: u32,
     long_args: [i32],
+    limits: Limits,
+) -> Result<VmResult, Diagnostic> {
+    let args: Vec<VbaValue> = []
+    for n in long_args {
+        args.push(.Long(n))
+    }
+    run_with_args(vp, proc_id, move args, limits)
+}
+
+/// Runs a procedure on an immutable `VerifiedProgram` with fresh VM state.
+/// Calling this multiple times on the same `VerifiedProgram` never shares state.
+/// Each argument is a Long, a String or, for a Variant parameter, any value.
+pub fn run_with_args(
+    vp: VerifiedProgram,
+    proc_id: u32,
+    move args: Vec<VbaValue>,
     limits: Limits,
 ) -> Result<VmResult, Diagnostic> {
     let prog = vp.program
@@ -1399,25 +1468,14 @@ pub fn run_verified(
         ))
     }
     let entry_proc = prog.procs[proc_id.to_u64()]
-    if long_args.len != entry_proc.param_kinds.len() {
+    if args.len() != entry_proc.param_kinds.len() {
         return .Err(run_diag(
             mod_name,
             1u32,
             .InternalDefect,
             "VB5902",
-            "entry procedure '${entry_proc.name}' expects ${entry_proc.param_kinds.len()} args, got ${long_args.len}",
+            "entry procedure '${entry_proc.name}' expects ${entry_proc.param_kinds.len()} args, got ${args.len()}",
         ))
-    }
-    for i in 0..long_args.len {
-        if entry_proc.param_kinds[i] != .Long {
-            return .Err(run_diag(
-                mod_name,
-                1u32,
-                .InternalDefect,
-                "VB5902",
-                "entry procedure '${entry_proc.name}' param $i is not Long",
-            ))
-        }
     }
 
     let vm = new_vm(limits)
@@ -1425,8 +1483,8 @@ pub fn run_verified(
     if vm.open_frame(entry_proc, linked.shapes[proc_id.to_u64()].entry, proc_id, bottom, false, 0u16) is .Err(.Stop { kind, code, message }) {
         return .Err(run_diag(mod_name, 1u32, kind, code, message))
     }
-    for i in 0..long_args.len {
-        vm.longs[i] = long_args[i]
+    if vm.store_args(entry_proc, move args) is .Err(.Stop { kind, code, message }) {
+        return .Err(run_diag(mod_name, 1u32, kind, code, message))
     }
 
     loop {

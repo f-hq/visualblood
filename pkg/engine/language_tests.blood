@@ -50,7 +50,6 @@ test "comparison depends on declared types" {
     assert run_body("Dim a, b\na = 10\nb = \"9\"\nDebug.Print a < b") == "True\n"
     // A declared number converts the text.
     assert run_body("Dim a As Long, b\na = 10\nb = \"9\"\nDebug.Print a < b") == "False\n"
-    assert run_body("Dim a As Long, b\nb = \"x\"\nDebug.Print a < b") == "VB4013@5:1"
     // A declared String compares as text.
     assert run_body("Dim a As String, b\na = \"10\"\nb = 9\nDebug.Print a < b") == "True\n"
     assert run_body("Debug.Print \"10\" = 10\nDebug.Print 1.5 > 1") == "True\nTrue\n"
@@ -195,9 +194,191 @@ test "Resume Next continues at the next statement" {
     assert run_body("${head}Do\nn = n + 1\nLoop Until 1 / 0\nDebug.Print n") == "1\n"
 }
 
-test "a For loop whose header failed raises Error 92 at Next" {
-    assert run_body("Dim n As Long, k As Long\nOn Error Resume Next\nFor n = 1 To 1 / 0\nk = k + 1\nNext\nDebug.Print k & \"|\" & Err.Number") == "1|92\n"
-    assert run_body("Dim n As Long\nGoTo inside\nFor n = 1 To 2\ninside:\nNext") == "VB4092@7:1"
+// The expected values of the next tests come from Excel 7.1 (build 20729), either from
+// `tests/conformance` or from one capture of the same functions.
+
+/// Runs one For loop whose header may fail, and reports passes, counter and error.
+priv fn failed_for(decl: str, start: i32, head: str) -> str {
+    run_body("$decl\nDim n As Long, zero As Long\ni = $start\nOn Error Resume Next\n$head\nn = n + 1\nIf n >= 5 Then Exit For\nNext\nDebug.Print n & \",\" & i & \",\" & Err.Number")
+}
+
+test "a For loop whose header failed uses the limit and step it has" {
+    let long = "Dim i As Long"
+    let cases: [(i32, str, str)] = [
+        (7i32, "For i = 1 To 1 / zero", "1,8,11\n"),
+        (-3i32, "For i = 1 To 1 / zero", "4,1,11\n"),
+        (7i32, "For i = 1 / zero To 3", "1,8,11\n"),
+        (-3i32, "For i = 1 / zero To 3", "4,1,11\n"),
+        (7i32, "For i = 1 To 3 Step 1 / zero", "1,7,11\n"),
+        (-3i32, "For i = 1 To 3 Step 1 / zero", "5,-3,11\n"),
+        (7i32, "For i = 1 To 1 / zero Step 2", "1,7,11\n"),
+        (-3i32, "For i = 1 To 1 / zero Step -1", "5,-3,11\n"),
+    ]
+    for case in cases {
+        assert failed_for(long, case.0, case.1) == case.2
+    }
+    assert failed_for("Dim i As Integer", 7i32, "For i = 1 To 40000") == "1,8,6\n"
+    assert failed_for("Dim i", 7i32, "For i = 1 To 1 / zero") == "1,7,92\n"
+}
+
+test "a failed For header keeps the limit and step of the pass before" {
+    let head = "Dim i As Long, n As Long, k As Long, d As Long, s As String\nOn Error Resume Next\nFor k = 1 To 2\nd = 2 - k\nn = 0\nIf k = 2 Then i = 7\n"
+    let tail = "\nn = n + 1\nIf n >= 6 Then Exit For\nNext\ns = s & n & \",\" & i & \" \"\nNext\nDebug.Print s"
+    assert run_body("${head}For i = 1 To 10 / d$tail") == "6,6 4,11 \n"
+    assert run_body("${head}For i = 1 To 3 / d$tail") == "3,4 1,8 \n"
+    assert run_body("${head}For i = 1 To 10 / d Step 3$tail") == "4,13 2,13 \n"
+}
+
+test "GoTo into a For loop raises an error only for a Variant counter" {
+    let body = "\nGoTo inside\nFor i = 1 To 3\ninside:\nn = n + 1\nNext\nDebug.Print n & \",\" & i"
+    assert run_body("Dim i As Long, n As Long\ni = 7$body") == "1,8\n"
+    assert run_body("Dim i As Long, n As Long\ni = -3$body") == "4,1\n"
+    assert run_body("Dim i, n As Long\ni = 7$body") == "VB4092@9:1"
+}
+
+test "loops with a step keep counting when the procedure has an error handler" {
+    let head = "Dim i As Long, d As Long, s As String\nOn Error GoTo 0\nd = -2\n"
+    assert run_body("${head}For i = 1 To 6 Step 2\ns = s & i\nNext\nDebug.Print s & \"|\" & i") == "135|7\n"
+    assert run_body("${head}For i = 5 To 1 Step d\ns = s & i\nNext\nDebug.Print s & \"|\" & i") == "531|-1\n"
+    assert run_body("${head}For i = 5 To 1\ns = s & i\nNext\nDebug.Print s & \"|\" & i") == "|5\n"
+}
+
+test "a failed selector skips the whole Select block" {
+    let select = "Select Case 1 / z\nCase 0\nDebug.Print \"zero\"\nCase 1\nDebug.Print \"one\"\nCase Else\nDebug.Print \"else\"\nEnd Select\nDebug.Print \"after\""
+    assert run_body("Dim z As Long\nOn Error Resume Next\n$select") == "after\n"
+    assert run_body("Dim z As Long\nOn Error GoTo H\n$select\nExit Sub\nH:\nz = 1\nResume") == "one\nafter\n"
+    assert run_body("Dim z As Long\nOn Error GoTo H\n$select\nExit Sub\nH:\nResume Next") == "after\n"
+}
+
+test "an Integer variable keeps its value when the new one does not fit" {
+    assert run_body("Dim i As Integer, n As Long\nOn Error Resume Next\ni = 5\ni = 40000\nn = 50000\ni = n + 1\nDebug.Print i & \",\" & Err.Number") == "5,6\n"
+}
+
+test "Mod overflows with its quotient, but not between Variants" {
+    let decl = "Dim i As Integer, j As Integer, l As Long, m As Long, v, w, x\ni = -32767 - 1\nj = -1\nl = -2147483647 - 1\nm = -1\nv = i\nw = j\nx = l\n"
+    for expr in ["i Mod j", "l Mod m", "l Mod j", "i \\ j", "l \\ m", "x \\ w"] {
+        assert run_body("${decl}Debug.Print $expr") == "VB4006@11:1"
+    }
+    assert run_body("${decl}Debug.Print (i Mod m) & (v Mod w) & (x Mod w) & (i Mod 1) & (7 Mod v)") == "00007\n"
+    assert run_body("${decl}Debug.Print VarType(v \\ w) & \"|\" & (v \\ w)") == "3|32768\n"
+    assert run_body("${decl}Debug.Print (i Mod 7) & \"|\" & VarType(i Mod 7) & \"|\" & (17 Mod 5&)") == "-1|2|2\n"
+}
+
+test "Null in Or, Imp and And gives the bits that are certain" {
+    let show = "Function S(ByVal v) As String\nIf IsNull(v) Then S = \"N \" Else S = VarType(v) & \":\" & v & \" \"\nEnd Function\nSub Main()\nDebug.Print "
+    assert run_text("${show}S(Null Or 0) & S(Null Or 5&) & S(Null Or 2.5) & S(Null Or \"5\") & S(5 Or Null) & S(Null Or False)\nEnd Sub") == "N 3:5 3:2 3:5 2:5 N \n"
+    assert run_text("${show}S(Null And Empty) & S(Null And 0.4) & S(Null And False) & S(Null And \"0\") & S(Null And 5)\nEnd Sub") == "2:0 3:0 11:False 3:0 N \n"
+    assert run_text("${show}S(Null Imp 5) & S(Null Imp False) & S(Null Imp True) & S(5& Imp Null) & S(2.5 Imp Null) & S(-1 Imp Null)\nEnd Sub") == "2:5 N 11:True 3:-6 3:-3 N \n"
+    assert run_text("${show}S(False Imp Null) & S(True Imp Null) & S(Empty Imp Null) & S(Null Xor 5) & S(Null Eqv 5)\nEnd Sub") == "11:True N 2:-1 N N \n"
+    assert run_body("Debug.Print Null And \"x\"") == "VB4013@3:1"
+}
+
+test "a declared number sorts before Variant text that is not a number" {
+    let decl = "Dim n As Long, b As Boolean, x, e, m\nn = 10\nb = True\nx = \"x\"\ne = \"\"\nm = \"10\"\n"
+    assert run_body("${decl}Debug.Print (n < x) & (n > x) & (n = x) & (n <> x) & (x < n) & (x > n)") == "TrueFalseFalseTrueFalseTrue\n"
+    assert run_body("${decl}Debug.Print (n < e) & (n = m) & (n < m) & (10 < x) & (b < x) & (b = m)") == "TrueTrueFalseTrueTrueTrue\n"
+    assert run_body("${decl}Debug.Print n < CVErr(5)") == "VB4013@9:1"
+}
+
+test "functions keep the declared type of their argument" {
+    let decl = "Dim i As Integer, l As Long, b As Boolean, v, t As String\ni = -200\nl = -200000\nb = True\nv = -200\nt = \"-200\"\n"
+    for expr in ["Int(i) * 200", "Fix(i) * 200", "Abs(i) * 200", "Sgn(i) * 32767 * 2", "Int(l) * 200000", "Abs(l) * 200000",
+        "Int(b) * 32767 * 2", "InStr(\"ab\", \"b\") * 2147483647", "Len(\"ab\") * 2147483647"] {
+        assert run_body("${decl}Debug.Print $expr") == "VB4006@9:1"
+    }
+    assert run_body("${decl}Debug.Print Int(v) * 200 & \"|\" & Abs(v) * 200 & \"|\" & Int(t) * 200 & \"|\" & Int(b) & Abs(b)") == "-40000|40000|-40000|-11\n"
+    assert run_body("${decl}Debug.Print VarType(Int(t)) & VarType(Int(-2.5)) & VarType(Fix(i)) & VarType(Abs(l))") == "5523\n"
+}
+
+test "Str puts a space before a number that is not negative" {
+    let cases: [(str, str)] = [
+        ("5", " 5"), ("-5", "-5"), ("0", " 0"), ("1.5", " 1.5"), ("0.5", " .5"), ("-0.5", "-.5"), ("True", "True"),
+        ("\"5\"", " 5"), ("\"-0.5\"", "-.5"), ("Empty", " 0"), ("1E+15", " 1E+15"), ("0.00001", " .00001"), ("1 / 3", " .333333333333333"),
+    ]
+    for case in cases {
+        assert run_body("Debug.Print \"[\" & Str(${case.0}) & \"]\"") == "[${case.1}]\n"
+    }
+    assert run_body("Debug.Print VarType(Str$(5)) & IsNull(Str(Null))") == "8True\n"
+    assert run_body("Debug.Print Str(\"x\")") == "VB4013@3:1"
+    assert run_body("Debug.Print Str$(Null)") == "VB4094@3:1"
+}
+
+test "InStr follows Excel at the edges" {
+    let cases: [(str, str)] = [
+        ("\"\", \"\"", "0"), ("\"abc\", \"\"", "1"), ("4, \"abc\", \"\"", "4"), ("5, \"abc\", \"\"", "5"), ("4, \"abc\", \"c\"", "0"),
+        ("1, \"\", \"a\"", "0"), ("3, \"abcabc\", \"bc\"", "5"), ("2.5, \"aaaa\", \"a\"", "2"), ("\"12\", 2", "2"),
+        ("1, Null, \"a\"", "Null"), ("1, \"a\", Null", "Null"),
+    ]
+    for case in cases {
+        assert run_body("Dim r\nr = InStr(${case.0})\nDebug.Print r") == "${case.1}\n"
+    }
+    assert run_body("Debug.Print InStr(0, \"abc\", \"a\")") == "VB4005@3:1"
+    assert run_body("Debug.Print InStr(Null, \"a\", \"a\")") == "VB4094@3:1"
+}
+
+test "InStr finds the same place after the text or the start changed" {
+    let decl = "Dim t As String, p As Long, r As String\nt = \"aé😀b😀b\"\n"
+    assert run_body("${decl}p = InStr(t, \"b\")\nDo While p > 0\nr = r & p & \",\"\np = InStr(p + 1, t, \"b\")\nLoop\nDebug.Print r & InStr(1, t, \"b\") & InStr(6, t, \"😀\")") == "5,8,56\n"
+    assert run_body("${decl}p = InStr(8, t, \"b\")\nt = \"bbbbbbbbbb\"\nDebug.Print p & InStr(9, t, \"b\")\nt = \"éb\"\nDebug.Print InStr(2, t, \"b\")") == "89\n2\n"
+    // Each call has its own text in the same register.
+    let f = "Function F(ByVal t As String, ByVal n As Long) As Long\nF = InStr(n, t, \"b\")\nEnd Function\nSub Main()\nDebug.Print F(\"😀😀b\", 5) & F(\"aaaaab\", 5) & F(\"b\", 1)\nEnd Sub"
+    assert run_text(f) == "561\n"
+}
+
+test "property: a marked search equals a search from the start" (seed: u64, mut t: std.Tape) {
+    let pieces: [str] = ["a", "b", "ab", "é", "😀", "\n", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+    let text = ""
+    for b in t.bytes(40) {
+        text.push(pieces[b.to_u64() % pieces.len])
+    }
+    let mark = TextMark.start()
+    for b in t.bytes(40) {
+        let start = b.to_i32() % 200i32 + 1i32
+        let needle = pieces[b.to_u64() % 6]
+        assert vba_instr_from(start, text, needle, mut mark) == vba_instr(start, text, needle)
+    }
+}
+
+test "a forward search through a long text reads it once" {
+    let text = ""
+    for _ in 0..20_000u64 {
+        text.push("0123456789é😀x\n")
+    }
+    let limits = Limits { max_instructions: 200_000, ..Limits.default() }
+    let src = std.bytes.of_str("Function Count(ByVal t As String) As Long\nDim p As Long\np = InStr(t, \"x\")\nDo While p > 0\nCount = Count + 1\np = InStr(p + 1, t, \"x\")\nLoop\nEnd Function")
+    let .Ok(vp) = compile_buffer("t.bas", src.view_of(), Profile.default(), limits) else {
+        assert false
+        return
+    }
+    // Rescanning from the start would cost 20,000 times 360,000 bytes, far past the budget.
+    match run_entry(vp, "Count", [move text], limits) {
+        .Completed { value, .. } => assert value == .Some(.Long(20_000i32)),
+        .Failed { .. } => assert false,
+    }
+}
+
+test "an entry takes one text for each parameter" {
+    let src = std.bytes.of_str("Function J(ByVal a As String, ByVal b) As String\nJ = a & \"|\" & b\nEnd Function\nSub R(a As String)\nEnd Sub\nSub L(ByVal n As Long)\nEnd Sub")
+    let .Ok(vp) = compile_buffer("t.bas", src.view_of(), Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    let try_entry = [("J", 2u64, ""), ("J", 1u64, "has 2 parameters, got 1"), ("R", 1u64, "must be ByVal"), ("L", 1u64, "must be ByVal"), ("J", 0u64, "has parameters")]
+    for case in try_entry {
+        let texts: Vec<str> = []
+        for i in 0..case.1 {
+            texts.push("x$i")
+        }
+        match run_entry(vp, case.0, move texts, Limits.default()) {
+            .Completed { value, .. } => assert value == .Some(.Str("x0|x1")),
+            .Failed { diagnostics } => assert case.2 != "" && diagnostics[0].message.contains(case.2),
+        }
+    }
+    let small = Limits { max_storage_bytes: 300, ..Limits.default() }
+    match run_entry(vp, "J", [std.text.repeat("x", 400), ""], small) {
+        .Completed { .. } => assert false,
+        .Failed { diagnostics } => assert diagnostics[0].code == "VB5004",
+    }
 }
 
 test "On Error GoTo handles, resumes and retries" {
