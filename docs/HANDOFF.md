@@ -6,13 +6,16 @@ Start with the Blood workspace and make [hello.bas](../tests/examples/hello.bas)
 Keep Microsoft Office measurements separate from predictions.
 The first substantial program is [recursive Fibonacci](../tests/examples/fibonacci.bas).
 
-## Current state (after P00)
+## Current state (after P00, R01, P01, VM/P05 core)
 
-- **Last completed plan item:** **P00** (pinned Blood `0.0.21` workspace with `apps/cli` and `pkg/engine`, `caps: []` zero-ambient-IO enforcement in `pkg/engine/package.blood`, integrated into `Makefile` and `.github/workflows/check.yml`).
-- **Toolchain & host verified:** `blood 0.0.21 (#584b0f4c, store vintage #84dcf744)` on `aarch64-unknown-linux-gnu` with Clang `23.1.8` / LLD `23.1.8` (`blood-0.0.21-linux-arm64.tar.gz`, SHA-256 `6b64e1616218c160e4d42788cf559bff881f454b457e60e7df96f60ffa298870`).
-- **Tests passing:** `make check`, `make public-check`, `git diff --check` — `blood check`, `blood lint` (`0` findings), `blood test` (`8/8` passing across [pkg/engine/engine_tests.blood](../pkg/engine/engine_tests.blood) and [apps/cli/cli_tests.blood](../apps/cli/cli_tests.blood)), and `blood build cli.main -o target/vb`.
-- **R01 reference status (open):** [tools/reference/excel-probe.ps1](../tools/reference/excel-probe.ps1) and [tools/reference/capture-khazaddum.sh](../tools/reference/capture-khazaddum.sh) verified isolated 64-bit Excel `16.0.20729.20116` (`VBE7.DLL 7.01.1164`, locale `en-SG`) via WSL PowerShell COM without altering global Trust Center settings or touching running `WINWORD` sessions. Direct `VBComponents.Import` returns explicit `access_vbom_disabled` because `AccessVBOM` is at its secure default; awaiting owner choice (scoped Trusted Location + `-WorkbookPath` vs attended import vs test-only `AccessVBOM`) to collect the first two `en-SG` captures.
-- **Next local milestone:** **P01** (source buffer, line index, LF/CRLF normalization, line continuations, and VBA tokenizer) -> **P02** -> **P03** -> **P04**.
+- **Completed milestones on `main`:**
+  - **P00**: Pinned Blood `0.0.21` workspace (`apps/cli`, `pkg/engine` with `caps: []`), integrated into `Makefile` and `.github/workflows/check.yml`.
+  - **R01**: Built pure-stdlib MS-OVBA `.xlsm` packer ([pack_xlsm.py](../tools/reference/pack_xlsm.py), 6/6 unit tests) and captured **two independent 64-bit Excel `16.0.20729.20116` (`VBE7.DLL 7.01.1164`, `en-SG`) runs** via a single scoped Trusted Location without altering global `VBAWarnings`/`AccessVBOM` or touching Word. Both runs agreed byte-for-byte on all 12 rows matching [predicted.txt](../tests/probes/predicted.txt); sanitized observation recorded in [vba71-win64-excel-en-SG.json](../tests/probes/observations/vba71-win64-excel-en-SG.json).
+  - **P01**: Source buffer, UTF-8 BOM, LF/CRLF/CR line index, explicit line continuations, and VBA tokenizer ([source.blood](../pkg/engine/source.blood), [lexer.blood](../pkg/engine/lexer.blood), [lexer_tests.blood](../pkg/engine/lexer_tests.blood), incl. seeded `std.Tape` property test).
+  - **Core engine foundations ready for P02–P05:** Typed register bytecode IR, independent static verifier, and VM ([bytecode.blood](../pkg/engine/bytecode.blood), [verifier.blood](../pkg/engine/verifier.blood), [vm.blood](../pkg/engine/vm.blood)); VBA value semantics, Banker's rounding, and checked ops ([value.blood](../pkg/engine/value.blood), [ops.blood](../pkg/engine/ops.blood)); differential comparator, quirks scorecard, Fibonacci batch case, and ABBA benchmark harness ([tools/diff/compare.py](../tools/diff/compare.py), [tools/bench/bench_runner.py](../tools/bench/bench_runner.py)).
+- **Toolchain & host verified:** `blood 0.0.21 (#584b0f4c, store vintage #84dcf744)` on `aarch64-unknown-linux-gnu` with Clang `23.1.8` / LLD `23.1.8`.
+- **Tests passing:** `make check`, `make public-check`, `git diff --check` (`46/46` Blood tests, `0` lint findings), `6/6` MS-OVBA packer tests, `18/18` diff & bench harness tests.
+- **Next milestones in progress:** **P02 + P03 + P04** (parser, binder, lowering to register bytecode, CLI wiring for `hello.bas`, `fibonacci.bas`, `fib_batch.bas`) and **R02** (paired Microsoft Excel VBA 7.1 + native Windows Visual Blood + CPython benchmarks).
 
 ## First assignment
 
