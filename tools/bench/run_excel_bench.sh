@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Measure Microsoft Excel VBA 7.1 on a Windows reference host reached over SSH (WSL shell).
 #
-# Usage: VB_REF_HOST=<ssh-alias> tools/bench/run_khazaddum_excel_bench.sh
+# Usage: VB_REF_HOST=<ssh-alias> tools/bench/run_excel_bench.sh
 #
 # Warm samples of the fib_recursive batch are timed inside VBA with QueryPerformanceCounter.
 # Launch samples time a fresh Excel process from creation until hello.bas has returned.

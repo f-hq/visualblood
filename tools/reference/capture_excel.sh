@@ -4,7 +4,7 @@
 # under gitignored tests/captures/, and writes a sanitized reviewed observation JSON.
 set -euo pipefail
 
-HOST="${VB_REF_HOST:-khazaddum}"
+HOST="${VB_REF_HOST:?Set VB_REF_HOST to the Windows reference SSH host alias}"
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 MODULE_REL="tests/probes/VbaProbes.bas"
 ENTRY="VbaProbes.ProbeReport"
