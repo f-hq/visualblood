@@ -32,7 +32,7 @@ Leave an unchecked row open when only part of its evidence exists. No date or co
 | [ ] P08 | P06 | Multiple modules and classes pass object identity and event tests |
 | [ ] P09 | P08 | In-memory host receives checked calls and denies undeclared operations |
 | [ ] P10 | P09 | Word example produces the same text and formatting as the reviewed Word run |
-| [ ] P11 | P06 | Read-only loader extracts known module bytes from synthetic Office files |
+| [x] P11 | P06 | Read-only loader extracts known module bytes from synthetic Office files ([formats/ovba/](../formats/ovba/ovba.blood), [ovba_tests.blood](../formats/ovba/ovba_tests.blood)) |
 | [ ] P12 | P09 | Native library and browser builds pass the same portable cases |
 | [ ] P13 | P07 | Additional profiles have independent fixtures and reference results |
 | [ ] P14 | P10 and P11 and P12 | The first release candidate passes the published scope checks |
