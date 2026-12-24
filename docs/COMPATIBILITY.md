@@ -2,76 +2,96 @@
 
 ## TL;DR
 
-Visual Blood runs a part of VBA 7.1. On 107 test cases and 12 probes it gives the same results as Microsoft Excel, byte for byte, in the `vb` program, the C library, the Rust crate and WebAssembly.
-A real macro often uses something outside that part. It then stops before it runs, with exit code 6 and the name of the missing feature. Two exceptions are [below](#names-that-give-no-clear-message).
-It has been compared with one Excel build, and for a small part of its documents with one Word build. 32-bit Office and other locales are untested.
+Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 110 test cases and 12 probes it gives the same results as Microsoft Excel, on 15 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
+Those results cover 64-bit VBA 7.1 and VBScript only. For 32-bit VBA, VBA 6 and VB6 no Microsoft product was at hand, so their rules follow the documentation.
+A real macro often uses something that is missing. It then stops before it runs, with exit code 6 and the name of the feature. There are [exceptions](#names-that-give-no-clear-message), and two things can give wrong results without a message.
 
-Revision `2a43868` of the engine was checked for this page on 24 December 2026.
+This page describes the first release candidate, with the engine of revision `ed63e6d`. `make check-rc1` checks it, and runs the [commands](#commands) in a fresh clone.
 
-## What the labels mean
+## Labels
 
 | Label | Meaning |
 |---|---|
-| Measured | A case ran in Excel and in Visual Blood, and both gave the same value and type |
-| Tested here | Our own tests cover it. No Excel result confirms it |
-| Missing | It does not work |
-| Untested | Nobody has tried it |
+| **Measured** | The same program ran in the Microsoft product and in Visual Blood, and both gave the same bytes |
+| **Prediction only** | Our own tests or the documentation say so. No Microsoft result confirms it |
+| **Unsupported** | It does not work |
+| **Untested** | Nobody has tried it |
 
-The reference is 64-bit Excel 16.0.20729.20116 with VBA 7.01.1164 on Windows, locale en-SG. The [test guide](TESTING.md) describes how a result is recorded.
 A measured feature matches in the cases that were tried. Other uses of it can still differ.
 
-## Language
+| Reference | Version | Recorded results |
+|---|---|---|
+| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [110 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 probes](../tests/probes/observations/vba71-win64-excel-en-SG.json) |
+| Windows Script Host, 64 bits | VBScript 10.0.26100.8457 | [15 scripts](../tests/conformance/observations/vbscript-win64-en-SG.json) |
+| Microsoft Word, 64 bits | 16.0.20729.20116 | [35 scenarios](../tests/host/observations/word-win64-en-SG.json) |
 
-| Feature | Status | Excel cases |
-|---|---|---:|
-| Integer, Long and Double arithmetic, overflow, rounding, `Mod`, `\`, `^` | Measured | 17 |
-| Variant values, `Empty`, `Null`, comparison, result types | Measured | 12 |
-| `Not`, `And`, `Or` and `Xor` on Booleans and numbers | Measured | 7 |
-| Strings: `&`, `+`, `Mid$`, `Left$`, `Trim$`, `InStr`, `Str`, `UCase$` | Measured | 10 |
-| `ByRef`, `ByVal` and arguments in extra parentheses | Measured | 4 |
-| Arrays with one dimension, any lower bound, `ReDim Preserve` | Measured | 4 |
-| `If`, `For`, `Do`, `Select Case`, `Exit` | Measured | 8 |
-| `On Error`, `Resume Next`, `Err`, `Option Base` | Measured | 11 |
-| `Const` and names that hide each other | Measured | 2 |
-| Projects with several modules and module-level variables | Measured | 2 |
-| `Static` variables | Measured | 2 |
-| Classes: `New`, `Set`, `Property`, `With`, `Class_Initialize`, `Class_Terminate`, late binding | Measured | 14 |
-| Default members | Measured | 2 |
-| `Event`, `RaiseEvent` and `WithEvents` | Measured | 3 |
-| `Collection` | Measured | 4 |
-| `For Each` over arrays, collections and `NewEnum` | Measured | 5 |
-| `GoTo` and line labels | Tested here | |
-| Compile errors about members and types | Tested here | |
-| Types `Single`, `Currency`, `Date`, `Byte`, `Decimal`, `LongLong`, `LongPtr` | Missing | |
-| `Enum`, `Type`, fixed-length strings | Missing | |
-| Arrays with several dimensions, array parameters, arrays in a Variant, `Erase` | Missing | |
-| `Optional` and `ParamArray` parameters | Missing | |
-| Named arguments, except for a `Collection` | Missing | |
-| `Implements`, classes with a default instance | Missing | |
-| `Like`, `Option Compare`, `#If`, `GoSub`, `LSet`, `Mid` as a statement, `DefInt` | Missing | |
-| Type characters after a name, as in `a%`, and date literals | Missing | |
-| `Declare` and `AddressOf` | Missing, on purpose | |
+All of them ran on one Windows 11 machine with the locale en-SG. The [test guide](TESTING.md) describes how a result is recorded.
+
+## Dialects
+
+One engine runs all dialects. `--dialect` and `--target` select the profile. The [engine guide](ENGINE.md#dialects-and-targets) lists the rules that differ.
+
+| Feature | `vba71` win64 | `vba71` win32 | `vba6` | `vb6` | `vbscript` |
+|---|---|---|---|---|---|
+| Numbers: arithmetic, overflow, rounding, `Mod`, `\`, `^` | Measured, 17 cases | Prediction only | Prediction only | Prediction only | Measured |
+| Variant values, `Empty`, `Null`, comparison | Measured, 12 | Prediction only | Prediction only | Prediction only | Measured |
+| `Not`, `And`, `Or`, `Xor` | Measured, 7 | Prediction only | Prediction only | Prediction only | Measured |
+| Strings: `&`, `+`, `Mid`, `Left`, `Trim`, `InStr`, `UCase` | Measured, 10 | Prediction only | Prediction only | Prediction only | Measured |
+| `ByRef`, `ByVal`, arguments in extra parentheses | Measured, 4 | Prediction only | Prediction only | Prediction only | Measured |
+| Arrays with one dimension, `ReDim Preserve` | Measured, 4 | Prediction only | Prediction only | Prediction only | Measured |
+| `If`, `For`, `Do`, `Select Case`, `Exit` | Measured, 8 | Prediction only | Prediction only | Prediction only | Measured |
+| `On Error`, `Err` | Measured, 12 | Prediction only | Prediction only | Prediction only | Measured |
+| `Const` | Measured, 2 | Prediction only | Prediction only | Prediction only | Measured |
+| Classes, `New`, `Set`, `Property`, `Class_Terminate` | Measured, 14 | Prediction only | Prediction only | Prediction only | Measured |
+| Default members | Measured, 2 | Prediction only | Prediction only | Prediction only | Measured |
+| `For Each` | Measured, 5 | Prediction only | Prediction only | Prediction only | Measured, arrays only |
+| Several modules, module-level variables | Measured, 2 | Prediction only | Prediction only | Prediction only | Unsupported, one file |
+| `Static`, `Collection`, events | Measured, 9 | Prediction only | Prediction only | Prediction only | Not in the language |
+| `#If`, `LongLong`, `LongPtr` and its size | Measured, 2 | Prediction only | Prediction only | Prediction only | Not in the language |
+| `Declare` | Prediction only. The call is denied | The same | The same | The same | Not in the language |
+| `GoTo` and line labels | Prediction only | Prediction only | Prediction only | Prediction only | Not in the language |
+| Code outside of procedures, `WScript.Echo` | Not in the language | Not in the language | Not in the language | Not in the language | Measured |
+| `.vbp` project files | Not in the language | Not in the language | Not in the language | Prediction only | Not in the language |
+| Compile errors about members and types | Prediction only | Prediction only | Prediction only | Prediction only | Prediction only |
+| Locales other than en-SG | Prediction only for en-US, else unsupported | The same | The same | The same | The same |
+
+For `vba71` win32, `vba6` and `vb6`, ten [fixtures](../tests/fixtures/profiles/expected.json) check the rules that differ from 64-bit VBA. The features that they share with it run in the same code, but nothing was compared with those products.
+
+### Unsupported in every dialect that has it
+
+- Types `Single`, `Currency`, `Date`, `Byte` and `Decimal`, date literals, `Enum`, `Type` and fixed-length strings.
+- Arrays with several dimensions, array parameters, arrays in a VBA Variant, and `Erase`.
+- `Optional` and `ParamArray` parameters. Named arguments work for a `Collection` only.
+- `Implements`, and classes with a default instance.
+- `Like`, `Option Compare`, `GoSub`, `LSet`, `Mid` as a statement, `DefInt`, and type characters after a name, as in `a%`.
+- `AddressOf`, and forms and controls of any kind.
+- In VBScript: `Execute`, `Eval`, `RegExp`, `CreateObject`, and every member of `WScript` except `Echo`.
+- VB5 and earlier, VB.NET and QuickBASIC are not planned for this engine.
 
 ## Library functions
 
-These work: `Abs`, `CBool`, `CDbl`, `CInt`, `CLng`, `CStr`, `CVar`, `CVErr`, `Fix`, `InStr` with up to three arguments, `Int`, `IsEmpty`, `IsError`, `IsNull`, `IsObject`, `LBound`, `LCase`, `Left`, `Len`, `LTrim`, `Mid`, `Replace`, `Right`, `RTrim`, `Sgn`, `Space`, `Sqr`, `Str`, `Trim`, `TypeName`, `UBound`, `UCase` and `VarType`.
-So do `vbCr`, `vbLf`, `vbCrLf`, `vbNewLine`, `vbTab`, `vbNullString` and `vbObjectError`.
+These work in all dialects: `Abs`, `CBool`, `CDbl`, `CInt`, `CLng`, `CStr`, `CVar`, `CVErr`, `Fix`, `InStr` with up to three arguments, `Int`, `IsArray`, `IsEmpty`, `IsError`, `IsNull`, `IsObject`, `LBound`, `LCase`, `Left`, `Len`, `LTrim`, `Mid`, `Replace`, `Right`, `RTrim`, `Sgn`, `Space`, `Sqr`, `Str`, `Trim`, `TypeName`, `UBound`, `UCase` and `VarType`.
+`CLngLng` works in 64-bit VBA and `CLngPtr` in VBA 7. The constants are `vbCr`, `vbLf`, `vbCrLf`, `vbNewLine`, `vbTab`, `vbNullString` and `vbObjectError`.
 
-All other library functions are missing. Macros often need these: `Array`, `Asc`, `Chr`, `DateAdd`, `Format`, `Hex`, `IIf`, `InStrRev`, `IsNumeric`, `Join`, `MsgBox`, `Now`, `Rnd`, `Round`, `Split`, `StrComp`, `Timer` and `Val`.
+All other library functions are unsupported. Macros often need these: `Array`, `Asc`, `Chr`, `DateAdd`, `Format`, `Hex`, `IIf`, `InStrRev`, `IsNumeric`, `Join`, `MsgBox`, `Now`, `Rnd`, `Round`, `Split`, `StrComp`, `Timer` and `Val`.
+
+**`UCase` and `LCase` change the letters A to Z only.** `UCase("é")` stays `é` without a message. The Microsoft functions know other alphabets too. No recorded case covers it.
 
 ### Names that give no clear message
 
-- **Constants.** Without `Option Explicit`, VBA takes an unknown name for a new empty variable, and so does Visual Blood. It does not know constants such as `vbTextCompare`, `vbYes`, `vbString` or `vbNullChar`, nor `FreeFile` and `Command` without arguments. In such a module they are empty, and **the program goes on with a wrong value**. With `Option Explicit` the program is refused with `VB2103` before it runs.
-- **Some functions and file statements.** `Choose`, `Switch`, `CallByName`, `Filter`, `LenB`, `MonthName`, `FileLen`, `Kill`, `MkDir` and others are refused with exit code 3 and "is not defined", instead of code 6.
+- **Constants can give wrong results.** Without `Option Explicit`, an unknown name is a new empty variable, as in the Microsoft products. The engine does not know constants such as `vbTextCompare`, `vbYes`, `vbString` or `vbNullChar`, nor `FreeFile` and `Command` without arguments. In such a module they are empty, and **the program goes on with a wrong value**. With `Option Explicit` a VBA program is refused with `VB2103` before it runs.
+- **Some functions and file statements** get another message. `Choose`, `Switch`, `CallByName`, `Filter`, `LenB`, `MonthName`, `FileLen`, `Kill`, `MkDir` and others are refused in VBA with exit code 3 and "is not defined". In a script they, `Execute`, `Eval` and `RegExp` fail at run time, and `On Error Resume Next` can hide that.
+- **VBScript mode accepts too much.** `CVar`, `CVErr`, `IsError` and `Str` run in a script, although VBScript does not have them.
 
-## Known differences from Excel
+## Known differences
 
-Each of these was found with Excel, but no test case covers it yet.
+Each of these was found with Excel or `cscript.exe`, but no test case covers it yet.
 
 - With a Double counter, `For i = 1 To 1 / zero` under `On Error Resume Next` runs without a limit in Excel. Visual Blood uses the limit it had.
 - Excel releases several object variables of one procedure in an order of its own. Visual Blood uses the order of declaration. It shows only when `Class_Terminate` does something visible.
 - If a Variant holds an object whose default member runs code, Excel computes `v + 1` and `"z" & v` wrongly. Visual Blood gives the right result.
 - A `NewEnum` that returns `Object` raises Error 13 in Excel. Visual Blood accepts it.
+- When `Class_Initialize` fails under `On Error Resume Next`, VBScript still assigns the object. Visual Blood leaves the variable as it was.
 
 These are limits of Visual Blood itself:
 
@@ -81,16 +101,41 @@ These are limits of Visual Blood itself:
 - An expression with more than about 128 operators in a row is refused.
 - Collection keys ignore case in Latin, Greek and Cyrillic letters only.
 
+## Hosts
+
+A host gives a program objects such as `ActiveDocument`.
+
+| Host | What works | Label |
+|---|---|---|
+| Standalone, as in `vb run` | `Debug.Print`, and `WScript.Echo` in scripts | Measured for `WScript.Echo`, prediction only for `Debug.Print` |
+| Word document in memory, `MockWordHost` | `ActiveDocument.Range`, `Range.Text`, `Font.Bold`, `Close` | Measured: 34 of 35 scenarios are [as in Word](HOSTS.md#what-word-did). The other one differs on purpose |
+| Other objects of Word | | Unsupported |
+| Excel, Access, PowerPoint and Outlook objects | | Unsupported |
+| Running inside Office, or driving Office from outside | | Unsupported |
+| A host written by an application | Any object, through the Blood trait `HostBridge` | Prediction only. Not offered in C, Rust or WebAssembly |
+
+| Office file | Label |
+|---|---|
+| List the modules of an `.xlsm`, `.docm` or `vbaProject.bin` | Prediction only |
+| Run a module of an `.xlsm` or `.docm`, from its source text | Prediction only |
+| Password-protected projects | Unsupported |
+| Compiled code inside a file (p-code) | Unsupported. What Office would run can differ from the source text |
+
+The files in our tests come from our own [packers](../tools/reference/pack_xlsm.py). Excel and Word opened such files. A file that Office itself saved is untested.
+
 ## What a program cannot reach
 
-A program gets no access to files, the network, the console, the clock, the environment, other processes or native code. The engine has no such access itself, so no setting can turn it on.
+A program gets no access to files, the network, the clock, the environment, other processes or native code. The engine has no such access itself, so no setting can turn it on.
+The packages of the engine, the host, the file readers, the C library and both WebAssembly modules declare an empty list of capabilities, and the compiler enforces it. Only the `vb` program may read files, its arguments and write to the terminal.
 
 | Request | Result |
 |---|---|
-| `Open`, `Shell`, `CreateObject`, `GetObject`, `Environ`, `Dir`, `Declare` | Refused before the program runs, exit code 6 |
-| `Kill`, `MkDir`, `ChDir`, `SendKeys` | Refused before the program runs, exit code 3 |
+| `Open`, `Shell`, `CreateObject`, `GetObject`, `Environ`, `Dir` | Refused before the program runs, exit code 6 |
+| `Kill`, `MkDir`, `ChDir`, `SendKeys` | Refused before a VBA program runs, exit code 3. A script fails when it gets there |
+| Calling a `Declare` function | The run stops with `VB4001`, exit code 5. `On Error` cannot catch it |
 | `Application`, `ActiveDocument` without a host | Error 424 when used, or refused under `Option Explicit` |
 | The same names in an application that offers a host | Passed to the application, which decides. A denied request ends the session with `VB4001` |
+| A `.vbp` file that names a module outside of its folder | Refused before the module is opened, exit code 3 |
 
 Each run also has limits, which the caller can change. The program cannot catch such a stop with `On Error`.
 
@@ -104,42 +149,185 @@ Each run also has limits, which the caller can change. The program cannot catch 
 
 A memory limit covers the data of the program and not the whole process. A run occupies its thread until it ends. Run source that you do not trust in a worker or a process that you can stop.
 
-## Office files and applications
+## Platforms
 
-| Feature | Status |
+| Platform | What was checked |
 |---|---|
-| List the modules of an `.xlsm` or a `vbaProject.bin` | Tested here |
-| Run a module of an `.xlsm` | Tested here, from its source text |
-| The same with a `.docm` | Accepted, but untested |
-| Password-protected projects | Refused |
-| Compiled code inside a file (p-code) | Ignored. What Office would run can differ from the source text |
-| Forms and controls | Missing |
-| `ActiveDocument.Range`, `Range.Text` and `Font.Bold` of Word | Measured with a small document in memory: 34 of 35 scenarios are as [in Word](HOSTS.md#what-word-did). The other one differs on purpose |
-| Other Word objects | Missing |
-| Excel objects | Missing |
-| Office itself as the host | Missing |
+| Linux arm64 (Ubuntu 24.04) | Everything on this page |
+| Linux x86-64 (Ubuntu 26.04, GitHub) | `make check`, the Python tests, C and Rust, and WebAssembly at revision `28ace7b`. The later checks are untested there |
+| Windows 11 x86-64 | `vb.exe` at revision `6213509`: 107 of 107 Excel cases of that time, the 12 probes and the [speed comparison](PERFORMANCE.md#results-on-windows). C, Rust and the tests themselves are untested |
+| macOS, 32-bit systems, other Linux systems | Untested |
+| Browsers | Google Chrome 159 on Linux, at a desktop and a phone size. Firefox and Safari are untested |
+
+Blood builds for processors of about the last ten years: Intel Haswell or AMD Zen and newer, or AWS Graviton2 and Raspberry Pi 5 and newer. `BLOOD_CPU=generic` is for older ones and is untested here.
+
+| Tool | Version | Needed for |
+|---|---|---|
+| [Blood](https://github.com/anomalyco/blood) | 0.0.21 exactly. The build refuses another version | Everything |
+| Clang and LLD | 23.1.8 here, 21.1.8 on GitHub, 23.1.7 on Windows. Blood itself asks for Clang 16 or newer | Everything. `wasm-ld` for WebAssembly |
+| Python | 3.12. The code needs 3.11 or newer | Checks |
+| Rust | 1.99 here. The crate asks for 1.85 or newer | The Rust crate |
+| Node.js | 26 here, 24 on GitHub | WebAssembly tests. The browser test needs 22 or newer |
+| Ruby | 3.2 | `make public-check` |
+| Google Chrome | 159 | `make check-blood-ui` |
+| Visual Studio Build Tools | 17.14 with the Windows SDK | Building on Windows |
+
+## Commands
+
+Set up a fresh clone. Blood 0.0.21, Clang and LLD must be installed.
+
+```sh
+blood pkg fetch
+mkdir -p target
+blood build cli.main -o target/vb
+export PATH="$PWD/target:$PATH"
+```
+
+Then these commands give exactly this output. `[exit N]` stands for an exit code other than 0. `make check-rc1` runs them twice in a fresh clone and compares every byte.
+
+One module, and an instruction limit:
+
+```console
+$ vb --version
+visualblood 0.1.0-dev
+$ vb check tests/examples/hello.bas
+$ vb run tests/examples/hello.bas
+Hello, Visual Blood
+$ vb run --max-instructions 50000000 bench/cases/fib_recursive/fib_batch.bas
+676500
+$ vb run bench/cases/fib_recursive/fib_batch.bas
+bench/cases/fib_recursive/fib_batch.bas:5:1: [run/VB5002] instruction count exceeds limit of 1000000
+[exit 5]
+```
+
+A project with a class, and a procedure with arguments:
+
+```console
+$ vb run tests/conformance/classes/properties/Case.bas tests/conformance/classes/properties/PropertyBag.cls --entry Case.Probe
+8|8 2021 94 xy 2 True 49
+$ vb run bench/cases/vbgrep/vbgrep.bas --entry CountMatches --arg-file tests/probes/predicted.txt --arg '|3|'
+6
+```
+
+Other dialects and targets:
+
+```console
+$ vb run tests/fixtures/profiles/Portable.bas
+VBA7 yes
+VBA6 and Win32 yes
+pointer 20 LongLong 8
+largest + 1: 2147483648
+$ vb run tests/fixtures/profiles/Portable.bas --target win32
+VBA7 yes
+VBA6 and Win32 yes
+pointer 3 Long 4
+largest + 1: Error 6
+$ vb run tests/fixtures/profiles/Portable.bas --dialect vba6
+VBA7 no
+VBA6 and Win32 yes
+pointer 3 Long 4
+largest + 1: Error 6
+$ vb check tests/fixtures/profiles/LongPtrType.bas --dialect vba6
+tests/fixtures/profiles/LongPtrType.bas:2:10: [parse/VB2140] type 'LongPtr' needs VBA 7, and the profile is vba6-win32
+[exit 3]
+$ vb run tests/conformance/vbscript/calls-and-byref/script.vbs
+3
+6 6 6 12 6
+55 Empty Empty
+450 Wrong number of arguments or invalid property assignment
+13
+13 Type mismatch
+$ vb run tests/examples/hello.bas --dialect vb6 --locale en-SG
+Hello, Visual Blood
+```
+
+A Visual Basic 6 project:
+
+```console
+$ vb check tests/fixtures/vb6/Ledger.vbp
+vb: tests/fixtures/vb6/Ledger.vbp: warning: 'ui\LedgerForm.frm' is left out
+$ vb inspect tests/fixtures/vb6/Ledger.vbp
+project: Ledger
+profile: vb6-win32
+type: Exe
+startup: Sub Main
+modules: 3
+module: standard LedgerMain Main.bas
+module: standard Money lib/Money.bas
+module: class Account lib/Account.cls
+constant: TRACE = 1
+note: reference not loaded: OLE Automation
+note: control not loaded: EXAMPLE.OCX
+note: form not loaded: ui\LedgerForm.frm
+$ vb run tests/fixtures/vb6/Ledger.vbp
+vb: tests/fixtures/vb6/Ledger.vbp: warning: 'ui\LedgerForm.frm' is left out
+trace: Ann has 2 entries
+€10.5
+$ vb check tests/fixtures/vb6/Escape.vbp
+vb: tests/fixtures/vb6/Escape.vbp: line 2: '..\profiles\Portable.bas' is not a path inside the project folder
+[exit 3]
+```
+
+Office files:
+
+```console
+$ python3 tools/reference/pack_xlsm.py -o target/hello.xlsm tests/examples/hello.bas
+$ vb inspect target/hello.xlsm
+project: VBAProject
+code page: 1252
+modules: 3
+module: document 305 bytes ThisWorkbook
+module: document 299 bytes Sheet1
+module: standard 86 bytes hello
+note: only source text was read; Office may run cached compiled code that differs from it
+$ vb run target/hello.xlsm
+Hello, Visual Blood
+$ python3 tools/reference/pack_docm.py -o target/hello.docm tests/examples/hello.bas
+$ vb run target/hello.docm --module hello
+Hello, Visual Blood
+```
+
+Something that is missing, and something that is denied:
+
+```console
+$ printf 'Sub Main()\n    MsgBox "hi"\nEnd Sub\n' > target/msgbox.bas
+$ vb run target/msgbox.bas
+target/msgbox.bas:2:5: [bind/VB2920] library name 'MsgBox' is not supported yet
+[exit 6]
+$ printf 'Declare PtrSafe Function Beep Lib "kernel32" () As Long\nSub Main()\n    On Error Resume Next\n    Beep\nEnd Sub\n' > target/declare.bas
+$ vb run target/declare.bas
+target/declare.bas:1:1: [run/VB4001] native code in 'kernel32' is not available
+[exit 5]
+```
+
+The other builds and checks:
+
+| Command | What it does |
+|---|---|
+| `make check` | Blood tests, Excel cases, VBScript cases, probes |
+| `make check-c-abi` | Builds the C library, and tests it from C and Rust with memory and leak checks |
+| `make check-wasm` | Builds `visualblood.wasm`, tests it in Node and plays the games |
+| `make check-parity` | The same programs in all four builds |
+| `make check-word` | The Word scenarios |
+| `make check-blood-ui` | Builds `vb98.wasm` and uses both desktops in Chrome |
+| `make check-reproducible` | Two builds from nothing, compared bit for bit |
+| `make check-all` | All of the above |
+| `make check-rc1` | `make check-all`, the commands of this section, the licenses and the limits of access |
+| `demo/web/serve.sh` | Serves both desktops on this machine |
 
 ## Ways to use it
 
-The four builds in this table ran the same 114 programs: the 107 cases, the probes and 6 programs that must fail. Exit code, output and error text were the same bytes in all of them.
-`make check-parity` repeats this.
-
-| Build | Entry procedures | Projects with classes | Sessions | Host objects | Checked on |
+| Build | One procedure | Projects with classes | Sessions | Host objects | Dialects |
 |---|---|---|---|---|---|
-| `vb` program | Yes | Yes | No | No | Linux arm64 |
-| C library, ABI version 2 | Yes | Yes | Yes | No | Linux arm64, with memory and leak checks |
-| Rust crate | Yes | Yes | Yes | No | Linux arm64 |
-| WebAssembly module, interface 5 | Yes | Yes | Yes | No | Node 26, and Chrome on Linux |
+| `vb` program | Yes | Yes | No | No | All |
+| C library, ABI version 2 | Yes | Yes | Yes | No | 64-bit VBA 7.1 |
+| Rust crate 0.2.0 | Yes | Yes | Yes | No | 64-bit VBA 7.1 |
+| WebAssembly module, interface 5 | Yes | Yes | Yes | No | 64-bit VBA 7.1 |
+| Desktop in Blood, `vb98.wasm` | Yes | No | For its games | No | 64-bit VBA 7.1 |
 
-A session keeps module-level variables from call to call. Only a program written in Blood can offer host objects today.
-The WebAssembly module imports nothing from its page. Arguments of a session call go in as text, and a parameter must be `ByVal`.
-The limits have the same defaults everywhere. Only the instruction limit can be changed from JavaScript, while C and Rust can change all five.
-
-There are two demo desktops. One has an HTML page, and the other draws its whole window in Blood. Both were tried in Chrome only, at a desktop and a phone size.
-
-GitHub's Linux x86-64 machine also passes the Excel cases with `vb`, and the tests of the C library, the Rust crate and the WebAssembly module. That was at revision `28ace7b`, which had 91 cases. The comparison of all four builds has not run there yet.
-`vb.exe` builds on Windows 11 x86-64 and gives the results of Excel there: 107 of 107 cases and the 12 probe rows. The bindings have not run on Windows.
-macOS, Firefox and Safari are untested.
+The first four ran the same 117 programs: the 110 Excel cases, the probes and 6 programs that must fail. Exit code, output and error text were the same bytes in all of them.
+A session keeps module-level variables from call to call. Its arguments go in as text, and a parameter must be `ByVal`.
+The limits have the same defaults everywhere. JavaScript can change the instruction limit only, `vb` that one and the memory, and C and Rust all five.
 
 ## Reproducible builds
 
@@ -155,9 +343,18 @@ blood build bindings/wasm --db "$(mktemp -d)" --target wasm32-unknown --emit cdy
 `make check` and the other build commands use the normal store, so their files can differ from these. No file contains a time or a folder name that changes it.
 Builds with another version of clang, or on another kind of processor, have not been compared.
 
-## Before a release
+## Release decision
 
-- A capture in a second Excel or Word build, and in another locale.
-- The comparison of all builds on x86-64, the bindings on Windows, and tests on macOS.
-- A list of the licenses of everything that a binary contains.
-- The [plan](PLAN.md) has the full list of steps.
+This candidate is a state of the source and not a release. Nothing has been published.
+Each of these needs its own explicit approval by the owner:
+
+- publishing a binary, a WebAssembly module or a tag
+- pushing the [public export](PUBLIC_SYNC.md) or making a repository public
+- registering a package, such as the Rust crate, which has `publish = false`
+
+What a release has to carry is in [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md). These points are open, and the decision should take them into account:
+
+- Unknown constants can give wrong results without `Option Explicit`, and so can `UCase` and `LCase` for letters such as `é`.
+- Nothing confirms the profiles `vba71` win32, `vba6` and `vb6`.
+- Excel and Word were measured in one build and one locale.
+- The four builds have not been compared on x86-64, and the libraries have not run on Windows or macOS.

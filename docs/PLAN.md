@@ -35,7 +35,7 @@ Leave an unchecked row open when only part of its evidence exists. No date or co
 | [x] P11 | P06 | Read-only loader extracts known module bytes from synthetic Office files ([formats/ovba/](../formats/ovba/ovba.blood), [ovba_tests.blood](../formats/ovba/ovba_tests.blood)) |
 | [x] P12 | P09 | Native library and browser builds pass the same portable cases ([check_portable_parity.py](../tools/diff/check_portable_parity.py), [check-c-abi.sh](../tools/check-c-abi.sh), [check-wasm.sh](../tools/check-wasm.sh): matching runs across CLI, C `.so`, Rust `.a`, and zero-import WASM) |
 | [x] P13 | P07 | Additional profiles have independent fixtures and reference results. VBScript matches 15 scripts captured from `cscript.exe` ([observations](../tests/conformance/observations/vbscript-win64-en-SG.json)), and the 64-bit rules of VBA 7.1 match Excel. `vba71-win32`, `vba6` and `vb6` have fixtures ([expected.json](../tests/fixtures/profiles/expected.json), [Ledger.vbp](../tests/fixtures/vb6/Ledger.vbp)) that follow the documentation, because no 32-bit Office, VBA 6 or VB6 was at hand |
-| [ ] P14 | P10 and P11 and P12 | The first release candidate passes the published scope checks |
+| [x] P14 | P10 and P11 and P12 | The first release candidate passes the published scope checks: [the feature matrix](COMPATIBILITY.md) by dialect and host, [the license inventory](../THIRD_PARTY_LICENSES.md), and `make check-rc1` ([check-rc1.sh](../tools/check-rc1.sh)). Nothing is published. That needs a [separate decision](COMPATIBILITY.md#release-decision) |
 
 R01 can start immediately. Continue local implementation during gaps in access to Office.
 The path from P08 through P12 may proceed with P07 pending. A claim of measured VBA compatibility requires P07.

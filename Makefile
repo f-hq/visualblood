@@ -1,4 +1,4 @@
-.PHONY: check check-all check-blood-ui check-c-abi check-parity check-python check-reproducible check-wasm check-word public-check public-stage
+.PHONY: check check-all check-blood-ui check-c-abi check-parity check-python check-rc1 check-reproducible check-wasm check-word public-check public-stage
 check:
 	@sh tools/check-plan.sh
 	@sh tools/test-public-sync.sh
@@ -6,6 +6,10 @@ check:
 
 # Everything. check-blood-ui also needs Google Chrome.
 check-all: check check-python check-c-abi check-wasm check-parity check-word check-reproducible check-blood-ui
+
+# The first release candidate, as committed: licenses, limits of access, documented commands, check-all.
+check-rc1:
+	@sh tools/check-rc1.sh
 
 check-python:
 	@for dir in reference diff bench; do python3 -m unittest discover -s tools/$$dir -p 'test_*.py' || exit 1; done

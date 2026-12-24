@@ -3,10 +3,11 @@
 ## TL;DR
 
 `vb` runs VBA projects with classes, collections and events, VBScript files and Visual Basic 6 projects. It matches Microsoft Excel VBA 7.1 on all 12 probe rows and all 110 conformance cases, and `cscript.exe` on all 15 VBScript cases.
-The Word macro of [HOSTS.md](HOSTS.md) runs through the engine on an in-memory document. Continue with P10: capture the same macro in Word and compare.
+All items of the [plan](PLAN.md) are done. The first release candidate is a state of the source: `make check-rc1` checks it, and nothing is published. The next step is the [release decision](COMPATIBILITY.md#release-decision) of the owner.
+The Word macro of [HOSTS.md](HOSTS.md) gives the same document in Word and on `MockWordHost`.
 Keep Microsoft Office measurements separate from predictions.
 
-## Current state (after P00–P09, P13 and R01)
+## Current state (after P00–P14, R01 and R02)
 
 - **Completed milestones on `main`:**
   - **P00**: Pinned Blood `0.0.21` workspace (`apps/cli`, `pkg/engine`, `pkg/host` with `caps: []`), integrated into `Makefile` and `.github/workflows/check.yml`.
@@ -24,8 +25,10 @@ Keep Microsoft Office measurements separate from predictions.
 - **Tests:** 308 Blood tests pass with 0 lint findings: the language in [language_tests.blood](../pkg/engine/language_tests.blood), projects in [project_tests.blood](../pkg/engine/project_tests.blood), and collections, loops and events in [library_object_tests.blood](../pkg/engine/library_object_tests.blood). Runs of 118,800 random and mutated programs in all dialects through the optimized `vb` gave no crash and no internal defect.
 - **Entry arguments:** `vb run --arg TEXT` and `--arg-file FILE` pass texts, in order, to the `ByVal` String or Variant parameters of the entry. The CLI reads the file, so the engine still has no IO. `--max-storage-bytes N` raises the 32 MiB default.
 - **vbgrep:** [vbgrep.bas](../bench/cases/vbgrep/vbgrep.bas) counts the lines of a 50 MB log that hold a fixed text. [run_vbgrep_bench.py](../tools/bench/run_vbgrep_bench.py) compares it with Python, GNU grep and ripgrep. See the numbers below.
-- **WebAssembly:** a one-off `wasm32-unknown-unknown` build of the engine compiled and ran a small VBA function in Node with no imports and the right result. No wasm check runs in `make check` yet.
-- **Next milestones:** **P10** with a capture in Word, and **R02** benchmarks.
+- **WebAssembly:** `make check-wasm` builds and tests `visualblood.wasm`, and `make check-blood-ui` tests both desktops in Chrome. Neither module has imports.
+- **P10, P12 and R02:** `make check-word` compares 35 scenarios with Word, `make check-parity` runs 117 programs in four builds, and [PERFORMANCE.md](PERFORMANCE.md#results-on-windows) has the timing against Excel.
+- **P14:** [COMPATIBILITY.md](COMPATIBILITY.md) has the feature matrix and the commands, and [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md) the licenses. `make check-rc1` needs a clean commit.
+- **Good first work after the candidate:** refuse unknown `vb…` constants, and let `UCase` and `LCase` change letters outside A to Z. Both give wrong results without a message today. Capture the cases in Excel first.
 
 ### Diagnostic codes
 
@@ -46,7 +49,7 @@ Keep Microsoft Office measurements separate from predictions.
 - Excel releases several object variables of one procedure in the order of an internal hash of their names. The engine uses the order of their declarations. Only objects whose `Class_Terminate` has visible effects show the difference.
 - When a Variant holds an object whose default member runs VBA code, Excel computes wrong results: `v + 1` gives the default value alone, and `"z" & v` drops the text. With a public field as the default member the results are right. The engine gives the right result in both cases, and no conformance case covers this.
 - No reference product confirms `vba71-win32`, `vba6` and `vb6`. Their fixtures follow the documentation. See [the test guide](TESTING.md).
-- VBScript: `Array`, `Split`, `Join`, `Chr`, `Erase`, arrays with several dimensions, arrays as values, `WScript.Quit`, `CreateObject`, `Execute`, `Eval` and setting `Err.Number` are missing. Each stops the script before it runs, with exit 6.
+- VBScript: `Array`, `Split`, `Join`, `Chr`, `Erase`, arrays with several dimensions, arrays as values, `WScript.Quit`, `CreateObject`, `Execute`, `Eval` and setting `Err.Number` are missing. Most of them stop the script before it runs, with exit 6. `Execute` and `Eval` fail when the script gets there.
 - VBScript: when `Class_Initialize` fails under `On Error Resume Next`, VBScript still assigns the object. The engine leaves the variable as it was.
 - A name such as `Debug` or `TypeOf` that fails only at run time in VBScript is refused before the script runs.
 - VB6 projects: user controls, forms, resource files and API calls are left out. A file name must have the spelling of the project on a file system that tells upper from lower case.
@@ -55,7 +58,8 @@ Keep Microsoft Office measurements separate from predictions.
 - Collection keys fold the case of Latin, Greek and Cyrillic letters. Other scripts compare as they are written.
 - `NewEnum` works when it returns `Variant` or `IUnknown`. Excel raises Error 13 when it returns `Object`, which the engine accepts.
 - A host member gets its arguments by value. `For Each` over a host object, left-out arguments to a host, and an object of the program as an argument give `VB4003`.
-- `MockWordHost` does not move other ranges when text before them changes, as Word does.
+- `UCase` and `LCase` change the letters A to Z only.
+- Without `Option Explicit`, constants that the engine does not know, such as `vbTextCompare`, are empty variables.
 - Compile errors about members and types follow the VBA rules, but no Excel capture confirms them, because a compile error stops a capture.
 - `InStr` on a Variant copies its text on every call. Only declared Strings are searched in place.
 - `Debug.Print` writes a number without the surrounding spaces that Office shows.
@@ -70,6 +74,7 @@ Run these from the repository root.
 
 ```sh
 git status --short --branch
+make check-rc1
 make check
 git diff --check
 target/vb check tests/examples/hello.bas
@@ -87,7 +92,7 @@ The check command exits 0 and prints nothing. Program output goes to stdout and 
 
 Keep compilation and invocation separate in P03 so a benchmark can reuse a verified program.
 After P04 run the [speed suite](PERFORMANCE.md) on Linux. Use a matched Windows environment for the comparison with desktop Excel VBA.
-Record any missing Windows build or Office access explicitly. No comparison with Office has been made yet.
+Record any missing Windows build or Office access explicitly. The comparison with Excel on Windows is [here](PERFORMANCE.md#results-on-windows).
 
 ### vbgrep on Linux
 
