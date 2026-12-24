@@ -22,7 +22,7 @@ Keep Microsoft Office measurements separate from predictions.
   - **P13**: The profiles `vba71`, `vba6`, `vb6` and `vbscript` for `win64` and `win32` ([profile.blood](../pkg/engine/profile.blood)), with conditional compilation ([conditional.blood](../pkg/engine/conditional.blood)), LongLong and `Declare`. VBScript is in [script.blood](../pkg/engine/script.blood), and `.vbp` projects are in [formats/vbp](../formats/vbp/vbp.blood) and [vb6.blood](../apps/cli/vb6.blood). `run_conformance.py --profile all` replays Excel and VBScript.
 - **Toolchain & host verified:** `blood 0.0.21 (#584b0f4c, store vintage #84dcf744)` on `aarch64-unknown-linux-gnu` with Clang `23.1.8` / LLD `23.1.8`.
 - **CLI verified:** `vb check tests/examples/hello.bas` exits `0` with no output; `vb run tests/examples/hello.bas` prints `Hello, Visual Blood`; `vb run tests/examples/fibonacci.bas` prints `55`; `vb run --max-instructions 50000000 bench/cases/fib_recursive/fib_batch.bas` prints `676500` (default budget halts with exit `5`, `VB5002`).
-- **Tests:** 325 Blood tests pass with 0 lint findings: the language in [language_tests.blood](../pkg/engine/language_tests.blood), projects in [project_tests.blood](../pkg/engine/project_tests.blood), and collections, loops and events in [library_object_tests.blood](../pkg/engine/library_object_tests.blood). Runs of 118,800 random and mutated programs in all dialects through the optimized `vb` gave no crash and no internal defect.
+- **Tests:** 334 Blood tests pass with 0 lint findings: the language in [language_tests.blood](../pkg/engine/language_tests.blood), projects in [project_tests.blood](../pkg/engine/project_tests.blood), and collections, loops and events in [library_object_tests.blood](../pkg/engine/library_object_tests.blood). Runs of 118,800 random and mutated programs in all dialects through the optimized `vb` gave no crash and no internal defect.
 - **Entry arguments:** `vb run --arg TEXT` and `--arg-file FILE` pass texts, in order, to the `ByVal` String or Variant parameters of the entry. The CLI maps or reads the file, so the engine still has no IO, and a large file is [never copied](ENGINE.md#lent-texts). `--max-storage-bytes N` raises the 32 MiB default.
 - **vbgrep:** [vbgrep.bas](../bench/cases/vbgrep/vbgrep.bas) counts the lines of a 50 MB log that hold a fixed text. [run_vbgrep_bench.py](../tools/bench/run_vbgrep_bench.py) compares it with Python, GNU grep and ripgrep. See the numbers below.
 - **WebAssembly:** `make check-wasm` builds and tests `visualblood.wasm`, and `make check-blood-ui` tests the desktop in Chrome. Neither module has imports. The desktop at `/` is `vb98.wasm` alone: windows, icons, menus, wallpaper and games are drawn in Blood ([desk.blood](../apps/vb98/desk.blood), [chrome.blood](../apps/vb98/chrome.blood), [view.blood](../apps/vb98/view.blood), [paint.blood](../apps/vb98/paint.blood)). [shell.js](../demo/web/shell.js) copies each frame to the canvas and passes input on. [font.mjs](../demo/web/font.mjs) has the pixel fonts of the page: whole pixels and no smoothing at any screen resolution. Headings from 16 points on use a font of the system, cut to whole pixels. The HTML desktop is gone. `visualblood.wasm` stays as the module for other pages.
@@ -64,7 +64,8 @@ Keep Microsoft Office measurements separate from predictions.
 - Without `Option Explicit`, a wrong spelling such as `vbYess` is an empty variable, as in Excel. So are the constants of other libraries, such as `xlUp` of Excel or `vbPixels` of Visual Basic 6. Excel knows its own `xl` constants, so there the result differs.
 - The constants of `vba6` and `vb6` are those of VBA 7.1 without `vbLongLong`. No type library of the old products was at hand.
 - Compile errors about members and types follow the VBA rules, but no Excel capture confirms them, because a compile error stops a capture.
-- `InStr` on a Variant copies its text on every call. Only declared Strings are searched in place.
+- A Variant that a `ByRef` parameter or a module-level variable holds is copied for each text function when the program uses objects, because its value could be an object with a default member.
+- A String register keeps its last text until the next one replaces it, as it did before for `&`. A program close to `--max-storage-bytes` can therefore stop one statement earlier than in older builds. Most stop later, because fewer copies count.
 - `Debug.Print` writes a number without the surrounding spaces that Office shows.
 - A runtime error that no handler catches discards output that the program printed before it.
 - Runtime diagnostics carry a line but always report column 1.
@@ -96,6 +97,31 @@ The check command exits 0 and prints nothing. Program output goes to stdout and 
 Keep compilation and invocation separate in P03 so a benchmark can reuse a verified program.
 After P04 run the [speed suite](PERFORMANCE.md) on Linux. Use a matched Windows environment for the comparison with desktop Excel VBA.
 Record any missing Windows build or Office access explicitly. The comparison with Excel on Windows is [here](PERFORMANCE.md#results-on-windows).
+
+### Text functions on Linux
+
+[TextBench.bas](../bench/cases/text_functions/TextBench.bas) holds one small program for each. Times are medians of 5 whole processes on the same machine as below, before and after, with an optimized `vb`. The machine was busy.
+
+| Program | ASCII text | Other text |
+|---|---:|---:|
+| `Mid$(s, i, 1)` for all of 100 KB | 3800 to 10 ms | 7913 to 11 ms |
+| The same on a `ByRef` parameter | 4077 to 10 ms | not measured |
+| The same on a module-level variable | 4361 to 10 ms | not measured |
+| The same from the end to the start | 3828 to 10 ms | 7998 to 11 ms |
+| `Mid(v, i, 1)` for all of 20 KB in a Variant | 151 to 7 ms | 304 to 7 ms |
+| 1000 times `Left$` and `Right$` of 1 MB | 829 to 2 ms | 1372 to 4 ms |
+| 50 times `Len` and `InStr` of 10 MB in a Variant | 123 to 17 ms | 294 to 35 ms |
+| `Replace` with a longer text in 10 MB | 70 to 25 ms | 104 to 36 ms |
+| `UCase$` and `LCase$` of 10 MB | 86 to 18 ms | 512 to 81 ms |
+| 400,000 times `Str$` | 95 to 69 ms | - |
+
+The rows with 10 MB include 17 ms (other text: 34 ms) that the program needs to build its text. That was 44 and 90 ms before.
+The text functions read their text where it is, and the VM remembers how far a long text is ASCII and where the last call was ([cursor.blood](../pkg/engine/cursor.blood), [text_ops.blood](../pkg/engine/text_ops.blood)). `s = s & x` appends in place.
+`fib_batch.bas`, `loop_sum.bas` and `vbgrep.bas` did not change. A loop of 500,000 short `InStr` calls on a mapped file takes 34 ms instead of 31.
+
+```sh
+target/vb-opt run bench/cases/text_functions/TextBench.bas --entry MidLoop --arg "The level of a cat. "
+```
 
 ### vbgrep on Linux
 

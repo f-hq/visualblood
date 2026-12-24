@@ -84,7 +84,7 @@ A handle goes back to the host when the last variable lets go of it. An uncaught
 
 `run_entry` takes its texts as owned strings. `run_entry_lent` takes borrowed bytes instead, and the program reads them where they are ([lent.blood](../pkg/engine/lent.blood)). `vb run --arg-file` maps a regular file of 256 KiB or more and lends the map, so a 50 MB log is never copied. Pipes, devices and small files are read as before.
 
-- A String slot of the VM can stand for a lent text. A `ByVal` parameter and an assignment share it. VBA never changes a text in place, so a write only replaces the text of one slot. A Variant, a field, an array element or a printed line gets a copy.
+- A String slot of the VM can stand for a lent text. A `ByVal` parameter and an assignment share it. VBA never changes a text in place, so a write only replaces the text of one slot. `Len`, `Left`, `Right`, `Mid` and `InStr` of a declared String read it in place. A Variant, a field, an array element, a printed line and the other library functions get a copy.
 - Storage and instructions count as if each slot had its own copy. Every limit stops the same program at the same place.
 - The bytes need not be checked in advance. `InStr` finds the needle and learns in the same pass whether the text is ASCII ([scan.blood](../pkg/engine/scan.blood)). In ASCII text a byte offset is also the position in UTF-16 units.
 - After the run the engine checks the rest. A text that is not UTF-8 gives no outcome, only its index. The program cannot have shown anything before that, because its output is part of the outcome.
