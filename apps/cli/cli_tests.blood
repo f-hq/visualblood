@@ -29,13 +29,79 @@ test "check missing file exits 3" {
     }
 }
 
-test "check existing file returns unsupported exit 6 in P00" {
+priv const HELLO: str = "Option Explicit\n\nPublic Sub Main()\n    Debug.Print \"Hello, Visual Blood\"\nEnd Sub\n"
+priv const LOOP: str = "Sub Main()\nDim i As Long\nFor i = 1 To 1000\nNext\nDebug.Print i\nEnd Sub\n"
+
+/// Writes `source` to an in-memory file, runs `args`, and checks all three results.
+priv fn expect_cli(source: str, args: [str], exit: u8, stdout: str, stderr_part: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    std.sys.write_text("m.bas", source)?
+    let rc = exec_args(args)
+    assert rc == exit
+    assert std.sys.Stdio.CaptureControl.stdout_text()? == stdout
+    let err = std.sys.Stdio.CaptureControl.stderr_text()?
+    if stderr_part.is_empty() {
+        assert err == ""
+    } else {
+        assert err.contains(stderr_part)
+    }
+}
+
+test "check hello exits 0 and prints nothing" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
-        std.sys.write_text("hello.bas", "Option Explicit\n")?
-        let args: Vec<str> = ["check", "hello.bas"]
-        let rc = exec_args(args.view_of())
-        assert rc == 6u8
-        assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
-        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("VB0001")
+        expect_cli(HELLO, ["check", "m.bas"], 0u8, "", "")?
+    }
+}
+
+test "run hello prints exactly one line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli(HELLO, ["run", "m.bas"], 0u8, "Hello, Visual Blood\n", "")?
+    }
+}
+
+test "late syntax error exits 3 with no program output" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli("Sub Main()\nDebug.Print \"hi\"\nx = = 1\nEnd Sub\n", ["run", "m.bas"], 3u8, "", "m.bas:3:5: [parse/VB2001]")?
+    }
+}
+
+test "valid but unsupported source exits 6" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli("Sub Main()\nOn Error Resume Next\nEnd Sub\n", ["check", "m.bas"], 6u8, "", "VB2911")?
+    }
+}
+
+test "overflow exits 4" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli("Sub Main()\nDebug.Print 2147483647 + 1\nEnd Sub\n", ["run", "m.bas"], 4u8, "", "m.bas:2:1: [run/VB4006]")?
+    }
+}
+
+test "max-instructions lowers the budget" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli(LOOP, ["run", "--max-instructions", "100", "m.bas"], 5u8, "", "VB5002")?
+    }
+}
+
+test "max-instructions is accepted after the path" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli(LOOP, ["run", "m.bas", "--max-instructions", "100000"], 0u8, "1001\n", "")?
+    }
+}
+
+test "bad max-instructions exits 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli(HELLO, ["run", "--max-instructions", "lots", "m.bas"], 2u8, "", "needs a positive number")?
+    }
+}
+
+test "max-instructions without a value exits 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli(HELLO, ["run", "m.bas", "--max-instructions"], 2u8, "", "needs a number")?
+    }
+}
+
+test "unknown run option exits 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        expect_cli(HELLO, ["run", "--fast", "m.bas"], 2u8, "", "unknown option '--fast'")?
     }
 }

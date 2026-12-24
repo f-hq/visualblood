@@ -1,0 +1,137 @@
+/// Syntax arena for one VBA module.
+///
+/// Expressions and statements live in flat vectors and refer to each other by
+/// index, so a deep tree never needs recursive cloning or dropping. Every node
+/// keeps the source span it came from.
+namespace engine
+
+/// Declared types the engine can execute today.
+@derive(Copy, Eq, Show)
+pub enum TypeName {
+    Long,
+    Boolean,
+    String,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Mul,
+    Add,
+    Sub,
+    Concat,
+    Lt,
+    Le,
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+@derive(Eq, Show)
+pub enum ExprKind {
+    /// `is_integer` marks a 16-bit Integer literal; otherwise it is a Long.
+    IntLit { val: i32, is_integer: bool },
+    StrLit { val: str },
+    BoolLit { val: bool },
+    Name { name: str },
+    /// Kept as a node because parentheses change argument passing.
+    Paren { inner: u32 },
+    Unary { op: UnaryOp, operand: u32 },
+    Binary { op: BinaryOp, lhs: u32, rhs: u32 },
+    Call { name: str, args: Vec<u32> },
+}
+
+@derive(Eq, Show)
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+    /// Longest path to a leaf. Bounds recursion in every later pass.
+    pub height: u32,
+}
+
+@derive(Eq, Show)
+pub struct VarDecl {
+    pub name: str,
+    pub ty: TypeName,
+    pub span: Span,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExitTarget {
+    Sub,
+    Function,
+    For,
+}
+
+@derive(Eq, Show)
+pub struct IfArm {
+    pub cond: u32,
+    pub body: Vec<u32>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaseTest {
+    /// `Case x` and `Case Is < x`.
+    Compare { op: BinaryOp, rhs: u32 },
+    /// `Case low To high`.
+    Range { low: u32, high: u32 },
+}
+
+@derive(Eq, Show)
+pub struct CaseArm {
+    pub tests: Vec<CaseTest>,
+    pub body: Vec<u32>,
+}
+
+@derive(Eq, Show)
+pub enum StmtKind {
+    Dim { decls: Vec<VarDecl> },
+    Assign { name: str, value: u32 },
+    DebugPrint { value: Option<u32> },
+    If { arms: Vec<IfArm>, else_body: Vec<u32> },
+    For { var_name: str, from: u32, to: u32, step: Option<u32>, body: Vec<u32> },
+    Select { selector: u32, arms: Vec<CaseArm>, else_body: Vec<u32> },
+    Exit { target: ExitTarget },
+    Call { name: str, args: Vec<u32> },
+}
+
+@derive(Eq, Show)
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+@derive(Eq, Show)
+pub struct ProcDecl {
+    pub name: str,
+    pub is_public: bool,
+    pub is_function: bool,
+    pub params: Vec<VarDecl>,
+    /// Always present on a Function, never on a Sub.
+    pub return_type: Option<TypeName>,
+    pub body: Vec<u32>,
+    /// Every statement of this procedure, nested ones included, has an index in
+    /// `Module.stmts[stmts_start..stmts_end]`.
+    pub stmts_start: u64,
+    pub stmts_end: u64,
+    pub span: Span,
+    pub end_span: Span,
+}
+
+@derive(Eq, Show)
+pub struct Module {
+    /// Value of `Attribute VB_Name`, or empty when the source has none.
+    pub vb_name: str,
+    pub option_explicit: bool,
+    pub exprs: Vec<Expr>,
+    pub stmts: Vec<Stmt>,
+    pub procs: Vec<ProcDecl>,
+}

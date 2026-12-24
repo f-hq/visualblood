@@ -139,7 +139,7 @@ Start with conservative, configurable test limits. These are proposed values to 
 | Parser nesting | 128 levels | On every recursive entry |
 | VM calls | 256 frames | Before allocating a frame |
 | Instructions | 1,000,000 per invocation | On dispatch, including backward branches |
-| VM-managed allocations | 32 MiB per session | Before growth, including transient copies |
+| VM-managed allocations | 32 MiB per session | Before growth, including transient copies. String data is counted now, frames are not |
 | Debug output | 64 KiB per invocation | Before buffering |
 | Host requests | 1,000 per invocation | Before dispatch, including nested callbacks |
 | Wall time | 5 seconds in the isolated test worker | Independent supervisor deadline |

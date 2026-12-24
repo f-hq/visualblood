@@ -36,6 +36,8 @@ pub struct Limits {
     pub max_call_frames: u32 = 256u32,
     pub max_instructions: u64 = 1_000_000,
     pub max_output_bytes: u64 = 65_536,
+    /// Bytes of string data held by all live VM frames together.
+    pub max_string_bytes: u64 = 33_554_432,
 }
 
 pub fn Limits.default() -> Limits {
@@ -45,6 +47,7 @@ pub fn Limits.default() -> Limits {
         max_call_frames: 256u32,
         max_instructions: 1_000_000,
         max_output_bytes: 65_536,
+        max_string_bytes: 33_554_432,
     }
 }
 
@@ -155,28 +158,57 @@ priv fn decode_utf8_source(module_name: str, raw: [u8], limits: Limits) -> Resul
     }
 }
 
-/// Validates and checks a single VBA source buffer in memory without touching IO.
-pub fn check_buffer(module_name: str, raw: [u8], _profile: Profile, limits: Limits) -> CheckOutcome {
-    match decode_utf8_source(module_name, raw, limits) {
+/// Compiles one VBA source buffer into a verified program without running it.
+/// The result is immutable, so one compilation can serve any number of runs.
+pub fn compile_buffer(
+    module_name: str,
+    raw: [u8],
+    profile: Profile,
+    limits: Limits,
+) -> Result<VerifiedProgram, Vec<Diagnostic>> {
+    let text = match decode_utf8_source(module_name, raw, limits) {
+        .Ok(decoded) => move decoded,
+        .Err(diag) => return .Err([move diag]),
+    }
+    let ParseOutput { module, diagnostics } = parse_source(0u32, module_name, text, limits)
+    if diagnostics.len() > 0 {
+        return .Err(move diagnostics)
+    }
+    compile_module(module_name, module, profile)
+}
+
+/// Checks a single VBA source buffer in memory without running it.
+/// A module needs no `Main` to pass.
+pub fn check_buffer(module_name: str, raw: [u8], profile: Profile, limits: Limits) -> CheckOutcome {
+    match compile_buffer(module_name, raw, profile, limits) {
+        .Ok(_) => .Ok,
+        .Err(diagnostics) => .Failed { diagnostics: move diagnostics },
+    }
+}
+
+/// Runs the public parameterless `Sub Main` of a compiled program in fresh state.
+pub fn run_main(vp: VerifiedProgram, limits: Limits) -> RunOutcome {
+    let .Some(entry) = vp.entry() else {
+        let diag = Diagnostic {
+            module_name: vp.program.module_name.clone(),
+            stage: .Bind,
+            kind: .InvalidSource,
+            code: "VB2100",
+            message: "module has no public parameterless Sub Main to run",
+            span: Span { module_id: 0u32, start: 0, end: 0, line: 1u32, col: 1u32 },
+        }
+        return .Failed { diagnostics: [move diag] }
+    }
+    match run_verified(vp, entry, [], limits) {
+        .Ok(result) => .Completed { output: result.output.clone() },
         .Err(diag) => .Failed { diagnostics: [move diag] },
-        .Ok(_text) => {
-            let diag = Diagnostic {
-                module_name: module_name.clone(),
-                stage: .Parse,
-                kind: .UnsupportedFeature,
-                code: "VB0001",
-                message: "VBA parser and VM are not implemented yet (P00 scaffold)",
-                span: Span { module_id: 0u32, start: 0, end: 0, line: 1u32, col: 1u32 },
-            }
-            .Failed { diagnostics: [move diag] }
-        },
     }
 }
 
 /// Compiles and runs a single VBA source buffer in memory without touching IO.
 pub fn run_buffer(module_name: str, raw: [u8], profile: Profile, limits: Limits) -> RunOutcome {
-    match check_buffer(module_name, raw, profile, limits) {
-        .Ok => .Completed { output: "" },
-        .Failed { diagnostics } => .Failed { diagnostics: move diagnostics },
+    match compile_buffer(module_name, raw, profile, limits) {
+        .Ok(vp) => run_main(vp, limits),
+        .Err(diagnostics) => .Failed { diagnostics: move diagnostics },
     }
 }

@@ -1,0 +1,303 @@
+/// End-to-end tests for binding, lowering and running VBA source.
+namespace engine
+
+priv const FIB: str = "Option Explicit\n\nPrivate Function Fibonacci(ByVal n As Long) As Long\n    If n < 2 Then\n        Fibonacci = n\n    Else\n        Fibonacci = Fibonacci(n - 1) + Fibonacci(n - 2)\n    End If\nEnd Function\n\nPublic Sub Main()\n    Debug.Print Fibonacci(10)\nEnd Sub\n"
+
+/// Program output on success, or `code@line:col` for every diagnostic.
+priv fn run_at(text: str, limits: Limits) -> str {
+    let raw = std.bytes.of_str(text)
+    match run_buffer("t.bas", raw.view_of(), Profile.default(), limits) {
+        .Completed { output } => move output,
+        .Failed { diagnostics } => {
+            let parts: Vec<str> = []
+            for d in diagnostics {
+                parts.push("${d.code}@${d.span.line}:${d.span.col}")
+            }
+            std.text.join(parts, " ")
+        },
+    }
+}
+
+priv fn run_text(text: str) -> str {
+    run_at(text, Limits.default())
+}
+
+/// Runs statements inside `Sub Main` under Option Explicit. They start on line 3.
+priv fn run_body(body: str) -> str {
+    run_text("Option Explicit\nSub Main()\n$body\nEnd Sub\n")
+}
+
+/// Runs one Long function of a module with Long arguments.
+priv fn call_long(text: str, name: str, args: [i32], limits: Limits) -> Result<VmValue, str> {
+    let raw = std.bytes.of_str(text)
+    let .Ok(vp) = compile_buffer("t.bas", raw.view_of(), Profile.default(), limits) else {
+        return .Err("does not compile")
+    }
+    let .Some(id) = vp.find_proc(name) else { return .Err("no such procedure") }
+    match run_verified(vp, id, args, limits) {
+        .Ok(r) => .Ok(r.value.clone()),
+        .Err(d) => .Err(d.code.clone()),
+    }
+}
+
+test "hello runs with LF, CRLF, CR and no final newline" {
+    let lf = "Option Explicit\n\nPublic Sub Main()\n    Debug.Print \"Hello, Visual Blood\"\nEnd Sub"
+    assert run_text(lf) == "Hello, Visual Blood\n"
+    assert run_text("$lf\n") == "Hello, Visual Blood\n"
+    assert run_text(lf.replace("\n", "\r\n")) == "Hello, Visual Blood\n"
+    assert run_text(lf.replace("\n", "\r")) == "Hello, Visual Blood\n"
+}
+
+test "a different hello prints its own text" {
+    let text = "Attribute VB_Name = \"Other\"\r\nsub MAIN ( )\r\n\tdebug.print   \"say \"\"hi\"\"\" ' note\r\n  DEBUG.PRINT\r\nend sub\r\n"
+    assert run_text(text) == "say \"hi\"\n\n"
+}
+
+test "one compiled program runs twice in fresh state" {
+    let raw = std.bytes.of_str("Sub Main()\nDim n As Long\nDim s As String\nn = n + 1\ns = s & \"x\"\nDebug.Print s & n\nEnd Sub")
+    let .Ok(vp) = compile_buffer("t.bas", raw.view_of(), Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    for _ in 0..2u64 {
+        match run_main(vp, Limits.default()) {
+            .Completed { output } => assert output == "x1\n",
+            .Failed { .. } => assert false,
+        }
+    }
+}
+
+test "check accepts a module without Main but run needs one" {
+    let library = "Public Function One() As Long\nOne = 1\nEnd Function"
+    let raw = std.bytes.of_str(library)
+    match check_buffer("t.bas", raw.view_of(), Profile.default(), Limits.default()) {
+        .Ok => {},
+        .Failed { .. } => assert false,
+    }
+    assert run_text(library) == "VB2100@1:1"
+    assert run_text("Private Sub Main()\nEnd Sub") == "VB2100@1:1"
+    assert run_text("Sub Main(ByVal n As Long)\nEnd Sub") == "VB2100@1:1"
+}
+
+test "a late error of any stage suppresses all output" {
+    assert run_body("Debug.Print \"hi\"\nx = = 1") == "VB2001@4:5"
+    assert run_body("Debug.Print \"hi\"\nMissing 1") == "VB2102@4:1"
+    assert run_body("Debug.Print \"hi\"\nDebug.Print \"oops") == "VB1001@4:13"
+}
+
+test "declaration errors" {
+    assert run_text("Sub Foo()\nEnd Sub\nSub FOO()\nEnd Sub\nSub Main()\nEnd Sub") == "VB2101@3:1"
+    assert run_text("Sub F(ByVal a As Long, ByVal A As Long)\nEnd Sub") == "VB2104@1:30"
+    assert run_text("Function F(ByVal f As Long) As Long\nEnd Function") == "VB2104@1:18"
+    assert run_body("Dim a As Long\nDim A As String") == "VB2104@4:5"
+    assert run_text("Function F() As Long\nDim f As Long\nEnd Function") == "VB2104@2:5"
+}
+
+test "name errors" {
+    assert run_body("x = 1\nx = 2\nDebug.Print y") == "VB2103@3:1 VB2103@5:13"
+    assert run_body("x = 1\nDim x As Long") == "VB2103@3:1"
+    assert run_text("Sub Main()\nx = 1\nEnd Sub") == "VB2901@2:1"
+    assert run_body("Call Missing") == "VB2102@3:1"
+    assert run_body("Dim n As Long\nn = n(1)") == "VB2109@4:5"
+    assert run_body("Debug.Print Main") == "VB2107@3:13"
+    assert run_body("Main = 1") == "VB2108@3:1"
+    assert run_body("Debug.Print Len(\"a\")") == "VB2920@3:13"
+    assert run_body("MsgBox \"a\"") == "VB2920@3:1"
+}
+
+test "argument count errors" {
+    let f = "Function F(ByVal n As Long) As Long\nF = n\nEnd Function\n"
+    assert run_text("${f}Sub Main()\nDebug.Print F()\nEnd Sub") == "VB2105@5:13"
+    assert run_text("${f}Sub Main()\nDebug.Print F(1, 2)\nEnd Sub") == "VB2106@5:13"
+    assert run_text("${f}Sub Main()\nF\nEnd Sub") == "VB2105@5:1"
+}
+
+test "exit statements must match their surroundings" {
+    assert run_body("Exit Function") == "VB2110@3:1"
+    assert run_body("Exit For") == "VB2110@3:1"
+    assert run_text("Function F() As Long\nExit Sub\nEnd Function") == "VB2110@2:1"
+}
+
+test "fibonacci computes the specified values" {
+    let cases: [(i32, i32)] = [(0i32, 0i32), (1i32, 1i32), (2i32, 1i32), (10i32, 55i32)]
+    for case in cases {
+        assert call_long(FIB, "fibonacci", [case.0], Limits.default()) == .Ok(.Long(case.1))
+    }
+    assert run_text(FIB) == "55\n"
+    assert run_text(FIB.replace("\n", "\r\n")) == "55\n"
+}
+
+test "recursion stops at the frame limit" {
+    let text = "Function Down(ByVal n As Long) As Long\nIf n > 0 Then Down = Down(n - 1) + 1\nEnd Function"
+    let limits = Limits { max_call_frames: 10u32, ..Limits.default() }
+    assert call_long(text, "Down", [9i32], limits) == .Ok(.Long(9i32))
+    assert call_long(text, "Down", [10i32], limits) == .Err("VB5001")
+}
+
+test "a function name is its result slot unless it is called" {
+    let text = "Option Explicit\nFunction F(ByVal n As Long) As Long\nF = 5\nF = F + n\nIf n > 0 Then F = F + F(0)\nEnd Function\nFunction Unset() As String\nEnd Function\nSub Main()\nDebug.Print F(1)\nDebug.Print \"[\" & Unset & \"]\"\nF 1\nCall F(2)\nEnd Sub"
+    assert run_text(text) == "11\n[]\n"
+}
+
+test "calls pass typed arguments across banks" {
+    let text = "Function Pick(ByVal b As Boolean, ByVal s As String, ByVal n As Long, ByVal t As String) As String\nPick = s & n & t & b\nEnd Function\nSub Main()\nDebug.Print Pick(1, \"a\", True, 7)\nDebug.Print Pick(Pick(False, \"\", 0, \"\") = \"0False\", \"x\", 2 + 3, Pick(True, \"i\", 1, \"j\"))\nEnd Sub"
+    assert run_text(text) == "a-17True\nx5i1jTrueTrue\n"
+}
+
+test "nested exits leave only the current procedure" {
+    let text = "Function Find(ByVal n As Long) As Long\nDim i As Long\nDim j As Long\nFor i = 1 To 10\nFor j = 1 To 10\nIf i * j = n Then\nFind = i\nExit Function\nEnd If\nNext\nNext\nFind = -1\nEnd Function\nSub Quit(ByVal n As Long)\nIf n = 1 Then Exit Sub\nDebug.Print \"n=\" & n\nEnd Sub\nSub Main()\nDebug.Print Find(35)\nDebug.Print Find(97)\nQuit 1\nQuit 2\nEnd Sub"
+    assert run_text(text) == "5\n-1\nn=2\n"
+}
+
+test "If chooses the first true arm" {
+    let text = "Function F(ByVal n As Long) As String\nIf n < 0 Then\nF = \"neg\"\nElseIf n = 0 Then\nF = \"zero\"\nElseIf n < 10 Then\nF = \"small\"\nElse\nF = \"big\"\nEnd If\nEnd Function\nSub Main()\nDebug.Print F(-5) & F(0) & F(9) & F(10)\nEnd Sub"
+    assert run_text(text) == "negzerosmallbig\n"
+}
+
+test "single-line If runs whole statement lists" {
+    let body = "Dim a As Long\nIf True Then a = 1: a = a + 1 Else a = 9: a = 8\nDebug.Print a\nIf a = 0 Then Debug.Print \"no\" Else Debug.Print \"yes\": Debug.Print \"also\"\nIf 0 Then Debug.Print \"never\"\nIf 2 Then Debug.Print \"nonzero\""
+    assert run_body(body) == "2\nyes\nalso\nnonzero\n"
+}
+
+test "For counts up, down and not at all" {
+    let decl = "Dim i As Long\nDim s As String\n"
+    let tail = "\ns = s & i & \",\"\nNext i\nDebug.Print s & i"
+    assert run_body("${decl}For i = 1 To 3$tail") == "1,2,3,4\n"
+    assert run_body("${decl}For i = 5 To 1 Step -2$tail") == "5,3,1,-1\n"
+    assert run_body("${decl}For i = 3 To 1$tail") == "3\n"
+    assert run_body("${decl}For i = 1 To 3 Step -1$tail") == "1\n"
+    assert run_body("${decl}For i = 2 To 1 Step 0$tail") == "2\n"
+    // A step known only at run time picks the direction then.
+    assert run_body("${decl}Dim d As Long\nd = -1\nFor i = 3 To 1 Step d$tail") == "3,2,1,0\n"
+    assert run_body("${decl}Dim d As Long\nd = 2\nFor i = 1 To 4 Step d$tail") == "1,3,5\n"
+}
+
+test "For evaluates its bounds once" {
+    let body = "Dim i As Long\nDim n As Long\nn = 3\nFor i = 1 To n\nn = 100\nNext\nDebug.Print i\ni = 2\nFor i = i To i + 1\nDebug.Print i\nNext"
+    assert run_body(body) == "4\n2\n3\n"
+}
+
+test "Exit For leaves only the inner loop" {
+    let body = "Dim i As Long\nDim j As Long\nFor i = 1 To 2\nFor j = 1 To 5\nIf j = 3 Then Exit For\nNext j\nDebug.Print i & \":\" & j\nNext i"
+    assert run_body(body) == "1:3\n2:3\n"
+}
+
+test "For variable rules" {
+    assert run_body("Dim i As Long\nFor i = 1 To 2\nFor I = 1 To 2\nNext\nNext") == "VB2112@5:1"
+    assert run_body("Dim s As String\nFor s = 1 To 2\nNext") == "VB2111@4:1"
+    assert run_body("For i = 1 To 2\nNext") == "VB2103@3:1"
+}
+
+test "zero-step loop exhausts the instruction budget" {
+    let limits = Limits { max_instructions: 5_000, ..Limits.default() }
+    assert run_at("Sub Main()\nDim i As Long\nFor i = 1 To 2 Step 0\nNext\nEnd Sub", limits).starts_with("VB5002@3")
+    assert run_at("Sub Main()\nDim i As Long\nDim z As Long\nFor i = 1 To 2 Step z\nNext\nEnd Sub", limits).starts_with("VB5002@4")
+}
+
+test "a loop past the Long maximum overflows" {
+    assert run_body("Dim i As Long\nFor i = 2147483646 To 2147483647\nNext") == "VB4006@4:1"
+}
+
+test "Select Case matches values, lists, ranges and comparisons" {
+    let text = "Function F(ByVal n As Long) As String\nSelect Case n\nCase 1: F = \"one\"\nCase 2, 3\nF = \"few\"\nCase 4 To 6\nF = \"some\"\nCase Is > 100, -1\nF = \"far\"\nCase Else\nF = \"other\"\nEnd Select\nEnd Function\nSub Main()\nDim i As Long\nDebug.Print F(1) & F(2) & F(3) & F(4) & F(6) & F(7) & F(101) & F(-1)\nEnd Sub"
+    assert run_text(text) == "onefewfewsomesomeotherfarfar\n"
+    assert run_body("Select Case \"b\"\nCase \"a\"\nDebug.Print 1\nCase \"b\"\nDebug.Print 2\nEnd Select") == "2\n"
+    assert run_body("Dim n As Long\nn = 7\nSelect Case True\nCase n < 5\nDebug.Print \"lt\"\nCase n < 10\nDebug.Print \"ok\"\nEnd Select") == "ok\n"
+    assert run_body("Select Case 5\nEnd Select\nSelect Case 5\nCase 1\nEnd Select\nDebug.Print \"end\"") == "end\n"
+}
+
+test "Select Case evaluates its selector once" {
+    let text = "Function Say(ByVal n As Long) As Long\nDebug.Print n\nSay = n\nEnd Function\nSub Main()\nSelect Case Say(3)\nCase 1, 2\nCase 3\nDebug.Print \"three\"\nEnd Select\nEnd Sub"
+    assert run_text(text) == "3\nthree\n"
+}
+
+test "locals declared inside blocks keep clear of loop registers" {
+    let body = "Dim i As Long\nFor i = 1 To 2\nDim k As Long\nk = k + 10\nSelect Case i\nCase 1\nDim m As Long\nm = 7\nEnd Select\nDebug.Print i + k + m\nNext"
+    assert run_body(body) == "18\n29\n"
+}
+
+test "arithmetic follows Integer and Long ranges" {
+    assert run_body("Debug.Print 2 + 3 * 4 - 1") == "13\n"
+    assert run_body("Debug.Print 2000 * 365") == "VB4006@3:1"
+    assert run_body("Debug.Print 2000& * 365") == "730000\n"
+    assert run_body("Dim n As Long\nn = 32767 + 1") == "VB4006@4:1"
+    assert run_body("Dim n As Long\nn = 32767\nDebug.Print n + 1") == "32768\n"
+    assert run_body("Dim n As Long\nn = 2147483647\nn = n + 1") == "VB4006@5:1"
+    assert run_body("Dim n As Long\nn = -2147483647 - 1\nDebug.Print n\nn = -n") == "VB4006@6:1"
+}
+
+test "Boolean and bitwise operators" {
+    assert run_body("Debug.Print True\nDebug.Print Not True") == "True\nFalse\n"
+    assert run_body("Debug.Print True + True") == "-2\n"
+    assert run_body("Debug.Print 12 And 10\nDebug.Print 12 Or 3\nDebug.Print Not 5\nDebug.Print True And 6") == "8\n15\n-6\n6\n"
+    assert run_body("Debug.Print 1 < 2 And 3 = 3\nDebug.Print True = -1") == "True\nTrue\n"
+    assert run_body("Dim b As Boolean\nDim n As Long\nb = 7\nn = b\nDebug.Print b & n") == "True-1\n"
+}
+
+test "And and Or evaluate both operands" {
+    let text = "Function T(ByVal n As Long) As Boolean\nDebug.Print n\nT = n > 1\nEnd Function\nSub Main()\nDebug.Print T(1) And T(2)\nDebug.Print T(3) Or T(4)\nEnd Sub"
+    assert run_text(text) == "1\n2\nFalse\n3\n4\nTrue\n"
+}
+
+test "string operators" {
+    assert run_body("Debug.Print \"a\" & 1 & True\nDebug.Print \"a\" + \"b\"\nDebug.Print \"a\" = \"A\"\nDebug.Print \"a\" <> \"b\"") == "a1True\nab\nFalse\nTrue\n"
+    assert run_body("Dim n As Long\nn = \"5\"") == "VB2921@4:5"
+    assert run_body("Debug.Print \"a\" < \"b\"") == "VB2922@3:13"
+    assert run_body("Dim s As String\ns = \"x\"\ns = s & s & s\nDebug.Print s") == "xxx\n"
+}
+
+test "string growth is bounded across live frames" {
+    let doubling = "Sub Main()\nDim s As String\nDim i As Long\ns = \"x\"\nFor i = 1 To 1000\ns = s & s\nNext\nEnd Sub"
+    assert run_text(doubling) == "VB5004@6:1"
+    let limits = Limits { max_string_bytes: 100, ..Limits.default() }
+    let hold = "Sub Hold(ByVal s As String, ByVal n As Long)\nIf n > 0 Then Hold s, n - 1\nEnd Sub\nSub Main()\nDim i As Long\nFor i = 1 To 50\nHold \"0123456789\", COUNT\nNext\nDebug.Print \"ok\"\nEnd Sub"
+    // Frames that returned give their storage back, so repeated calls still fit.
+    assert run_at(hold.replace("COUNT", "3"), limits) == "ok\n"
+    assert run_at(hold.replace("COUNT", "20"), limits) == "VB5004@2:1"
+}
+
+test "long strings cost more than one instruction" {
+    let limits = Limits { max_instructions: 20_000, ..Limits.default() }
+    let text = "Sub Main()\nDim s As String\nDim t As String\nDim i As Long\ns = \"0123456789abcdef\"\nFor i = 1 To 16\ns = s & s\nNext\nFor i = 1 To 100\nt = s\nNext\nEnd Sub"
+    assert run_at(text, limits).starts_with("VB5002@")
+}
+
+priv fn verify_code(instr: Instr) -> str {
+    let p = ProcCode {
+        name: "P",
+        param_kinds: [],
+        return_kind: .Void,
+        num_long_regs: 1u16,
+        num_bool_regs: 1u16,
+        num_str_regs: 1u16,
+        code: [instr, .ReturnVoid],
+        stmt_lines: [1u32, 1u32],
+        call_arg_regs: [],
+    }
+    let prog = Program { module_name: "t.bas", string_consts: [], procs: [move p], entry_proc: .None }
+    match verify_program(move prog) {
+        .Ok(_) => "ok",
+        .Err(diags) => "${diags.len()} ${diags[0].code}",
+    }
+}
+
+test "verifier bounds every operand of the added instructions" {
+    let bad: [(Instr, str)] = [
+        (.AndLong { dst: 1u16, lhs: 1u16, rhs: 1u16 }, "3 VB3004"),
+        (.OrLong { dst: 1u16, lhs: 1u16, rhs: 1u16 }, "3 VB3004"),
+        (.NotLong { dst: 1u16, src: 1u16 }, "2 VB3004"),
+        (.CheckInteger { src: 1u16 }, "1 VB3004"),
+        (.AndBool { dst: 1u16, lhs: 1u16, rhs: 1u16 }, "3 VB3004"),
+        (.OrBool { dst: 1u16, lhs: 1u16, rhs: 1u16 }, "3 VB3004"),
+        (.ConcatStr { dst: 1u16, lhs: 1u16, rhs: 1u16 }, "3 VB3004"),
+        (.CmpStrEq { dst: 1u16, lhs: 1u16, rhs: 1u16 }, "3 VB3004"),
+        (.BoolToLong { dst: 1u16, src: 1u16 }, "2 VB3004"),
+        (.LongToBool { dst: 1u16, src: 1u16 }, "2 VB3004"),
+        (.LongToStr { dst: 1u16, src: 1u16 }, "2 VB3004"),
+        (.BoolToStr { dst: 1u16, src: 1u16 }, "2 VB3004"),
+        (.ConcatStr { dst: 0u16, lhs: 0u16, rhs: 0u16 }, "ok"),
+    ]
+    for case in bad {
+        assert verify_code(case.0) == case.1
+    }
+}

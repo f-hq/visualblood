@@ -35,6 +35,7 @@ An internal error ends the session. Return the best available source location an
 |---|---|
 | `vb check file.bas` | Decode, parse, bind and verify without invoking procedures |
 | `vb run file.bas` | Run one public parameterless Main in a fresh standalone session |
+| `vb run --max-instructions N file.bas` | Replace the default budget of 1,000,000 instructions (implemented) |
 | `vb run file.bas --entry Module1.ProbeReport` | Invoke an explicit public procedure and expose its typed return through the engine API |
 | `vb run file.bas --dialect vba71 --target win64 --locale en-US` | Select target rules independently of the process that runs the CLI |
 | `vb inspect document.docm` | List modules and extraction diagnostics without starting the VM |

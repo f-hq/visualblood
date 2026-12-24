@@ -2,59 +2,56 @@
 
 ## TL;DR
 
-Start with the Blood workspace and make [hello.bas](../tests/examples/hello.bas) print one line through the real compiler and VM.
+The compiler and VM run [hello.bas](../tests/examples/hello.bas) and [recursive Fibonacci](../tests/examples/fibonacci.bas) from source.
+Continue with typed values and conversions (P05).
 Keep Microsoft Office measurements separate from predictions.
-The first substantial program is [recursive Fibonacci](../tests/examples/fibonacci.bas).
 
-## Current state (after P00, R01, P01, VM/P05 core)
+## Current state (after P00–P04, R01, 60-case Excel corpus, P05/P06/P09 foundations)
 
 - **Completed milestones on `main`:**
-  - **P00**: Pinned Blood `0.0.21` workspace (`apps/cli`, `pkg/engine` with `caps: []`), integrated into `Makefile` and `.github/workflows/check.yml`.
-  - **R01**: Built pure-stdlib MS-OVBA `.xlsm` packer ([pack_xlsm.py](../tools/reference/pack_xlsm.py), 6/6 unit tests) and captured **two independent 64-bit Excel `16.0.20729.20116` (`VBE7.DLL 7.01.1164`, `en-SG`) runs** via a single scoped Trusted Location without altering global `VBAWarnings`/`AccessVBOM` or touching Word. Both runs agreed byte-for-byte on all 12 rows matching [predicted.txt](../tests/probes/predicted.txt); sanitized observation recorded in [vba71-win64-excel-en-SG.json](../tests/probes/observations/vba71-win64-excel-en-SG.json).
-  - **P01**: Source buffer, UTF-8 BOM, LF/CRLF/CR line index, explicit line continuations, and VBA tokenizer ([source.blood](../pkg/engine/source.blood), [lexer.blood](../pkg/engine/lexer.blood), [lexer_tests.blood](../pkg/engine/lexer_tests.blood), incl. seeded `std.Tape` property test).
-  - **Core engine foundations ready for P02–P05:** Typed register bytecode IR, independent static verifier, and VM ([bytecode.blood](../pkg/engine/bytecode.blood), [verifier.blood](../pkg/engine/verifier.blood), [vm.blood](../pkg/engine/vm.blood)); VBA value semantics, Banker's rounding, and checked ops ([value.blood](../pkg/engine/value.blood), [ops.blood](../pkg/engine/ops.blood)); differential comparator, quirks scorecard, Fibonacci batch case, and ABBA benchmark harness ([tools/diff/compare.py](../tools/diff/compare.py), [tools/bench/bench_runner.py](../tools/bench/bench_runner.py)).
+  - **P00**: Pinned Blood `0.0.21` workspace (`apps/cli`, `pkg/engine`, `pkg/host` with `caps: []`), integrated into `Makefile` and `.github/workflows/check.yml`.
+  - **R01 + 60-case Excel corpus**: Pure-stdlib MS-OVBA `.xlsm` packer ([pack_xlsm.py](../tools/reference/pack_xlsm.py)) verified in two independent 64-bit Excel `16.0.20729.20116` (`VBE7.DLL 7.01.1164`, `en-SG`) runs via a single scoped Trusted Location (global Trust Center & Word untouched). Both composite 12-probe ([vba71-win64-excel-en-SG.json](../tests/probes/observations/vba71-win64-excel-en-SG.json)) and 60 standalone conformance cases ([tests/conformance/observations/vba71-win64-excel-en-SG.json](../tests/conformance/observations/vba71-win64-excel-en-SG.json)) verified byte-for-byte.
+  - **P01**: Source buffer, BOM, LF/CRLF/CR line index, explicit continuations, and VBA tokenizer ([source.blood](../pkg/engine/source.blood), [lexer.blood](../pkg/engine/lexer.blood)).
+  - **P02, P03, P04**: Module parser ([parser.blood](../pkg/engine/parser.blood)), two-pass binder and typed register bytecode compiler ([compiler.blood](../pkg/engine/compiler.blood)), independent static verifier ([verifier.blood](../pkg/engine/verifier.blood)), and typed register VM ([vm.blood](../pkg/engine/vm.blood)) wired to `vb check` and `vb run`. `compile_buffer` and `run_main` are cleanly separated so benchmarks reuse verified programs.
+  - **P05/P06/P09 foundations**: VBA value/Banker's rounding/ops ([value.blood](../pkg/engine/value.blood), [ops.blood](../pkg/engine/ops.blood)), UTF-16 string & math intrinsics ([stdlib.blood](../pkg/engine/stdlib.blood)), explicit-bound arrays & `Err`/`On Error` state machine ([array.blood](../pkg/engine/array.blood), [err_obj.blood](../pkg/engine/err_obj.blood)), and P09 Host Dispatch + Mock Word Document ([pkg/host/mock_word.blood](../pkg/host/mock_word.blood)).
 - **Toolchain & host verified:** `blood 0.0.21 (#584b0f4c, store vintage #84dcf744)` on `aarch64-unknown-linux-gnu` with Clang `23.1.8` / LLD `23.1.8`.
-- **Tests passing:** `make check`, `make public-check`, `git diff --check` (`46/46` Blood tests, `0` lint findings), `6/6` MS-OVBA packer tests, `18/18` diff & bench harness tests.
-- **Next milestones in progress:** **P02 + P03 + P04** (parser, binder, lowering to register bytecode, CLI wiring for `hello.bas`, `fibonacci.bas`, `fib_batch.bas`) and **R02** (paired Microsoft Excel VBA 7.1 + native Windows Visual Blood + CPython benchmarks).
+- **CLI verified:** `vb check tests/examples/hello.bas` exits `0` with no output; `vb run tests/examples/hello.bas` prints `Hello, Visual Blood`; `vb run tests/examples/fibonacci.bas` prints `55`; `vb run --max-instructions 50000000 bench/cases/fib_recursive/fib_batch.bas` prints `676500` (default budget halts with exit `5`, `VB5002`).
+- **Next milestones:** **P05–P07** (wire `value.blood`, `ops.blood`, `stdlib.blood`, `array.blood`, `err_obj.blood`, `ByRef`, `On Error Resume Next`, and `--entry` into the compiler/VM to run `VbaProbes.ProbeReport` and the 60-case Excel corpus end-to-end), **R02** benchmarks, and **P11** (`formats/ovba`).
 
-## First assignment
+### Diagnostic codes
 
-Work in this repository. Implement P00 through P03 in order. Leave one coherent commit per working step.
-Start R01 alongside P00. The owner reports Office is activated. A read-only check found 64-bit Word and Excel 16.0.20729.20116 and VBA 7.01.1164. The observed Windows locale was `en-SG`.
-Open a separate attended Excel test session for two captures of the reviewed module. Keep the Word rendering configuration and existing documents untouched.
-Preserve `en-SG` as its own profile. Do not label it `en-US`. No macro execution has been verified.
-If capture is unavailable, continue local work and label predicted results clearly.
+| Range | Meaning |
+|---|---|
+| `VB0002` to `VB0005` | Source size, encoding, nesting and register limits |
+| `VB1xxx` | Invalid token |
+| `VB20xx`, `VB21xx` | Invalid syntax, or a broken declaration or call rule |
+| `VB29xx` | Valid VBA that is not implemented yet |
+| `VB3xxx` | Verifier rejection, which is an engine defect |
+| `VB4xxx`, `VB50xx` | VBA runtime error, or a run-time policy stop |
 
-1. Check the tree and run the existing checks below. Read the pinned Blood release's package and CLI help before creating files. Record any difference from the proposed commands.
-2. Add the smallest workspace that builds a CLI with an in-memory engine test. Keep the filename and CLI parsing out of the engine. Wire the pinned compiler into the same local and CI check.
-3. Add a real tokenizer and procedure parser. Assert source ranges. Make an invalid module fail before output. Run the same code on LF and CRLF input.
-4. Bind the entry point and compile string literals to bytecode. Verify the program before execution. Send debug output to a test buffer and then to the CLI. Test two modules that differ in text and whitespace so a hard-coded demo cannot pass.
-5. Run the commands below on a clean checkout. Save only reviewable source, test inputs and small expected outputs. Report any missing tool by name with the command that failed.
+### Known limitations
 
-Current checks run from the repository root.
+- `Debug.Print` writes a number without the surrounding spaces that Office shows. No Office observation covers this yet.
+- A runtime error discards output that the program printed before the error.
+- Runtime diagnostics carry a line but always report column 1.
+- Expressions deeper than `max_parser_depth` stop with `VB0004`. This includes a flat chain of more than about 128 operators.
+- The lexer recounts columns from the start of the line for each token. One line of about 900 KB takes about 20 seconds.
+
+## Checks
+
+Run these from the repository root.
 
 ```sh
 git status --short --branch
 make check
 git diff --check
-```
-
-Proposed checks once P03 exists follow. Replace the build command here if the pinned CLI requires different syntax.
-
-```sh
-blood --version
-blood check
-blood test
-mkdir -p target
-blood build cli.main -o target/vb
 target/vb check tests/examples/hello.bas
 target/vb run tests/examples/hello.bas
+target/vb run tests/examples/fibonacci.bas
+target/vb run --max-instructions 50000000 bench/cases/fib_recursive/fib_batch.bas
 ```
 
-Require exit 0 and no program output for the check command.
-The run command must write exactly `Hello, Visual Blood` and one newline to stdout. Diagnostics go to stderr.
-An unknown procedure and a malformed string must each fail with a distinct source location and no program output.
-Do not start a JIT, COM server, GUI or document importer in this assignment.
+The check command exits 0 and prints nothing. Program output goes to stdout and diagnostics go to stderr.
 
 ## Speed comparison after P04
 

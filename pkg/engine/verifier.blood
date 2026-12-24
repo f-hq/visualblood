@@ -9,6 +9,21 @@ pub struct VerifiedProgram {
     priv program: Program,
 }
 
+/// Procedure id of the public parameterless `Sub Main`, if there is one.
+pub fn VerifiedProgram.entry(vp: VerifiedProgram) -> Option<u32> {
+    vp.program.entry_proc
+}
+
+/// Finds a procedure id by its case-insensitive name.
+pub fn VerifiedProgram.find_proc(vp: VerifiedProgram, name: str) -> Option<u32> {
+    for i in 0..vp.program.procs.len() {
+        if ascii_eq_ignore_case(vp.program.procs[i].name, name) {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
 priv fn verify_diag(module_name: str, line: u32, code: str, message: str) -> Diagnostic {
     Diagnostic {
         module_name: module_name.clone(),
@@ -227,12 +242,17 @@ priv fn check_instr(
             check_reg(mod_name, name, line, "Str", dst, ns, mut diags)
             check_reg(mod_name, name, line, "Str", src, ns, mut diags)
         },
-        .AddLong { dst, lhs, rhs } | .SubLong { dst, lhs, rhs } | .MulLong { dst, lhs, rhs } => {
+        .AddLong { dst, lhs, rhs }
+        | .SubLong { dst, lhs, rhs }
+        | .MulLong { dst, lhs, rhs }
+        | .AndLong { dst, lhs, rhs }
+        | .OrLong { dst, lhs, rhs } => {
             check_reg(mod_name, name, line, "Long", dst, nl, mut diags)
             check_reg(mod_name, name, line, "Long", lhs, nl, mut diags)
             check_reg(mod_name, name, line, "Long", rhs, nl, mut diags)
         },
-        .NegLong { dst, src } => {
+        .CheckInteger { src } => check_reg(mod_name, name, line, "Long", src, nl, mut diags),
+        .NegLong { dst, src } | .NotLong { dst, src } => {
             check_reg(mod_name, name, line, "Long", dst, nl, mut diags)
             check_reg(mod_name, name, line, "Long", src, nl, mut diags)
         },
@@ -248,6 +268,37 @@ priv fn check_instr(
         },
         .NotBool { dst, src } => {
             check_reg(mod_name, name, line, "Bool", dst, nb, mut diags)
+            check_reg(mod_name, name, line, "Bool", src, nb, mut diags)
+        },
+        .AndBool { dst, lhs, rhs } | .OrBool { dst, lhs, rhs } => {
+            check_reg(mod_name, name, line, "Bool", dst, nb, mut diags)
+            check_reg(mod_name, name, line, "Bool", lhs, nb, mut diags)
+            check_reg(mod_name, name, line, "Bool", rhs, nb, mut diags)
+        },
+        .ConcatStr { dst, lhs, rhs } => {
+            check_reg(mod_name, name, line, "Str", dst, ns, mut diags)
+            check_reg(mod_name, name, line, "Str", lhs, ns, mut diags)
+            check_reg(mod_name, name, line, "Str", rhs, ns, mut diags)
+        },
+        .CmpStrEq { dst, lhs, rhs } => {
+            check_reg(mod_name, name, line, "Bool", dst, nb, mut diags)
+            check_reg(mod_name, name, line, "Str", lhs, ns, mut diags)
+            check_reg(mod_name, name, line, "Str", rhs, ns, mut diags)
+        },
+        .BoolToLong { dst, src } => {
+            check_reg(mod_name, name, line, "Long", dst, nl, mut diags)
+            check_reg(mod_name, name, line, "Bool", src, nb, mut diags)
+        },
+        .LongToBool { dst, src } => {
+            check_reg(mod_name, name, line, "Bool", dst, nb, mut diags)
+            check_reg(mod_name, name, line, "Long", src, nl, mut diags)
+        },
+        .LongToStr { dst, src } => {
+            check_reg(mod_name, name, line, "Str", dst, ns, mut diags)
+            check_reg(mod_name, name, line, "Long", src, nl, mut diags)
+        },
+        .BoolToStr { dst, src } => {
+            check_reg(mod_name, name, line, "Str", dst, ns, mut diags)
             check_reg(mod_name, name, line, "Bool", src, nb, mut diags)
         },
         .Jump { target } => check_jump_target(mod_name, name, line, target, code_len, mut diags),
@@ -306,17 +357,23 @@ priv fn check_instr(
     }
 }
 
-/// Independently verifies every procedure and instruction of `prog`.
-/// Returns a `VerifiedProgram` on success or all collected diagnostics on failure.
-pub fn verify_program(move prog: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
-    let diags: Vec<Diagnostic> = Vec.new()
-    if prog.entry_proc.to_u64() >= prog.procs.len() {
+priv fn check_entry(prog: Program, entry: u32, mut diags: Vec<Diagnostic>) {
+    if entry.to_u64() >= prog.procs.len() {
         diags.push(verify_diag(
             prog.module_name,
             1u32,
             "VB3001",
-            "entry_proc ${prog.entry_proc} out of bounds (proc count ${prog.procs.len()})",
+            "entry_proc $entry out of bounds (proc count ${prog.procs.len()})",
         ))
+    }
+}
+
+/// Independently verifies every procedure and instruction of `prog`.
+/// Returns a `VerifiedProgram` on success or all collected diagnostics on failure.
+pub fn verify_program(move prog: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
+    let diags: Vec<Diagnostic> = Vec.new()
+    if prog.entry_proc is .Some(entry) {
+        check_entry(prog, entry, mut diags)
     }
     for proc in prog.procs {
         if proc.code.len() == 0 {

@@ -27,6 +27,8 @@ priv struct Frame {
     longs: Vec<i32>,
     bools: Vec<bool>,
     strs: Vec<str>,
+    /// Total length of `strs`, kept in step by `store_str`.
+    str_bytes: u64,
     has_dst: bool,
     dst: u16,
 }
@@ -50,6 +52,7 @@ priv fn make_frame(proc: ProcCode, proc_id: u32, has_dst: bool, dst: u16) -> Fra
         longs: move longs,
         bools: move bools,
         strs: move strs,
+        str_bytes: 0,
         has_dst,
         dst,
     }
@@ -102,6 +105,42 @@ priv fn append_line(
     }
     output.push(text)
     output.push("\n")
+    .Ok(())
+}
+
+/// Every this many string bytes built or copied cost one extra instruction, so a
+/// single instruction cannot hide unbounded work from the budget.
+priv const STRING_BYTES_PER_STEP: u64 = 256
+
+/// String bytes held by all live frames, checked before each growth.
+@derive(Copy)
+priv struct StringBudget {
+    live: u64,
+    max: u64,
+}
+
+/// Reserves `added` bytes in `frame` while releasing the current value of `dst`.
+priv fn reserve_str(
+    mut budget: StringBudget,
+    mut frame: Frame,
+    dst: u64,
+    added: u64,
+    module_name: str,
+    line: u32,
+) -> Result<(), Diagnostic> {
+    // The old value stays alive until the new one is built, so it counts here.
+    if added > budget.max || budget.live > budget.max - added {
+        return .Err(run_diag(
+            module_name,
+            line,
+            .PolicyStop,
+            "VB5004",
+            "string storage exceeds limit of ${budget.max} bytes",
+        ))
+    }
+    let released = frame.strs[dst].len()
+    budget.live = budget.live + added - released
+    frame.str_bytes = frame.str_bytes + added - released
     .Ok(())
 }
 
@@ -159,6 +198,7 @@ pub fn run_verified(
     let frames: Vec<Frame> = Vec.new()
     let output = ""
     let steps = 0u64
+    let budget = StringBudget { live: 0, max: limits.max_string_bytes }
 
     loop {
         let proc = prog.procs[cur.proc_id.to_u64()]
@@ -180,10 +220,20 @@ pub fn run_verified(
         match instr {
             .ConstLong { dst, val } => cur.longs[dst.to_u64()] = val,
             .ConstBool { dst, val } => cur.bools[dst.to_u64()] = val,
-            .ConstStr { dst, const_id } => cur.strs[dst.to_u64()] = prog.string_consts[const_id.to_u64()].clone(),
+            .ConstStr { dst, const_id } => {
+                let size = prog.string_consts[const_id.to_u64()].len()
+                reserve_str(mut budget, mut cur, dst.to_u64(), size, mod_name, line)?
+                steps = steps + size / STRING_BYTES_PER_STEP
+                cur.strs[dst.to_u64()] = prog.string_consts[const_id.to_u64()].clone()
+            },
             .MoveLong { dst, src } => cur.longs[dst.to_u64()] = cur.longs[src.to_u64()],
             .MoveBool { dst, src } => cur.bools[dst.to_u64()] = cur.bools[src.to_u64()],
-            .MoveStr { dst, src } => cur.strs[dst.to_u64()] = cur.strs[src.to_u64()].clone(),
+            .MoveStr { dst, src } => {
+                let size = cur.strs[src.to_u64()].len()
+                reserve_str(mut budget, mut cur, dst.to_u64(), size, mod_name, line)?
+                steps = steps + size / STRING_BYTES_PER_STEP
+                cur.strs[dst.to_u64()] = cur.strs[src.to_u64()].clone()
+            },
             .AddLong { dst, lhs, rhs } => {
                 let sum = cur.longs[lhs.to_u64()].to_i64() + cur.longs[rhs.to_u64()].to_i64()
                 cur.longs[dst.to_u64()] = checked_long(sum, mod_name, line)?
@@ -206,6 +256,40 @@ pub fn run_verified(
             .CmpLongNe { dst, lhs, rhs } => cur.bools[dst.to_u64()] = cur.longs[lhs.to_u64()] != cur.longs[rhs.to_u64()],
             .CmpLongGt { dst, lhs, rhs } => cur.bools[dst.to_u64()] = cur.longs[lhs.to_u64()] > cur.longs[rhs.to_u64()],
             .CmpLongGe { dst, lhs, rhs } => cur.bools[dst.to_u64()] = cur.longs[lhs.to_u64()] >= cur.longs[rhs.to_u64()],
+            .AndLong { dst, lhs, rhs } => cur.longs[dst.to_u64()] = cur.longs[lhs.to_u64()] & cur.longs[rhs.to_u64()],
+            .OrLong { dst, lhs, rhs } => cur.longs[dst.to_u64()] = cur.longs[lhs.to_u64()] | cur.longs[rhs.to_u64()],
+            .NotLong { dst, src } => cur.longs[dst.to_u64()] = -1i32 - cur.longs[src.to_u64()],
+            .CheckInteger { src } => {
+                if i64_to_i16_checked(cur.longs[src.to_u64()].to_i64()).is_err() {
+                    return .Err(overflow_diag(mod_name, line))
+                }
+            },
+            .AndBool { dst, lhs, rhs } => cur.bools[dst.to_u64()] = cur.bools[lhs.to_u64()] && cur.bools[rhs.to_u64()],
+            .OrBool { dst, lhs, rhs } => cur.bools[dst.to_u64()] = cur.bools[lhs.to_u64()] || cur.bools[rhs.to_u64()],
+            .ConcatStr { dst, lhs, rhs } => {
+                let size = cur.strs[lhs.to_u64()].len() + cur.strs[rhs.to_u64()].len()
+                reserve_str(mut budget, mut cur, dst.to_u64(), size, mod_name, line)?
+                steps = steps + size / STRING_BYTES_PER_STEP
+                let joined = cur.strs[lhs.to_u64()].clone()
+                joined.push(cur.strs[rhs.to_u64()])
+                cur.strs[dst.to_u64()] = move joined
+            },
+            .CmpStrEq { dst, lhs, rhs } => {
+                steps = steps + cur.strs[lhs.to_u64()].len() / STRING_BYTES_PER_STEP
+                cur.bools[dst.to_u64()] = cur.strs[lhs.to_u64()] == cur.strs[rhs.to_u64()]
+            },
+            .BoolToLong { dst, src } => cur.longs[dst.to_u64()] = if cur.bools[src.to_u64()] { -1i32 } else { 0i32 },
+            .LongToBool { dst, src } => cur.bools[dst.to_u64()] = cur.longs[src.to_u64()] != 0i32,
+            .LongToStr { dst, src } => {
+                let text = "${cur.longs[src.to_u64()]}"
+                reserve_str(mut budget, mut cur, dst.to_u64(), text.len(), mod_name, line)?
+                cur.strs[dst.to_u64()] = move text
+            },
+            .BoolToStr { dst, src } => {
+                let text = if cur.bools[src.to_u64()] { "True" } else { "False" }
+                reserve_str(mut budget, mut cur, dst.to_u64(), text.len(), mod_name, line)?
+                cur.strs[dst.to_u64()] = text.clone()
+            },
             .NotBool { dst, src } => cur.bools[dst.to_u64()] = !cur.bools[src.to_u64()],
             .Jump { target } => cur.ip = target,
             .JumpIfFalse { cond, target } => {
@@ -242,6 +326,9 @@ pub fn run_verified(
                             bi = bi + 1
                         },
                         .Str => {
+                            let size = cur.strs[caller_reg].len()
+                            reserve_str(mut budget, mut child, si, size, mod_name, line)?
+                            steps = steps + size / STRING_BYTES_PER_STEP
                             child.strs[si] = cur.strs[caller_reg].clone()
                             si = si + 1
                         },
@@ -265,6 +352,7 @@ pub fn run_verified(
                         instructions_executed: steps,
                     })
                 }
+                budget.live = budget.live - cur.str_bytes
                 cur = try {
                     frames.pop()?
                 } catch {
@@ -282,6 +370,7 @@ pub fn run_verified(
                         instructions_executed: steps,
                     })
                 }
+                budget.live = budget.live - cur.str_bytes
                 cur = try {
                     frames.pop()?
                 } catch {
@@ -302,6 +391,7 @@ pub fn run_verified(
                         instructions_executed: steps,
                     })
                 }
+                budget.live = budget.live - cur.str_bytes
                 cur = try {
                     frames.pop()?
                 } catch {
@@ -322,12 +412,15 @@ pub fn run_verified(
                         instructions_executed: steps,
                     })
                 }
+                budget.live = budget.live - cur.str_bytes
                 cur = try {
                     frames.pop()?
                 } catch {
                     std.NotFound => return .Err(run_diag(mod_name, line, .InternalDefect, "VB5903", "frame stack underflow")),
                 }
                 if want_dst {
+                    reserve_str(mut budget, mut cur, dst_reg, ret_val.len(), mod_name, line)?
+                    steps = steps + ret_val.len() / STRING_BYTES_PER_STEP
                     cur.strs[dst_reg] = move ret_val
                 }
             },

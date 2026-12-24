@@ -22,9 +22,9 @@ Leave an unchecked row open when only part of its evidence exists. No date or co
 | [x] P00 | Repository checks | Pinned Blood workspace builds from a clean checkout ([engine_tests.blood](../pkg/engine/engine_tests.blood), [cli_tests.blood](../apps/cli/cli_tests.blood)) |
 | [x] R01 | Reviewed probes and access to Office | Two independent Office captures agree on each published observation ([vba71-win64-excel-en-SG.json](../tests/probes/observations/vba71-win64-excel-en-SG.json), [pack_xlsm.py](../tools/reference/pack_xlsm.py)) |
 | [x] P01 | P00 | Token ranges survive continuations and mixed line endings ([source.blood](../pkg/engine/source.blood), [lexer.blood](../pkg/engine/lexer.blood), [lexer_tests.blood](../pkg/engine/lexer_tests.blood)) |
-| [ ] P02 | P01 | Module parser and diagnostics reject malformed programs without execution |
-| [ ] P03 | P02 | Bound and verified bytecode runs hello through the CLI |
-| [ ] P04 | P03 | Procedures and branches run recursive Fibonacci and catch invalid calls |
+| [x] P02 | P01 | Module parser and diagnostics reject malformed programs without execution ([parser.blood](../pkg/engine/parser.blood), [parser_tests.blood](../pkg/engine/parser_tests.blood)) |
+| [x] P03 | P02 | Bound and verified bytecode runs hello through the CLI ([compiler.blood](../pkg/engine/compiler.blood), [compiler_tests.blood](../pkg/engine/compiler_tests.blood), [cli_tests.blood](../apps/cli/cli_tests.blood)) |
+| [x] P04 | P03 | Procedures and branches run recursive Fibonacci and catch invalid calls ([compiler_tests.blood](../pkg/engine/compiler_tests.blood)) |
 | [ ] R02 | P04 and a matched Windows environment | [Speed comparison](PERFORMANCE.md) records paired Office VBA and Visual Blood timings for verified input |
 | [ ] P05 | P04 | Typed arithmetic and conversions pass the specified edge cases |
 | [ ] P06 | P05 | References, error handlers and arrays run the full probe module |

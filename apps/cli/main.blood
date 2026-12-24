@@ -4,14 +4,59 @@ namespace cli
 
 pub const VERSION: str = "visualblood 0.1.0-dev"
 
-priv const USAGE: str = "usage: vb <check|run> <file.bas>\n       vb --version\n       vb --help\n"
+priv const USAGE: str = "usage: vb check <file.bas>\n       vb run [--max-instructions N] <file.bas>\n       vb --version\n       vb --help\n"
 
 priv enum Command {
     Help,
     Version,
     Check { path: str },
-    Run { path: str },
+    Run { path: str, limits: engine.Limits },
     BadArgs { message: str },
+}
+
+/// Parses the arguments after `run`. The option may stand before or after the path.
+priv fn parse_run_args(args: [str]) -> Command {
+    let path: Option<str> = .None
+    let max_instructions: Option<u64> = .None
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i]
+        if arg == "--max-instructions" {
+            if max_instructions.is_some() {
+                return .BadArgs { message: "--max-instructions given more than once" }
+            }
+            if i + 1 >= args.len {
+                return .BadArgs { message: "--max-instructions needs a number" }
+            }
+            let count = try {
+                std.num.parse_u64(args[i + 1])?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u64,
+            }
+            if count == 0 {
+                return .BadArgs { message: "--max-instructions needs a positive number, got '${args[i + 1]}'" }
+            }
+            max_instructions = .Some(count)
+            i = i + 2
+            continue
+        }
+        if arg.starts_with("-") {
+            return .BadArgs { message: "unknown option '$arg'" }
+        }
+        if path.is_some() {
+            return .BadArgs { message: "run requires exactly one source file path" }
+        }
+        path = .Some(arg.clone())
+        i = i + 1
+    }
+    let .Some(source) = path else {
+        return .BadArgs { message: "run requires exactly one source file path" }
+    }
+    let defaults = engine.Limits.default()
+    .Run {
+        path: move source,
+        limits: engine.Limits { max_instructions: max_instructions ?? defaults.max_instructions, ..defaults },
+    }
 }
 
 priv fn parse_args(args: [str]) -> Command {
@@ -32,10 +77,7 @@ priv fn parse_args(args: [str]) -> Command {
         return .Check { path: args[1].clone() }
     }
     if first == "run" {
-        if args.len != 2 {
-            return .BadArgs { message: "run requires exactly one source file path" }
-        }
-        return .Run { path: args[1].clone() }
+        return parse_run_args(args[1..args.len])
     }
     .BadArgs { message: "unknown command '$first'" }
 }
@@ -60,7 +102,6 @@ priv fn print_diagnostics(diagnostics: [engine.Diagnostic]) needs { std.sys.Stdi
 
 pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let profile = engine.Profile.default()
-    let limits = engine.Limits.default()
     match parse_args(args) {
         .Help => write_stdout(USAGE),
         .Version => write_stdout("$VERSION\n"),
@@ -78,7 +119,7 @@ pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                     return 3u8
                 },
             }
-            match engine.check_buffer(path, raw.view_of(), profile, limits) {
+            match engine.check_buffer(path, raw.view_of(), profile, engine.Limits.default()) {
                 .Ok => 0u8,
                 .Failed { diagnostics } => {
                     print_diagnostics(diagnostics.view_of())
@@ -86,7 +127,7 @@ pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 },
             }
         },
-        .Run { path } => {
+        .Run { path, limits } => {
             let raw: Vec<u8> = try {
                 std.sys.Fs.read(path)?
             } catch {
