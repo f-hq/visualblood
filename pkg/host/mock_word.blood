@@ -1,0 +1,638 @@
+/// In-memory mock Word document host implementing the P09 dispatch protocol.
+/// Tracks text as UTF-16 code units with per-unit bold flags, preserves the
+/// final paragraph mark (CR, U+000D), enforces read-only and close/generation
+/// invalidation, and records every call in an audit log.
+namespace host
+
+priv const DOC_OBJECT_ID: u32 = 1u32
+priv const WD_UNDEFINED_BOLD: i32 = 9999999i32
+priv const WD_ERR_VALUE_OUT_OF_RANGE: i32 = 4608i32
+priv const WD_ERR_COMMAND_NOT_AVAILABLE: i32 = 4605i32
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Encodes a UTF-8 string into UTF-16 code units, splitting astral scalars into surrogate pairs.
+pub fn utf8_to_utf16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    let n = s.len()
+    let pos: u64 = 0
+    while pos < n {
+        let b0 = s.byte(pos)
+        if b0 < 0x80u8 {
+            out.push(b0.to_u16())
+            pos += 1
+        } else if (b0 & 0xE0u8) == 0xC0u8 && pos + 1 < n {
+            let b1 = s.byte(pos + 1)
+            if (b1 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                pos += 2
+            } else {
+                out.push(0xFFFDu16)
+                pos += 1
+            }
+        } else if (b0 & 0xF0u8) == 0xE0u8 && pos + 2 < n {
+            let b1 = s.byte(pos + 1)
+            let b2 = s.byte(pos + 2)
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x0Fu8).to_u32() << 12)
+                    | ((b1 & 0x3Fu8).to_u32() << 6)
+                    | (b2 & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                pos += 3
+            } else {
+                out.push(0xFFFDu16)
+                pos += 1
+            }
+        } else if (b0 & 0xF8u8) == 0xF0u8 && pos + 3 < n {
+            let b1 = s.byte(pos + 1)
+            let b2 = s.byte(pos + 2)
+            let b3 = s.byte(pos + 3)
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x07u8).to_u32() << 18)
+                    | ((b1 & 0x3Fu8).to_u32() << 12)
+                    | ((b2 & 0x3Fu8).to_u32() << 6)
+                    | (b3 & 0x3Fu8).to_u32()
+                let adj = cp - 0x10000u32
+                let high = 0xD800u32 + (adj >> 10)
+                let low = 0xDC00u32 + (adj & 0x3FFu32)
+                out.push(high.to_u16())
+                out.push(low.to_u16())
+                pos += 4
+            } else {
+                out.push(0xFFFDu16)
+                pos += 1
+            }
+        } else {
+            out.push(0xFFFDu16)
+            pos += 1
+        }
+    }
+    out
+}
+
+priv fn push_utf8_scalar(mut bytes: Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        bytes.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        bytes.push((0xC0u32 | (cp >> 6)).to_u8())
+        bytes.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        bytes.push((0xE0u32 | (cp >> 12)).to_u8())
+        bytes.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        bytes.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        bytes.push((0xF0u32 | (cp >> 18)).to_u8())
+        bytes.push((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        bytes.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        bytes.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Decodes UTF-16 code units back to UTF-8, emitting U+FFFD for orphaned surrogates.
+pub fn utf16_to_utf8(units: [u16]) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity(units.len())
+    let n = units.len()
+    let pos: u64 = 0
+    while pos < n {
+        let u = units[pos].to_u32()
+        if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if pos + 1 < n {
+                let u2 = units[pos + 1].to_u32()
+                if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                    let cp = 0x10000u32 + (((u - 0xD800u32) << 10) | (u2 - 0xDC00u32))
+                    push_utf8_scalar(mut bytes, cp)
+                    pos += 2
+                } else {
+                    push_utf8_scalar(mut bytes, 0xFFFDu32)
+                    pos += 1
+                }
+            } else {
+                push_utf8_scalar(mut bytes, 0xFFFDu32)
+                pos += 1
+            }
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            push_utf8_scalar(mut bytes, 0xFFFDu32)
+            pos += 1
+        } else {
+            push_utf8_scalar(mut bytes, u)
+            pos += 1
+        }
+    }
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => "\u{FFFD}",
+    }
+}
+
+@derive(Copy)
+priv struct RangeRecord {
+    object_id: u32,
+    generation: u32,
+    start: u32,
+    end: u32,
+}
+
+@derive(Copy)
+priv struct FontRecord {
+    object_id: u32,
+    generation: u32,
+    range_id: u32,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReceiverKind {
+    Document,
+    Range { index: u64 },
+    Font { range_index: u64 },
+}
+
+priv fn format_val_summary(v: HostVal) -> str {
+    match v {
+        .Empty => "Empty",
+        .Bool(true) => "True",
+        .Bool(false) => "False",
+        .Long(n) => "$n",
+        .Str(s) => "\"$s\"",
+        .Obj(h) => "Obj#${h.object_id}g${h.generation}",
+        .Nothing => "Nothing",
+    }
+}
+
+priv fn format_args_summary(args: [HostVal]) -> str {
+    let out = ""
+    for i in 0..args.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(format_val_summary(args[i]))
+    }
+    out
+}
+
+priv fn format_handle(h: Handle) -> str {
+    "s${h.session_id}:#${h.object_id}g${h.generation}"
+}
+
+priv fn format_error_outcome(err: HostError) -> str {
+    match err {
+        .Denied { message } => "Denied: $message",
+        .StaleHandle => "StaleHandle",
+        .UnknownRoot { name } => "UnknownRoot: $name",
+        .UnknownMember { name } => "UnknownMember: $name",
+        .InvalidArgs { message } => "InvalidArgs: $message",
+        .VbaError { number, message } => "VbaError($number): $message",
+    }
+}
+
+/// In-memory Word document fixture for testing host dispatch and editing semantics.
+pub struct MockWordHost {
+    pub session_id: u64,
+    pub units: Vec<u16>,
+    pub bold: Vec<bool>,
+    pub selection_start: u32,
+    pub selection_end: u32,
+    pub read_only: bool,
+    pub closed: bool,
+    doc_generation: u32,
+    next_object_id: u32,
+    ranges: Vec<RangeRecord>,
+    fonts: Vec<FontRecord>,
+    pub call_log: Vec<CallRecord>,
+}
+
+/// Creates a fresh document containing `"draft\r"` with selection positioned before `\r`.
+pub fn MockWordHost.new(session_id: u64) -> MockWordHost {
+    MockWordHost.with_text(session_id, "draft\r", false)
+}
+
+/// Creates a document initialized with `initial_text` (appending final `\r` if missing).
+pub fn MockWordHost.with_text(session_id: u64, initial_text: str, read_only: bool) -> MockWordHost {
+    let units = utf8_to_utf16(initial_text)
+    if units.len() == 0 || units[units.len() - 1] != 0x000Du16 {
+        units.push(0x000Du16)
+    }
+    let bold: Vec<bool> = Vec.with_capacity(units.len())
+    for _ in 0..units.len() {
+        bold.push(false)
+    }
+    let sel_pos = if units.len() > 0 { (units.len() - 1).to_u32() } else { 0u32 }
+    MockWordHost {
+        session_id,
+        units: move units,
+        bold: move bold,
+        selection_start: sel_pos,
+        selection_end: sel_pos,
+        read_only,
+        closed: false,
+        doc_generation: 1u32,
+        next_object_id: 2u32,
+        ranges: Vec.new(),
+        fonts: Vec.new(),
+        call_log: Vec.new(),
+    }
+}
+
+/// Returns the full document story text (including the final paragraph mark `\r`).
+pub fn MockWordHost.document_text(h: MockWordHost) -> str {
+    utf16_to_utf8(h.units)
+}
+
+/// Returns the current UTF-16 code-unit length (including the final paragraph mark `\r`).
+pub fn MockWordHost.unit_len(h: MockWordHost) -> u32 {
+    h.units.len().to_u32()
+}
+
+/// Checks whether the UTF-16 unit at `index` is bold.
+pub fn MockWordHost.is_bold_at(h: MockWordHost, index: u64) -> bool {
+    if index < h.bold.len() { h.bold[index] } else { false }
+}
+
+priv fn record_call(
+    mut h: MockWordHost,
+    operation: str,
+    receiver: str,
+    member: str,
+    call_kind: CallKind,
+    args_summary: str,
+    ok: bool,
+    outcome: str,
+) {
+    h.call_log.push(CallRecord {
+        operation: operation.clone(),
+        receiver: receiver.clone(),
+        member: member.clone(),
+        call_kind,
+        args_summary: args_summary.clone(),
+        ok,
+        outcome: outcome.clone(),
+    })
+}
+
+priv fn doc_handle(h: MockWordHost) -> Handle {
+    Handle {
+        session_id: h.session_id,
+        object_id: DOC_OBJECT_ID,
+        generation: h.doc_generation,
+    }
+}
+
+priv fn find_range_index(h: MockWordHost, object_id: u32) -> Option<u64> {
+    for i in 0..h.ranges.len() {
+        if h.ranges[i].object_id == object_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_font_index(h: MockWordHost, object_id: u32) -> Option<u64> {
+    for i in 0..h.fonts.len() {
+        if h.fonts[i].object_id == object_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn resolve_receiver(h: MockWordHost, receiver: Handle) -> Result<ReceiverKind, HostError> {
+    if receiver.session_id != h.session_id || h.closed || receiver.generation != h.doc_generation {
+        return .Err(.StaleHandle)
+    }
+    if receiver.object_id == DOC_OBJECT_ID {
+        return .Ok(.Document)
+    }
+    match find_range_index(h, receiver.object_id) {
+        .Some(idx) => {
+            if h.ranges[idx].generation != receiver.generation {
+                return .Err(.StaleHandle)
+            }
+            return .Ok(.Range { index: idx })
+        },
+        .None => {},
+    }
+    match find_font_index(h, receiver.object_id) {
+        .Some(fidx) => {
+            if h.fonts[fidx].generation != receiver.generation {
+                return .Err(.StaleHandle)
+            }
+            match find_range_index(h, h.fonts[fidx].range_id) {
+                .Some(ridx) => {
+                    if h.ranges[ridx].generation != receiver.generation {
+                        return .Err(.StaleHandle)
+                    }
+                    return .Ok(.Font { range_index: ridx })
+                },
+                .None => return .Err(.StaleHandle),
+            }
+        },
+        .None => return .Err(.StaleHandle),
+    }
+}
+
+priv fn replace_units_preserving_mark(
+    mut h: MockWordHost,
+    start: u32,
+    end: u32,
+    replacement: [u16],
+) -> (u32, u32) {
+    let total = h.units.len().to_u32()
+    let eff_start = if start > total { total } else { start }
+    let eff_end = if end > total { total } else { end }
+    // Preserve the final paragraph mark (CR, U+000D) when replacing through document end.
+    let preserve_mark = total > 0u32 && h.units[(total - 1u32).to_u64()] == 0x000Du16 && eff_end == total
+    let rep_end = if preserve_mark && eff_end > 0u32 {
+        let rep_has_cr = replacement.len() > 0 && replacement[replacement.len() - 1] == 0x000Du16
+        if rep_has_cr { eff_end } else { eff_end - 1u32 }
+    } else {
+        eff_end
+    }
+    let rep_start = if eff_start > rep_end { rep_end } else { eff_start }
+
+    // Inherit bold from the first replaced unit, or preceding unit on empty insertion.
+    let inherit_bold = if rep_start < rep_end && rep_start.to_u64() < h.bold.len() {
+        h.bold[rep_start.to_u64()]
+    } else if rep_start > 0u32 && (rep_start - 1u32).to_u64() < h.bold.len() {
+        h.bold[(rep_start - 1u32).to_u64()]
+    } else {
+        false
+    }
+
+    let next_units: Vec<u16> = Vec.with_capacity(
+        h.units.len() - (rep_end - rep_start).to_u64() + replacement.len()
+    )
+    let next_bold: Vec<bool> = Vec.with_capacity(
+        h.bold.len() - (rep_end - rep_start).to_u64() + replacement.len()
+    )
+
+    for i in 0..rep_start.to_u64() {
+        next_units.push(h.units[i])
+        next_bold.push(h.bold[i])
+    }
+    for i in 0..replacement.len() {
+        next_units.push(replacement[i])
+        next_bold.push(inherit_bold)
+    }
+    for i in rep_end.to_u64()..h.units.len() {
+        next_units.push(h.units[i])
+        next_bold.push(h.bold[i])
+    }
+
+    h.units = move next_units
+    h.bold = move next_bold
+    (rep_start, rep_start + replacement.len().to_u32())
+}
+
+/// Resolves a global root name (only `ActiveDocument` is exposed).
+pub fn MockWordHost.resolve_root(mut h: MockWordHost, name: str) -> Result<Handle, HostError> {
+    if ascii_eq_ci(name, "ActiveDocument") {
+        if h.closed {
+            let err: HostError = .StaleHandle
+            record_call(mut h, "ResolveRoot", "<global>", name, .PropertyGet, "", false, format_error_outcome(err))
+            return .Err(err)
+        }
+        let dh = doc_handle(h)
+        record_call(mut h, "ResolveRoot", "<global>", name, .PropertyGet, "", true, format_handle(dh))
+        return .Ok(dh)
+    }
+    if ascii_eq_ci(name, "Shell") || ascii_eq_ci(name, "WScript") || ascii_eq_ci(name, "FileSystemObject") {
+        let err: HostError = .Denied { message: "root not permitted: $name" }
+        record_call(mut h, "ResolveRoot", "<global>", name, .PropertyGet, "", false, format_error_outcome(err))
+        return .Err(err)
+    }
+    let err: HostError = .UnknownRoot { name: name.clone() }
+    record_call(mut h, "ResolveRoot", "<global>", name, .PropertyGet, "", false, format_error_outcome(err))
+    .Err(err)
+}
+
+priv fn invoke_document(
+    mut h: MockWordHost,
+    member: str,
+    call_kind: CallKind,
+    args: [HostVal],
+) -> Result<HostVal, HostError> {
+    if ascii_eq_ci(member, "Range") {
+        if !(call_kind is .Method) && !(call_kind is .PropertyGet) {
+            return .Err(.InvalidArgs { message: "Range requires Method or PropertyGet" })
+        }
+        if args.len() != 2 {
+            return .Err(.InvalidArgs { message: "Range expects exactly 2 arguments (start, end)" })
+        }
+        let start_i32 = match args[0] {
+            .Long(n) => n,
+            _ => return .Err(.InvalidArgs { message: "Range start must be Long" }),
+        }
+        let end_i32 = match args[1] {
+            .Long(n) => n,
+            _ => return .Err(.InvalidArgs { message: "Range end must be Long" }),
+        }
+        let doc_len = h.units.len().to_i64()
+        if start_i32.to_i64() < 0 || end_i32.to_i64() < start_i32.to_i64() || end_i32.to_i64() > doc_len {
+            return .Err(.VbaError {
+                number: WD_ERR_VALUE_OUT_OF_RANGE,
+                message: "Value out of range",
+            })
+        }
+        let oid = h.next_object_id
+        h.next_object_id += 1u32
+        h.ranges.push(RangeRecord {
+            object_id: oid,
+            generation: h.doc_generation,
+            start: start_i32.to_u32(),
+            end: end_i32.to_u32(),
+        })
+        return .Ok(.Obj(Handle {
+            session_id: h.session_id,
+            object_id: oid,
+            generation: h.doc_generation,
+        }))
+    }
+    if ascii_eq_ci(member, "Close") {
+        if !(call_kind is .Method) {
+            return .Err(.InvalidArgs { message: "Close requires Method call kind" })
+        }
+        h.closed = true
+        h.doc_generation += 1u32
+        return .Ok(.Empty)
+    }
+    .Err(.Denied { message: "member not permitted on Document: $member" })
+}
+
+priv fn invoke_range(
+    mut h: MockWordHost,
+    range_index: u64,
+    member: str,
+    call_kind: CallKind,
+    args: [HostVal],
+) -> Result<HostVal, HostError> {
+    if ascii_eq_ci(member, "Text") {
+        if call_kind is .PropertyGet {
+            if args.len() != 0 {
+                return .Err(.InvalidArgs { message: "Range.Text get takes no arguments" })
+            }
+            let r_start = h.ranges[range_index].start.to_u64()
+            let r_end = h.ranges[range_index].end.to_u64()
+            let doc_len = h.units.len()
+            let s = if r_start > doc_len { doc_len } else { r_start }
+            let e = if r_end > doc_len { doc_len } else { r_end }
+            let slice_units: Vec<u16> = Vec.with_capacity(if e > s { e - s } else { 0u64 })
+            for i in s..e {
+                slice_units.push(h.units[i])
+            }
+            return .Ok(.Str(utf16_to_utf8(slice_units)))
+        }
+        if call_kind is .PropertyLet {
+            if args.len() != 1 {
+                return .Err(.InvalidArgs { message: "Range.Text let expects 1 string argument" })
+            }
+            let new_text = match args[0] {
+                .Str(s) => s,
+                _ => return .Err(.InvalidArgs { message: "Range.Text expects String" }),
+            }
+            if h.read_only {
+                return .Err(.VbaError {
+                    number: WD_ERR_COMMAND_NOT_AVAILABLE,
+                    message: "This command is not available because the document is read-only",
+                })
+            }
+            let r_start = h.ranges[range_index].start
+            let r_end = h.ranges[range_index].end
+            let rep_units = utf8_to_utf16(new_text)
+            let updated = replace_units_preserving_mark(mut h, r_start, r_end, rep_units)
+            h.ranges[range_index].start = updated.0
+            h.ranges[range_index].end = updated.1
+            return .Ok(.Empty)
+        }
+        return .Err(.InvalidArgs { message: "Range.Text requires PropertyGet or PropertyLet" })
+    }
+    if ascii_eq_ci(member, "Font") {
+        if !(call_kind is .PropertyGet) {
+            return .Err(.InvalidArgs { message: "Range.Font requires PropertyGet" })
+        }
+        if args.len() != 0 {
+            return .Err(.InvalidArgs { message: "Range.Font takes no arguments" })
+        }
+        let oid = h.next_object_id
+        h.next_object_id += 1u32
+        let rid = h.ranges[range_index].object_id
+        h.fonts.push(FontRecord {
+            object_id: oid,
+            generation: h.doc_generation,
+            range_id: rid,
+        })
+        return .Ok(.Obj(Handle {
+            session_id: h.session_id,
+            object_id: oid,
+            generation: h.doc_generation,
+        }))
+    }
+    .Err(.Denied { message: "member not permitted on Range: $member" })
+}
+
+priv fn invoke_font(
+    mut h: MockWordHost,
+    range_index: u64,
+    member: str,
+    call_kind: CallKind,
+    args: [HostVal],
+) -> Result<HostVal, HostError> {
+    if ascii_eq_ci(member, "Bold") {
+        let r_start = h.ranges[range_index].start.to_u64()
+        let r_end = h.ranges[range_index].end.to_u64()
+        let doc_len = h.bold.len()
+        let s = if r_start > doc_len { doc_len } else { r_start }
+        let e = if r_end > doc_len { doc_len } else { r_end }
+
+        if call_kind is .PropertyGet {
+            if args.len() != 0 {
+                return .Err(.InvalidArgs { message: "Font.Bold get takes no arguments" })
+            }
+            if s >= e {
+                return .Ok(.Bool(false))
+            }
+            let saw_true = false
+            let saw_false = false
+            for i in s..e {
+                if h.bold[i] { saw_true = true } else { saw_false = true }
+            }
+            if saw_true && saw_false {
+                return .Ok(.Long(WD_UNDEFINED_BOLD))
+            }
+            return .Ok(.Bool(saw_true))
+        }
+        if call_kind is .PropertyLet {
+            if args.len() != 1 {
+                return .Err(.InvalidArgs { message: "Font.Bold let expects 1 Boolean argument" })
+            }
+            let flag = match args[0] {
+                .Bool(b) => b,
+                _ => return .Err(.InvalidArgs { message: "Font.Bold expects Boolean" }),
+            }
+            if h.read_only {
+                return .Err(.VbaError {
+                    number: WD_ERR_COMMAND_NOT_AVAILABLE,
+                    message: "This command is not available because the document is read-only",
+                })
+            }
+            for i in s..e {
+                h.bold[i] = flag
+            }
+            return .Ok(.Empty)
+        }
+        return .Err(.InvalidArgs { message: "Font.Bold requires PropertyGet or PropertyLet" })
+    }
+    .Err(.Denied { message: "member not permitted on Font: $member" })
+}
+
+/// Dispatches a checked member call on a host handle and appends an audit record.
+pub fn MockWordHost.invoke(
+    mut h: MockWordHost,
+    receiver: Handle,
+    member: str,
+    call_kind: CallKind,
+    args: [HostVal],
+) -> Result<HostVal, HostError> {
+    let recv_label = format_handle(receiver)
+    let args_label = format_args_summary(args)
+    let target = match resolve_receiver(h, receiver) {
+        .Ok(k) => k,
+        .Err(err) => {
+            record_call(mut h, "Invoke", recv_label, member, call_kind, args_label, false, format_error_outcome(err))
+            return .Err(err)
+        },
+    }
+    let result = match target {
+        .Document => invoke_document(mut h, member, call_kind, args),
+        .Range { index } => invoke_range(mut h, index, member, call_kind, args),
+        .Font { range_index } => invoke_font(mut h, range_index, member, call_kind, args),
+    }
+    match result {
+        .Ok(val) => {
+            record_call(mut h, "Invoke", recv_label, member, call_kind, args_label, true, format_val_summary(val))
+            .Ok(val)
+        },
+        .Err(err) => {
+            record_call(mut h, "Invoke", recv_label, member, call_kind, args_label, false, format_error_outcome(err))
+            .Err(err)
+        },
+    }
+}

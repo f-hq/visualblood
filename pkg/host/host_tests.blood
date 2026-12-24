@@ -1,0 +1,165 @@
+namespace host
+
+priv fn expect_handle(res: Result<Handle, HostError>) -> Handle {
+    match res {
+        .Ok(h) => h,
+        .Err(_) => {
+            assert false
+            Handle { session_id: 0u64, object_id: 0u32, generation: 0u32 }
+        },
+    }
+}
+
+priv fn expect_obj(res: Result<HostVal, HostError>) -> Handle {
+    match res {
+        .Ok(.Obj(h)) => h,
+        _ => {
+            assert false
+            Handle { session_id: 0u64, object_id: 0u32, generation: 0u32 }
+        },
+    }
+}
+
+test "docs HOSTS.md Word sequence replaces draft with Done and bolds first four chars" {
+    let h = MockWordHost.new(1u64)
+    assert h.document_text() == "draft\r"
+    assert h.unit_len() == 6u32
+    assert h.selection_start == 5u32
+    assert h.selection_end == 5u32
+
+    let doc = expect_handle(h.resolve_root("ActiveDocument"))
+    let doc_again = expect_handle(h.resolve_root("activedocument"))
+    assert handles_same_object(doc, doc_again)
+
+    let r1 = expect_obj(h.invoke(doc, "Range", .Method, [.Long(0i32), .Long(5i32)]))
+    assert h.invoke(r1, "Text", .PropertyGet, []) == .Ok(.Str("draft"))
+    assert h.invoke(r1, "Text", .PropertyLet, [.Str("Done")]) == .Ok(.Empty)
+    assert h.document_text() == "Done\r"
+    assert h.unit_len() == 5u32
+
+    let r2 = expect_obj(h.invoke(doc, "Range", .Method, [.Long(0i32), .Long(4i32)]))
+    let font = expect_obj(h.invoke(r2, "Font", .PropertyGet, []))
+    assert h.invoke(font, "Bold", .PropertyLet, [.Bool(true)]) == .Ok(.Empty)
+    assert h.invoke(font, "Bold", .PropertyGet, []) == .Ok(.Bool(true))
+
+    assert h.is_bold_at(0u64)
+    assert h.is_bold_at(1u64)
+    assert h.is_bold_at(2u64)
+    assert h.is_bold_at(3u64)
+    assert !h.is_bold_at(4u64)
+    assert h.units[4] == 0x000Du16
+
+    // Audit log records every resolve_root and invoke step in order.
+    assert h.call_log.len() == 9u64
+    assert h.call_log[0].operation == "ResolveRoot"
+    assert h.call_log[0].member == "ActiveDocument"
+    assert h.call_log[2].member == "Range"
+    assert h.call_log[4].member == "Text"
+    assert h.call_log[4].call_kind == .PropertyLet
+    assert h.call_log[7].member == "Bold"
+    assert h.call_log[7].call_kind == .PropertyLet
+    assert h.call_log[8].member == "Bold"
+    assert h.call_log[8].call_kind == .PropertyGet
+    assert h.call_log[8].ok
+}
+
+test "zero-length insertion, bold-boundary replacement, and final CR preservation" {
+    let h = MockWordHost.with_text(2u64, "abCD\r", false)
+    let doc = expect_handle(h.resolve_root("ActiveDocument"))
+
+    // Bold the first two chars ("ab").
+    let r_head = expect_obj(h.invoke(doc, "Range", .Method, [.Long(0i32), .Long(2i32)]))
+    let f_head = expect_obj(h.invoke(r_head, "Font", .PropertyGet, []))
+    assert h.invoke(f_head, "Bold", .PropertyLet, [.Bool(true)]) == .Ok(.Empty)
+
+    // Mixed bold across [0, 4) reports wdUndefined (9999999).
+    let r_all = expect_obj(h.invoke(doc, "Range", .Method, [.Long(0i32), .Long(4i32)]))
+    let f_all = expect_obj(h.invoke(r_all, "Font", .PropertyGet, []))
+    assert h.invoke(f_all, "Bold", .PropertyGet, []) == .Ok(.Long(9999999i32))
+
+    // Zero-length insertion at index 2 inherits preceding bold state.
+    let r_ins = expect_obj(h.invoke(doc, "Range", .Method, [.Long(2i32), .Long(2i32)]))
+    assert h.invoke(r_ins, "Text", .PropertyLet, [.Str("!")]) == .Ok(.Empty)
+    assert h.document_text() == "ab!CD\r"
+    assert h.is_bold_at(2u64)
+
+    // Replacement crossing bold boundary (indices 2..4 -> "!C") inherits bold[2] = true.
+    let r_cross = expect_obj(h.invoke(doc, "Range", .Method, [.Long(2i32), .Long(4i32)]))
+    assert h.invoke(r_cross, "Text", .PropertyLet, [.Str("XY")]) == .Ok(.Empty)
+    assert h.document_text() == "abXYD\r"
+    assert h.is_bold_at(2u64)
+    assert h.is_bold_at(3u64)
+    assert !h.is_bold_at(4u64)
+
+    // Replacing through document end preserves the final paragraph mark CR.
+    let end_pos = h.unit_len().to_i32()
+    let r_end = expect_obj(h.invoke(doc, "Range", .Method, [.Long(0i32), .Long(end_pos)]))
+    assert h.invoke(r_end, "Text", .PropertyLet, [.Str("OK")]) == .Ok(.Empty)
+    assert h.document_text() == "OK\r"
+    assert h.units[2] == 0x000Du16
+}
+
+test "astral UTF-16 surrogate pair counts as two code units" {
+    // U+1F600 (😀) encodes as 2 UTF-16 code units.
+    let h = MockWordHost.with_text(3u64, "A😀B\r", false)
+    assert h.unit_len() == 5u32
+    let doc = expect_handle(h.resolve_root("ActiveDocument"))
+
+    let r_emoji = expect_obj(h.invoke(doc, "Range", .Method, [.Long(1i32), .Long(3i32)]))
+    assert h.invoke(r_emoji, "Text", .PropertyGet, []) == .Ok(.Str("😀"))
+
+    let r_b = expect_obj(h.invoke(doc, "Range", .Method, [.Long(3i32), .Long(4i32)]))
+    assert h.invoke(r_b, "Text", .PropertyGet, []) == .Ok(.Str("B"))
+
+    assert h.invoke(r_emoji, "Text", .PropertyLet, [.Str("Z")]) == .Ok(.Empty)
+    assert h.document_text() == "AZB\r"
+    assert h.unit_len() == 4u32
+}
+
+test "invalid range bounds and read-only write refusal preserve prior state" {
+    let h = MockWordHost.with_text(4u64, "keep\r", true)
+    let doc = expect_handle(h.resolve_root("ActiveDocument"))
+
+    assert h.invoke(doc, "Range", .Method, [.Long(-1i32), .Long(2i32)])
+        is .Err(.VbaError { number: 4608i32, .. })
+    assert h.invoke(doc, "Range", .Method, [.Long(3i32), .Long(1i32)])
+        is .Err(.VbaError { number: 4608i32, .. })
+    assert h.invoke(doc, "Range", .Method, [.Long(0i32), .Long(99i32)])
+        is .Err(.VbaError { number: 4608i32, .. })
+
+    let r = expect_obj(h.invoke(doc, "Range", .Method, [.Long(0i32), .Long(4i32)]))
+    assert h.invoke(r, "Text", .PropertyLet, [.Str("wipe")])
+        is .Err(.VbaError { number: 4605i32, .. })
+    assert h.document_text() == "keep\r"
+
+    let f = expect_obj(h.invoke(r, "Font", .PropertyGet, []))
+    assert h.invoke(f, "Bold", .PropertyLet, [.Bool(true)])
+        is .Err(.VbaError { number: 4605i32, .. })
+    assert !h.is_bold_at(0u64)
+}
+
+test "close invalidates live child handles, rejects cross-session handles, and denies undeclared methods" {
+    let h = MockWordHost.new(10u64)
+    let doc = expect_handle(h.resolve_root("ActiveDocument"))
+    let r = expect_obj(h.invoke(doc, "Range", .Method, [.Long(0i32), .Long(5i32)]))
+    let f = expect_obj(h.invoke(r, "Font", .PropertyGet, []))
+
+    // Forbidden roots and undeclared/forbidden methods are explicitly denied.
+    assert h.resolve_root("Shell") is .Err(.Denied { .. })
+    assert h.resolve_root("NoSuchGlobal") is .Err(.UnknownRoot { .. })
+    assert h.invoke(doc, "SaveAs", .Method, [.Str("x.docx")]) is .Err(.Denied { .. })
+    assert h.invoke(doc, "Execute", .Method, []) is .Err(.Denied { .. })
+
+    // Cross-session handle is rejected as stale.
+    let foreign = Handle { session_id: 99u64, object_id: doc.object_id, generation: doc.generation }
+    assert !handles_same_object(doc, foreign)
+    assert h.invoke(foreign, "Range", .Method, [.Long(0i32), .Long(1i32)]) is .Err(.StaleHandle)
+
+    // Closing the document invalidates doc and all live child Range/Font handles.
+    assert h.invoke(doc, "Close", .Method, []) == .Ok(.Empty)
+    assert h.closed
+    assert h.resolve_root("ActiveDocument") is .Err(.StaleHandle)
+    assert h.invoke(doc, "Range", .Method, [.Long(0i32), .Long(1i32)]) is .Err(.StaleHandle)
+    assert h.invoke(r, "Text", .PropertyGet, []) is .Err(.StaleHandle)
+    assert h.invoke(f, "Bold", .PropertyLet, [.Bool(true)]) is .Err(.StaleHandle)
+}
