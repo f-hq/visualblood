@@ -98,4 +98,5 @@ Keep the controller and per-platform harnesses under `tools/bench/`. Reuse the r
 A report must include exact reproduction commands, source and build digests, raw samples and invalid cases. Include both reference and candidate versions.
 Test the reporter with synthetic equal times, a known twofold difference, a wrong checksum and a mismatched environment. The last two must never produce a speed ratio.
 Run correctness checks in general CI. Reserve speed decisions for matched controlled machines.
+See [the launch benchmark and showcase plan](LAUNCH_BENCHMARKS.md) for the full launch-video benchmark lineup, cross-language comparisons, and Blood engineering receipts.
 No timing results exist at this stage.

@@ -126,7 +126,7 @@ Test negative steps, zero iterations, nested exits and a zero-step loop that mus
 
 Start the [speed suite](PERFORMANCE.md) with two optimized Visual Blood builds on Linux. Verify the checksum and preserve raw samples.
 For the primary VBA comparison, run the same reviewed batch in desktop Excel and the native Windows `blood v0.0.21` build of Visual Blood on the same Windows host.
-Add secondary parity-checked showcase comparisons (cold-start time and footprint vs Excel, and identical compute loops vs CPython/Node) while keeping each environment and workload clearly labeled.
+Add secondary parity-checked showcase comparisons (cold-start time and footprint vs Excel, and identical compute loops vs CPython/Node/CalcVBA) as defined in [the launch benchmark plan](LAUNCH_BENCHMARKS.md), keeping each environment and workload clearly labeled.
 Add the later workloads as their language features become available. Report VB6 native and P-code results separately.
 
 ### P05. Values and conversions
