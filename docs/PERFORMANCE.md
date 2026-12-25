@@ -4,7 +4,7 @@
 
 Use Linux for daily speed checks and for controlling a Windows test machine.
 Run Visual Blood and desktop Excel in the same Windows environment for the primary VBA comparison.
-Start with recursive Fibonacci after P04. Confirm the answer before accepting any timing.
+Start with recursive Fibonacci. Confirm the answer before accepting any timing.
 
 On one Windows laptop, `vb.exe` is faster than Excel VBA 7.1 in five of seven programs: about 1.2 times for recursive calls, 1.3 times for a loop, 1.6 times for objects and 7 to 12 times for searches in long texts. With text functions both are about equal. Excel is 1.3 times as fast with arrays and `ByRef`. See [the results](#results-on-windows).
 
@@ -39,7 +39,7 @@ Use a prebuilt, reviewed VB6 test executable with the same source and known comp
 [Wine](https://www.winehq.org/) adds a compatibility layer. Record the runtime and architecture that actually loaded.
 [.NET runs on Linux](https://learn.microsoft.com/en-us/dotnet/core/linux-prerequisites). Keep any ported VB.NET cases separate from classic VB compatibility counts.
 
-## First benchmark after P04
+## First benchmark
 
 Use the body of the [Fibonacci function](../tests/examples/fibonacci.bas) unchanged in both engines.
 Generate a test module with a public wrapper in the same module so it can call the private function.
@@ -86,17 +86,17 @@ Use [the compatibility rules](TESTING.md) to compare all visible effects.
 
 ## Workload growth and deliverables
 
-| First milestone | Workload | Correctness evidence |
+| Area | Workload | Correctness evidence |
 |---|---|---|
-| P04 | Recursive calls and a separate iterative Long loop | Same typed result and iteration count |
-| P05 | Typed arithmetic, Variant arithmetic and string operations | Same subtype, checksum and output length |
-| P06 | Array traversal, ByRef updates and error handling | Same bounds, mutations and handled errors |
-| P08 | Internal method calls and property access | Same final object state |
-| P10 | Word Range edits, measured separately from pure computation | Same text and formatting after reopening |
-| P13 | VB6 common source subset | Same answer in each verified compilation mode |
+| Core loops and calls | Recursive calls and a separate iterative Long loop | Same typed result and iteration count |
+| Types and strings | Typed arithmetic, Variant arithmetic and string operations | Same subtype, checksum and output length |
+| Arrays and errors | Array traversal, ByRef updates and error handling | Same bounds, mutations and handled errors |
+| Objects | Internal method calls and property access | Same final object state |
+| Host editing | Word Range edits, measured separately from pure computation | Same text and formatting after reopening |
+| Dialects | VB6 common source subset | Same answer in each verified compilation mode |
 
 Add portable source and manifests under `bench/cases/` when the first benchmark runs.
-Keep the controller and per-platform harnesses under `tools/bench/`. Reuse the reviewed reference input policy from R01.
+Keep the controller and per-platform harnesses under `tools/bench/`. Reuse the reviewed reference input policy.
 A report must include exact reproduction commands, source and build digests, raw samples and invalid cases. Include both reference and candidate versions.
 Test the reporter with synthetic equal times, a known twofold difference, a wrong checksum and a mismatched environment. The last two must never produce a speed ratio.
 Run correctness checks in general CI. Reserve speed decisions for matched controlled machines.

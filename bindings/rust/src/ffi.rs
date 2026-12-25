@@ -1,8 +1,16 @@
 //! Raw declarations from `bindings/c/include/visualblood.h`, and the owners of a
 //! result and of a session.
 
-use crate::{Failure, Limits, ModuleKind, ModuleSource, Output, Status, Value, ValueKind};
-use std::{marker::PhantomData, ptr, slice};
+use crate::{
+    Failure, Host, HostError, HostHandle, HostValue, InvokeKind, Limits, ModuleKind, ModuleSource,
+    Output, Status, Value, ValueKind,
+};
+use std::{
+    ffi::c_void,
+    marker::PhantomData,
+    panic::{AssertUnwindSafe, catch_unwind},
+    ptr, slice,
+};
 
 /// `VB_ABI_VERSION` of the header that this file follows.
 const ABI_VERSION: u32 = 2;
@@ -64,6 +72,427 @@ impl From<&Limits> for RawLimits {
 type SourceFn =
     unsafe extern "C" fn(*const u8, usize, *const u8, usize, *const RawLimits) -> *mut RawResult;
 
+/// `vb_host_handle`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawHostHandle {
+    session_id: u64,
+    object_id: u32,
+    generation: u32,
+}
+
+/// `vb_host_value`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawHostValue {
+    kind: u32,
+    reserved: u32,
+    int_val: i64,
+    float_val: f64,
+    str_data: *const u8,
+    str_len: u64,
+    obj: RawHostHandle,
+}
+
+/// `vb_host_error`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawHostError {
+    kind: u32,
+    number: i32,
+    message: *const u8,
+    message_len: u64,
+}
+
+type RawGetRootFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    name: *const u8,
+    name_len: usize,
+    out_handle: *mut RawHostHandle,
+    out_error: *mut RawHostError,
+) -> u32;
+
+type RawInvokeFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    receiver: RawHostHandle,
+    member: *const u8,
+    member_len: usize,
+    kind: u32,
+    args: *const RawHostValue,
+    arg_count: usize,
+    out_value: *mut RawHostValue,
+    out_error: *mut RawHostError,
+) -> u32;
+
+type RawReleaseHandleFn = unsafe extern "C" fn(user_data: *mut c_void, handle: RawHostHandle);
+
+/// `vb_host`.
+#[repr(C)]
+struct RawHost {
+    session_id: u64,
+    roots: *const RawText,
+    root_count: u64,
+    user_data: *mut c_void,
+    get_root: RawGetRootFn,
+    invoke: RawInvokeFn,
+    release_handle: RawReleaseHandleFn,
+}
+
+const HOST_VAL_EMPTY: u32 = 0;
+const HOST_VAL_NULL: u32 = 1;
+const HOST_VAL_BOOL: u32 = 2;
+const HOST_VAL_INT: u32 = 3;
+const HOST_VAL_LONG: u32 = 4;
+const HOST_VAL_DOUBLE: u32 = 5;
+const HOST_VAL_BYTE: u32 = 6;
+const HOST_VAL_CURRENCY: u32 = 7;
+const HOST_VAL_DATE: u32 = 8;
+const HOST_VAL_STRING: u32 = 9;
+const HOST_VAL_OBJECT: u32 = 10;
+const HOST_VAL_NOTHING: u32 = 11;
+
+const HOST_ERR_OK: u32 = 0;
+const HOST_ERR_DENIED: u32 = 1;
+const HOST_ERR_STALE_HANDLE: u32 = 2;
+const HOST_ERR_UNKNOWN_ROOT: u32 = 3;
+const HOST_ERR_UNKNOWN_MEMBER: u32 = 4;
+const HOST_ERR_INVALID_ARGS: u32 = 5;
+const HOST_ERR_VBA: u32 = 6;
+
+impl From<HostHandle> for RawHostHandle {
+    fn from(h: HostHandle) -> Self {
+        Self {
+            session_id: h.session_id,
+            object_id: h.object_id,
+            generation: h.generation,
+        }
+    }
+}
+
+impl From<RawHostHandle> for HostHandle {
+    fn from(h: RawHostHandle) -> Self {
+        Self {
+            session_id: h.session_id,
+            object_id: h.object_id,
+            generation: h.generation,
+        }
+    }
+}
+
+fn invoke_kind_from_raw(raw: u32) -> Option<InvokeKind> {
+    match raw {
+        0 => Some(InvokeKind::Method),
+        1 => Some(InvokeKind::PropertyGet),
+        2 => Some(InvokeKind::PropertyLet),
+        3 => Some(InvokeKind::PropertySet),
+        _ => None,
+    }
+}
+
+fn decode_host_value(raw: &RawHostValue) -> Result<HostValue, HostError> {
+    match raw.kind {
+        HOST_VAL_EMPTY => Ok(HostValue::Empty),
+        HOST_VAL_NULL => Ok(HostValue::Null),
+        HOST_VAL_BOOL => Ok(HostValue::Bool(raw.int_val != 0)),
+        HOST_VAL_INT => i16::try_from(raw.int_val)
+            .map(HostValue::Int)
+            .map_err(|_| HostError::InvalidArgs("host Integer out of range".to_owned())),
+        HOST_VAL_LONG => i32::try_from(raw.int_val)
+            .map(HostValue::Long)
+            .map_err(|_| HostError::InvalidArgs("host Long out of range".to_owned())),
+        HOST_VAL_DOUBLE => Ok(HostValue::Double(raw.float_val)),
+        HOST_VAL_BYTE => u8::try_from(raw.int_val)
+            .map(HostValue::Byte)
+            .map_err(|_| HostError::InvalidArgs("host Byte out of range".to_owned())),
+        HOST_VAL_CURRENCY => Ok(HostValue::Currency(raw.int_val)),
+        HOST_VAL_DATE => Ok(HostValue::Date(raw.float_val)),
+        HOST_VAL_STRING => {
+            if raw.str_len == 0 {
+                return Ok(HostValue::String(String::new()));
+            }
+            if raw.str_data.is_null() {
+                return Err(HostError::InvalidArgs(
+                    "host string pointer is NULL".to_owned(),
+                ));
+            }
+            let len = usize::try_from(raw.str_len)
+                .map_err(|_| HostError::InvalidArgs("host string length overflow".to_owned()))?;
+            // SAFETY: the C engine guarantees `str_data` points to `len` readable bytes for the
+            // duration of the `invoke` callback.
+            let bytes = unsafe { slice::from_raw_parts(raw.str_data, len) };
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| HostError::InvalidArgs("host string is not valid UTF-8".to_owned()))?;
+            Ok(HostValue::String(text.to_owned()))
+        }
+        HOST_VAL_OBJECT => Ok(HostValue::Object(HostHandle::from(raw.obj))),
+        HOST_VAL_NOTHING => Ok(HostValue::Nothing),
+        other => Err(HostError::InvalidArgs(format!(
+            "unknown host value kind {other}"
+        ))),
+    }
+}
+
+fn encode_host_value(value: HostValue, scratch: &mut Vec<u8>) -> RawHostValue {
+    let mut raw = RawHostValue {
+        kind: HOST_VAL_EMPTY,
+        reserved: 0,
+        int_val: 0,
+        float_val: 0.0,
+        str_data: ptr::null(),
+        str_len: 0,
+        obj: RawHostHandle {
+            session_id: 0,
+            object_id: 0,
+            generation: 0,
+        },
+    };
+    match value {
+        HostValue::Empty => {}
+        HostValue::Null => raw.kind = HOST_VAL_NULL,
+        HostValue::Bool(b) => {
+            raw.kind = HOST_VAL_BOOL;
+            raw.int_val = i64::from(b);
+        }
+        HostValue::Byte(b) => {
+            raw.kind = HOST_VAL_BYTE;
+            raw.int_val = i64::from(b);
+        }
+        HostValue::Int(n) => {
+            raw.kind = HOST_VAL_INT;
+            raw.int_val = i64::from(n);
+        }
+        HostValue::Long(n) => {
+            raw.kind = HOST_VAL_LONG;
+            raw.int_val = i64::from(n);
+        }
+        HostValue::Currency(c) => {
+            raw.kind = HOST_VAL_CURRENCY;
+            raw.int_val = c;
+        }
+        HostValue::Date(d) => {
+            raw.kind = HOST_VAL_DATE;
+            raw.float_val = d;
+        }
+        HostValue::Double(x) => {
+            raw.kind = HOST_VAL_DOUBLE;
+            raw.float_val = x;
+        }
+        HostValue::String(s) => {
+            raw.kind = HOST_VAL_STRING;
+            *scratch = s.into_bytes();
+            raw.str_data = if scratch.is_empty() {
+                ptr::null()
+            } else {
+                scratch.as_ptr()
+            };
+            raw.str_len = scratch.len() as u64;
+        }
+        HostValue::Object(h) => {
+            raw.kind = HOST_VAL_OBJECT;
+            raw.obj = RawHostHandle::from(h);
+        }
+        HostValue::Nothing => raw.kind = HOST_VAL_NOTHING,
+    }
+    raw
+}
+
+fn write_host_error(out: *mut RawHostError, err: HostError, scratch: &mut Vec<u8>) -> u32 {
+    let (kind, number, message) = match err {
+        HostError::Denied(msg) => (HOST_ERR_DENIED, 0, msg),
+        HostError::StaleHandle => (HOST_ERR_STALE_HANDLE, 0, String::new()),
+        HostError::UnknownRoot(name) => (HOST_ERR_UNKNOWN_ROOT, 0, name),
+        HostError::UnknownMember(name) => (HOST_ERR_UNKNOWN_MEMBER, 0, name),
+        HostError::InvalidArgs(msg) => (HOST_ERR_INVALID_ARGS, 0, msg),
+        HostError::Vba { number, message } => (HOST_ERR_VBA, number, message),
+    };
+    *scratch = message.into_bytes();
+    if !out.is_null() {
+        // SAFETY: `out` is a valid aligned writable `RawHostError` supplied by the C engine.
+        unsafe {
+            *out = RawHostError {
+                kind,
+                number,
+                message: if scratch.is_empty() {
+                    ptr::null()
+                } else {
+                    scratch.as_ptr()
+                },
+                message_len: scratch.len() as u64,
+            };
+        }
+    }
+    kind
+}
+
+/// Type-erased callback adapter passed as `user_data` to `vb_host`.
+///
+/// The `str_scratch` and `err_scratch` buffers keep returned UTF-8 bytes alive until the C engine
+/// copies them immediately after the callback returns.
+pub(crate) struct HostAdapter<'a> {
+    host: &'a mut (dyn Host + 'a),
+    str_scratch: Vec<u8>,
+    err_scratch: Vec<u8>,
+}
+
+/// Owns a boxed host for `Engine::open_session_with_host`. Dropped only after `vb_session_close`.
+/// `_adapter` is listed first so it drops before `_host`.
+pub(crate) struct OwnedHost {
+    _adapter: Box<HostAdapter<'static>>,
+    _host: Box<dyn Host + 'static>,
+}
+
+// SAFETY: `Host: Send` and the adapter is only accessed exclusively through `Session` (`&mut self`),
+// never concurrently from multiple threads.
+unsafe impl Send for OwnedHost {}
+
+unsafe extern "C" fn host_get_root_cb(
+    user_data: *mut c_void,
+    name: *const u8,
+    name_len: usize,
+    out_handle: *mut RawHostHandle,
+    out_error: *mut RawHostError,
+) -> u32 {
+    if user_data.is_null() || out_handle.is_null() {
+        return HOST_ERR_DENIED;
+    }
+    // SAFETY: `user_data` points to the live `HostAdapter` for the lifetime of this session/run.
+    let adapter = unsafe { &mut *user_data.cast::<HostAdapter<'_>>() };
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let name_bytes = if name_len == 0 || name.is_null() {
+            &[][..]
+        } else {
+            // SAFETY: the C engine guarantees `name` has `name_len` readable bytes during the call.
+            unsafe { slice::from_raw_parts(name, name_len) }
+        };
+        let Ok(name_str) = std::str::from_utf8(name_bytes) else {
+            return Err(HostError::InvalidArgs(
+                "root name is not valid UTF-8".to_owned(),
+            ));
+        };
+        adapter.host.get_root(name_str)
+    }));
+    match res {
+        Ok(Ok(handle)) => {
+            // SAFETY: `out_handle` was checked non-null and is supplied by the C engine.
+            unsafe { *out_handle = RawHostHandle::from(handle) };
+            HOST_ERR_OK
+        }
+        Ok(Err(err)) => write_host_error(out_error, err, &mut adapter.err_scratch),
+        Err(_) => write_host_error(
+            out_error,
+            HostError::Denied("host get_root callback panicked".to_owned()),
+            &mut adapter.err_scratch,
+        ),
+    }
+}
+
+unsafe extern "C" fn host_invoke_cb(
+    user_data: *mut c_void,
+    receiver: RawHostHandle,
+    member: *const u8,
+    member_len: usize,
+    kind: u32,
+    args: *const RawHostValue,
+    arg_count: usize,
+    out_value: *mut RawHostValue,
+    out_error: *mut RawHostError,
+) -> u32 {
+    if user_data.is_null() || out_value.is_null() {
+        return HOST_ERR_DENIED;
+    }
+    // SAFETY: `user_data` points to the live `HostAdapter` for the lifetime of this session/run.
+    let adapter = unsafe { &mut *user_data.cast::<HostAdapter<'_>>() };
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let member_bytes = if member_len == 0 || member.is_null() {
+            &[][..]
+        } else {
+            // SAFETY: the C engine guarantees `member` has `member_len` readable bytes.
+            unsafe { slice::from_raw_parts(member, member_len) }
+        };
+        let Ok(member_str) = std::str::from_utf8(member_bytes) else {
+            return Err(HostError::InvalidArgs(
+                "member name is not valid UTF-8".to_owned(),
+            ));
+        };
+        let Some(invoke_kind) = invoke_kind_from_raw(kind) else {
+            return Err(HostError::InvalidArgs(format!(
+                "unknown invoke kind {kind}"
+            )));
+        };
+        let mut decoded_args = Vec::with_capacity(arg_count);
+        if arg_count > 0 {
+            if args.is_null() {
+                return Err(HostError::InvalidArgs(
+                    "host argument table pointer is NULL".to_owned(),
+                ));
+            }
+            // SAFETY: the C engine guarantees `args` holds `arg_count` valid `RawHostValue` items.
+            let raw_slice = unsafe { slice::from_raw_parts(args, arg_count) };
+            for raw in raw_slice {
+                decoded_args.push(decode_host_value(raw)?);
+            }
+        }
+        adapter.host.invoke(
+            HostHandle::from(receiver),
+            member_str,
+            invoke_kind,
+            &decoded_args,
+        )
+    }));
+    match res {
+        Ok(Ok(value)) => {
+            let encoded = encode_host_value(value, &mut adapter.str_scratch);
+            // SAFETY: `out_value` was checked non-null and is supplied by the C engine.
+            unsafe { *out_value = encoded };
+            HOST_ERR_OK
+        }
+        Ok(Err(err)) => write_host_error(out_error, err, &mut adapter.err_scratch),
+        Err(_) => write_host_error(
+            out_error,
+            HostError::Denied("host invoke callback panicked".to_owned()),
+            &mut adapter.err_scratch,
+        ),
+    }
+}
+
+unsafe extern "C" fn host_release_handle_cb(user_data: *mut c_void, handle: RawHostHandle) {
+    if user_data.is_null() {
+        return;
+    }
+    // SAFETY: `user_data` points to the live `HostAdapter` for the lifetime of this session/run.
+    let adapter = unsafe { &mut *user_data.cast::<HostAdapter<'_>>() };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        adapter.host.release_handle(HostHandle::from(handle));
+    }));
+}
+
+fn build_raw_modules(modules: &[ModuleSource<'_>]) -> Vec<RawModule> {
+    modules
+        .iter()
+        .map(|m| RawModule {
+            name: m.name.as_ptr(),
+            name_len: m.name.len() as u64,
+            src: m.source.as_ptr(),
+            src_len: m.source.len() as u64,
+            kind: match m.kind {
+                ModuleKind::Standard => 0,
+                ModuleKind::Class => 1,
+            },
+            reserved: 0,
+        })
+        .collect()
+}
+
+fn build_raw_roots(roots: &[&str]) -> Vec<RawText> {
+    roots
+        .iter()
+        .map(|r| RawText {
+            data: r.as_ptr(),
+            len: r.len() as u64,
+        })
+        .collect()
+}
+
 unsafe extern "C" {
     safe fn vb_abi_version() -> u32;
     fn vb_check_utf8(
@@ -98,6 +527,21 @@ unsafe extern "C" {
         module_count: usize,
         limits: *const RawLimits,
         out_session: *mut *mut RawSession,
+    ) -> *mut RawResult;
+    fn vb_session_open_with_host(
+        modules: *const RawModule,
+        module_count: usize,
+        limits: *const RawLimits,
+        host: *const RawHost,
+        out_session: *mut *mut RawSession,
+    ) -> *mut RawResult;
+    fn vb_run_with_host(
+        modules: *const RawModule,
+        module_count: usize,
+        entry: *const u8,
+        entry_len: usize,
+        limits: *const RawLimits,
+        host: *const RawHost,
     ) -> *mut RawResult;
     fn vb_session_call(
         session: *mut RawSession,
@@ -159,6 +603,50 @@ impl Handle {
                 entry.as_ptr(),
                 entry.len(),
                 &raw const raw,
+            )
+        })
+        .into_success()
+    }
+
+    pub(crate) fn run_with_host<H: Host>(
+        modules: &[ModuleSource<'_>],
+        entry: &str,
+        limits: &Limits,
+        host: &mut H,
+    ) -> Result<Self, Failure> {
+        require_abi()?;
+        let raw_limits = RawLimits::from(limits);
+        let raw_modules = build_raw_modules(modules);
+        let raw_roots = build_raw_roots(host.roots());
+        let session_id = host.session_id();
+        let mut adapter = HostAdapter {
+            host,
+            str_scratch: Vec::new(),
+            err_scratch: Vec::new(),
+        };
+        let raw_host = RawHost {
+            session_id,
+            roots: if raw_roots.is_empty() {
+                ptr::null()
+            } else {
+                raw_roots.as_ptr()
+            },
+            root_count: raw_roots.len() as u64,
+            user_data: (&raw mut adapter).cast::<c_void>(),
+            get_root: host_get_root_cb,
+            invoke: host_invoke_cb,
+            release_handle: host_release_handle_cb,
+        };
+        // SAFETY: all slices, `raw_host`, and `adapter` remain live and unmoved for the entire
+        // synchronous call to `vb_run_with_host`.
+        Self(unsafe {
+            vb_run_with_host(
+                raw_modules.as_ptr(),
+                raw_modules.len(),
+                entry.as_ptr(),
+                entry.len(),
+                &raw const raw_limits,
+                &raw const raw_host,
             )
         })
         .into_success()
@@ -253,8 +741,11 @@ impl Handle {
     }
 }
 
-/// Owns one `vb_session` and closes it on drop. It is never null.
-pub(crate) struct SessionHandle(*mut RawSession);
+/// Owns one `vb_session` and closes it on drop before dropping any attached host.
+pub(crate) struct SessionHandle {
+    raw: *mut RawSession,
+    _owned_host: Option<OwnedHost>,
+}
 
 // SAFETY: the header lets a session move between threads. It is not `Sync`, and a call borrows it
 // exclusively, so no two calls use it at the same time.
@@ -262,9 +753,9 @@ unsafe impl Send for SessionHandle {}
 
 impl Drop for SessionHandle {
     fn drop(&mut self) {
-        // SAFETY: this owner has the only copy of the handle, and no call is in progress, because
-        // a call borrows the owner.
-        unsafe { vb_session_close(&raw mut self.0) }
+        // SAFETY: this owner has the only copy of the handle, no call is in progress, and
+        // `_owned_host` is dropped only after `vb_session_close` finishes releasing all handles.
+        unsafe { vb_session_close(&raw mut self.raw) }
     }
 }
 
@@ -274,7 +765,7 @@ impl SessionHandle {
         let raw = RawLimits::from(limits);
         // SAFETY: the source pointer and length come from one live slice, which the call only
         // reads, and `out` is a live place that only this call writes.
-        Self::receive(|out| unsafe {
+        Self::receive(None, |out| unsafe {
             vb_session_open(source.as_ptr(), source.len(), &raw const raw, out)
         })
     }
@@ -285,33 +776,77 @@ impl SessionHandle {
     ) -> Result<Self, Failure> {
         require_abi()?;
         let raw = RawLimits::from(limits);
-        let table: Vec<RawModule> = modules
-            .iter()
-            .map(|m| RawModule {
-                name: m.name.as_ptr(),
-                name_len: m.name.len() as u64,
-                src: m.source.as_ptr(),
-                src_len: m.source.len() as u64,
-                kind: match m.kind {
-                    ModuleKind::Standard => 0,
-                    ModuleKind::Class => 1,
-                },
-                reserved: 0,
-            })
-            .collect();
+        let table = build_raw_modules(modules);
         // SAFETY: the table and every text in it come from live borrows, which the call only
         // reads, and `out` is a live place that only this call writes.
-        Self::receive(|out| unsafe {
+        Self::receive(None, |out| unsafe {
             vb_session_open_project(table.as_ptr(), table.len(), &raw const raw, out)
         })
     }
 
+    pub(crate) fn open_with_host<H: Host + 'static>(
+        modules: &[ModuleSource<'_>],
+        limits: &Limits,
+        host: H,
+    ) -> Result<Self, Failure> {
+        require_abi()?;
+        let raw_limits = RawLimits::from(limits);
+        let raw_modules = build_raw_modules(modules);
+        let session_id = host.session_id();
+        let mut boxed_host: Box<dyn Host + 'static> = Box::new(host);
+        let raw_roots = build_raw_roots(boxed_host.roots());
+        let host_ptr: *mut (dyn Host + 'static) = &raw mut *boxed_host;
+        // SAFETY: `boxed_host` is heap-allocated and kept inside `OwnedHost` alongside `_adapter`
+        // for the entire lifetime of the returned `SessionHandle`. `Drop` closes the C session
+        // before either field is dropped, and `boxed_host` is never moved or aliased while alive.
+        let adapter_ref: &'static mut (dyn Host + 'static) = unsafe { &mut *host_ptr };
+        let mut boxed_adapter = Box::new(HostAdapter {
+            host: adapter_ref,
+            str_scratch: Vec::new(),
+            err_scratch: Vec::new(),
+        });
+        let raw_host = RawHost {
+            session_id,
+            roots: if raw_roots.is_empty() {
+                ptr::null()
+            } else {
+                raw_roots.as_ptr()
+            },
+            root_count: raw_roots.len() as u64,
+            user_data: (&raw mut *boxed_adapter).cast::<c_void>(),
+            get_root: host_get_root_cb,
+            invoke: host_invoke_cb,
+            release_handle: host_release_handle_cb,
+        };
+        let owned = OwnedHost {
+            _adapter: boxed_adapter,
+            _host: boxed_host,
+        };
+        // SAFETY: `raw_modules`, `raw_roots`, and `raw_host` stay valid during the open call, and
+        // `owned` keeps the heap-allocated host and adapter pinned until after `vb_session_close`.
+        Self::receive(Some(owned), |out| unsafe {
+            vb_session_open_with_host(
+                raw_modules.as_ptr(),
+                raw_modules.len(),
+                &raw const raw_limits,
+                &raw const raw_host,
+                out,
+            )
+        })
+    }
+
     /// Takes over what an open function put into its output place.
-    fn receive(open: impl FnOnce(*mut *mut RawSession) -> *mut RawResult) -> Result<Self, Failure> {
+    fn receive(
+        owned_host: Option<OwnedHost>,
+        open: impl FnOnce(*mut *mut RawSession) -> *mut RawResult,
+    ) -> Result<Self, Failure> {
         let mut raw = ptr::null_mut();
         let result = Handle(open(&raw mut raw));
         // The owner exists before anything can return, so no path loses a session.
-        let session = (!raw.is_null()).then_some(Self(raw));
+        let session = (!raw.is_null()).then_some(Self {
+            raw,
+            _owned_host: owned_host,
+        });
         result.into_success()?;
         session.ok_or_else(|| Failure {
             status: Status::Internal,
@@ -331,7 +866,7 @@ impl SessionHandle {
         // text in it come from live borrows, which the call only reads.
         Handle(unsafe {
             vb_session_call(
-                self.0,
+                self.raw,
                 entry.as_ptr(),
                 entry.len(),
                 table.as_ptr(),
@@ -355,6 +890,8 @@ fn require_abi() -> Result<(), Failure> {
 
 const _: () = assert!(size_of::<RawLimits>() == 40 && size_of::<usize>() == 8);
 const _: () = assert!(size_of::<RawModule>() == 40 && size_of::<RawText>() == 16);
+const _: () = assert!(size_of::<RawHostHandle>() == 16 && size_of::<RawHostValue>() == 56);
+const _: () = assert!(size_of::<RawHostError>() == 24 && size_of::<RawHost>() == 56);
 
 #[cfg(test)]
 mod tests {
@@ -385,10 +922,10 @@ mod tests {
         assert!(session.call("Main", &[]).is_ok());
         // SAFETY: the handle owns a live session, and the first call sets the pointer to null.
         unsafe {
-            vb_session_close(&raw mut session.0);
-            vb_session_close(&raw mut session.0);
+            vb_session_close(&raw mut session.raw);
+            vb_session_close(&raw mut session.raw);
         }
-        assert!(session.0.is_null());
+        assert!(session.raw.is_null());
         assert_eq!(
             session.call("Main", &[]).err().map(|f| f.status),
             Some(Status::Invalid)

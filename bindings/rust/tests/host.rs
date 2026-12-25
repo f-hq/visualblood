@@ -1,0 +1,562 @@
+//! End-to-end Rust `Host` tests including a Word-style document model.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use visualblood::{
+    Engine, Host, HostError, HostHandle, HostValue, InvokeKind, Limits, ModuleSource, Status,
+};
+
+struct WordRange {
+    object_id: u32,
+    generation: u32,
+    start: usize,
+    end: usize,
+}
+
+struct WordFont {
+    generation: u32,
+    range_id: u32,
+}
+
+struct MockWordHost {
+    session_id: u64,
+    doc_generation: u32,
+    closed: bool,
+    units: Vec<u16>,
+    bold: Vec<bool>,
+    next_id: u32,
+    ranges: HashMap<u32, WordRange>,
+    fonts: HashMap<u32, WordFont>,
+    live: Arc<Mutex<HashSet<HostHandle>>>,
+    double_releases: Arc<Mutex<usize>>,
+    seen_values: Vec<HostValue>,
+    panic_next: bool,
+    forge_foreign: bool,
+}
+
+impl MockWordHost {
+    fn new(session_id: u64, text: &str) -> Self {
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        if units.last() != Some(&0x000D) {
+            units.push(0x000D);
+        }
+        let bold = vec![false; units.len()];
+        Self {
+            session_id,
+            doc_generation: 1,
+            closed: false,
+            units,
+            bold,
+            next_id: 2,
+            ranges: HashMap::new(),
+            fonts: HashMap::new(),
+            live: Arc::new(Mutex::new(HashSet::new())),
+            double_releases: Arc::new(Mutex::new(0)),
+            seen_values: Vec::new(),
+            panic_next: false,
+            forge_foreign: false,
+        }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf16_lossy(&self.units)
+    }
+
+    fn bold_mask(&self) -> String {
+        self.bold
+            .iter()
+            .map(|&b| if b { 'b' } else { '-' })
+            .collect()
+    }
+
+    fn long_of(v: &HostValue) -> Result<i64, HostError> {
+        match v {
+            HostValue::Long(n) => Ok(i64::from(*n)),
+            HostValue::Int(n) => Ok(i64::from(*n)),
+            HostValue::Byte(b) => Ok(i64::from(*b)),
+            _ => Err(HostError::Vba {
+                number: 13,
+                message: "Type mismatch".to_owned(),
+            }),
+        }
+    }
+
+    fn check_handle(&self, receiver: HostHandle) -> Result<(), HostError> {
+        if self.closed
+            || receiver.session_id != self.session_id
+            || receiver.generation != self.doc_generation
+        {
+            return Err(HostError::StaleHandle);
+        }
+        Ok(())
+    }
+
+    fn replace_range(&mut self, range_id: u32, replacement: &str) -> Result<(), HostError> {
+        let r = self.ranges.get(&range_id).ok_or(HostError::StaleHandle)?;
+        let (start, end) = (r.start.min(self.units.len()), r.end.min(self.units.len()));
+        let rep: Vec<u16> = replacement.encode_utf16().collect();
+        let preserve_cr = self.units.last() == Some(&0x000D) && end == self.units.len();
+        let rep_end = if preserve_cr && end > 0 && rep.last() != Some(&0x000D) {
+            end - 1
+        } else {
+            end
+        };
+        let rep_start = start.min(rep_end);
+        let inherit = self.bold.get(rep_start).copied().unwrap_or(false);
+        self.units.splice(rep_start..rep_end, rep.iter().copied());
+        self.bold
+            .splice(rep_start..rep_end, std::iter::repeat_n(inherit, rep.len()));
+        let new_end = rep_start + rep.len() + (end - rep_end);
+        if let Some(rm) = self.ranges.get_mut(&range_id) {
+            rm.start = rep_start;
+            rm.end = new_end;
+        }
+        Ok(())
+    }
+
+    fn invoke_document(
+        &mut self,
+        member: &str,
+        kind: InvokeKind,
+        args: &[HostValue],
+    ) -> Result<HostValue, HostError> {
+        if member.eq_ignore_ascii_case("Range") {
+            if !matches!(kind, InvokeKind::Method | InvokeKind::PropertyGet) || args.len() != 2 {
+                return Err(HostError::InvalidArgs(
+                    "Range expects (start, end)".to_owned(),
+                ));
+            }
+            let start = Self::long_of(&args[0])?;
+            let end = Self::long_of(&args[1])?;
+            let doc_len = i64::try_from(self.units.len()).expect("doc length fits i64");
+            if start < 0 || start >= doc_len || end < start || end > doc_len {
+                return Err(HostError::Vba {
+                    number: 4608,
+                    message: "Value out of range".to_owned(),
+                });
+            }
+            let oid = self.next_id;
+            self.next_id += 1;
+            self.ranges.insert(
+                oid,
+                WordRange {
+                    object_id: oid,
+                    generation: self.doc_generation,
+                    start: usize::try_from(start).expect("non-negative"),
+                    end: usize::try_from(end).expect("non-negative"),
+                },
+            );
+            let h = HostHandle {
+                session_id: self.session_id,
+                object_id: oid,
+                generation: self.doc_generation,
+            };
+            self.live.lock().unwrap().insert(h);
+            return Ok(HostValue::Object(h));
+        }
+        if member.eq_ignore_ascii_case("Close") && kind == InvokeKind::Method {
+            self.closed = true;
+            self.doc_generation += 1;
+            return Ok(HostValue::Empty);
+        }
+        if member.eq_ignore_ascii_case("Echo") {
+            if let Some(v) = args.first() {
+                self.seen_values.push(v.clone());
+                return Ok(v.clone());
+            }
+            return Ok(HostValue::Empty);
+        }
+        Err(HostError::Denied(format!(
+            "denied Document member: {member}"
+        )))
+    }
+
+    fn invoke_range(
+        &mut self,
+        receiver: HostHandle,
+        member: &str,
+        kind: InvokeKind,
+        args: &[HostValue],
+    ) -> Result<HostValue, HostError> {
+        let r = self
+            .ranges
+            .get(&receiver.object_id)
+            .ok_or(HostError::StaleHandle)?;
+        if r.generation != receiver.generation {
+            return Err(HostError::StaleHandle);
+        }
+        let (rid, start, end) = (r.object_id, r.start, r.end);
+        if member.eq_ignore_ascii_case("Text") || member.is_empty() {
+            return match kind {
+                InvokeKind::PropertyGet => {
+                    let slice = &self.units[start..end.min(self.units.len())];
+                    Ok(HostValue::String(String::from_utf16_lossy(slice)))
+                }
+                InvokeKind::PropertyLet => {
+                    let Some(HostValue::String(text)) = args.first() else {
+                        return Err(HostError::InvalidArgs("Text expects String".to_owned()));
+                    };
+                    self.replace_range(rid, text)?;
+                    Ok(HostValue::Empty)
+                }
+                _ => Err(HostError::InvalidArgs(
+                    "invalid access to Range.Text".to_owned(),
+                )),
+            };
+        }
+        if member.eq_ignore_ascii_case("Font") && kind == InvokeKind::PropertyGet {
+            let oid = self.next_id;
+            self.next_id += 1;
+            self.fonts.insert(
+                oid,
+                WordFont {
+                    generation: self.doc_generation,
+                    range_id: rid,
+                },
+            );
+            let h = HostHandle {
+                session_id: self.session_id,
+                object_id: oid,
+                generation: self.doc_generation,
+            };
+            self.live.lock().unwrap().insert(h);
+            return Ok(HostValue::Object(h));
+        }
+        Err(HostError::Denied(format!("denied Range member: {member}")))
+    }
+
+    fn invoke_font(
+        &mut self,
+        receiver: HostHandle,
+        member: &str,
+        kind: InvokeKind,
+        args: &[HostValue],
+    ) -> Result<HostValue, HostError> {
+        let font = self
+            .fonts
+            .get(&receiver.object_id)
+            .ok_or(HostError::StaleHandle)?;
+        if font.generation != receiver.generation {
+            return Err(HostError::StaleHandle);
+        }
+        let range = self
+            .ranges
+            .get(&font.range_id)
+            .ok_or(HostError::StaleHandle)?;
+        let (start, end) = (range.start, range.end.min(self.bold.len()));
+        if member.eq_ignore_ascii_case("Bold") {
+            return match kind {
+                InvokeKind::PropertyGet => {
+                    let any_true = self.bold[start..end].iter().any(|&b| b);
+                    let any_false = self.bold[start..end].iter().any(|&b| !b);
+                    let val = if any_true && any_false {
+                        9_999_999
+                    } else if any_true {
+                        -1
+                    } else {
+                        0
+                    };
+                    Ok(HostValue::Long(val))
+                }
+                InvokeKind::PropertyLet => {
+                    let flag = match args.first() {
+                        Some(HostValue::Bool(b)) => *b,
+                        Some(HostValue::Long(n)) => *n != 0,
+                        _ => return Err(HostError::InvalidArgs("Bold expects Bool".to_owned())),
+                    };
+                    for is_bold in &mut self.bold[start..end] {
+                        *is_bold = flag;
+                    }
+                    Ok(HostValue::Empty)
+                }
+                _ => Err(HostError::InvalidArgs(
+                    "invalid access to Font.Bold".to_owned(),
+                )),
+            };
+        }
+        Err(HostError::Denied(format!("denied Font member: {member}")))
+    }
+}
+
+impl Host for MockWordHost {
+    fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    fn roots(&self) -> &[&str] {
+        &["ActiveDocument"]
+    }
+
+    fn get_root(&mut self, name: &str) -> Result<HostHandle, HostError> {
+        assert!(!self.panic_next, "boom inside get_root");
+        if name.eq_ignore_ascii_case("ActiveDocument") {
+            if self.closed {
+                return Err(HostError::StaleHandle);
+            }
+            let sid = if self.forge_foreign {
+                self.session_id + 999
+            } else {
+                self.session_id
+            };
+            let h = HostHandle {
+                session_id: sid,
+                object_id: 1,
+                generation: self.doc_generation,
+            };
+            if !self.forge_foreign {
+                self.live.lock().unwrap().insert(h);
+            }
+            return Ok(h);
+        }
+        Err(HostError::Denied(format!("root not permitted: {name}")))
+    }
+
+    fn invoke(
+        &mut self,
+        receiver: HostHandle,
+        member: &str,
+        kind: InvokeKind,
+        args: &[HostValue],
+    ) -> Result<HostValue, HostError> {
+        self.check_handle(receiver)?;
+        if receiver.object_id == 1 {
+            return self.invoke_document(member, kind, args);
+        }
+        if self.ranges.contains_key(&receiver.object_id) {
+            return self.invoke_range(receiver, member, kind, args);
+        }
+        if self.fonts.contains_key(&receiver.object_id) {
+            return self.invoke_font(receiver, member, kind, args);
+        }
+        Err(HostError::StaleHandle)
+    }
+
+    fn release_handle(&mut self, handle: HostHandle) {
+        if handle.session_id == self.session_id && handle.object_id != 0 {
+            if !self.live.lock().unwrap().remove(&handle) {
+                *self.double_releases.lock().unwrap() += 1;
+            }
+            self.fonts.remove(&handle.object_id);
+            let active_ranges: Vec<u32> = self.fonts.values().map(|f| f.range_id).collect();
+            if handle.object_id != 1 && !active_ranges.contains(&handle.object_id) {
+                self.ranges.remove(&handle.object_id);
+            }
+        }
+    }
+}
+
+#[test]
+fn word_macro_edits_text_and_bold_and_releases_handles() {
+    let source = b"Option Explicit\n\
+Public Sub Main()\n\
+    Dim part As Object\n\
+    Set part = ActiveDocument.Range(0, 5)\n\
+    part.Text = \"Done\"\n\
+    Set part = ActiveDocument.Range(0, 4)\n\
+    part.Font.Bold = True\n\
+    Debug.Print ActiveDocument.Range(0, 4).Text & \"|\" & ActiveDocument.Range(0, 4).Font.Bold\n\
+End Sub\n";
+    let mut host = MockWordHost::new(7, "draft\r");
+    let modules = [ModuleSource::standard("Main.bas", source)];
+    let out = Engine::default()
+        .run_with_host(&modules, "Main", &mut host)
+        .unwrap();
+    assert_eq!(out.printed, "Done|-1\n");
+    assert_eq!(host.text(), "Done\r");
+    assert_eq!(host.bold_mask(), "bbbb-");
+    assert_eq!(host.live.lock().unwrap().len(), 0);
+    assert_eq!(*host.double_releases.lock().unwrap(), 0);
+}
+
+#[test]
+fn host_vba_error_is_catchable_and_stale_or_denied_stop_the_run() {
+    let vba_err = b"Public Sub Main()\n\
+On Error Resume Next\n\
+ActiveDocument.Range(0, 99).Text = \"x\"\n\
+Debug.Print Err.Number & \":\" & Err.Description\n\
+End Sub\n";
+    let mut host = MockWordHost::new(1, "draft\r");
+    let modules = [ModuleSource::standard("Main.bas", vba_err)];
+    let out = Engine::default()
+        .run_with_host(&modules, "Main", &mut host)
+        .unwrap();
+    assert_eq!(out.printed, "4608:Value out of range\n");
+    assert_eq!(host.live.lock().unwrap().len(), 0);
+    assert_eq!(*host.double_releases.lock().unwrap(), 0);
+
+    let stale = b"Public Sub Main()\n\
+Dim r As Object\n\
+Set r = ActiveDocument.Range(0, 5)\n\
+ActiveDocument.Close\n\
+On Error Resume Next\n\
+r.Text = \"late\"\n\
+Debug.Print \"never\"\n\
+End Sub\n";
+    let mut host = MockWordHost::new(2, "draft\r");
+    let err = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", stale)],
+            "Main",
+            &mut host,
+        )
+        .unwrap_err();
+    assert_eq!(err.status, Status::Limit);
+    assert!(err.to_string().contains("VB4002"), "{err}");
+    assert_eq!(host.live.lock().unwrap().len(), 0);
+    assert_eq!(*host.double_releases.lock().unwrap(), 0);
+
+    let denied = b"Public Sub Main()\n\
+On Error Resume Next\n\
+ActiveDocument.SaveAs \"x.docx\"\n\
+Debug.Print \"never\"\n\
+End Sub\n";
+    let mut host = MockWordHost::new(3, "draft\r");
+    let err = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", denied)],
+            "Main",
+            &mut host,
+        )
+        .unwrap_err();
+    assert_eq!(err.status, Status::Limit);
+    assert!(err.to_string().contains("VB4001"), "{err}");
+    assert_eq!(host.live.lock().unwrap().len(), 0);
+    assert_eq!(*host.double_releases.lock().unwrap(), 0);
+}
+
+#[test]
+fn limit_stop_and_session_drop_release_all_handles() {
+    let spin = b"Public Sub Main()\n\
+Dim a As Object, b As Object\n\
+Set a = ActiveDocument.Range(0, 2)\n\
+Set b = ActiveDocument.Range(2, 4)\n\
+Do\n\
+Loop\n\
+End Sub\n";
+    let mut host = MockWordHost::new(10, "draft\r");
+    let engine = Engine::new(Limits {
+        instructions: 5000,
+        ..Limits::default()
+    });
+    let err = engine
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", spin)],
+            "Main",
+            &mut host,
+        )
+        .unwrap_err();
+    assert_eq!(err.status, Status::Limit);
+    assert!(err.to_string().contains("VB5002"), "{err}");
+    assert_eq!(host.next_id, 4);
+    assert_eq!(host.live.lock().unwrap().len(), 0);
+    assert_eq!(*host.double_releases.lock().unwrap(), 0);
+
+    let keep = b"Private held As Object\n\
+Public Sub Hold()\n\
+Set held = ActiveDocument.Range(0, 5)\n\
+End Sub\n\
+Public Function ReadText() As String\n\
+ReadText = held.Text\n\
+End Function\n";
+    let owned_host = MockWordHost::new(11, "saved\r");
+    let live = Arc::clone(&owned_host.live);
+    let double_releases = Arc::clone(&owned_host.double_releases);
+    let mut session = Engine::default()
+        .open_session_with_host(&[ModuleSource::standard("Main.bas", keep)], owned_host)
+        .unwrap();
+    session.call("Hold", &[]).unwrap();
+    let out = session.call("ReadText", &[]).unwrap();
+    assert_eq!(out.value.map(|v| v.text).as_deref(), Some("saved"));
+    assert!(!live.lock().unwrap().is_empty());
+    drop(session);
+    assert_eq!(live.lock().unwrap().len(), 0);
+    assert_eq!(*double_releases.lock().unwrap(), 0);
+}
+
+#[test]
+fn forged_handle_missing_root_and_callback_panic_fail_safely() {
+    let basic = b"Public Sub Main()\n\
+ActiveDocument.Range(0, 1).Text = \"X\"\n\
+End Sub\n";
+    let mut host = MockWordHost::new(20, "draft\r");
+    host.forge_foreign = true;
+    let err = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", basic)],
+            "Main",
+            &mut host,
+        )
+        .unwrap_err();
+    assert_eq!(err.status, Status::Limit);
+    assert!(err.to_string().contains("VB4002"), "{err}");
+
+    let missing_root = b"Option Explicit\n\
+Public Sub Main()\n\
+OtherApp.Run\n\
+End Sub\n";
+    let mut host = MockWordHost::new(21, "draft\r");
+    let err = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", missing_root)],
+            "Main",
+            &mut host,
+        )
+        .unwrap_err();
+    assert_eq!(err.status, Status::Invalid);
+    assert!(err.to_string().contains("VB2103"), "{err}");
+
+    let mut host = MockWordHost::new(22, "draft\r");
+    host.panic_next = true;
+    let err = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", basic)],
+            "Main",
+            &mut host,
+        )
+        .unwrap_err();
+    assert_eq!(err.status, Status::Limit);
+    assert!(err.to_string().contains("panicked"), "{err}");
+}
+
+#[test]
+fn all_host_value_variants_round_trip() {
+    let source = b"Public Sub Main()\n\
+Dim b As Byte, i As Integer, l As Long, c As Currency, dt As Date, d As Double\n\
+Dim bl As Boolean, vEmpty, vNull, o As Object\n\
+b = 200: i = -42: l = 100000: c = CCur(12.3456): dt = 45000.5: d = 3.25: bl = True\n\
+vNull = Null: Set o = Nothing\n\
+Debug.Print ActiveDocument.Echo(vEmpty) = Empty\n\
+Debug.Print IsNull(ActiveDocument.Echo(vNull))\n\
+Debug.Print ActiveDocument.Echo(bl) & \"|\" & ActiveDocument.Echo(b) & \"|\" & ActiveDocument.Echo(i) & \"|\" & ActiveDocument.Echo(l)\n\
+Debug.Print ActiveDocument.Echo(c) & \"|\" & CDbl(ActiveDocument.Echo(dt)) & \"|\" & ActiveDocument.Echo(d) & \"|\" & ActiveDocument.Echo(\"hi\")\n\
+Debug.Print ActiveDocument.Echo(o) Is Nothing\n\
+End Sub\n";
+    let mut host = MockWordHost::new(30, "draft\r");
+    let out = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", source)],
+            "Main",
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(
+        out.printed,
+        "True\nTrue\nTrue|200|-42|100000\n12.3456|45000.5|3.25|hi\nTrue\n"
+    );
+    assert_eq!(
+        host.seen_values,
+        vec![
+            HostValue::Empty,
+            HostValue::Null,
+            HostValue::Bool(true),
+            HostValue::Byte(200),
+            HostValue::Int(-42),
+            HostValue::Long(100_000),
+            HostValue::Currency(123_456),
+            HostValue::Date(45_000.5),
+            HostValue::Double(3.25),
+            HostValue::String("hi".to_owned()),
+            HostValue::Nothing,
+        ]
+    );
+}

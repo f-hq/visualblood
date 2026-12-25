@@ -163,7 +163,7 @@ pub struct CallRecord {
     pub operation: str,
     pub receiver: str,
     pub member: str,
-    pub call_kind: engine.HostCallKind,
+    pub call_kind: engine.InvokeKind,
     pub args_summary: str,
     pub ok: bool,
     pub outcome: str,
@@ -186,9 +186,14 @@ priv enum ReceiverKind {
 priv fn format_val_summary(v: engine.HostValue) -> str {
     match v {
         .Empty => "Empty",
+        .Null => "Null",
         .Bool(true) => "True",
         .Bool(false) => "False",
+        .Byte(b) => "$b",
+        .Integer(n) => "$n",
         .Long(n) => "$n",
+        .Currency(raw) => "$raw",
+        .Date(d) => "$d",
         .Double(x) => "$x",
         .Str(s) => "\"$s\"",
         .Obj(h) => "Obj#${h.object_id}g${h.generation}",
@@ -314,7 +319,7 @@ priv fn record_call(
     operation: str,
     receiver: str,
     member: str,
-    call_kind: engine.HostCallKind,
+    call_kind: engine.InvokeKind,
     args_summary: str,
     ok: bool,
     outcome: str,
@@ -395,7 +400,11 @@ priv fn resolve_receiver(h: MockWordHost, receiver: engine.HostHandle) -> Result
 priv fn long_of(v: engine.HostValue) -> Result<i32, engine.HostError> {
     let converted = match v {
         .Long(n) => return .Ok(n),
+        .Byte(b) => return .Ok(b.to_i32()),
+        .Integer(n) => return .Ok(n.to_i32()),
         .Bool(b) => engine.vba_clng(.Bool(b)),
+        .Currency(raw) => engine.vba_clng(.Currency(raw)),
+        .Date(d) => engine.vba_clng(.Date(d)),
         .Double(x) => engine.vba_clng(.Double(x)),
         .Str(s) => engine.vba_clng(.Str(s.clone())),
         _ => return .Err(.VbaError { number: VBA_TYPE_MISMATCH, message: "Type mismatch" }),
@@ -486,7 +495,7 @@ priv fn replace_units_preserving_mark(
 priv fn invoke_document(
     mut h: MockWordHost,
     member: str,
-    call_kind: engine.HostCallKind,
+    call_kind: engine.InvokeKind,
     args: [engine.HostValue],
 ) -> Result<engine.HostValue, engine.HostError> {
     if ascii_eq_ci(member, "Range") {
@@ -535,7 +544,7 @@ priv fn invoke_range(
     mut h: MockWordHost,
     range_index: u64,
     member: str,
-    call_kind: engine.HostCallKind,
+    call_kind: engine.InvokeKind,
     args: [engine.HostValue],
 ) -> Result<engine.HostValue, engine.HostError> {
     // Text is the default member of a Range.
@@ -608,7 +617,7 @@ priv fn invoke_font(
     mut h: MockWordHost,
     range_index: u64,
     member: str,
-    call_kind: engine.HostCallKind,
+    call_kind: engine.InvokeKind,
     args: [engine.HostValue],
 ) -> Result<engine.HostValue, engine.HostError> {
     if ascii_eq_ci(member, "Bold") {
@@ -643,6 +652,8 @@ priv fn invoke_font(
             let flag = match args[0] {
                 .Bool(b) => b,
                 // `Bold = 1` and `Bold = -1` are True, and 0 is False. Toggling is not supported.
+                .Byte(b) if b <= 1u8 => b != 0u8,
+                .Integer(n) if n >= -1i16 && n <= 1i16 => n != 0i16,
                 .Long(n) if n >= -1i32 && n <= 1i32 => n != 0i32,
                 _ => return .Err(.InvalidArgs { message: "Font.Bold expects Boolean" }),
             }
@@ -660,7 +671,7 @@ priv fn invoke_font(
     .Err(.Denied { message: "member not permitted on Font: $member" })
 }
 
-impl engine.HostBridge for MockWordHost {
+impl engine.Host for MockWordHost {
     fn host_session_id(h: MockWordHost) -> u64 {
         h.session_id
     }
@@ -696,7 +707,7 @@ impl engine.HostBridge for MockWordHost {
         mut h: MockWordHost,
         receiver: engine.HostHandle,
         member: str,
-        call_kind: engine.HostCallKind,
+        call_kind: engine.InvokeKind,
         args: [engine.HostValue],
     ) -> Result<engine.HostValue, engine.HostError> {
         let recv_label = format_handle(receiver)

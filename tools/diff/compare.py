@@ -684,7 +684,7 @@ def render_scorecard(report: dict[str, Any]) -> str:
             lines.append(f"- **Source SHA-256:** `{short_exp}` (unchecked)")
 
     verdict_label = {
-        "matched": "PASS — 100% Faithfully Cursed",
+        "matched": "PASS",
         "mismatched": "FAIL — Parity Divergence Detected",
         "truncated_row": "FAIL — Truncated Output",
         "duplicate_row": "FAIL — Duplicate Probe ID",

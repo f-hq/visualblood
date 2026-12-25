@@ -136,6 +136,113 @@ impl<'a> ModuleSource<'a> {
     }
 }
 
+/// How a host member is accessed (COM `INVOKEKIND`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvokeKind {
+    /// A call statement (`Method`).
+    Method,
+    /// Reading a property or calling a method that returns a value.
+    PropertyGet,
+    /// Assigning a value property (`PropertyLet`).
+    PropertyLet,
+    /// Assigning an object property (`Set x = ...`).
+    PropertySet,
+}
+
+/// Identifies one host object inside a session and generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HostHandle {
+    /// Session identifier that owns this handle.
+    pub session_id: u64,
+    /// Object identifier unique within the session.
+    pub object_id: u32,
+    /// Generation bumped when the object is invalidated or closed.
+    pub generation: u32,
+}
+
+/// A value crossing the boundary between VBA and a [`Host`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostValue {
+    /// Uninitialized `Empty` Variant.
+    Empty,
+    /// VBA `Null`.
+    Null,
+    /// VBA `Boolean`.
+    Bool(bool),
+    /// VBA `Byte` (`0..=255`).
+    Byte(u8),
+    /// VBA `Integer` (`i16`).
+    Int(i16),
+    /// VBA `Long` (`i32`).
+    Long(i32),
+    /// VBA `Currency`, scaled by 10,000.
+    Currency(i64),
+    /// VBA `Date` serial number.
+    Date(f64),
+    /// VBA `Double`.
+    Double(f64),
+    /// UTF-8 `String`.
+    String(String),
+    /// An object handle owned by the host.
+    Object(HostHandle),
+    /// VBA `Nothing`.
+    Nothing,
+}
+
+/// Error returned by a [`Host`] callback. Only [`HostError::Vba`] reaches `On Error`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostError {
+    /// Policy denial: stops the run with `VB4001`.
+    Denied(String),
+    /// The handle was invalidated or belongs to another session (`VB4002`).
+    StaleHandle,
+    /// Unknown global root name (`VB4001`).
+    UnknownRoot(String),
+    /// Unknown member name (`VB4001`).
+    UnknownMember(String),
+    /// Unsupported call kind or argument shape (`VB4003`).
+    InvalidArgs(String),
+    /// Application-level VBA error exposed to `On Error`.
+    Vba {
+        /// Microsoft VBA or application error number.
+        number: i32,
+        /// Human-readable error description.
+        message: String,
+    },
+}
+
+/// Application object model exposed to VBA macros.
+pub trait Host: Send {
+    /// Session identifier that every handle returned by this host must carry.
+    fn session_id(&self) -> u64;
+
+    /// Global root names available to macros (for example, `["ActiveDocument"]`).
+    fn roots(&self) -> &[&str];
+
+    /// Resolves a global root name to a handle.
+    ///
+    /// # Errors
+    /// Returns a [`HostError`] when the root is unknown, denied, or closed.
+    fn get_root(&mut self, name: &str) -> Result<HostHandle, HostError>;
+
+    /// Dispatches a member call on `receiver`.
+    /// An empty `member` denotes the object's default member. For [`InvokeKind::PropertyLet`]
+    /// and [`InvokeKind::PropertySet`], the assigned value is the last element of `args`.
+    ///
+    /// # Errors
+    /// Returns a [`HostError`] on denial, stale handle, invalid arguments, or VBA error.
+    fn invoke(
+        &mut self,
+        receiver: HostHandle,
+        member: &str,
+        kind: InvokeKind,
+        args: &[HostValue],
+    ) -> Result<HostValue, HostError>;
+
+    /// Releases a handle that the program no longer references.
+    fn release_handle(&mut self, handle: HostHandle);
+}
+
 /// `VarType` of a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -150,6 +257,10 @@ pub enum ValueKind {
     Long,
     /// A 64-bit floating point number.
     Double,
+    /// A fixed-point currency value scaled by 10,000.
+    Currency,
+    /// A COM/Excel serial date.
+    Date,
     /// Text.
     String,
     /// An object, or `Nothing`.
@@ -158,6 +269,8 @@ pub enum ValueKind {
     Error,
     /// `True` or `False`.
     Boolean,
+    /// An unsigned 8-bit integer (`0..=255`).
+    Byte,
     /// A `VarType` number that this version of the wrapper does not know.
     Other(i32),
 }
@@ -170,10 +283,13 @@ impl ValueKind {
             2 => Self::Integer,
             3 => Self::Long,
             5 => Self::Double,
+            6 => Self::Currency,
+            7 => Self::Date,
             8 => Self::String,
             9 => Self::Object,
             10 => Self::Error,
             11 => Self::Boolean,
+            17 => Self::Byte,
             other => Self::Other(other),
         }
     }
@@ -251,6 +367,34 @@ impl Engine {
     /// Fails as [`Engine::check`] does, and when the project has no modules.
     pub fn open_project(&self, modules: &[ModuleSource<'_>]) -> Result<Session, Failure> {
         SessionHandle::open_project(modules, &self.limits).map(|handle| Session { handle })
+    }
+
+    /// Compiles a project against `host` and opens a session that retains ownership of `host`
+    /// until the session is dropped (after releasing every live host handle).
+    ///
+    /// # Errors
+    /// Fails as [`Engine::open_project`] does, and when the project references a global root that
+    /// `host.roots()` does not offer.
+    pub fn open_session_with_host<H: Host + 'static>(
+        &self,
+        modules: &[ModuleSource<'_>],
+        host: H,
+    ) -> Result<Session, Failure> {
+        SessionHandle::open_with_host(modules, &self.limits, host).map(|handle| Session { handle })
+    }
+
+    /// Compiles a project against `host`, runs `entry` (or `Sub Main` when empty) in fresh state,
+    /// releases every acquired host handle before returning, and closes the session.
+    ///
+    /// # Errors
+    /// Fails as [`Engine::run_entry`] does, and on host denials, stale handles, or root mismatches.
+    pub fn run_with_host<H: Host>(
+        &self,
+        modules: &[ModuleSource<'_>],
+        entry: &str,
+        host: &mut H,
+    ) -> Result<Output, Failure> {
+        Handle::run_with_host(modules, entry, &self.limits, host).map(|r| r.run_output())
     }
 }
 

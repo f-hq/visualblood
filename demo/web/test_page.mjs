@@ -281,7 +281,7 @@ async function welcome() {
   await page.reads("2,118 lines, right. ");
   await page.reads("676,500, right. ");
   await page.shot("welcome-speed");
-  await tab(page, "Faithfully Cursed", [
+  await tab(page, "VBA Quirks", [
     ["CInt(2.5) and CInt(3.5)", "2 and 4", "MATCH"], ["CInt(True)", "-1", "MATCH"], ["Null + 1", "<Null>", "MATCH"],
     ["ByRef and (x)", "11 and 10", "MATCH"], ["2000 * 365", "Error 6", "MATCH"], [`UCase("\u00e9")`, "\u00c9", "MATCH"],
   ]);
@@ -511,7 +511,7 @@ async function phone() {
   ]);
   await page.eval("window.opened = []");
   await page.shot("phone-welcome-speed");
-  await tab(page, "Cursed", [["CInt(True)", "MATCH"]]);
+  await tab(page, "Quirks", [["CInt(True)", "MATCH"]]);
   await page.shot("phone-welcome-cursed");
   await tab(page, "Sandbox", [["Loop forever", "VB5002"]]);
   await page.shot("phone-welcome-sandbox");

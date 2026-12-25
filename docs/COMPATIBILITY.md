@@ -2,7 +2,7 @@
 
 ## TL;DR
 
-Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 138 test cases and 12 probes it gives the same results as Microsoft Excel, on 24 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
+Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 156 test cases and 12 VBA quirk probes it gives the same results as Microsoft Excel, on 26 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
 Those results cover 64-bit VBA 7.1 and VBScript only. For 32-bit VBA, VBA 6 and VB6 no Microsoft product was at hand, so their rules follow the documentation.
 A real macro often uses something that is missing. It then stops before it runs, with exit code 6 and the name of the feature. The engine knows [every name of the VBA library](#names-of-the-library), also those that it cannot run.
 
@@ -21,8 +21,8 @@ A measured feature matches in the cases that were tried. Other uses of it can st
 
 | Reference | Version | Recorded results |
 |---|---|---|
-| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [138 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 probes](../tests/probes/observations/vba71-win64-excel-en-SG.json), [letters](../tests/fixtures/letters/pairs.json) |
-| Windows Script Host, 64 bits | VBScript 10.0.26100.8457 | [24 scripts](../tests/conformance/observations/vbscript-win64-en-SG.json) |
+| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [156 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 VBA quirk probes](../tests/probes/observations/vba71-win64-excel-en-SG.json), [letters](../tests/fixtures/letters/pairs.json) |
+| Windows Script Host, 64 bits | VBScript 10.0.26100.8457 | [26 scripts](../tests/conformance/observations/vbscript-win64-en-SG.json) |
 | Microsoft Word, 64 bits | 16.0.20729.20116 | [35 scenarios](../tests/host/observations/word-win64-en-SG.json) |
 
 All of them ran on one Windows 11 machine with the locale en-SG. The [test guide](TESTING.md) describes how a result is recorded.
@@ -49,6 +49,7 @@ One engine runs all dialects. `--dialect` and `--target` select the profile. The
 | Several modules, module-level variables | Measured, 2 | Prediction only | Prediction only | Prediction only | Unsupported, one file |
 | `Static`, `Collection`, events | Measured, 9 | Prediction only | Prediction only | Prediction only | Not in the language |
 | `#If`, `LongLong`, `LongPtr` and its size | Measured, 2 | Prediction only | Prediction only | Prediction only | Not in the language |
+| `Byte`, `Currency`, `Date`, `Enum`, `Type` (UDT), `Option Compare`, `Then:` | Measured, 18 cases | Prediction only | Prediction only | Prediction only | Measured for `Byte`, `Currency`, `Date` |
 | `Declare` | Prediction only. The call is denied | The same | The same | The same | Not in the language |
 | `GoTo` and line labels | Prediction only | Prediction only | Prediction only | Prediction only | Not in the language |
 | Code outside of procedures, `WScript.Echo` | Not in the language | Not in the language | Not in the language | Not in the language | Measured |
@@ -60,20 +61,20 @@ For `vba71` win32, `vba6` and `vb6`, ten [fixtures](../tests/fixtures/profiles/e
 
 ### Unsupported in every dialect that has it
 
-- Types `Currency`, `Date`, `Byte` and `Decimal`, date literals, `Enum`, `Type` and fixed-length strings.
+- Type `Decimal`, date literals, and fixed-length strings.
 - `ParamArray` parameters.
 - `Implements`, and classes with a default instance.
-- `Option Compare`, `GoSub`, `LSet`, `Mid` as a statement, `DefInt`, and type characters after a name, as in `a%`.
+- `GoSub`, `LSet`, `Mid` as a statement, `DefInt`, and type characters after a name, as in `a%`.
 - `AddressOf`, and forms and controls of any kind.
 - In VBScript: `Execute`, `Eval`, `RegExp`, `CreateObject`, and every member of `WScript` except `Echo`.
 - VB5 and earlier, VB.NET and QuickBASIC are not planned for this engine.
 
 ## Library functions
 
-These work in all dialects: `Abs`, `Array`, `Asc`, `AscW`, `Atn`, `CBool`, `CDbl`, `Chr`, `ChrW`, `CInt`, `CLng`, `Cos`, `CSng`, `CStr`, `Exp`, `Fix`, `InStr`, `InStrRev`, `Int`, `IsArray`, `IsEmpty`, `IsNull`, `IsObject`, `Join`, `LBound`, `LCase`, `Left`, `Len`, `Log`, `LTrim`, `Mid`, `Randomize`, `Replace` with three arguments, `Right`, `Rnd`, `Round`, `RTrim`, `Sgn`, `Sin`, `Space`, `Split`, `Sqr`, `String`, `StrReverse`, `Tan`, `Trim`, `TypeName`, `UBound`, `UCase` and `VarType`. `InStr` and `InStrRev` take `vbTextCompare`.
+These work in all dialects: `Abs`, `Array`, `Asc`, `AscW`, `Atn`, `CBool`, `CByte`, `CCur`, `CDate`, `CDbl`, `Chr`, `ChrW`, `CInt`, `CLng`, `Cos`, `CSng`, `CStr`, `Exp`, `Fix`, `Hex`, `InStr`, `InStrRev`, `Int`, `IsArray`, `IsDate`, `IsEmpty`, `IsNull`, `IsNumeric`, `IsObject`, `Join`, `LBound`, `LCase`, `Left`, `Len`, `Log`, `LTrim`, `Mid`, `Randomize`, `Replace` with three arguments, `Right`, `Rnd`, `Round`, `RTrim`, `Sgn`, `Sin`, `Space`, `Split`, `Sqr`, `StrComp`, `String`, `StrReverse`, `Tan`, `Trim`, `TypeName`, `UBound`, `UCase`, `Val` and `VarType`. `InStr`, `InStrRev` and `StrComp` take `vbTextCompare`, and `Option Compare Binary` / `Text` sets the module default.
 VBA also has `CVar`, `CVErr`, `IIf`, `IsError`, `IsMissing` and `Str`. `CLngLng` works in 64-bit VBA and `CLngPtr` in VBA 7. A script that calls one of these gets Error 13, or Error 500 with `Option Explicit`, as in `cscript.exe`.
 
-All other library functions are unsupported. Macros often need these: `CByte`, `CCur`, `CDate`, `DateAdd`, `Filter`, `Format`, `Hex`, `IsDate`, `IsNumeric`, `MsgBox`, `Now`, `StrComp`, `StrConv`, `Timer` and `Val`.
+All other library functions are unsupported. Macros often need these: `DateAdd`, `Filter`, `Format`, `MsgBox`, `Now`, `StrConv` and `Timer`.
 
 **Constants.** All 272 constants of the VBA library, such as `vbTextCompare` and `vbYes`, have the value and the `VarType` that Excel gives them. VBScript has its own set, and its values were recorded with `cscript.exe`.
 
@@ -117,7 +118,7 @@ A host gives a program objects such as `ActiveDocument`.
 | Other objects of Word | | Unsupported |
 | Excel, Access, PowerPoint and Outlook objects | | Unsupported |
 | Running inside Office, or driving Office from outside | | Unsupported |
-| A host written by an application | Any object, through the Blood trait `HostBridge` | Prediction only. Not offered in C, Rust or WebAssembly |
+| A host written by an application | Any object, through Blood `trait Host`, C `vb_host` (`vb_session_open_with_host` / `vb_run_with_host`), and Rust `trait Host` (`Engine::open_session_with_host` / `Engine::run_with_host`) | Prediction only. Not offered in WebAssembly yet |
 
 | Office file | Label |
 |---|---|
@@ -329,12 +330,12 @@ The other builds and checks:
 | Build | One procedure | Projects with classes | Sessions | Host objects | Dialects |
 |---|---|---|---|---|---|
 | `vb` program | Yes | Yes | No | No | All |
-| C library, ABI version 2 | Yes | Yes | Yes | No | 64-bit VBA 7.1 |
-| Rust crate 0.2.0 | Yes | Yes | Yes | No | 64-bit VBA 7.1 |
+| C library, ABI version 2 | Yes | Yes | Yes | Yes (`vb_host`) | 64-bit VBA 7.1 |
+| Rust crate 0.2.0 | Yes | Yes | Yes | Yes (`trait Host`) | 64-bit VBA 7.1 |
 | WebAssembly module, interface 5 | Yes | Yes | Yes | No | 64-bit VBA 7.1 |
 | Desktop, `vb98.wasm` or [a native program](#the-desktop-without-a-browser) | Yes | No | For its games | No | 64-bit VBA 7.1 |
 
-The first four ran the same 145 programs: the 138 Excel cases, the probes and 6 programs that must fail. Exit code, output and error text were the same bytes in all of them.
+The first four ran the same 145 programs: the 138 Excel cases of that run, the VBA quirk probes and 6 programs that must fail. Exit code, output and error text were the same bytes in all of them.
 A session keeps module-level variables from call to call. Its arguments go in as text, and a parameter must be `ByVal`.
 The limits have the same defaults everywhere. JavaScript can change the instruction limit only, `vb` that one and the memory, and C and Rust all five.
 

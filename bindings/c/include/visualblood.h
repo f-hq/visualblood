@@ -61,6 +61,35 @@ typedef struct vb_session vb_session;
 #define VB_MODULE_STANDARD 0u /* A standard module, as in a .bas file. */
 #define VB_MODULE_CLASS 1u    /* A class module, as in a .cls file. */
 
+/* Values of vb_host_invoke_fn's `kind` parameter (COM INVOKEKIND). */
+#define VB_INVOKE_METHOD 0u
+#define VB_INVOKE_PROPERTY_GET 1u
+#define VB_INVOKE_PROPERTY_LET 2u
+#define VB_INVOKE_PROPERTY_SET 3u
+
+/* Value tags for vb_host_value.kind. */
+#define VB_HOST_VAL_EMPTY 0u
+#define VB_HOST_VAL_NULL 1u
+#define VB_HOST_VAL_BOOL 2u
+#define VB_HOST_VAL_INT 3u
+#define VB_HOST_VAL_LONG 4u
+#define VB_HOST_VAL_DOUBLE 5u
+#define VB_HOST_VAL_BYTE 6u
+#define VB_HOST_VAL_CURRENCY 7u /* Scaled by 10,000 (exact 64-bit fixed-point). */
+#define VB_HOST_VAL_DATE 8u     /* COM/Excel serial date (IEEE 754 double). */
+#define VB_HOST_VAL_STRING 9u   /* UTF-8 slice in `str_data`/`str_len`. */
+#define VB_HOST_VAL_OBJECT 10u  /* Host handle in `obj`. */
+#define VB_HOST_VAL_NOTHING 11u
+
+/* Error codes returned by host callbacks. Only VB_HOST_ERR_VBA reaches `On Error`. */
+#define VB_HOST_ERR_OK 0u
+#define VB_HOST_ERR_DENIED 1u
+#define VB_HOST_ERR_STALE_HANDLE 2u
+#define VB_HOST_ERR_UNKNOWN_ROOT 3u
+#define VB_HOST_ERR_UNKNOWN_MEMBER 4u
+#define VB_HOST_ERR_INVALID_ARGS 5u
+#define VB_HOST_ERR_VBA 6u
+
 /*
  * One module of a project. `name` appears in diagnostics and may be a file name. The module is
  * called what its `Attribute VB_Name` says, or else `name` without folder and extension.
@@ -89,6 +118,81 @@ typedef struct vb_limits {
     uint64_t max_string_bytes; /* 32 MiB of live data. A session counts all that it keeps. */
     uint64_t max_call_frames;  /* 256 */
 } vb_limits;
+
+/* Names one object of a host. Only valid for the session and generation it was made for. */
+typedef struct vb_host_handle {
+    uint64_t session_id;
+    uint32_t object_id;
+    uint32_t generation;
+} vb_host_handle;
+
+/*
+ * One value crossing the host boundary.
+ *
+ * When passed into `invoke`, any `str_data` pointer borrows memory valid only for that call.
+ * When returned from `invoke` via `out_value`, the engine copies `str_data` immediately before
+ * the callback returns, so the host may store returned text in its own reusable scratch buffer
+ * inside `user_data`.
+ */
+typedef struct vb_host_value {
+    uint32_t kind;           /* One of VB_HOST_VAL_*. */
+    uint32_t reserved;       /* Set to 0. */
+    int64_t int_val;         /* Bool (0/1), Byte (0..255), Integer, Long, or Currency (raw*10000). */
+    double float_val;        /* Double or Date serial. */
+    const uint8_t *str_data; /* UTF-8 bytes when kind == VB_HOST_VAL_STRING. */
+    uint64_t str_len;
+    vb_host_handle obj;      /* Object handle when kind == VB_HOST_VAL_OBJECT. */
+} vb_host_value;
+
+/*
+ * Error detail populated when a host callback returns a non-zero VB_HOST_ERR_* code.
+ * The engine copies `message` immediately before returning from the callback.
+ */
+typedef struct vb_host_error {
+    uint32_t kind;          /* One of VB_HOST_ERR_*. */
+    int32_t number;         /* VBA Err.Number when kind == VB_HOST_ERR_VBA. */
+    const uint8_t *message; /* Optional UTF-8 message. */
+    uint64_t message_len;
+} vb_host_error;
+
+/* Resolves a global root name such as "ActiveDocument" to a host handle. */
+typedef uint32_t (*vb_host_get_root_fn)(void *user_data,
+                                        const uint8_t *name, size_t name_len,
+                                        vb_host_handle *out_handle,
+                                        vb_host_error *out_error);
+
+/*
+ * Dispatches a member call on `receiver`. An empty `member` denotes the default member.
+ * For VB_INVOKE_PROPERTY_LET and VB_INVOKE_PROPERTY_SET, the new value is the last argument.
+ */
+typedef uint32_t (*vb_host_invoke_fn)(void *user_data,
+                                      vb_host_handle receiver,
+                                      const uint8_t *member, size_t member_len,
+                                      uint32_t kind,
+                                      const vb_host_value *args, size_t arg_count,
+                                      vb_host_value *out_value,
+                                      vb_host_error *out_error);
+
+/* Releases a handle that the program no longer references. */
+typedef void (*vb_host_release_handle_fn)(void *user_data, vb_host_handle handle);
+
+/*
+ * Host callback table for embedding VBA inside an application.
+ *
+ * The engine copies `roots` and the fields of this structure during open/run.
+ * `user_data` and the callback code must stay valid until `vb_session_close` returns
+ * (for vb_session_open_with_host) or until `vb_run_with_host` returns.
+ * Callbacks are never invoked concurrently on the same session and must not unwind.
+ */
+typedef struct vb_host {
+    uint64_t session_id;
+    const vb_text *roots; /* May be NULL when `root_count` is 0. */
+    uint64_t root_count;
+    void *user_data;
+    vb_host_get_root_fn get_root;
+    vb_host_invoke_fn invoke;
+    vb_host_release_handle_fn release_handle;
+} vb_host;
 
 /* The ABI version of the library that is linked. */
 uint32_t vb_abi_version(void);
@@ -139,6 +243,25 @@ vb_result *vb_session_open(const uint8_t *src, size_t src_len,
  */
 vb_result *vb_session_open_project(const vb_module_source *modules, size_t module_count,
                                    const vb_limits *limits, vb_session **out_session);
+
+/*
+ * Compiles a project of 1 to 4096 standard and class modules against `host` and opens a session.
+ * Every non-denied global root referenced by the project must appear in `host->roots`.
+ * On failure `*out_session` is NULL and the returned result explains why.
+ */
+vb_result *vb_session_open_with_host(const vb_module_source *modules, size_t module_count,
+                                     const vb_limits *limits,
+                                     const vb_host *host,
+                                     vb_session **out_session);
+
+/*
+ * Compiles a project against `host`, runs `entry` (or `Sub Main` when `entry_len` is 0) in fresh
+ * state, releases every acquired host handle before returning, and closes the session.
+ */
+vb_result *vb_run_with_host(const vb_module_source *modules, size_t module_count,
+                            const uint8_t *entry, size_t entry_len,
+                            const vb_limits *limits,
+                            const vb_host *host);
 
 /*
  * Runs a public procedure of a standard module. Module-level variables, and the objects that they

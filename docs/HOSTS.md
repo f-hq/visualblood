@@ -19,7 +19,7 @@ The following messages describe the boundary. Give each one its own typed reques
 | Describe | Approved library identity and version to type and member signatures | A reference mismatch blocks execution |
 | Resolve root | Global name to constant or scoped object handle | Unknown or forbidden root |
 | Resolve member | Handle, spelling, access kind and locale to member ID | Ambiguous name and wrong access kind |
-| Invoke | Receiver, member ID, call kind and arguments to return value and permitted reference updates | Missing argument, invalid receiver and failed conversion |
+| Invoke | Receiver, member ID, invoke kind (`InvokeKind`) and arguments to return value and permitted reference updates | Missing argument, invalid receiver and failed conversion |
 | Enumerate | Collection to iterator, next item and explicit end | Early exit and mutation during iteration |
 | Release | Scoped handle and generation to released or stale | Repeated release and cross-session use |
 | Debug output | Bounded string segments and line markers to an output stream | Cancellation during output |
@@ -27,7 +27,7 @@ The following messages describe the boundary. Give each one its own typed reques
 
 The engine implements Resolve root, Invoke, Release and Close as [described there](ENGINE.md). Members go to the host by name, so Describe, Resolve member and Enumerate are still open.
 
-A call kind distinguishes method, property get, property let and property set. Preserve source argument order and names until resolution.
+An invoke kind (`InvokeKind`: `Method`, `PropertyGet`, `PropertyLet`, `PropertySet`) distinguishes method, property get, property let and property set. Preserve source argument order and names until resolution.
 Represent an omitted argument explicitly. Keep caller locations inside the VM. For a reference update, expose an opaque borrow valid for that call only.
 Validate a returned write against the declared type. Test repeated aliases and writes that occur before an error.
 For the first implementation, reject reentry into a running session. Later, define nested events with a depth limit and a deterministic delivery order.
@@ -141,10 +141,11 @@ For a VB6 project, resolve relative source paths inside an explicit project root
 
 ## Native and browser integration
 
-Start with the public Blood engine API. Add a small native interface following the [Blood C example](https://github.com/anomalyco/blood/tree/dev/examples/c-library).
+Start with the public Blood `Host` trait and engine API. Add a small native interface following the [Blood C example](https://github.com/anomalyco/blood/tree/dev/examples/c-library).
 Document the ABI version, calling convention and the owner of every buffer. Use explicit lengths. Keep raw pointers out of VBA data.
 Return result handles with a single release operation. Keep result data available until release. Validate null, length overflow and invalid UTF-8 at entry.
-Wrap the same API in Rust with scoped ownership. Test drop order on partial construction, errors and callback failures.
+Expose the `Host` callback vtable (`vb_host` with `get_root`, `invoke` using `VB_INVOKE_*`, and `release_handle`) through `vb_session_open_with_host` and `vb_run_with_host` in C ABI version 2, with `Empty`, `Null`, `Bool`, `Int`, `Long`, `Double`, `Byte`, `Currency`, `Date`, `String`, `Object`, and `Nothing` values.
+Wrap the same API in Rust with `pub trait Host`, `pub enum InvokeKind`, `Engine::open_session_with_host`, and `Engine::run_with_host`, plus scoped ownership. Test drop order on partial construction, errors and callback failures.
 Prevent exceptions or unwinding from crossing the boundary. Include a C consumer test independent of the Rust wrapper.
 
 For WebAssembly, use a worker and an explicit import list. Bound linear memory, execution time and output. Copy data across the boundary or document its exact lifetime.
@@ -153,7 +154,7 @@ Compare portable results with a native build under identical target rules. Verif
 
 ## Resource limits and trust
 
-Start with conservative, configurable test limits. These are proposed values to measure under P09. They do not certify safe execution of arbitrary code.
+Start with conservative, configurable test limits. These are initial test budgets. They do not certify safe execution of arbitrary code.
 
 | Resource | Initial test budget | Check |
 |---|---|---|

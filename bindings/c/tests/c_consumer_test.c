@@ -636,6 +636,249 @@ static void test_session_threads(void) {
     CHECK(shared == NULL);
 }
 
+/* ---- Host callbacks ---- */
+
+typedef struct {
+    uint64_t session_id;
+    uint32_t next_id;
+    uint64_t live_mask;
+    uint32_t double_releases;
+    int closed;
+    char text[64];
+    int bold[64];
+    size_t len;
+    int saw_byte;
+    int saw_int;
+    int saw_long;
+    int saw_cur;
+    int saw_date;
+    int saw_double;
+    int saw_bool;
+    int saw_null;
+    int saw_empty;
+    int saw_nothing;
+    int saw_str;
+    char scratch[64];
+} test_c_host;
+
+static int c_name_eq(const uint8_t *p, size_t n, const char *want) {
+    return strlen(want) == n && (n == 0 || memcmp(p, want, n) == 0);
+}
+
+static uint32_t c_host_get_root(void *user_data, const uint8_t *name, size_t name_len,
+                                vb_host_handle *out_handle, vb_host_error *out_error) {
+    test_c_host *h = user_data;
+    if (c_name_eq(name, name_len, "Doc") || c_name_eq(name, name_len, "doc")) {
+        if (h->closed) {
+            out_error->kind = VB_HOST_ERR_STALE_HANDLE;
+            return VB_HOST_ERR_STALE_HANDLE;
+        }
+        *out_handle = (vb_host_handle){h->session_id, 1u, 1u};
+        h->live_mask |= (1ull << 1);
+        return VB_HOST_ERR_OK;
+    }
+    const char *msg = "denied root";
+    out_error->kind = VB_HOST_ERR_DENIED;
+    out_error->message = bytes(msg);
+    out_error->message_len = strlen(msg);
+    return VB_HOST_ERR_DENIED;
+}
+
+static uint32_t c_host_invoke(void *user_data, vb_host_handle receiver,
+                              const uint8_t *member, size_t member_len,
+                              uint32_t kind, const vb_host_value *args, size_t arg_count,
+                              vb_host_value *out_value, vb_host_error *out_error) {
+    test_c_host *h = user_data;
+    if (h->closed || receiver.session_id != h->session_id) {
+        out_error->kind = VB_HOST_ERR_STALE_HANDLE;
+        return VB_HOST_ERR_STALE_HANDLE;
+    }
+    if (c_name_eq(member, member_len, "Item") && kind == VB_INVOKE_PROPERTY_GET) {
+        uint32_t oid = ++h->next_id;
+        *out_value = (vb_host_value){
+            .kind = VB_HOST_VAL_OBJECT,
+            .obj = (vb_host_handle){h->session_id, oid, 1u},
+        };
+        if (oid < 64u) {
+            h->live_mask |= (1ull << oid);
+        }
+        return VB_HOST_ERR_OK;
+    }
+    if (c_name_eq(member, member_len, "Echo") && arg_count == 1) {
+        switch (args[0].kind) {
+        case VB_HOST_VAL_EMPTY: h->saw_empty = 1; break;
+        case VB_HOST_VAL_NULL: h->saw_null = 1; break;
+        case VB_HOST_VAL_BOOL: h->saw_bool = (args[0].int_val == 1); break;
+        case VB_HOST_VAL_BYTE: h->saw_byte = (args[0].int_val == 200); break;
+        case VB_HOST_VAL_INT: h->saw_int = (args[0].int_val == -42); break;
+        case VB_HOST_VAL_LONG: h->saw_long = (args[0].int_val == 100000); break;
+        case VB_HOST_VAL_CURRENCY: h->saw_cur = (args[0].int_val == 123456); break;
+        case VB_HOST_VAL_DATE: h->saw_date = (args[0].float_val == 45000.5); break;
+        case VB_HOST_VAL_DOUBLE: h->saw_double = (args[0].float_val == 3.25); break;
+        case VB_HOST_VAL_STRING:
+            h->saw_str = c_name_eq(args[0].str_data, (size_t)args[0].str_len, "hi");
+            break;
+        case VB_HOST_VAL_NOTHING: h->saw_nothing = 1; break;
+        default: break;
+        }
+        if (args[0].kind == VB_HOST_VAL_STRING) {
+            memcpy(h->scratch, args[0].str_data, (size_t)args[0].str_len);
+            out_value->kind = VB_HOST_VAL_STRING;
+            out_value->str_data = bytes(h->scratch);
+            out_value->str_len = args[0].str_len;
+        } else {
+            *out_value = args[0];
+        }
+        return VB_HOST_ERR_OK;
+    }
+    if (c_name_eq(member, member_len, "Text")) {
+        if (kind == VB_INVOKE_PROPERTY_LET && arg_count == 1 && args[0].kind == VB_HOST_VAL_STRING) {
+            size_t n = (size_t)args[0].str_len;
+            if (n < sizeof h->text) {
+                memcpy(h->text, args[0].str_data, n);
+                h->text[n] = '\0';
+                h->len = n;
+            }
+            return VB_HOST_ERR_OK;
+        }
+        if (kind == VB_INVOKE_PROPERTY_GET) {
+            out_value->kind = VB_HOST_VAL_STRING;
+            out_value->str_data = bytes(h->text);
+            out_value->str_len = h->len;
+            return VB_HOST_ERR_OK;
+        }
+    }
+    if (c_name_eq(member, member_len, "Boom")) {
+        const char *msg = "Bad range";
+        out_error->kind = VB_HOST_ERR_VBA;
+        out_error->number = 4608;
+        out_error->message = bytes(msg);
+        out_error->message_len = strlen(msg);
+        return VB_HOST_ERR_VBA;
+    }
+    if (c_name_eq(member, member_len, "Close") && kind == VB_INVOKE_METHOD) {
+        h->closed = 1;
+        return VB_HOST_ERR_OK;
+    }
+    const char *msg = "forbidden";
+    out_error->kind = VB_HOST_ERR_DENIED;
+    out_error->message = bytes(msg);
+    out_error->message_len = strlen(msg);
+    return VB_HOST_ERR_DENIED;
+}
+
+static void c_host_release(void *user_data, vb_host_handle handle) {
+    test_c_host *h = user_data;
+    if (handle.session_id == h->session_id && handle.object_id > 0u && handle.object_id < 64u) {
+        uint64_t bit = 1ull << handle.object_id;
+        if ((h->live_mask & bit) == 0u) {
+            h->double_releases++;
+        }
+        h->live_mask &= ~bit;
+    }
+}
+
+static void test_host_callbacks(void) {
+    const char *root_name = "Doc";
+    vb_text roots[1] = {{bytes(root_name), 3}};
+    test_c_host state = {.session_id = 42u, .next_id = 1u};
+    vb_host host = {
+        .session_id = 42u,
+        .roots = roots,
+        .root_count = 1u,
+        .user_data = &state,
+        .get_root = c_host_get_root,
+        .invoke = c_host_invoke,
+        .release_handle = c_host_release,
+    };
+
+    /* Bad host arguments fail cleanly. */
+    vb_module_source bad_m = module("Main.bas", VB_MODULE_STANDARD, "Sub Main()\nEnd Sub\n");
+    vb_session *s = NULL;
+    expect_failure(vb_session_open_with_host(&bad_m, 1, NULL, NULL, &s), VB_STATUS_INVALID, "host pointer is NULL");
+    CHECK(s == NULL);
+    vb_host missing_cb = host;
+    missing_cb.invoke = NULL;
+    expect_failure(vb_session_open_with_host(&bad_m, 1, NULL, &missing_cb, &s), VB_STATUS_INVALID, "invoke callback is NULL");
+    CHECK(s == NULL);
+
+    /* All value types round-trip and VBA error is caught by On Error Resume Next. */
+    const char *types_src =
+        "Public Sub Main()\n"
+        "  Dim b As Byte, i As Integer, l As Long, c As Currency, dt As Date, d As Double\n"
+        "  Dim bl As Boolean, vEmpty, vNull, o As Object\n"
+        "  b = 200: i = -42: l = 100000: c = CCur(12.3456): dt = 45000.5: d = 3.25: bl = True\n"
+        "  vNull = Null: Set o = Nothing\n"
+        "  Debug.Print Doc.Echo(vEmpty) = Empty\n"
+        "  Debug.Print IsNull(Doc.Echo(vNull))\n"
+        "  Debug.Print Doc.Echo(bl) & \"|\" & Doc.Echo(b) & \"|\" & Doc.Echo(i) & \"|\" & Doc.Echo(l)\n"
+        "  Debug.Print Doc.Echo(c) & \"|\" & CDbl(Doc.Echo(dt)) & \"|\" & Doc.Echo(d) & \"|\" & Doc.Echo(\"hi\")\n"
+        "  Debug.Print Doc.Echo(o) Is Nothing\n"
+        "  Doc.Text = \"Done\"\n"
+        "  On Error Resume Next\n"
+        "  Doc.Boom\n"
+        "  Debug.Print Err.Number & \":\" & Err.Description\n"
+        "End Sub\n";
+    vb_module_source types_m = module("Main.bas", VB_MODULE_STANDARD, types_src);
+    vb_result *r = vb_run_with_host(&types_m, 1, bytes("Main"), 4, NULL, &host);
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    CHECK(output_is(r, "True\nTrue\nTrue|200|-42|100000\n12.3456|45000.5|3.25|hi\nTrue\n4608:Bad range\n"));
+    vb_result_free(&r);
+    CHECK(strcmp(state.text, "Done") == 0);
+    CHECK(state.saw_empty && state.saw_null && state.saw_bool && state.saw_byte && state.saw_int);
+    CHECK(state.saw_long && state.saw_cur && state.saw_date && state.saw_double && state.saw_str && state.saw_nothing);
+    CHECK(state.live_mask == 0u && state.double_releases == 0u);
+
+    /* Instruction limit releases every held handle and denies survive On Error Resume Next. */
+    state = (test_c_host){.session_id = 43u, .next_id = 1u};
+    host.session_id = 43u;
+    const char *spin_src =
+        "Public Sub Main()\n"
+        "  Dim a As Object, b As Object\n"
+        "  Set a = Doc.Item\n"
+        "  Set b = Doc.Item\n"
+        "  Do\n"
+        "  Loop\n"
+        "End Sub\n";
+    vb_module_source spin_m = module("Main.bas", VB_MODULE_STANDARD, spin_src);
+    vb_limits few = {.max_instructions = 5000};
+    expect_failure(vb_run_with_host(&spin_m, 1, NULL, 0, &few, &host), VB_STATUS_LIMIT, "VB5002");
+    CHECK(state.next_id == 3u && state.live_mask == 0u && state.double_releases == 0u);
+
+    /* Denied host call stops even inside On Error Resume Next and releases handles. */
+    state = (test_c_host){.session_id = 44u, .next_id = 1u};
+    host.session_id = 44u;
+    const char *deny_src =
+        "Public Sub Main()\n"
+        "  On Error Resume Next\n"
+        "  Doc.Secret\n"
+        "  Debug.Print \"unreachable\"\n"
+        "End Sub\n";
+    vb_module_source deny_m = module("Main.bas", VB_MODULE_STANDARD, deny_src);
+    expect_failure(vb_run_with_host(&deny_m, 1, NULL, 0, NULL, &host), VB_STATUS_LIMIT, "VB4001");
+    CHECK(state.live_mask == 0u && state.double_releases == 0u);
+
+    /* Session keeps host state across calls and releases remaining handles on vb_session_close. */
+    state = (test_c_host){.session_id = 45u, .next_id = 1u};
+    host.session_id = 45u;
+    const char *sess_src =
+        "Private held As Object\n"
+        "Public Sub Hold()\n"
+        "  Set held = Doc.Item\n"
+        "End Sub\n"
+        "Public Sub Drop()\n"
+        "  Set held = Nothing\n"
+        "End Sub\n";
+    vb_module_source sess_m = module("Main.bas", VB_MODULE_STANDARD, sess_src);
+    r = vb_session_open_with_host(&sess_m, 1, NULL, &host, &s);
+    CHECK(vb_result_status(r) == VB_STATUS_OK && s != NULL);
+    vb_result_free(&r);
+    expect_done(call(s, "Hold"));
+    CHECK(state.live_mask != 0u);
+    vb_session_close(&s);
+    CHECK(s == NULL && state.live_mask == 0u && state.double_releases == 0u);
+}
+
 int main(int argc, char **argv) {
     if (argc != 7) {
         fprintf(stderr, "usage: %s hello.bas fibonacci.bas workbook.xlsm vbaProject.bin VbaProbes.bas rows\n", argv[0]);
@@ -665,6 +908,7 @@ int main(int argc, char **argv) {
     test_bad_projects();
     test_flat_memory();
     test_session_threads();
+    test_host_callbacks();
     for (int i = 0; i < 6; i++) {
         free(files[i].data);
     }

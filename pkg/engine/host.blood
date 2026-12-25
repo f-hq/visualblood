@@ -1,8 +1,8 @@
 /// The boundary between a program and the application that embeds it.
 ///
-/// The VM never calls the application. It stops with a `HostRequest`, `HostSession` asks
-/// the bridge, and the VM goes on with the reply. So the VM needs no type of the
-/// application, and no request can enter a session that is running.
+/// The VM never calls the application. It stops with a `HostRequest`, `HostSession` (or an
+/// embedding caller) asks the host, and the VM goes on with the reply. So the VM needs no type
+/// of the application, and no request can enter a session that is running.
 namespace engine
 
 /// Names an object of the host. It is only good for the session and generation that it
@@ -15,7 +15,7 @@ pub struct HostHandle {
 }
 
 @derive(Copy, Eq, Show)
-pub enum HostCallKind {
+pub enum InvokeKind {
     /// A call statement.
     Method,
     /// Any use of a value. A host accepts it for a method that returns one too, because
@@ -25,12 +25,17 @@ pub enum HostCallKind {
     PropertySet,
 }
 
-/// Value that crosses the boundary. An Integer crosses as a Long.
+/// Value that crosses the boundary.
 @derive(Eq, Show)
 pub enum HostValue {
     Empty,
+    Null,
     Bool(bool),
+    Byte(u8),
+    Integer(i16),
     Long(i32),
+    Currency(i64),
+    Date(f64),
     Double(f64),
     Str(str),
     Obj(HostHandle),
@@ -55,7 +60,7 @@ pub enum HostError {
 
 /// What an application implements to offer objects to VBA. Names come in the spelling
 /// of the program, and VBA does not tell upper from lower case.
-pub trait HostBridge {
+pub trait Host {
     /// Session that every handle of this host must carry.
     fn host_session_id(b: Self) -> u64
     /// Global names that a program may use, such as `ActiveDocument`.
@@ -64,7 +69,7 @@ pub trait HostBridge {
     fn resolve_root(mut b: Self, name: str) -> Result<HostHandle, HostError>
     /// Runs a member. An empty name is the default member. The new value of a
     /// `PropertyLet` or `PropertySet` is the last argument.
-    fn invoke(mut b: Self, receiver: HostHandle, member: str, call_kind: HostCallKind, args: [HostValue]) -> Result<HostValue, HostError>
+    fn invoke(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, args: [HostValue]) -> Result<HostValue, HostError>
     /// The program holds this handle no longer.
     fn release(mut b: Self, handle: HostHandle)
 }
@@ -75,9 +80,9 @@ pub fn handles_same_object(a: HostHandle, b: HostHandle) -> bool {
 }
 
 /// What the VM waits for.
-enum HostRequest {
+pub enum HostRequest {
     Root { name: str },
-    Invoke { receiver: HostHandle, member: str, call_kind: HostCallKind, args: Vec<HostValue> },
+    Invoke { receiver: HostHandle, member: str, call_kind: InvokeKind, args: Vec<HostValue> },
 }
 
 /// Codes of the stops at the boundary: denied, stale handle, and not supported.
@@ -131,8 +136,13 @@ fn Vm.accept_reply(mut vm: Vm, reply: Result<HostValue, HostError>) -> Result<()
     let v: VbaValue = match reply {
         .Err(e) => return .Err(host_fault(e)),
         .Ok(.Empty) => .Empty,
+        .Ok(.Null) => .Null,
         .Ok(.Bool(b)) => .Bool(b),
+        .Ok(.Byte(b)) => .Byte(b),
+        .Ok(.Integer(n)) => .Integer(n),
         .Ok(.Long(n)) => .Long(n),
+        .Ok(.Currency(raw)) => .Currency(raw),
+        .Ok(.Date(d)) => .Date(d),
         .Ok(.Double(x)) => .Double(x),
         .Ok(.Str(s)) => .Str(s.clone()),
         .Ok(.Nothing) => .Obj(NOTHING),
@@ -165,7 +175,7 @@ fn Vm.call_host(mut vm: Vm, object: u64, member: str, mode: MemberMode, args: [u
         let v = vm.load_ref(vm.refs[b.refs + reg.to_u64()])?
         values.push(vm.host_value(v)?)
     }
-    let call_kind: HostCallKind = match mode {
+    let call_kind: InvokeKind = match mode {
         .Get => .PropertyGet,
         .Call => .Method,
         .Let => .PropertyLet,
@@ -178,12 +188,13 @@ fn Vm.call_host(mut vm: Vm, object: u64, member: str, mode: MemberMode, args: [u
 fn Vm.host_value(vm: Vm, v: VbaValue) -> Result<HostValue, Fault> {
     match v {
         .Empty => .Ok(.Empty),
+        .Null => .Ok(.Null),
         .Bool(b) => .Ok(.Bool(b)),
-        .Byte(b) => .Ok(.Long(b.to_i32())),
-        .Integer(n) => .Ok(.Long(n.to_i32())),
+        .Byte(b) => .Ok(.Byte(b)),
+        .Integer(n) => .Ok(.Integer(n)),
         .Long(n) => .Ok(.Long(n)),
-        .Currency(raw) => .Ok(.Double(currency_to_f64(raw))),
-        .Date(d) => .Ok(.Double(d)),
+        .Currency(raw) => .Ok(.Currency(raw)),
+        .Date(d) => .Ok(.Date(d)),
         .Double(x) => .Ok(.Double(x)),
         .Single(x) => .Ok(.Double(x.to_f64())),
         .Arr(_) | .Udt(_) => .Err(host_stop(.UnsupportedFeature, "VB4003", "an array or UDT cannot go to a host object yet")),
@@ -192,7 +203,6 @@ fn Vm.host_value(vm: Vm, v: VbaValue) -> Result<HostValue, Fault> {
             .Err(e) => .Err(vba_fault(e)),
         },
         .Str(s) => .Ok(.Str(s.clone())),
-        .Null => .Err(.Vba { err: VbaRuntimeErr.invalid_use_of_null() }),
         .ErrVal(_) => .Err(host_stop(.UnsupportedFeature, "VB4003", "a left-out argument cannot go to a host object yet")),
         .Obj(r) => {
             if r.is_nothing() {

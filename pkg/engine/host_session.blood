@@ -7,21 +7,83 @@ pub struct HostSession<H> {
     pub host: H,
 }
 
+/// What a caller handles next while driving a hosted session step by step.
+pub enum HostStep {
+    /// The VM paused to ask the host for a root or member call. Answer with `supply_host_reply`.
+    Request { request: HostRequest, freed: Vec<HostHandle> },
+    /// The call finished or failed. Release `freed`; when `ended` is true, no more VBA code runs.
+    Finished { outcome: RunOutcome, freed: Vec<HostHandle>, ended: bool },
+}
+
+/// Validates that `offered_roots` covers every non-denied global root required by `program`,
+/// then opens a session for step-by-step host execution.
+pub fn Session.open_hosted(
+    move program: VerifiedProgram,
+    limits: Limits,
+    offered_roots: [str],
+) -> Result<Session, Diagnostic> {
+    for wanted in program.program.host_roots {
+        // The program can name a denied root, such as `Shell`. The host then refuses it.
+        if !word_in(OUTWARD_NAMES, ascii_lower(wanted)) && !has_name(offered_roots, wanted) {
+            return .Err(run_diag(program.program.module_name, 1u32, .InvalidSource, "VB2134", "the host does not offer '$wanted'"))
+        }
+    }
+    Session.open(move program, limits)
+}
+
+/// Starts a hosted call. Pair with `step_host_call` until it returns `HostStep.Finished`.
+pub fn Session.begin_host_call(mut s: Session, entry: str, move args: Vec<VbaValue>) -> Result<(), RunOutcome> {
+    s.begin(entry, move args)
+}
+
+/// Advances a hosted call until the next host request or completion.
+pub fn Session.step_host_call(mut s: Session) -> HostStep {
+    let none: Vec<LentText> = []
+    let progress = s.vm.advance(s.program, mut none)
+    let freed = std.mem.take(mut s.vm.freed_handles)
+    match progress {
+        .Ok(.Waiting) => {
+            match std.mem.take(mut s.vm.host_request) {
+                .Some(request) => .Request { request: move request, freed: move freed },
+                .None => {
+                    s.vm.host_reply = .Some(.Ok(.Empty))
+                    .Request { request: .Root { name: "" }, freed: move freed }
+                },
+            }
+        },
+        .Ok(.Done { result }) => .Finished { outcome: s.finish(.Ok(result.clone())), freed: move freed, ended: s.has_ended },
+        .Err(diag) => {
+            let outcome = s.finish(.Err(diag.clone()))
+            if s.has_ended {
+                let rest = s.vm.drain_handles()
+                for h in rest {
+                    freed.push(h)
+                }
+            }
+            .Finished { outcome: move outcome, freed: move freed, ended: s.has_ended }
+        },
+    }
+}
+
+/// Provides the host's response for the request returned by `step_host_call`.
+pub fn Session.supply_host_reply(mut s: Session, move reply: Result<HostValue, HostError>) {
+    s.vm.host_reply = .Some(move reply)
+}
+
+/// Drains every live host handle held by the session. Call before `Session.close`.
+pub fn Session.drain_host_handles(mut s: Session) -> Vec<HostHandle> {
+    s.vm.drain_handles()
+}
+
 /// Starts a session whose program can reach the objects of `host`. A program that was
 /// compiled for a global name the host does not offer is refused.
-pub fn Session.open_with_host<H: HostBridge>(
+pub fn Session.open_with_host<H: Host>(
     move program: VerifiedProgram,
     limits: Limits,
     move host: H,
 ) -> Result<HostSession<H>, Diagnostic> {
     let offered = host.host_roots()
-    for wanted in program.program.host_roots {
-        // The program can name a denied root, such as `Shell`. The host then refuses it.
-        if !word_in(OUTWARD_NAMES, ascii_lower(wanted)) && !has_name(offered.view_of(), wanted) {
-            return .Err(run_diag(program.program.module_name, 1u32, .InvalidSource, "VB2134", "the host does not offer '$wanted'"))
-        }
-    }
-    match Session.open(move program, limits) {
+    match Session.open_hosted(move program, limits, offered.view_of()) {
         .Ok(session) => .Ok(HostSession { session: move session, host: move host }),
         .Err(diag) => .Err(move diag),
     }
@@ -38,36 +100,31 @@ priv fn has_name(names: [str], wanted: str) -> bool {
 
 /// `Session.call_entry` with a host. Handles that the program lets go of are released
 /// at the next request or at the end of the call, whatever ends it.
-pub fn HostSession.call_entry<H: HostBridge>(mut s: HostSession<H>, entry: str, move args: Vec<VbaValue>) -> RunOutcome {
-    if s.session.begin(entry, move args) is .Err(outcome) {
+pub fn HostSession.call_entry<H: Host>(mut s: HostSession<H>, entry: str, move args: Vec<VbaValue>) -> RunOutcome {
+    if s.session.begin_host_call(entry, move args) is .Err(outcome) {
         return outcome.clone()
     }
-    let none: Vec<LentText> = []
     loop {
-        let progress = s.session.vm.advance(s.session.program, mut none)
-        for handle in std.mem.take(mut s.session.vm.freed_handles) {
-            s.host.release(handle)
-        }
-        match progress {
-            .Ok(.Waiting) => {
-                let reply = s.answer()
-                s.session.vm.host_reply = .Some(move reply)
-            },
-            .Ok(.Done { result }) => return s.session.finish(.Ok(result.clone())),
-            .Err(diag) => {
-                let outcome = s.session.finish(.Err(diag.clone()))
-                if s.session.has_ended {
-                    let _ = s.release_all()
+        match s.session.step_host_call() {
+            .Request { request, freed } => {
+                for handle in freed {
+                    s.host.release(handle)
                 }
-                return outcome
+                let reply = s.answer(move request)
+                s.session.supply_host_reply(move reply)
+            },
+            .Finished { outcome, freed, .. } => {
+                for handle in freed {
+                    s.host.release(handle)
+                }
+                return move outcome
             },
         }
     }
 }
 
 /// Asks the host for what the VM waits for.
-priv fn HostSession.answer<H: HostBridge>(mut s: HostSession<H>) -> Result<HostValue, HostError> {
-    let .Some(request) = std.mem.take(mut s.session.vm.host_request) else { return .Ok(.Empty) }
+priv fn HostSession.answer<H: Host>(mut s: HostSession<H>, move request: HostRequest) -> Result<HostValue, HostError> {
     let id = s.host.host_session_id()
     let reply: Result<HostValue, HostError> = match request {
         .Root { name } => match s.host.resolve_root(name) {
@@ -87,8 +144,8 @@ priv fn HostSession.answer<H: HostBridge>(mut s: HostSession<H>) -> Result<HostV
     reply
 }
 
-priv fn HostSession.release_all<H: HostBridge>(mut s: HostSession<H>) -> u64 {
-    let handles = s.session.vm.drain_handles()
+priv fn HostSession.release_all<H: Host>(mut s: HostSession<H>) -> u64 {
+    let handles = s.session.drain_host_handles()
     for handle in handles {
         s.host.release(handle)
     }
@@ -96,7 +153,7 @@ priv fn HostSession.release_all<H: HostBridge>(mut s: HostSession<H>) -> u64 {
 }
 
 /// Ends the session, releases every handle and gives the host back.
-pub fn HostSession.close<H: HostBridge>(move s: HostSession<H>) -> (CleanupReport, H) {
+pub fn HostSession.close<H: Host>(move s: HostSession<H>) -> (CleanupReport, H) {
     let released_handles = s.release_all()
     let HostSession { session, host } = move s
     let report = session.close()

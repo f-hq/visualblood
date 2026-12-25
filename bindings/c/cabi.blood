@@ -33,11 +33,71 @@ priv const KIND_CLASS: u32 = 1u32
 /// The value type of a call without a value.
 priv const NO_VALUE: i32 = -1i32
 
+priv const MAX_ROOTS: u64 = 256
+priv const MAX_HOST_ERR_BYTES: u64 = 4096
+
+priv const INVOKE_METHOD: u32 = 0u32
+priv const INVOKE_PROPERTY_GET: u32 = 1u32
+priv const INVOKE_PROPERTY_LET: u32 = 2u32
+priv const INVOKE_PROPERTY_SET: u32 = 3u32
+
+priv const HOST_VAL_EMPTY: u32 = 0u32
+priv const HOST_VAL_NULL: u32 = 1u32
+priv const HOST_VAL_BOOL: u32 = 2u32
+priv const HOST_VAL_INT: u32 = 3u32
+priv const HOST_VAL_LONG: u32 = 4u32
+priv const HOST_VAL_DOUBLE: u32 = 5u32
+priv const HOST_VAL_BYTE: u32 = 6u32
+priv const HOST_VAL_CURRENCY: u32 = 7u32
+priv const HOST_VAL_DATE: u32 = 8u32
+priv const HOST_VAL_STRING: u32 = 9u32
+priv const HOST_VAL_OBJECT: u32 = 10u32
+priv const HOST_VAL_NOTHING: u32 = 11u32
+
+priv const HOST_ERR_OK: u32 = 0u32
+priv const HOST_ERR_DENIED: u32 = 1u32
+priv const HOST_ERR_STALE_HANDLE: u32 = 2u32
+priv const HOST_ERR_UNKNOWN_ROOT: u32 = 3u32
+priv const HOST_ERR_UNKNOWN_MEMBER: u32 = 4u32
+priv const HOST_ERR_INVALID_ARGS: u32 = 5u32
+priv const HOST_ERR_VBA: u32 = 6u32
+
 priv extern service CMemory {
     fn alloc(size: u64) -> Option<std.ffi.MutPtr<u8>> = "malloc"
     fn release(block: std.ffi.MutPtr<ResultHeader>) = "free"
+    fn free_bytes(block: std.ffi.MutPtr<u8>) = "free"
     fn copy_in(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, len: u64) = "memcpy"
     fn copy_out(to: std.ffi.MutPtr<u8>, @ptr from: [u8], len: u64) = "memcpy"
+}
+
+priv extern service CHostCalls {
+    @indirect fn get_root(
+        fp: u64,
+        user_data: u64,
+        name: Option<std.ffi.Ptr<u8>>,
+        name_len: u64,
+        mut out_handle: CHostHandle,
+        out_error: std.ffi.MutPtr<CHostError>,
+    ) -> u32
+
+    @indirect fn invoke(
+        fp: u64,
+        user_data: u64,
+        move receiver: CHostHandle,
+        member: Option<std.ffi.Ptr<u8>>,
+        member_len: u64,
+        kind: u32,
+        args: Option<std.ffi.Ptr<CHostValue>>,
+        arg_count: u64,
+        out_value: std.ffi.MutPtr<CHostValue>,
+        out_error: std.ffi.MutPtr<CHostError>,
+    ) -> u32
+
+    @indirect fn release_handle(
+        fp: u64,
+        user_data: u64,
+        move handle: CHostHandle,
+    )
 }
 
 /// Start of every result block. The name table, the output, the diagnostics, the value and the
@@ -81,9 +141,66 @@ pub struct SessionTag {
     unused: u64,
 }
 
+/// `vb_host_handle` in the header.
+@repr(C)
+@derive(Copy)
+pub struct CHostHandle {
+    session_id: u64,
+    object_id: u32,
+    generation: u32,
+}
+
+/// `vb_host_value` in the header.
+@repr(C)
+@derive(Copy)
+pub struct CHostValue {
+    kind: u32,
+    reserved: u32,
+    int_val: i64,
+    float_val: f64,
+    str_data: std.ffi.Ptr<u8>,
+    str_len: u64,
+    obj: CHostHandle,
+}
+
+/// `vb_host_error` in the header.
+@repr(C)
+@derive(Copy)
+pub struct CHostError {
+    kind: u32,
+    number: i32,
+    message: std.ffi.Ptr<u8>,
+    message_len: u64,
+}
+
+/// `vb_host` in the header. Function pointers are stored as raw addresses for Blood's `@indirect`.
+@repr(C)
+@derive(Copy)
+pub struct CHostVtable {
+    session_id: u64,
+    roots: std.ffi.Ptr<TextArg>,
+    root_count: u64,
+    user_data: u64,
+    get_root: u64,
+    invoke: u64,
+    release_handle: u64,
+}
+
+/// Saved host callback configuration copied out of `vb_host`.
+@derive(Copy)
+struct CHostState {
+    session_id: u64,
+    user_data: u64,
+    get_root: u64,
+    invoke: u64,
+    release_handle: u64,
+    max_text: u64,
+}
+
 /// What a session handle holds.
 struct LiveSession {
     session: engine.Session,
+    host: Option<CHostState>,
     /// Longest argument, so that a caller cannot copy more than the program may hold.
     max_text: u64,
 }
@@ -299,7 +416,382 @@ fn open_live(modules: [engine.ModuleSource], limits: engine.Limits) -> Result<Li
         .Err(diagnostics) => return .Err(failed(diagnostics)),
     }
     match engine.Session.open(move program, limits) {
-        .Ok(session) => .Ok(LiveSession { session: move session, max_text: limits.max_storage_bytes }),
+        .Ok(session) => .Ok(LiveSession {
+            session: move session,
+            host: .None,
+            max_text: limits.max_storage_bytes,
+        }),
+        .Err(diagnostic) => .Err(failed([move diagnostic])),
+    }
+}
+
+priv fn zero_handle() -> CHostHandle {
+    CHostHandle { session_id: 0, object_id: 0u32, generation: 0u32 }
+}
+
+priv fn zero_value() -> CHostValue {
+    CHostValue {
+        kind: HOST_VAL_EMPTY,
+        reserved: 0u32,
+        int_val: 0,
+        float_val: 0.0,
+        str_data: std.ffi.Ptr.null(),
+        str_len: 0,
+        obj: zero_handle(),
+    }
+}
+
+priv fn zero_error() -> CHostError {
+    CHostError {
+        kind: HOST_ERR_OK,
+        number: 0i32,
+        message: std.ffi.Ptr.null(),
+        message_len: 0,
+    }
+}
+
+priv fn to_c_handle(h: engine.HostHandle) -> CHostHandle {
+    CHostHandle { session_id: h.session_id, object_id: h.object_id, generation: h.generation }
+}
+
+priv fn from_c_handle(h: CHostHandle) -> engine.HostHandle {
+    engine.HostHandle { session_id: h.session_id, object_id: h.object_id, generation: h.generation }
+}
+
+priv fn invoke_kind_code(k: engine.InvokeKind) -> u32 {
+    match k {
+        .Method => INVOKE_METHOD,
+        .PropertyGet => INVOKE_PROPERTY_GET,
+        .PropertyLet => INVOKE_PROPERTY_LET,
+        .PropertySet => INVOKE_PROPERTY_SET,
+    }
+}
+
+/// Copies a string into a pinned `malloc` block so callbacks receive a stable pointer.
+priv fn alloc_pinned_str(text: str, mut allocs: Vec<std.ffi.MutPtr<u8>>) -> Option<(std.ffi.Ptr<u8>, u64)> needs { CMemory, std.Unsafe } {
+    let n = text.len()
+    if n == 0 {
+        return .Some((std.ffi.Ptr.null(), 0))
+    }
+    let .Some(buf) = CMemory.alloc(n) else { return .None }
+    CMemory.copy_out(buf, std.bytes.of_str(text), n)
+    allocs.push(buf)
+    .Some((std.ffi.Ptr.from_raw(buf.raw()), n))
+}
+
+priv fn free_pinned_all(move allocs: Vec<std.ffi.MutPtr<u8>>) needs { CMemory } {
+    for p in allocs {
+        CMemory.free_bytes(p)
+    }
+}
+
+priv fn read_host_text(
+    data: std.ffi.Ptr<u8>,
+    len: u64,
+    limit: u64,
+) -> Result<str, engine.HostError> needs { CMemory } {
+    if len == 0 {
+        return .Ok("")
+    }
+    if data.is_null() {
+        return .Err(.InvalidArgs { message: "host string pointer is NULL" })
+    }
+    if len > std.i64.MAX.to_u64() || data.raw() > std.u64.MAX - len {
+        return .Err(.InvalidArgs { message: "host string length overflows address space" })
+    }
+    if len > limit {
+        return .Err(.InvalidArgs { message: "host string length exceeds limit" })
+    }
+    let bytes = Vec.zeroed_u8(len)
+    CMemory.copy_in(mut bytes, data, len)
+    try { .Ok(std.text.from_utf8(bytes)?) } catch {
+        std.Malformed { .. } => .Err(.InvalidArgs { message: "host string is not valid UTF-8" }),
+    }
+}
+
+priv fn read_host_error(code: u32, err: CHostError) -> engine.HostError needs { CMemory } {
+    let kind = if err.kind != HOST_ERR_OK { err.kind } else { code }
+    let msg = if err.message_len == 0 || err.message.is_null() {
+        ""
+    } else {
+        match read_host_text(err.message, std.num.min(err.message_len, MAX_HOST_ERR_BYTES), MAX_HOST_ERR_BYTES) {
+            .Ok(s) => move s,
+            .Err(_) => "invalid host error message",
+        }
+    }
+    match kind {
+        HOST_ERR_DENIED => .Denied { message: move msg },
+        HOST_ERR_STALE_HANDLE => .StaleHandle,
+        HOST_ERR_UNKNOWN_ROOT => .UnknownRoot { name: move msg },
+        HOST_ERR_UNKNOWN_MEMBER => .UnknownMember { name: move msg },
+        HOST_ERR_INVALID_ARGS => .InvalidArgs { message: move msg },
+        HOST_ERR_VBA => .VbaError { number: err.number, message: move msg },
+        _ => .Denied { message: if msg.is_empty() { "unknown host error code $kind" } else { move msg } },
+    }
+}
+
+priv fn from_c_value(v: CHostValue, session_id: u64, max_text: u64) -> Result<engine.HostValue, engine.HostError> needs { CMemory } {
+    match v.kind {
+        HOST_VAL_EMPTY => .Ok(.Empty),
+        HOST_VAL_NULL => .Ok(.Null),
+        HOST_VAL_BOOL => .Ok(.Bool(v.int_val != 0)),
+        HOST_VAL_INT => {
+            if v.int_val < std.i16.MIN.to_i64() || v.int_val > std.i16.MAX.to_i64() {
+                return .Err(.InvalidArgs { message: "host Integer value out of range" })
+            }
+            .Ok(.Integer(v.int_val.to_i16()))
+        },
+        HOST_VAL_LONG => {
+            if v.int_val < std.i32.MIN.to_i64() || v.int_val > std.i32.MAX.to_i64() {
+                return .Err(.InvalidArgs { message: "host Long value out of range" })
+            }
+            .Ok(.Long(v.int_val.to_i32()))
+        },
+        HOST_VAL_DOUBLE => .Ok(.Double(v.float_val)),
+        HOST_VAL_BYTE => {
+            if v.int_val < 0 || v.int_val > 255 {
+                return .Err(.InvalidArgs { message: "host Byte value out of range" })
+            }
+            .Ok(.Byte(v.int_val.to_u8()))
+        },
+        HOST_VAL_CURRENCY => .Ok(.Currency(v.int_val)),
+        HOST_VAL_DATE => .Ok(.Date(v.float_val)),
+        HOST_VAL_STRING => .Ok(.Str(read_host_text(v.str_data, v.str_len, max_text)?)),
+        HOST_VAL_OBJECT => {
+            if v.obj.session_id != session_id {
+                return .Err(.StaleHandle)
+            }
+            .Ok(.Obj(from_c_handle(v.obj)))
+        },
+        HOST_VAL_NOTHING => .Ok(.Nothing),
+        _ => .Err(.InvalidArgs { message: "unknown host value kind ${v.kind}" }),
+    }
+}
+
+priv fn to_c_value(v: engine.HostValue, mut allocs: Vec<std.ffi.MutPtr<u8>>) -> Option<CHostValue> needs { CMemory, std.Unsafe } {
+    let base = zero_value()
+    match v {
+        .Empty => .Some(base),
+        .Null => .Some(CHostValue { kind: HOST_VAL_NULL, ..base }),
+        .Bool(b) => .Some(CHostValue { kind: HOST_VAL_BOOL, int_val: if b { 1 } else { 0 }, ..base }),
+        .Byte(b) => .Some(CHostValue { kind: HOST_VAL_BYTE, int_val: b.to_i64(), ..base }),
+        .Integer(n) => .Some(CHostValue { kind: HOST_VAL_INT, int_val: n.to_i64(), ..base }),
+        .Long(n) => .Some(CHostValue { kind: HOST_VAL_LONG, int_val: n.to_i64(), ..base }),
+        .Currency(raw) => .Some(CHostValue { kind: HOST_VAL_CURRENCY, int_val: raw, ..base }),
+        .Date(d) => .Some(CHostValue { kind: HOST_VAL_DATE, float_val: d, ..base }),
+        .Double(x) => .Some(CHostValue { kind: HOST_VAL_DOUBLE, float_val: x, ..base }),
+        .Str(s) => match alloc_pinned_str(s, mut allocs) {
+            .Some((ptr, len)) => .Some(CHostValue { kind: HOST_VAL_STRING, str_data: ptr, str_len: len, ..base }),
+            .None => .None,
+        },
+        .Obj(h) => .Some(CHostValue { kind: HOST_VAL_OBJECT, obj: to_c_handle(h), ..base }),
+        .Nothing => .Some(CHostValue { kind: HOST_VAL_NOTHING, ..base }),
+    }
+}
+
+priv fn release_c_handle(host: CHostState, handle: engine.HostHandle) needs { CHostCalls } {
+    CHostCalls.release_handle(host.release_handle, host.user_data, to_c_handle(handle))
+}
+
+priv fn answer_c_request(
+    host: CHostState,
+    move request: engine.HostRequest,
+) -> Result<engine.HostValue, engine.HostError> needs { CMemory, CHostCalls, std.Unsafe } {
+    match request {
+        .Root { name } => {
+            let allocs: Vec<std.ffi.MutPtr<u8>> = []
+            let .Some((name_ptr, name_len)) = alloc_pinned_str(name, mut allocs) else {
+                free_pinned_all(move allocs)
+                return .Err(.Denied { message: "out of memory preparing host request" })
+            }
+            let .Some(err_raw) = CMemory.alloc(std.mem.size_of<CHostError>()) else {
+                free_pinned_all(move allocs)
+                return .Err(.Denied { message: "out of memory preparing host request" })
+            }
+            let out_e_ptr = std.ffi.MutPtr.from_raw<CHostError>(err_raw.raw())
+            out_e_ptr.write(zero_error())
+            let out_h = zero_handle()
+            let code = CHostCalls.get_root(host.get_root, host.user_data, non_null(name_ptr), name_len, mut out_h, out_e_ptr)
+            let out_e = out_e_ptr.read()
+            CMemory.free_bytes(err_raw)
+            free_pinned_all(move allocs)
+            if code != HOST_ERR_OK {
+                return .Err(read_host_error(code, out_e))
+            }
+            if out_h.session_id != host.session_id {
+                return .Err(.StaleHandle)
+            }
+            .Ok(.Obj(from_c_handle(out_h)))
+        },
+        .Invoke { receiver, member, call_kind, args } => {
+            if receiver.session_id != host.session_id {
+                return .Err(.StaleHandle)
+            }
+            let allocs: Vec<std.ffi.MutPtr<u8>> = []
+            let .Some((mem_ptr, mem_len)) = alloc_pinned_str(member, mut allocs) else {
+                free_pinned_all(move allocs)
+                return .Err(.Denied { message: "out of memory preparing host request" })
+            }
+            let args_ptr: std.ffi.Ptr<CHostValue> = std.ffi.Ptr.null()
+            let args_count = args.len()
+            let args_buf: Option<std.ffi.MutPtr<u8>> = .None
+            if args_count > 0 {
+                let elem_size = std.mem.size_of<CHostValue>()
+                let .Some(raw_buf) = CMemory.alloc(args_count * elem_size) else {
+                    free_pinned_all(move allocs)
+                    return .Err(.Denied { message: "out of memory preparing host arguments" })
+                }
+                let typed = std.ffi.MutPtr.from_raw<CHostValue>(raw_buf.raw())
+                for i: u64 in 0u64..args_count {
+                    match to_c_value(args[i], mut allocs) {
+                        .Some(cv) => typed.write_at(i, cv),
+                        .None => {
+                            CMemory.free_bytes(raw_buf)
+                            free_pinned_all(move allocs)
+                            return .Err(.Denied { message: "out of memory preparing host argument" })
+                        },
+                    }
+                }
+                args_ptr = std.ffi.Ptr.from_raw(raw_buf.raw())
+                args_buf = .Some(raw_buf)
+            }
+            let .Some(val_raw) = CMemory.alloc(std.mem.size_of<CHostValue>()) else {
+                if args_buf is .Some(b) {
+                    CMemory.free_bytes(b)
+                }
+                free_pinned_all(move allocs)
+                return .Err(.Denied { message: "out of memory preparing host request" })
+            }
+            let .Some(err_raw) = CMemory.alloc(std.mem.size_of<CHostError>()) else {
+                CMemory.free_bytes(val_raw)
+                if args_buf is .Some(b) {
+                    CMemory.free_bytes(b)
+                }
+                free_pinned_all(move allocs)
+                return .Err(.Denied { message: "out of memory preparing host request" })
+            }
+            let out_v_ptr = std.ffi.MutPtr.from_raw<CHostValue>(val_raw.raw())
+            let out_e_ptr = std.ffi.MutPtr.from_raw<CHostError>(err_raw.raw())
+            out_v_ptr.write(zero_value())
+            out_e_ptr.write(zero_error())
+            let code = CHostCalls.invoke(
+                host.invoke,
+                host.user_data,
+                to_c_handle(receiver),
+                non_null(mem_ptr),
+                mem_len,
+                invoke_kind_code(call_kind),
+                if args_count == 0 { .None } else { .Some(args_ptr) },
+                args_count,
+                out_v_ptr,
+                out_e_ptr,
+            )
+            let out_v = out_v_ptr.read()
+            let out_e = out_e_ptr.read()
+            CMemory.free_bytes(err_raw)
+            CMemory.free_bytes(val_raw)
+            if args_buf is .Some(b) {
+                CMemory.free_bytes(b)
+            }
+            free_pinned_all(move allocs)
+            if code != HOST_ERR_OK {
+                return .Err(read_host_error(code, out_e))
+            }
+            from_c_value(out_v, host.session_id, host.max_text)
+        },
+    }
+}
+
+priv fn call_hosted(
+    mut session: engine.Session,
+    host: CHostState,
+    entry: str,
+    move args: Vec<engine.VbaValue>,
+) -> Report needs { CMemory, CHostCalls, std.Unsafe } {
+    if session.begin_host_call(entry, move args) is .Err(outcome) {
+        return report_of(move outcome)
+    }
+    loop {
+        match session.step_host_call() {
+            .Request { request, freed } => {
+                for h in freed {
+                    release_c_handle(host, h)
+                }
+                let reply = answer_c_request(host, move request)
+                session.supply_host_reply(move reply)
+            },
+            .Finished { outcome, freed, .. } => {
+                for h in freed {
+                    release_c_handle(host, h)
+                }
+                return report_of(move outcome)
+            },
+        }
+    }
+}
+
+priv fn read_host_vtable(
+    host_ptr: Option<std.ffi.Ptr<CHostVtable>>,
+    limits: engine.Limits,
+) -> Result<(CHostState, Vec<str>), Report> needs { CMemory, std.Unsafe } {
+    let .Some(hp) = host_ptr else {
+        return .Err(refuse(STATUS_INVALID, "host pointer is NULL"))
+    }
+    let h = hp.read()
+    if h.get_root == 0 {
+        return .Err(refuse(STATUS_INVALID, "host get_root callback is NULL"))
+    }
+    if h.invoke == 0 {
+        return .Err(refuse(STATUS_INVALID, "host invoke callback is NULL"))
+    }
+    if h.release_handle == 0 {
+        return .Err(refuse(STATUS_INVALID, "host release_handle callback is NULL"))
+    }
+    if h.root_count > MAX_ROOTS {
+        return .Err(refuse(STATUS_POLICY, "host root count ${h.root_count} exceeds the limit of $MAX_ROOTS"))
+    }
+    let roots: Vec<str> = []
+    if h.root_count > 0 {
+        if h.roots.is_null() {
+            return .Err(refuse(STATUS_INVALID, "host roots pointer is NULL"))
+        }
+        for i: u64 in 0u64..h.root_count {
+            let t = h.roots.read_at(i)
+            let bytes = read_input(non_null(t.data), t.len, MAX_NAME_BYTES, "host root ${i + 1}")?
+            try {
+                roots.push(std.text.from_utf8(bytes)?)
+            } catch {
+                std.Malformed { .. } => return .Err(refuse(STATUS_INVALID, "host root ${i + 1} is not valid UTF-8")),
+            }
+        }
+    }
+    let state = CHostState {
+        session_id: h.session_id,
+        user_data: h.user_data,
+        get_root: h.get_root,
+        invoke: h.invoke,
+        release_handle: h.release_handle,
+        max_text: limits.max_storage_bytes,
+    }
+    .Ok((state, move roots))
+}
+
+priv fn open_hosted_live(
+    modules: [engine.ModuleSource],
+    limits: engine.Limits,
+    host: CHostState,
+    roots: [str],
+) -> Result<LiveSession, Report> {
+    let program = match engine.compile_project_for_host(modules, roots, engine.Profile.default(), limits) {
+        .Ok(p) => move p,
+        .Err(diagnostics) => return .Err(failed(diagnostics)),
+    }
+    match engine.Session.open_hosted(move program, limits, roots) {
+        .Ok(session) => .Ok(LiveSession {
+            session: move session,
+            host: .Some(host),
+            max_text: limits.max_storage_bytes,
+        }),
         .Err(diagnostic) => .Err(failed([move diagnostic])),
     }
 }
@@ -499,20 +991,97 @@ pub fn vb_session_open_project(
     }
 }
 
+@export("vb_session_open_with_host")
+pub fn vb_session_open_with_host(
+    modules: Option<std.ffi.Ptr<SourceModule>>,
+    module_count: u64,
+    limits: Option<std.ffi.Ptr<RunLimits>>,
+    host: Option<std.ffi.Ptr<CHostVtable>>,
+    out_session: Option<std.ffi.MutPtr<std.ffi.MutPtr<SessionTag>>>,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    provide { CMemory, std.Unsafe } {
+        let .Some(slot) = out_session else {
+            return publish(refuse(STATUS_INVALID, "session output pointer is NULL"))
+        }
+        slot.write(std.ffi.MutPtr.null())
+        let bounds = read_limits(limits)
+        let (host_state, roots) = match read_host_vtable(host, bounds) {
+            .Ok(pair) => move pair,
+            .Err(r) => return publish(r),
+        }
+        publish_session(slot, match read_modules(modules, module_count, bounds) {
+            .Ok(sources) => open_hosted_live(sources, bounds, host_state, roots.view_of()),
+            .Err(r) => .Err(move r),
+        })
+    }
+}
+
+@export("vb_run_with_host")
+pub fn vb_run_with_host(
+    modules: Option<std.ffi.Ptr<SourceModule>>,
+    module_count: u64,
+    entry: Option<std.ffi.Ptr<u8>>,
+    entry_len: u64,
+    limits: Option<std.ffi.Ptr<RunLimits>>,
+    host: Option<std.ffi.Ptr<CHostVtable>>,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    provide { CMemory, std.Unsafe } {
+        provide { CHostCalls } {
+            let bounds = read_limits(limits)
+            let proc = match read_entry(entry, entry_len) {
+                .Ok(p) => move p,
+                .Err(r) => return publish(r),
+            }
+            let (host_state, roots) = match read_host_vtable(host, bounds) {
+                .Ok(pair) => move pair,
+                .Err(r) => return publish(r),
+            }
+            let sources = match read_modules(modules, module_count, bounds) {
+                .Ok(s) => move s,
+                .Err(r) => return publish(r),
+            }
+            let live = match open_hosted_live(sources, bounds, host_state, roots.view_of()) {
+                .Ok(l) => move l,
+                .Err(r) => return publish(r),
+            }
+            let report = match live.host {
+                .Some(hs) => {
+                    let r = call_hosted(mut live.session, hs, proc, [])
+                    let rest = live.session.drain_host_handles()
+                    for h in rest {
+                        release_c_handle(hs, h)
+                    }
+                    let _ = live.session.close()
+                    move r
+                },
+                .None => {
+                    let _ = live.session.close()
+                    refuse(STATUS_INTERNAL, "unexpected non-hosted session")
+                },
+            }
+            publish(report)
+        }
+    }
+}
+
 priv fn call_live(
     mut live: LiveSession,
     entry: Option<std.ffi.Ptr<u8>>,
     entry_len: u64,
     args: Option<std.ffi.Ptr<TextArg>>,
     arg_count: u64,
-) -> Report needs { CMemory, std.Unsafe } {
+) -> Report needs { CMemory, CHostCalls, std.Unsafe } {
     let proc = match read_entry(entry, entry_len) {
         .Ok(p) => move p,
         .Err(r) => return move r,
     }
-    match read_args(args, arg_count, live.max_text) {
-        .Ok(values) => report_of(live.session.call_entry(proc, move values)),
-        .Err(r) => move r,
+    let values = match read_args(args, arg_count, live.max_text) {
+        .Ok(v) => move v,
+        .Err(r) => return move r,
+    }
+    match live.host {
+        .None => report_of(live.session.call_entry(proc, move values)),
+        .Some(hs) => call_hosted(mut live.session, hs, proc, move values),
     }
 }
 
@@ -525,18 +1094,20 @@ pub fn vb_session_call(
     arg_count: u64,
 ) -> Option<std.ffi.MutPtr<ResultHeader>> {
     provide { CMemory, std.Unsafe } {
-        let .Some(s) = session else {
-            return publish(refuse(STATUS_INVALID, "session is NULL"))
-        }
-        match std.hot.try_box_claim<LiveSession>(s.raw()) {
-            .Claimed { value } => {
-                let live = move value
-                let report = call_live(mut live, entry, entry_len, args, arg_count)
-                std.hot.box_put<LiveSession>(s.raw(), move live)
-                publish(report)
-            },
-            .Busy => publish(refuse(STATUS_INVALID, "session is in use by another call")),
-            .Invalid => publish(refuse(STATUS_INVALID, "session is closed or was never open")),
+        provide { CHostCalls } {
+            let .Some(s) = session else {
+                return publish(refuse(STATUS_INVALID, "session is NULL"))
+            }
+            match std.hot.try_box_claim<LiveSession>(s.raw()) {
+                .Claimed { value } => {
+                    let live = move value
+                    let report = call_live(mut live, entry, entry_len, args, arg_count)
+                    std.hot.box_put<LiveSession>(s.raw(), move live)
+                    publish(report)
+                },
+                .Busy => publish(refuse(STATUS_INVALID, "session is in use by another call")),
+                .Invalid => publish(refuse(STATUS_INVALID, "session is closed or was never open")),
+            }
         }
     }
 }
@@ -545,12 +1116,22 @@ pub fn vb_session_call(
 @export("vb_session_close")
 pub fn vb_session_close(session: Option<std.ffi.MutPtr<std.ffi.MutPtr<SessionTag>>>) {
     provide { std.Unsafe } {
-        if session is .Some(slot) {
-            let s = slot.read()
-            if !s.is_null() {
-                slot.write(std.ffi.MutPtr.null())
-                // A stale handle is no error here: that session has ended already.
-                let _ = std.hot.try_box_drop<LiveSession>(s.raw())
+        provide { CHostCalls } {
+            if session is .Some(slot) {
+                let s = slot.read()
+                if !s.is_null() {
+                    slot.write(std.ffi.MutPtr.null())
+                    // A stale handle is no error here: that session has ended already.
+                    if std.hot.try_box_into_inner<LiveSession>(s.raw()) is .Some(live) {
+                        if live.host is .Some(hs) {
+                            let handles = live.session.drain_host_handles()
+                            for h in handles {
+                                release_c_handle(hs, h)
+                            }
+                        }
+                        let _ = live.session.close()
+                    }
+                }
             }
         }
     }
