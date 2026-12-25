@@ -65,7 +65,7 @@ After a VBA error that nothing handled, the session goes on with the state that 
 
 ### A session with a host
 
-An application implements the trait `HostBridge` ([host.blood](../pkg/engine/host.blood)): the global names it offers, a member call, and the release of a handle.
+An application implements the trait `Host` ([host.blood](../pkg/engine/host.blood)): the global names it offers, a member call, and the release of a handle.
 `compile_project_for_host` takes those names, so that `ActiveDocument` compiles under `Option Explicit`. `Session.open_with_host` checks the names and returns a `HostSession`, whose `call_entry` and `close` work like those of `Session`. `close` also gives the host back.
 
 The VM never calls the host. It stops with a typed request, the `HostSession` asks the bridge, and the VM goes on with the reply. The VM is the same with and without a host, and a host cannot enter a session that runs.

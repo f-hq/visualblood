@@ -285,7 +285,7 @@ async function welcome() {
     ["CInt(2.5) and CInt(3.5)", "2 and 4", "MATCH"], ["CInt(True)", "-1", "MATCH"], ["Null + 1", "<Null>", "MATCH"],
     ["ByRef and (x)", "11 and 10", "MATCH"], ["2000 * 365", "Error 6", "MATCH"], [`UCase("\u00e9")`, "\u00c9", "MATCH"],
   ]);
-  await page.reads("138/138 Excel");
+  await page.reads("156/156 Excel");
   await page.shot("welcome-cursed");
   await tab(page, "Sandbox", [
     ["Call Windows (Declare)", "VB4001"], ["Start a program (Shell)", "VB2920"], ["Loop forever", "VB5002"], ["Fill the memory", "VB5004"],
@@ -315,7 +315,7 @@ async function programs() {
   await page.click("Close");
   await sleep(50);
   await page.click("Close");
-  await page.open("12 Cursed Probes");
+  await page.open("VBA Quirk Probes");
   await page.reads("12/12 MATCH");
   await page.shot("probes");
   // The table has its own colours and nothing between them, so no letter on it is smooth.
@@ -568,7 +568,7 @@ async function phone() {
   await page.shot("phone-mines");
   await page.click("Close");
 
-  await page.click("12 Cursed Probes");
+  await page.click("VBA Quirk Probes");
   await page.reads("12/12 MATCH");
   await page.click("Close");
   await page.click("vbgrep 98");
