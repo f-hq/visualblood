@@ -47,3 +47,13 @@ When asking, show the exact proposed name or signature, say whether a Microsoft 
 - Real-world macro corpora are curated in `f-dataset` across three datasets (`f-office-vba-source`: 750 files, `f-office-xlsm`: 416 files, `f-office-docm`: 70 files; 1,236 verified files total), grouped by source repository or domain into `visible` (70%), `validation` (15%), and `holdout` (15%) splits.
 - Use only the `visible` split for failure diagnosis and feature ranking. Keep `validation` and `holdout` unopened during development.
 - Never commit third-party wild files into Git, and never execute untrusted wild macros in Microsoft Office. Turn discovered gaps into small clean-room test cases and capture those in isolated reference sessions.
+
+### 4. Brand, accounts, and publishing (2026-12-26)
+
+- **Canonical repository and releases:** `https://github.com/f-hq/visualblood` (`v0.1.0` live; `.github/workflows/release.yml` publishes release assets and OIDC-trusted packages on `release: [published]`, environment `release`).
+- **Reserved GitHub org:** `https://github.com/visualblood` (defensive brand reserve; active development stays under `f-hq/visualblood`).
+- **Web playground:** `https://vb.f-office.org` (Cloudflare Pages).
+- **crates.io:** `visualblood` (`https://crates.io/crates/visualblood`, claimed at `0.1.0`).
+- **npm:** `visualblood` (layout in `bindings/wasm/`, `0.1.0`, OIDC trusted publishing via `release.yml` / `release`).
+- **Skipped for now:** PyPI (no Python package planned) and NuGet.
+
