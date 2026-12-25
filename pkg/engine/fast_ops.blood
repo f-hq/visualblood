@@ -6,6 +6,67 @@ namespace engine
 
 // ---- References and arrays ----------------------------------------------
 
+priv const NO_HOT_SLOT: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Temporarily checks out the `Vec<i32>` backing a single 1-D `.Longs` array inside `vm.vars`
+/// so hot `LoadElem`/`StoreElem`/`RefElem`/`LoadRef`/`StoreRef` loops index it directly without
+/// `std.mem.replace` swaps or `Box<ArrayInfo>` indirections. Must be flushed before any operation
+/// that inspects `vm.vars` arbitrarily or exits `Vm.run_fast`.
+struct HotLongArray {
+    slot: u64,
+    lo: i32,
+    hi: i32,
+    data: Vec<i32>,
+}
+
+@inline(always)
+fn HotLongArray.empty() -> HotLongArray {
+    HotLongArray { slot: NO_HOT_SLOT, lo: 0i32, hi: -1i32, data: [] }
+}
+
+@inline(always)
+fn HotLongArray.flush_if_active(mut h: HotLongArray, mut vars: Vec<VbaValue>) {
+    if h.slot != NO_HOT_SLOT {
+        h.flush(mut vars)
+    }
+}
+
+@inline(never)
+fn HotLongArray.flush(mut h: HotLongArray, mut vars: Vec<VbaValue>) {
+    let slot = h.slot
+    h.slot = NO_HOT_SLOT
+    let data = std.mem.take(mut h.data)
+    let .Arr(a) = std.mem.replace(mut vars[slot], .Empty) else { return }
+    let info = a.info.view_of_mut()
+    info[0].longs = move data
+    vars[slot] = .Arr(move a)
+}
+
+@inline(never)
+fn HotLongArray.checkout(mut h: HotLongArray, mut vars: Vec<VbaValue>, slot: u64) -> bool {
+    if h.slot == slot {
+        return true
+    }
+    if h.slot != NO_HOT_SLOT {
+        h.flush(mut vars)
+    }
+    let .Arr(a) = std.mem.replace(mut vars[slot], .Empty) else { return false }
+    let ok = false
+    let info_r = a.info.view()
+    if info_r.storage == .Longs && info_r.elem_kind == .Long && info_r.dims.len() == 1 {
+        let lo = info_r.dims[0].lower
+        let hi = info_r.dims[0].upper
+        let info = a.info.view_of_mut()
+        h.data = std.mem.take(mut info[0].longs)
+        h.slot = slot
+        h.lo = lo
+        h.hi = hi
+        ok = true
+    }
+    vars[slot] = .Arr(move a)
+    ok
+}
+
 /// Bank bases of the frame that a reference to a variable points into. `.None` for a
 /// field, for an element and for a frame that has ended.
 @inline(always)
@@ -75,16 +136,148 @@ fn offset_in(v: VbaValue, indices: [i32]) -> Option<u64> {
     .Some(at)
 }
 
+/// Offset of an element of a 1-D array in a value, or `.None` when there is none.
+@inline(always)
+fn offset_in_1d(v: VbaValue, index: i32) -> Option<u64> {
+    let .Arr(a) = v else { return .None }
+    let dims = a.info.view().dims.view_of()
+    if dims.len != 1 || index < dims[0].lower || index > dims[0].upper {
+        return .None
+    }
+    .Some((index.to_i64() - dims[0].lower.to_i64()).to_u64())
+}
+
+/// Reads a `Long` element from a 1-D array in one match and one `ArrayInfo` lookup.
+@inline(always)
+fn load_long_1d(v: VbaValue, index: i32) -> Option<i32> {
+    let .Arr(a) = v else { return .None }
+    let info = a.info.view()
+    let dims = info.dims.view_of()
+    if dims.len != 1 || index < dims[0].lower || index > dims[0].upper {
+        return .None
+    }
+    let at = (index.to_i64() - dims[0].lower.to_i64()).to_u64()
+    match info.storage {
+        .Longs => .Some(info.longs[at]),
+        .Boxed => match a.elements[at] {
+            .Long(n) => .Some(n),
+            .Integer(n) => .Some(n.to_i32()),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Reads a `Double` element from a 1-D array in one match and one `ArrayInfo` lookup.
+@inline(always)
+fn load_double_1d(v: VbaValue, index: i32) -> Option<f64> {
+    let .Arr(a) = v else { return .None }
+    let info = a.info.view()
+    let dims = info.dims.view_of()
+    if dims.len != 1 || index < dims[0].lower || index > dims[0].upper {
+        return .None
+    }
+    let at = (index.to_i64() - dims[0].lower.to_i64()).to_u64()
+    match info.storage {
+        .Doubles => .Some(info.doubles[at]),
+        .Boxed => if a.elements[at] is .Double(x) { .Some(x) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Reads a `Bool` element from a 1-D array in one match and one `ArrayInfo` lookup.
+@inline(always)
+fn load_bool_1d(v: VbaValue, index: i32) -> Option<bool> {
+    let .Arr(a) = v else { return .None }
+    let info = a.info.view()
+    let dims = info.dims.view_of()
+    if dims.len != 1 || index < dims[0].lower || index > dims[0].upper {
+        return .None
+    }
+    let at = (index.to_i64() - dims[0].lower.to_i64()).to_u64()
+    if at < a.elements.len() && a.elements[at] is .Bool(x) { .Some(x) } else { .None }
+}
+
+/// Stores a `Long` element into a 1-D array in one match and one `ArrayInfo` lookup.
+@inline(always)
+fn store_long_1d(mut v: VbaValue, index: i32, n: i32) -> bool {
+    let .Arr(a) = std.mem.replace(mut v, .Empty) else { return false }
+    let fits = false
+    let info_r = a.info.view()
+    let dims = info_r.dims.view_of()
+    if dims.len == 1 && index >= dims[0].lower && index <= dims[0].upper {
+        let at = (index.to_i64() - dims[0].lower.to_i64()).to_u64()
+        match info_r.storage {
+            .Longs => {
+                let info = a.info.view_of_mut()
+                info[0].longs[at] = n
+                fits = true
+            },
+            .Boxed => if info_r.elem_kind == .Long && at < a.elements.len() {
+                a.elements[at] = .Long(n)
+                fits = true
+            },
+            _ => {},
+        }
+    }
+    v = .Arr(move a)
+    fits
+}
+
+/// Stores a `Double` element into a 1-D array in one match and one `ArrayInfo` lookup.
+@inline(always)
+fn store_double_1d(mut v: VbaValue, index: i32, x: f64) -> bool {
+    let .Arr(a) = std.mem.replace(mut v, .Empty) else { return false }
+    let fits = false
+    let info_r = a.info.view()
+    let dims = info_r.dims.view_of()
+    if dims.len == 1 && index >= dims[0].lower && index <= dims[0].upper {
+        let at = (index.to_i64() - dims[0].lower.to_i64()).to_u64()
+        match info_r.storage {
+            .Doubles => {
+                let info = a.info.view_of_mut()
+                info[0].doubles[at] = x
+                fits = true
+            },
+            .Boxed => if info_r.elem_kind == .Double && at < a.elements.len() {
+                a.elements[at] = .Double(x)
+                fits = true
+            },
+            _ => {},
+        }
+    }
+    v = .Arr(move a)
+    fits
+}
+
+/// Offset and element kind of a 1-D array element in one match and one `ArrayInfo` lookup.
+@inline(always)
+fn offset_and_kind_1d(v: VbaValue, index: i32) -> Option<(u64, VbaArrayElemKind)> {
+    let .Arr(a) = v else { return .None }
+    let info = a.info.view()
+    let dims = info.dims.view_of()
+    if dims.len != 1 || index < dims[0].lower || index > dims[0].upper {
+        return .None
+    }
+    .Some(((index.to_i64() - dims[0].lower.to_i64()).to_u64(), info.elem_kind))
+}
+
 /// Element of an array of Long or Integer.
 @inline(always)
 fn long_at(v: VbaValue, at: u64) -> Option<i32> {
     let .Arr(a) = v else { return .None }
-    if at >= a.elements.len() {
-        return .None
-    }
-    match a.elements[at] {
-        .Long(n) => .Some(n),
-        .Integer(n) => .Some(n.to_i32()),
+    let info = a.info.view()
+    match info.storage {
+        .Longs => if at < info.longs.len() { .Some(info.longs[at]) } else { .None },
+        .Boxed => if at < a.elements.len() {
+            match a.elements[at] {
+                .Long(n) => .Some(n),
+                .Integer(n) => .Some(n.to_i32()),
+                _ => .None,
+            }
+        } else {
+            .None
+        },
         _ => .None,
     }
 }
@@ -93,7 +286,12 @@ fn long_at(v: VbaValue, at: u64) -> Option<i32> {
 @inline(always)
 fn double_at(v: VbaValue, at: u64) -> Option<f64> {
     let .Arr(a) = v else { return .None }
-    if at < a.elements.len() && a.elements[at] is .Double(x) { .Some(x) } else { .None }
+    let info = a.info.view()
+    match info.storage {
+        .Doubles => if at < info.doubles.len() { .Some(info.doubles[at]) } else { .None },
+        .Boxed => if at < a.elements.len() && a.elements[at] is .Double(x) { .Some(x) } else { .None },
+        _ => .None,
+    }
 }
 
 /// Element of an array of Boolean.
@@ -103,16 +301,142 @@ fn bool_at(v: VbaValue, at: u64) -> Option<bool> {
     if at < a.elements.len() && a.elements[at] is .Bool(x) { .Some(x) } else { .None }
 }
 
+/// Stores a Long directly in an unboxed `Long()` array (or boxed `.Long` array).
+@inline(always)
+fn put_long_at(mut v: VbaValue, at: u64, n: i32) -> bool {
+    let .Arr(a) = std.mem.replace(mut v, .Empty) else { return false }
+    let fits = false
+    let storage = a.info.view().storage
+    match storage {
+        .Longs => {
+            let info = a.info.view_of_mut()
+            if at < info[0].longs.len() {
+                info[0].longs[at] = n
+                fits = true
+            }
+        },
+        .Boxed => if a.info.view().elem_kind == .Long && at < a.elements.len() {
+            a.elements[at] = .Long(n)
+            fits = true
+        },
+        _ => {},
+    }
+    v = .Arr(move a)
+    fits
+}
+
+/// Stores a Double directly in an unboxed `Double()` array (or boxed `.Double` array).
+@inline(always)
+fn put_double_at(mut v: VbaValue, at: u64, x: f64) -> bool {
+    let .Arr(a) = std.mem.replace(mut v, .Empty) else { return false }
+    let fits = false
+    let storage = a.info.view().storage
+    match storage {
+        .Doubles => {
+            let info = a.info.view_of_mut()
+            if at < info[0].doubles.len() {
+                info[0].doubles[at] = x
+                fits = true
+            }
+        },
+        .Boxed => if a.info.view().elem_kind == .Double && at < a.elements.len() {
+            a.elements[at] = .Double(x)
+            fits = true
+        },
+        _ => {},
+    }
+    v = .Arr(move a)
+    fits
+}
+
 /// Puts a number or a Boolean in an array whose elements have the same type.
 @inline(always)
 fn put_number(mut v: VbaValue, at: u64, move n: VbaValue) -> bool {
     let .Arr(a) = std.mem.replace(mut v, .Empty) else { return false }
-    let fits = at < a.elements.len()
-    if fits {
-        a.elements[at] = move n
+    let fits = false
+    let storage = a.info.view().storage
+    match storage {
+        .Longs => if n is .Long(x) {
+            let info = a.info.view_of_mut()
+            if at < info[0].longs.len() {
+                info[0].longs[at] = x
+                fits = true
+            }
+        },
+        .Doubles => if n is .Double(x) {
+            let info = a.info.view_of_mut()
+            if at < info[0].doubles.len() {
+                info[0].doubles[at] = x
+                fits = true
+            }
+        },
+        .Boxed => if at < a.elements.len() {
+            a.elements[at] = move n
+            fits = true
+        },
+        .Bytes => {},
     }
     v = .Arr(move a)
     fits
+}
+
+/// In-place 1-D `ReDim Preserve` for packed numeric arrays when lower bound is unchanged
+/// and the reservation fits without extra instruction-budget charges. Returns new `live_bytes`.
+@inline(never)
+fn redim_preserve_1d(
+    mut v: VbaValue,
+    lower: i32,
+    upper: i32,
+    live_bytes: u64,
+    max_bytes: u64,
+) -> Option<u64> {
+    if upper < lower {
+        return .None
+    }
+    let .Arr(a) = std.mem.replace(mut v, .Empty) else { return .None }
+    let result: Option<u64> = .None
+    let info_r = a.info.view()
+    let storage = info_r.storage
+    if storage != .Boxed && info_r.declared != .Fixed && info_r.lock_count == 0u32 && info_r.dims.len() == 1 && info_r.dims[0].lower == lower {
+        let old_count = info_r.dims[0].count()
+        let new_count = (upper.to_i64() - lower.to_i64() + 1).to_u64()
+        let elem_bytes: u64 = match storage {
+            .Bytes => 1,
+            .Longs => 4,
+            .Doubles => 8,
+            .Boxed => VALUE_BYTES,
+        }
+        let new_bytes = new_count * elem_bytes
+        if new_bytes < BYTES_PER_STEP && new_bytes <= max_bytes && live_bytes <= max_bytes - new_bytes {
+            let old_bytes = old_count * elem_bytes
+            let info = a.info.view_of_mut()
+            info[0].dims[0].upper = upper
+            match storage {
+                .Longs => {
+                    info[0].longs.truncate(new_count)
+                    for _ in info[0].longs.len()..new_count {
+                        info[0].longs.push(0i32)
+                    }
+                },
+                .Doubles => {
+                    info[0].doubles.truncate(new_count)
+                    for _ in info[0].doubles.len()..new_count {
+                        info[0].doubles.push(0.0)
+                    }
+                },
+                .Bytes => {
+                    info[0].bytes.truncate(new_count)
+                    for _ in info[0].bytes.len()..new_count {
+                        info[0].bytes.push(0u8)
+                    }
+                },
+                .Boxed => {},
+            }
+            result = .Some(live_bytes + new_bytes - old_bytes)
+        }
+    }
+    v = .Arr(move a)
+    result
 }
 
 // ---- Short texts --------------------------------------------------------

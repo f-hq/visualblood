@@ -170,6 +170,29 @@ pub enum Declared {
     Fixed,
 }
 
+/// Backing representation for a `VbaArray`.
+/// VM-created `Byte()`, `Long()`, and `Double()` arrays use compact unboxed
+/// vectors; `VbaArray.from_bounds` keeps `.Boxed` for `.Long`/`.Double` so
+/// external callers inspecting `elements` stay compatible.
+@derive(Copy, Eq, Show)
+pub enum ArrayStorage {
+    Boxed,
+    Bytes,
+    Longs,
+    Doubles,
+}
+
+/// Bytes charged per element for an array of `kind`.
+@inline(always)
+pub fn elem_bytes_of(kind: VbaArrayElemKind) -> u64 {
+    match kind {
+        .Byte => 1,
+        .Long => 4,
+        .Double => 8,
+        _ => VALUE_BYTES,
+    }
+}
+
 pub struct ArrayInfo {
     /// One entry for each dimension, and none before the first `ReDim`.
     pub dims: Vec<Bounds>,
@@ -177,13 +200,18 @@ pub struct ArrayInfo {
     pub declared: Declared = .No,
     /// `For Each` loops that run over it. Nothing may resize it before they end.
     pub lock_count: u32 = 0u32,
-    /// Compact packed storage used when `elem_kind == .Byte` (1 byte per element).
+    /// Compact packed storage used when `storage == .Bytes` (1 byte per element).
     pub bytes: Vec<u8> = [],
+    /// Compact unboxed storage used when `storage == .Longs` (4 bytes per element).
+    pub longs: Vec<i32> = [],
+    /// Compact unboxed storage used when `storage == .Doubles` (8 bytes per element).
+    pub doubles: Vec<f64> = [],
+    pub storage: ArrayStorage = .Boxed,
 }
 
 /// The rest stands behind a pointer, because every value is as large as the largest one.
 pub struct VbaArray {
-    /// The first dimension varies fastest, as in Office. Empty for packed `Byte()` arrays.
+    /// The first dimension varies fastest, as in Office. Empty for packed numeric arrays.
     pub elements: Vec<VbaValue>,
     pub info: Box<ArrayInfo>,
 }
@@ -193,57 +221,82 @@ priv fn new_array(elem_kind: VbaArrayElemKind, move dims: Vec<Bounds>, move elem
 }
 
 priv fn new_byte_array(move dims: Vec<Bounds>, move bytes: Vec<u8>) -> VbaArray {
-    VbaArray { elements: [], info: Box.new(ArrayInfo { dims: move dims, elem_kind: .Byte, bytes: move bytes }) }
+    VbaArray { elements: [], info: Box.new(ArrayInfo { dims: move dims, elem_kind: .Byte, bytes: move bytes, storage: .Bytes }) }
+}
+
+priv fn new_long_array(move dims: Vec<Bounds>, move longs: Vec<i32>) -> VbaArray {
+    VbaArray { elements: [], info: Box.new(ArrayInfo { dims: move dims, elem_kind: .Long, longs: move longs, storage: .Longs }) }
+}
+
+priv fn new_double_array(move dims: Vec<Bounds>, move doubles: Vec<f64>) -> VbaArray {
+    VbaArray { elements: [], info: Box.new(ArrayInfo { dims: move dims, elem_kind: .Double, doubles: move doubles, storage: .Doubles }) }
 }
 
 pub fn VbaArray.is_bytes(arr: VbaArray) -> bool {
-    arr.info.view().elem_kind == .Byte
+    arr.info.view().storage == .Bytes
 }
 
 pub fn VbaArray.item_len(arr: VbaArray) -> u64 {
-    if arr.info.view().elem_kind == .Byte {
-        arr.info.view().bytes.len()
-    } else {
-        arr.elements.len()
+    let info = arr.info.view()
+    match info.storage {
+        .Bytes => info.bytes.len(),
+        .Longs => info.longs.len(),
+        .Doubles => info.doubles.len(),
+        .Boxed => arr.elements.len(),
     }
 }
 
 pub fn VbaArray.get_item(arr: VbaArray, at: u64) -> VbaValue {
-    if arr.info.view().elem_kind == .Byte {
-        .Byte(arr.info.view().bytes[at])
-    } else {
-        arr.elements[at].clone()
+    let info = arr.info.view()
+    match info.storage {
+        .Bytes => .Byte(info.bytes[at]),
+        .Longs => .Long(info.longs[at]),
+        .Doubles => .Double(info.doubles[at]),
+        .Boxed => arr.elements[at].clone(),
     }
 }
 
 pub fn VbaArray.set_item(mut arr: VbaArray, at: u64, move val: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
-    if arr.info.view().elem_kind == .Byte {
-        let b = vba_cbyte(val)?
-        let info = arr.info.take()
-        let old = info.bytes[at]
-        info.bytes[at] = b
-        arr.info.set(move info)
-        return .Ok(.Byte(old))
+    let storage = arr.info.view().storage
+    match storage {
+        .Bytes => {
+            let b = vba_cbyte(val)?
+            let info = arr.info.view_of_mut()
+            let old = info[0].bytes[at]
+            info[0].bytes[at] = b
+            .Ok(.Byte(old))
+        },
+        .Longs => {
+            let n = vba_clng(val)?
+            let info = arr.info.view_of_mut()
+            let old = info[0].longs[at]
+            info[0].longs[at] = n
+            .Ok(.Long(old))
+        },
+        .Doubles => {
+            let x = vba_cdbl(val)?
+            let info = arr.info.view_of_mut()
+            let old = info[0].doubles[at]
+            info[0].doubles[at] = x
+            .Ok(.Double(old))
+        },
+        .Boxed => .Ok(std.mem.replace(mut arr.elements[at], move val)),
     }
-    .Ok(std.mem.replace(mut arr.elements[at], move val))
 }
 
 fn VbaArray.set_declared(mut arr: VbaArray, declared: Declared) {
-    let info = arr.info.take()
-    info.declared = declared
-    arr.info.set(move info)
+    let info = arr.info.view_of_mut()
+    info[0].declared = declared
 }
 
 fn VbaArray.set_locks(mut arr: VbaArray, lock_count: u32) {
-    let info = arr.info.take()
-    info.lock_count = lock_count
-    arr.info.set(move info)
+    let info = arr.info.view_of_mut()
+    info[0].lock_count = lock_count
 }
 
 priv fn VbaArray.set_dims(mut arr: VbaArray, move dims: Vec<Bounds>) {
-    let info = arr.info.take()
-    info.dims = move dims
-    arr.info.set(move info)
+    let info = arr.info.view_of_mut()
+    info[0].dims = move dims
 }
 
 /// An array with default elements. A dimension without elements raises Error 9.
@@ -263,9 +316,48 @@ pub fn VbaArray.from_bounds(elem_kind: VbaArrayElemKind, dims: [Bounds]) -> Resu
     .Ok(new_array(elem_kind, dims.to_vec(), move elements))
 }
 
+/// An array using unboxed storage for `Byte`, `Long`, and `Double` elements.
+fn VbaArray.from_bounds_packed(elem_kind: VbaArrayElemKind, dims: [Bounds]) -> Result<VbaArray, VbaRuntimeErr> {
+    let count = count_elements(dims)?
+    match elem_kind {
+        .Byte => {
+            let bytes: Vec<u8> = Vec.with_capacity(count)
+            for _ in 0..count {
+                bytes.push(0u8)
+            }
+            .Ok(new_byte_array(dims.to_vec(), move bytes))
+        },
+        .Long => {
+            let longs: Vec<i32> = Vec.with_capacity(count)
+            for _ in 0..count {
+                longs.push(0i32)
+            }
+            .Ok(new_long_array(dims.to_vec(), move longs))
+        },
+        .Double => {
+            let doubles: Vec<f64> = Vec.with_capacity(count)
+            for _ in 0..count {
+                doubles.push(0.0)
+            }
+            .Ok(new_double_array(dims.to_vec(), move doubles))
+        },
+        _ => VbaArray.from_bounds(elem_kind, dims),
+    }
+}
+
 /// A dynamic array before its first `ReDim`.
 pub fn VbaArray.new_unallocated(elem_kind: VbaArrayElemKind) -> VbaArray {
     new_array(elem_kind, [], [])
+}
+
+/// A dynamic array before its first `ReDim`, using unboxed storage for `Byte`, `Long`, and `Double`.
+fn VbaArray.new_unallocated_packed(elem_kind: VbaArrayElemKind) -> VbaArray {
+    match elem_kind {
+        .Byte => new_byte_array([], []),
+        .Long => new_long_array([], []),
+        .Double => new_double_array([], []),
+        _ => new_array(elem_kind, [], []),
+    }
 }
 
 /// One dimension from 0 on, as `Array` and `Split` make it. It can be empty.
@@ -304,10 +396,52 @@ pub fn VbaArray.offset(arr: VbaArray, indices: [i32]) -> Result<u64, VbaRuntimeE
 /// upper bound of the last dimension may differ.
 pub fn VbaArray.redim(mut arr: VbaArray, dims: [Bounds], preserve: bool) -> Result<(), VbaRuntimeErr> {
     let elem_kind = arr.info.view().elem_kind
+    let storage = arr.info.view().storage
     if arr.info.view().declared == .Fixed || arr.info.view().lock_count > 0u32 {
         return .Err(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked"))
     }
     let count = count_elements(dims)?
+    if preserve && dims.len == 1 && arr.info.view().dims.len() == 1 {
+        let cur = arr.info.view().dims[0]
+        if cur.lower != dims[0].lower {
+            return .Err(VbaRuntimeErr.subscript_out_of_range())
+        }
+        match storage {
+            .Bytes => {
+                let info = arr.info.view_of_mut()
+                info[0].dims[0].upper = dims[0].upper
+                info[0].bytes.truncate(count)
+                for _ in info[0].bytes.len()..count {
+                    info[0].bytes.push(0u8)
+                }
+            },
+            .Longs => {
+                let info = arr.info.view_of_mut()
+                info[0].dims[0].upper = dims[0].upper
+                info[0].longs.truncate(count)
+                for _ in info[0].longs.len()..count {
+                    info[0].longs.push(0i32)
+                }
+            },
+            .Doubles => {
+                let info = arr.info.view_of_mut()
+                info[0].dims[0].upper = dims[0].upper
+                info[0].doubles.truncate(count)
+                for _ in info[0].doubles.len()..count {
+                    info[0].doubles.push(0.0)
+                }
+            },
+            .Boxed => {
+                let info = arr.info.view_of_mut()
+                info[0].dims[0].upper = dims[0].upper
+                arr.elements.truncate(count)
+                for _ in arr.elements.len()..count {
+                    arr.elements.push(default_elem_value(elem_kind))
+                }
+            },
+        }
+        return .Ok(())
+    }
     let old = arr.info.view().dims.clone()
     if preserve && !old.is_empty() {
         let last = dims.len - 1
@@ -317,24 +451,48 @@ pub fn VbaArray.redim(mut arr: VbaArray, dims: [Bounds], preserve: bool) -> Resu
     } else {
         arr.elements.clear()
     }
-    if elem_kind == .Byte {
-        let info = arr.info.take()
-        if !preserve || old.is_empty() {
-            info.bytes.clear()
-        }
-        info.dims = dims.to_vec()
-        info.bytes.truncate(count)
-        for _ in info.bytes.len()..count {
-            info.bytes.push(0u8)
-        }
-        arr.info.set(move info)
-        return .Ok(())
-    }
-    // The last dimension varies slowest, so its elements are added or dropped at the end.
-    arr.set_dims(dims.to_vec())
-    arr.elements.truncate(count)
-    for _ in arr.elements.len()..count {
-        arr.elements.push(default_elem_value(elem_kind))
+    match storage {
+        .Bytes => {
+            let info = arr.info.view_of_mut()
+            if !preserve || old.is_empty() {
+                info[0].bytes.clear()
+            }
+            info[0].dims = dims.to_vec()
+            info[0].bytes.truncate(count)
+            for _ in info[0].bytes.len()..count {
+                info[0].bytes.push(0u8)
+            }
+        },
+        .Longs => {
+            let info = arr.info.view_of_mut()
+            if !preserve || old.is_empty() {
+                info[0].longs.clear()
+            }
+            info[0].dims = dims.to_vec()
+            info[0].longs.truncate(count)
+            for _ in info[0].longs.len()..count {
+                info[0].longs.push(0i32)
+            }
+        },
+        .Doubles => {
+            let info = arr.info.view_of_mut()
+            if !preserve || old.is_empty() {
+                info[0].doubles.clear()
+            }
+            info[0].dims = dims.to_vec()
+            info[0].doubles.truncate(count)
+            for _ in info[0].doubles.len()..count {
+                info[0].doubles.push(0.0)
+            }
+        },
+        .Boxed => {
+            // The last dimension varies slowest, so its elements are added or dropped at the end.
+            arr.set_dims(dims.to_vec())
+            arr.elements.truncate(count)
+            for _ in arr.elements.len()..count {
+                arr.elements.push(default_elem_value(elem_kind))
+            }
+        },
     }
     .Ok(())
 }
@@ -344,27 +502,51 @@ pub fn VbaArray.erase(mut arr: VbaArray) -> Result<(), VbaRuntimeErr> {
     if arr.info.view().lock_count > 0u32 {
         return .Err(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked"))
     }
-    if arr.info.view().elem_kind == .Byte {
-        let info = arr.info.take()
-        if info.declared == .Fixed {
-            for b in mut info.bytes {
-                b = 0u8
+    match arr.info.view().storage {
+        .Bytes => {
+            let info = arr.info.view_of_mut()
+            if info[0].declared == .Fixed {
+                for b in mut info[0].bytes {
+                    b = 0u8
+                }
+            } else {
+                info[0].bytes = []
+                info[0].dims = []
             }
-        } else {
-            info.bytes = []
-            info.dims = []
-        }
-        arr.info.set(move info)
-        return .Ok(())
-    }
-    if arr.info.view().declared == .Fixed {
-        let kind = arr.info.view().elem_kind
-        for item in mut arr.elements {
-            item = default_elem_value(kind)
-        }
-    } else {
-        arr.elements = []
-        arr.set_dims([])
+        },
+        .Longs => {
+            let info = arr.info.view_of_mut()
+            if info[0].declared == .Fixed {
+                for n in mut info[0].longs {
+                    n = 0i32
+                }
+            } else {
+                info[0].longs = []
+                info[0].dims = []
+            }
+        },
+        .Doubles => {
+            let info = arr.info.view_of_mut()
+            if info[0].declared == .Fixed {
+                for x in mut info[0].doubles {
+                    x = 0.0
+                }
+            } else {
+                info[0].doubles = []
+                info[0].dims = []
+            }
+        },
+        .Boxed => {
+            if arr.info.view().declared == .Fixed {
+                let kind = arr.info.view().elem_kind
+                for item in mut arr.elements {
+                    item = default_elem_value(kind)
+                }
+            } else {
+                arr.elements = []
+                arr.set_dims([])
+            }
+        },
     }
     .Ok(())
 }

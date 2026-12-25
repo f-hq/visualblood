@@ -43,11 +43,15 @@ fn value_text_bytes(v: VbaValue) -> u64 {
 
 priv fn array_bytes(v: VbaValue) -> u64 {
     let .Arr(a) = v else { return 0 }
-    if a.info.view().elem_kind == .Byte {
-        return a.info.view().bytes.len()
+    let info = a.info.view()
+    match info.storage {
+        .Bytes => return info.bytes.len(),
+        .Longs => return info.longs.len() * 4,
+        .Doubles => return info.doubles.len() * 8,
+        .Boxed => {},
     }
     let total = a.elements.len() * VALUE_BYTES
-    if a.info.view().elem_kind == .Str || a.info.view().elem_kind == .Variant {
+    if info.elem_kind == .Str || info.elem_kind == .Variant {
         for item in a.elements {
             total = total + (if item is .Str(s) { s.len() } else { array_bytes(item) })
         }
@@ -129,7 +133,7 @@ priv fn check_path(v: VbaValue, path: [u32]) -> Result<(), VbaRuntimeErr> {
     if path[0].to_u64() >= a.item_len() {
         return .Err(VbaRuntimeErr.subscript_out_of_range())
     }
-    if a.info.view().elem_kind == .Byte {
+    if a.info.view().storage != .Boxed {
         return if path.len == 1 { .Ok(()) } else { .Err(not_an_array()) }
     }
     check_path(a.elements[path[0].to_u64()], path[1..path.len])
@@ -173,6 +177,18 @@ priv fn Vm.home_value(vm: Vm, home: Home) -> view VbaValue {
 /// The value in a place that one of the functions above has made.
 fn Vm.value_in(vm: Vm, place: ValuePlace) -> view VbaValue {
     inner_value(vm.home_value(place.home), place.path[0..place.depth.to_u64()])
+}
+
+/// Owned value at a checked `ValuePlace`, supporting packed numeric leaf elements.
+fn Vm.read_place(vm: Vm, place: ValuePlace) -> VbaValue {
+    let depth = place.depth.to_u64()
+    if depth > 0 {
+        let parent = ValuePlace { depth: place.depth - 1u8, ..place }
+        if vm.value_in(parent) is .Arr(a) && a.info.view().storage != .Boxed {
+            return a.get_item(place.path[depth - 1].to_u64())
+        }
+    }
+    vm.value_in(place).to_owned()
 }
 
 /// Place of an element of the array in `place`.
@@ -283,16 +299,17 @@ fn accept_value(old: VbaValue, move v: VbaValue) -> Result<VbaValue, VbaRuntimeE
 /// Puts the declared arrays of a frame or an object in their places.
 fn Vm.place_arrays(mut vm: Vm, home: Home, decls: [ArrayDecl]) -> Result<(), Fault> {
     for decl in decls {
-        let made = VbaArray.new_unallocated(decl.ty)
+        let made = VbaArray.new_unallocated_packed(decl.ty)
         if !decl.dims.is_empty() {
             let count = match count_elements(decl.dims.view_of()) {
                 .Ok(n) => n,
                 .Err(e) => return .Err(vba_fault(e)),
             }
-            vm.reserve(count * VALUE_BYTES)?
-            vm.charge_bytes(count * VALUE_BYTES)
-            vm.live_bytes = vm.live_bytes + count * VALUE_BYTES
-            made = match VbaArray.from_bounds(decl.ty, decl.dims.view_of()) {
+            let bytes = count * elem_bytes_of(decl.ty)
+            vm.reserve(bytes)?
+            vm.charge_bytes(bytes)
+            vm.live_bytes = vm.live_bytes + bytes
+            made = match VbaArray.from_bounds_packed(decl.ty, decl.dims.view_of()) {
                 .Ok(a) => a,
                 .Err(e) => return .Err(vba_fault(e)),
             }
@@ -453,11 +470,11 @@ fn Vm.redim(mut vm: Vm, place: ValuePlace, dims: [Bounds], preserve: bool, ty: V
         .Ok(n) => n,
         .Err(e) => return vm.refuse_bounds(place, preserve, e),
     }
-    let elem_bytes: u64 = if ty == .Byte { 1 } else { VALUE_BYTES }
+    let elem_bytes = elem_bytes_of(ty)
     vm.reserve(count * elem_bytes)?
     vm.charge_bytes(count * elem_bytes)
     if !(vm.value_in(place) is .Arr(_)) {
-        let old = vm.put_in(place, .Arr(VbaArray.new_unallocated(ty)))?
+        let old = vm.put_in(place, .Arr(VbaArray.new_unallocated_packed(ty)))?
         vm.live_bytes = vm.live_bytes - value_text_bytes(old)
         vm.release(old)
     }
@@ -551,11 +568,15 @@ priv fn Vm.walk_items(vm: Vm, array: ArrayId, table: [u16], start: u64, groups: 
     let place = vm.place_at(array)?
     let at = start
     let used: u64 = 0
-    while used < groups && vm.value_in(place) is .Arr(_) {
+    while used < groups && vm.value_in(place) is .Arr(a) {
+        let is_packed = a.info.view().storage != .Boxed
         let group = read_group(table, at)
         place = vm.element_place(place, vm.group_indices(table, group)?.view_of())?
         at = group.start + group.count
         used = used + 1
+        if is_packed {
+            break
+        }
     }
     .Ok(ItemWalk { place, used, next: at })
 }
@@ -583,7 +604,7 @@ fn Vm.load_item(mut vm: Vm, prog: Program, linked: Linked, dst: u16, array: Arra
         return vm.call_member(prog, linked, dst, DEFAULT_NAME, .Get, table[group.start..group.start + group.count], dst)
     }
     let at = vm.frames[vm.top].bases.vars + dst.to_u64()
-    let v: VbaValue = vm.value_in(walk.place).to_owned()
+    let v: VbaValue = vm.read_place(walk.place)
     vm.store_var(at, move v)?
     if walk.used == args.groups {
         return .Ok(())
@@ -613,9 +634,9 @@ fn Vm.store_item(mut vm: Vm, prog: Program, linked: Linked, dst: u16, array: Arr
         return vm.store_element(walk.place, move v)
     }
     if walk.used + 1 < args.groups {
-        return .Err(if vm.value_in(walk.place) is .Obj(_) { deep_member_stop() } else { vba_fault(not_an_array()) })
+        return .Err(if vm.read_place(walk.place) is .Obj(_) { deep_member_stop() } else { vba_fault(not_an_array()) })
     }
-    let v: VbaValue = vm.value_in(walk.place).to_owned()
+    let v: VbaValue = vm.read_place(walk.place)
     vm.store_var(b.vars + dst.to_u64(), move v)?
     let group = read_group(table, walk.next)
     vm.call_member(prog, linked, dst, DEFAULT_NAME, mode, table[group.start..end + 1], dst)
@@ -678,6 +699,6 @@ fn Vm.index_value(mut vm: Vm, at: u64, args: [u16], dst: u16) -> Result<(), Faul
         }
     }
     let place = vm.element_place(ValuePlace { home: .Slot { at } }, indices.view_of())?
-    let v: VbaValue = vm.value_in(place).to_owned()
+    let v: VbaValue = vm.read_place(place)
     vm.store_var(b.vars + dst.to_u64(), move v)
 }
