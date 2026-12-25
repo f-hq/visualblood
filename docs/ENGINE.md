@@ -65,7 +65,7 @@ After a VBA error that nothing handled, the session goes on with the state that 
 
 ### A session with a host
 
-An application implements the trait `Host` ([host.blood](../pkg/engine/host.blood)): the global names it offers, a member call, and the release of a handle.
+An application implements the trait `Host` ([host.blood](../pkg/runtime/host.blood)): the global names it offers, a member call, and the release of a handle.
 `compile_project_for_host` takes those names, so that `ActiveDocument` compiles under `Option Explicit`. `Session.open_with_host` checks the names and returns a `HostSession`, whose `call_entry` and `close` work like those of `Session`. `close` also gives the host back.
 
 The VM never calls the host. It stops with a typed request, the `HostSession` asks the host, and the VM goes on with the reply. The VM is the same with and without a host, and a host cannot enter a session that runs.
@@ -84,11 +84,11 @@ A handle goes back to the host when the last variable lets go of it. An uncaught
 
 ### Lent texts
 
-`run_entry` takes its texts as owned strings. `run_entry_lent` takes borrowed bytes instead, and the program reads them where they are ([lent.blood](../pkg/engine/lent.blood)). `vb run --arg-file` maps a regular file of 256 KiB or more and lends the map, so a 50 MB log is never copied. Pipes, devices and small files are read as before.
+`run_entry` takes its texts as owned strings. `run_entry_lent` takes borrowed bytes instead, and the program reads them where they are ([lent.blood](../pkg/runtime/lent.blood)). `vb run --arg-file` maps a regular file of 256 KiB or more and lends the map, so a 50 MB log is never copied. Pipes, devices and small files are read as before.
 
 - A String slot of the VM can stand for a lent text. A `ByVal` parameter and an assignment share it. VBA never changes a text in place, so a write only replaces the text of one slot. `Len`, `Left`, `Right`, `Mid` and `InStr` of a declared String read it in place. A Variant, a field, an array element, a printed line and the other library functions get a copy.
 - Storage and instructions count as if each slot had its own copy. Every limit stops the same program at the same place.
-- The bytes need not be checked in advance. `InStr` finds the needle and learns in the same pass whether the text is ASCII ([scan.blood](../pkg/engine/scan.blood)). In ASCII text a byte offset is also the position in UTF-16 units.
+- The bytes need not be checked in advance. `InStr` finds the needle and learns in the same pass whether the text is ASCII ([scan.blood](../pkg/runtime/scan.blood)). In ASCII text a byte offset is also the position in UTF-16 units.
 - After the run the engine checks the rest. A text that is not UTF-8 gives no outcome, only its index. The program cannot have shown anything before that, because its output is part of the outcome.
 
 While a program runs, another program must not shorten a mapped file. The system then stops `vb` with a bus error, as it does with any program that maps files.
@@ -114,7 +114,7 @@ Never derive target arithmetic from the native pointer width. Use synthetic poin
 
 ### Dialects and targets
 
-`Profile` ([profile.blood](../pkg/engine/profile.blood)) names the dialect, the target and the locale. There is one lexer, one parser, one compiler and one VM, and they ask the profile where a rule differs.
+`Profile` ([profile.blood](../pkg/runtime/profile.blood)) names the dialect, the target and the locale. There is one lexer, one parser, one compiler and one VM, and they ask the profile where a rule differs.
 The two locales write numbers alike, and the engine has no dates yet. So `--locale` changes nothing so far.
 
 | Rule | `vba71` win64 | `vba71` win32 | `vba6`, `vb6` | `vbscript` |
@@ -250,11 +250,11 @@ Implement `Len`, `Left$`, `Mid$` and `Right$` against VBA string units. Keep any
 
 ### Arrays
 
-An array is a value: `VbaValue.Arr` with its elements, the bounds of each dimension and the type of the elements ([array.blood](../pkg/engine/array.blood)). A declared array is a variable that holds one from the start. A Variant, a field, an item of a Collection or an element of another array can hold one too. The first dimension varies fastest, in memory and in `For Each`.
+An array is a value: `VbaValue.Arr` with its elements, the bounds of each dimension and the type of the elements ([array.blood](../pkg/runtime/array.blood)). A declared array is a variable that holds one from the start. A Variant, a field, an item of a Collection or an element of another array can hold one too. The first dimension varies fastest, in memory and in `For Each`.
 
 - An assignment copies the array. A `ByRef` parameter shares it, also when it is a Variant.
 - A declared array takes only an array with the same type of elements. In VBScript it takes no other value at all.
-- A `ValuePlace` names a variable and up to 3 offsets into arrays inside of it ([array_ops.blood](../pkg/engine/array_ops.blood)). A reference holds the same path, so `Bump v(1)(2)` changes the element where it is. Every use checks the path again, because the array can have changed.
+- A `ValuePlace` names a variable and up to 3 offsets into arrays inside of it ([array_ops.blood](../pkg/runtime/array_ops.blood)). A reference holds the same path, so `Bump v(1)(2)` changes the element where it is. Every use checks the path again, because the array can have changed.
 - `ReDim Preserve` changes only the last upper bound. All other changes raise Error 9 and keep the array. `ReDim` with bounds that hold no element also raises Error 9, and the old array is gone.
 - Elements that are numbers or Booleans of a declared array (`Byte()`, `Long()`, `Double()`, etc.) are read and written directly by the main loop in unboxed form.
 - An array declared with `As New` makes the object of an element when the element is read or passed on. `For Each`, a copy of the array and `Set` do not make one. `Erase` ends the objects, and the next read makes new ones.
@@ -263,7 +263,7 @@ An array is a value: `VbaValue.Arr` with its elements, the bounds of each dimens
 
 Two layers run instructions. `run_fast` completes the common ones: numbers, jumps, references to variables and elements, texts below 256 bytes, Variants that hold a number, and calls. Before an error, a limit or a rare case it changes nothing and stops, and `step` runs that one instruction with all rules. So every error has one implementation.
 
-A frame is one of four kinds. A call with only whole numbers is opened in the loop itself. Frames with other numbers and references follow, then frames with texts and Variants. Frames with arrays or with objects of a declared type stay with `step`. The reference bank keeps spare registers, as the number banks do, so a call does not resize it ([fast_ops.blood](../pkg/engine/fast_ops.blood)).
+A frame is one of four kinds. A call with only whole numbers is opened in the loop itself. Frames with other numbers and references follow, then frames with texts and Variants. Frames with arrays or with objects of a declared type stay with `step`. The reference bank keeps spare registers, as the number banks do, so a call does not resize it ([fast_ops.blood](../pkg/runtime/fast_ops.blood)).
 
 ### Order of calls
 
@@ -281,12 +281,12 @@ The compiler puts the arguments of a call in the order of the parameters and fil
 
 ### Random numbers
 
-`Rnd` keeps a state of 24 bits in the VM, so it goes on between the calls of a session. The next state is `(state * 1140671485 + 12820163) mod 2^24`, and the result is the state divided by 2^24. The first state is `&H50000`. `Rnd(0)` repeats the last value. `Rnd(n)` with a negative number takes its state from the bits of `n` as a Single. `Randomize n` mixes the upper 32 bits of `n` as a Double into the upper 16 bits of the state. Every value was compared with Excel ([math.blood](../pkg/engine/math.blood)).
+`Rnd` keeps a state of 24 bits in the VM, so it goes on between the calls of a session. The next state is `(state * 1140671485 + 12820163) mod 2^24`, and the result is the state divided by 2^24. The first state is `&H50000`. `Rnd(0)` repeats the last value. `Rnd(n)` with a negative number takes its state from the bits of `n` as a Single. `Randomize n` mixes the upper 32 bits of `n` as a Double into the upper 16 bits of the state. Every value was compared with Excel ([math.blood](../pkg/runtime/math.blood)).
 
 ### Patterns and text comparison
 
-`Like` compares UTF-16 units, and bytes when both texts are ASCII ([pattern.blood](../pkg/engine/pattern.blood)). A list without an end raises Error 93 only when a unit has to match it. The steps of a match count against the instruction limit.
-`vbTextCompare` treats the 973 letter pairs of `UCase` as equal and nothing else, so `ß` is not `ss` ([text_compare.blood](../pkg/engine/text_compare.blood)). The search reads the text where it is and folds a letter only when it compares it.
+`Like` compares UTF-16 units, and bytes when both texts are ASCII ([pattern.blood](../pkg/runtime/pattern.blood)). A list without an end raises Error 93 only when a unit has to match it. The steps of a match count against the instruction limit.
+`vbTextCompare` treats the 973 letter pairs of `UCase` as equal and nothing else, so `ß` is not `ss` ([text_compare.blood](../pkg/runtime/text_compare.blood)). The search reads the text where it is and folds a letter only when it compares it.
 
 ## Native programs
 
@@ -295,7 +295,7 @@ The compiler puts the arguments of a call in the order of the parameters and fil
 | Part | What it does |
 |---|---|
 | [pkg/codegen](../pkg/codegen/codegen.blood) | Takes a `VerifiedProgram` and gives the source files as texts. It has no capabilities, and the same program always gives the same text |
-| [native.blood](../pkg/engine/native.blood) | What generated code calls for texts, Variants, arrays, objects and errors. It uses [the functions of the interpreter](../pkg/engine/instructions.blood), so each rule has one implementation |
+| [native.blood](../pkg/runtime/native.blood) | What generated code calls for texts, Variants, arrays, objects and errors. It uses [the functions of the interpreter](../pkg/runtime/instructions.blood), so each rule has one implementation |
 | [pkg/launch](../pkg/launch/launch.blood) | Arguments, mapped files, output and exit codes, for `vb run` and for native programs |
 | [build.blood](../apps/cli/build.blood) | Writes a temporary workspace, runs `blood build`, and puts the executable in its place in one step. After an error there is no output file |
 
@@ -357,7 +357,7 @@ A `Static` variable is a module-level variable that only its procedure can name.
 `VB_UserMemId = 0` marks the default member. The compiler puts `PlainValue` where an object is used as a value, and the instruction reads that member. A member that runs VBA code opens a frame, and the instruction runs again when it returns. So nothing recurses, and a default member that names itself ends at the instruction limit.
 Arguments behind a member without parameters go to the default member of its result, as in `shelf.Books(1)`.
 
-`Collection` is a class of the engine ([collection.blood](../pkg/engine/collection.blood)). These rules come from Excel, and the cases in `collection`, `foreach` and `defaults` check them.
+`Collection` is a class of the engine ([collection.blood](../pkg/runtime/collection.blood)). These rules come from Excel, and the cases in `collection`, `foreach` and `defaults` check them.
 
 - Keys do not depend on case, and `ß` equals `ss`. A number that is no whole number rounds before it selects an item.
 - `For Each` knows the next item, not the current one. An item that joins behind the last one is not visited, and removing the next item moves on to the one behind it.
@@ -368,7 +368,7 @@ Arguments behind a member without parameters go to the default member of its res
 
 ### Events
 
-A source keeps its listeners in the order in which their `WithEvents` variables were set ([events.blood](../pkg/engine/events.blood)). `RaiseEvent` evaluates its arguments once, even without listeners, and then runs one handler after the other. A `ByRef` change reaches the next handler and the source.
+A source keeps its listeners in the order in which their `WithEvents` variables were set ([events.blood](../pkg/runtime/events.blood)). `RaiseEvent` evaluates its arguments once, even without listeners, and then runs one handler after the other. A `ByRef` change reaches the next handler and the source.
 The list may change while an event runs. A listener that leaves is not called any more. One that joins, or is set again, has its turn at the end. A listener whose `Class_Terminate` runs gets no events.
 An error cannot leave a handler, as with `Class_Terminate`. Handlers run in ordinary frames, so events that raise events end at the limit on call depth.
 

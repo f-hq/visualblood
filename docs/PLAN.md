@@ -26,11 +26,11 @@ Leave an unchecked row open when only part of its evidence exists. No date or co
 | [x] P03 | P02 | Bound and verified bytecode runs hello through the CLI ([compiler.blood](../pkg/engine/compiler.blood), [compiler_tests.blood](../pkg/engine/compiler_tests.blood), [cli_tests.blood](../apps/cli/cli_tests.blood)) |
 | [x] P04 | P03 | Procedures and branches run recursive Fibonacci and catch invalid calls ([compiler_tests.blood](../pkg/engine/compiler_tests.blood)) |
 | [x] R02 | P04 and a matched Windows environment | [Speed comparison](PERFORMANCE.md) records paired Office VBA and Visual Blood timings for verified input ([run_windows_r02.py](../tools/bench/run_windows_r02.py): native `vb.exe` faster than Excel VBA 7.1 across fib `1.17–1.19×`, loop `1.32–1.40×`, `vbgrep` `2.61–2.79×`, cold start `31.5×`, peak RAM `35×` less) |
-| [x] P05 | P04 | Typed arithmetic and conversions pass the specified edge cases ([ops.blood](../pkg/engine/ops.blood), [language_tests.blood](../pkg/engine/language_tests.blood)) |
+| [x] P05 | P04 | Typed arithmetic and conversions pass the specified edge cases ([ops.blood](../pkg/runtime/ops.blood), [language_tests.blood](../pkg/engine/language_tests.blood)) |
 | [x] P06 | P05 | References, error handlers and arrays run the full probe module ([vm.blood](../pkg/engine/vm.blood), [language_tests.blood](../pkg/engine/language_tests.blood)) |
 | [x] P07 | P06 and R01 | Replayed Microsoft results match for the named profile, with a reproducible report ([run_conformance.py](../tools/diff/run_conformance.py), [check-blood.sh](../tools/check-blood.sh)) |
 | [x] P08 | P06 | Multiple modules and classes pass object identity and event tests ([project_tests.blood](../pkg/engine/project_tests.blood), [library_object_tests.blood](../pkg/engine/library_object_tests.blood)). Classes, `Static`, default members, `Collection`, `For Each` and events match 34 captured Excel cases ([observations](../tests/conformance/observations/vba71-win64-excel-en-SG.json)). `Implements` and default instances are not part of this milestone |
-| [x] P09 | P08 | In-memory host receives checked calls and denies undeclared operations ([host.blood](../pkg/engine/host.blood), [host_session.blood](../pkg/engine/host_session.blood), [mock_word.blood](../pkg/host/mock_word.blood), [word_macro_tests.blood](../pkg/host/word_macro_tests.blood)) |
+| [x] P09 | P08 | In-memory host receives checked calls and denies undeclared operations ([host.blood](../pkg/runtime/host.blood), [host_session.blood](../pkg/engine/host_session.blood), [mock_word.blood](../pkg/host/mock_word.blood), [word_macro_tests.blood](../pkg/host/word_macro_tests.blood)) |
 | [x] P10 | P09 | Word example produces the same text and formatting as the reviewed Word run ([word-win64-en-SG.json](../tests/host/observations/word-win64-en-SG.json), [check_word_parity.py](../tools/diff/check_word_parity.py): 35 real Word scenarios captured twice identically, `MockWordHost` matches 34/35 plus 1 intentional `VB4002` security stop) |
 | [x] P11 | P06 | Read-only loader extracts known module bytes from synthetic Office files ([formats/ovba/](../formats/ovba/ovba.blood), [ovba_tests.blood](../formats/ovba/ovba_tests.blood)) |
 | [x] P12 | P09 | Native library and browser builds pass the same portable cases ([check_portable_parity.py](../tools/diff/check_portable_parity.py), [check-c-abi.sh](../tools/check-c-abi.sh), [check-wasm.sh](../tools/check-wasm.sh): matching runs across CLI, C `.so`, Rust `.a`, and zero-import WASM) |
@@ -57,7 +57,7 @@ A directory below describes the eventual owner of behavior. Keep small related u
 | `pkg/runtime` | Scalar values, checked operations and object storage | Core types and profile rules |
 | `pkg/vm` | Frames, dispatch, accounting, errors and calls | Code, runtime, library and host API |
 | `pkg/stdlib` | Built-in declarations and implementations | Runtime and explicit service interfaces |
-| `pkg/engine/profile.blood` | Dialect and target rules | Core types only |
+| `pkg/runtime/profile.blood` | Dialect and target rules | Core types only |
 | `pkg/host` | Host handles, invocation model and errors | Core types and value representations |
 | `hosts/*` | Standalone, Word, Excel and testing adapters | Host API and application-specific interfaces |
 | `formats/*` | OVBA, VB project and form readers | Bounded byte readers and project model |

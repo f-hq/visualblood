@@ -86,7 +86,7 @@ All rivals run single-threaded on the same machine, with ABBA interleaving and s
 
 Captured alongside the interpreter benchmarks to highlight why Blood is a strong host language for an embeddable VM:
 
-1. **Zero ambient IO by construction:** `pkg/engine/package.blood` declares `caps: []`; any accidental filesystem, network, clock, or stdio call inside the compiler or VM is a compile-time error.
+1. **Zero ambient IO by construction:** `pkg/runtime/package.blood` declares `caps: []`; any accidental filesystem, network, clock, or stdio call inside the compiler or VM is a compile-time error.
 2. **Typed register VM speed without `unsafe`:** measure pure-safe Blood register dispatch against C/Rust/VBA baselines, recording `blood profile --alloc` to verify zero hot-loop heap allocations.
 3. **Incremental developer loop:** measure warm `blood check` and affected-only `blood test` latency on the Visual Blood workspace.
 4. **Automated defect finding:** include at least one recorded `std.Tape` property-test shrinking trace (e.g., an overflowing `Integer` or banker's-rounding boundary) and one `pkg/verify` bytecode-verifier proof.
