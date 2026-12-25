@@ -1,0 +1,49 @@
+# Architecture and Naming Decisions
+
+## TL;DR
+
+Visual Blood keeps its core compiler, bytecode VM, and Office file readers at `caps: []` so untrusted macros cannot touch the operating system.
+All host access (Word, Excel, clock, `CreateObject`) goes through one narrow `Host` interface modeled on COM `IDispatch`, exposed over the C and Rust ABI for F-Office.
+Before introducing or changing any public interface, non-standard name, or sandbox boundary, stop and ask the owner first.
+
+## Rule: When to ask the owner first
+
+Stop and ask the owner before making a change in any of these areas:
+
+1. **Public interfaces:** adding, renaming, or changing functions, structs, traits, enums, or callbacks in [visualblood.h](../bindings/c/include/visualblood.h), [bindings/rust/src/lib.rs](../bindings/rust/src/lib.rs), `bindings/wasm/`, CLI subcommands/flags, or the embedding `Host` interface.
+2. **Non-standard or coined names:** inventing a name that is not an established Microsoft VBA/COM/Office term, a Blood language term, or a plain systems term. Do not invent wrapper suffixes (`*Bridge`, `*Manager`, `*Adapter`, `*Handler`), meme labels, or internal milestone codes in public APIs or public docs without approval.
+3. **Sandbox boundary (`caps: []`):** adding any OS capability to `pkg/engine`, `formats/ovba`, `formats/vbp`, or `pkg/codegen`, or exposing host-side OS access (`Shell`, `FileSystemObject`, Win32 `Declare` calls) by default.
+4. **Error codes and VBA semantics:** adding new `VBxxxx` diagnostic ranges, changing exit codes, or intentionally diverging from Microsoft VBA 7.1, VB6, or VBScript behavior.
+5. **Host object model scope:** deciding which Word, Excel, or COM automation objects to support next.
+
+When asking, show the exact proposed name or signature, say whether a Microsoft VBA/COM standard name already exists, and list the alternatives plainly.
+
+## Recorded Decisions
+
+### 1. Public naming and anti-slop cleanup (2026-12-25)
+
+**Rename or remove:**
+- **`HostBridge` → `Host`** (C: `vb_host`, Rust: `trait Host`). The application embedding VBA is a host, not a "bridge".
+- **`HostCallKind` → `InvokeKind`** with COM `INVOKEKIND` names (`Method`, `PropertyGet`, `PropertyLet`, `PropertySet`), matching Microsoft's `IDispatch` terminology.
+- **Internal milestone codes (`P00`–`P14`, `R01`, `R02`, `F11`–`F15`) in public docs:** remove them from reader-facing documents such as [PERFORMANCE.md](PERFORMANCE.md) and [COMPATIBILITY.md](COMPATIBILITY.md) and replace them with plain descriptive names.
+- **"12 cursed probes" / `"100% Faithfully Cursed"`:** rename to **VBA quirk probes** and plain pass wording in [compare.py](../tools/diff/compare.py) and docs.
+- **VM frame tier names `Whole` / `Plain` / `Full` in `pkg/engine/vm.blood`:** rename to concrete descriptive names (`NumericFrame`, `FastFrame`, `GeneralFrame`) during the VM optimization pass.
+
+**Keep as-is:**
+- Product and tool names: `Visual Blood`, `vb`, `vb98`, `vbgrep`.
+- Embedding wrapper names: `Engine`, `Session`, `Limits`, `Status`, `Failure`, `OfficeProject`, `vb_result`, `vb_limits`.
+- Compiler and sandbox codes `VB0002`–`VB5004`, while VBA runtime errors continue to report real Microsoft `Err.Number` values (`6`, `9`, `13`, `91`, and so on).
+
+### 2. Core engine boundary and F-Office embedding (2026-12-25)
+
+- **Pure language core (`caps: []`):** `pkg/engine`, `formats/ovba`, `formats/vbp`, and `pkg/codegen` stay free of filesystem, network, clock, and process capabilities. Untrusted `.xlsm`, `.docm`, `.bas`, `.cls`, and `.vbs` inputs stay safe by default.
+- **One verified IR for both VM and native AOT:** every language feature (such as `Byte`, `Date`, `Currency`, `Enum`, `Type`, `Option Compare`) must work identically in both `vb run` (VM) and `vb build` (native AOT) and be backed by real Microsoft Excel / `cscript.exe` observations.
+- **Host integration over C/Rust FFI:** expose `Host` (`vb_host` / `trait Host`) across the C ABI and Rust crate so F-Office (Rust) links `libvisualblood` directly and wires live Word and Excel document objects without hardcoding Office inside `pkg/engine`.
+- **Pluggable `CreateObject` in the host layer:** keep pure in-memory automation objects (`Scripting.Dictionary`, `VBScript.RegExp`) separable from OS objects (`WScript.Shell`, `FileSystemObject`), so safe objects work even in WebAssembly while dangerous OS objects stay denied by default.
+- **Runtime split:** split a small `pkg/runtime` package out of `pkg/engine` so `vb build` compiles native executables without copying the lexer, parser, compiler, and VM source tree.
+
+### 3. In-the-wild macro corpora and split discipline (2026-12-25)
+
+- Real-world macro corpora are curated in `f-dataset` across three datasets (`f-office-vba-source`: 750 files, `f-office-xlsm`: 416 files, `f-office-docm`: 70 files; 1,236 verified files total), grouped by source repository or domain into `visible` (70%), `validation` (15%), and `holdout` (15%) splits.
+- Use only the `visible` split for failure diagnosis and feature ranking. Keep `validation` and `holdout` unopened during development.
+- Never commit third-party wild files into Git, and never execute untrusted wild macros in Microsoft Office. Turn discovered gaps into small clean-room test cases and capture those in isolated reference sessions.
