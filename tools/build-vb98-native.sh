@@ -21,7 +21,7 @@ cd "$REPO_ROOT"
 # The root workspace leaves the desktop out, because it must build without desktop libraries. So
 # this makes a workspace of its own from copies. $1 is the folder.
 stage() {
-    for package in apps/vb98 apps/vb98-native pkg/engine; do
+    for package in apps/vb98 apps/vb98-native pkg/engine pkg/runtime; do
         mkdir -p "$1/$package"
         # A source file that no longer exists must not stay in the copy.
         rm -f "$1/$package"/*.blood
@@ -31,15 +31,15 @@ stage() {
     cat > "$1/workspace.blood" <<'WORKSPACE'
 Workspace {
     toolchain: "0.0.21"
-    members: ["apps/vb98", "apps/vb98-native", "pkg/engine"]
+    members: ["apps/vb98", "apps/vb98-native", "pkg/engine", "pkg/runtime"]
 }
 WORKSPACE
 }
 
 on_windows() {
     HOST="${VB_REF_HOST:?Set VB_REF_HOST to the SSH alias of the Windows reference host}"
-    [ -z "$(git status --porcelain -- apps/vb98 apps/vb98-native pkg/engine)" ] || { echo "Commit the changes first" >&2; exit 1; }
-    id="$(git rev-parse HEAD:apps/vb98 HEAD:apps/vb98-native HEAD:pkg/engine | sha256sum | cut -c1-16)"
+    [ -z "$(git status --porcelain -- apps/vb98 apps/vb98-native pkg/engine pkg/runtime)" ] || { echo "Commit the changes first" >&2; exit 1; }
+    id="$(git rev-parse HEAD:apps/vb98 HEAD:apps/vb98-native HEAD:pkg/engine HEAD:pkg/runtime | sha256sum | cut -c1-16)"
     stage "$SPACE"
     cat > "$SPACE/build.ps1" <<'PS'
 $ErrorActionPreference = 'Continue'

@@ -37,6 +37,7 @@ SPACE="$TMP/space"
 mkdir -p "$SPACE/pkg" "$SPACE/formats" "$SPACE/bindings" "$SPACE/data"
 cd "$REPO_ROOT"
 cp -R pkg/engine "$SPACE/pkg/engine"
+cp -R pkg/runtime "$SPACE/pkg/runtime"
 cp -R formats/ovba "$SPACE/formats/ovba"
 cp -R bindings/c "$SPACE/bindings/c"
 mkdir -p "$SPACE/bindings/rust"
@@ -45,7 +46,7 @@ cp package.lock "$SPACE/package.lock"
 cat > "$SPACE/workspace.blood" <<'WORKSPACE'
 Workspace {
     toolchain: "0.0.21"
-    members: ["bindings/c", "formats/ovba", "pkg/engine"]
+    members: ["bindings/c", "formats/ovba", "pkg/engine", "pkg/runtime"]
 }
 WORKSPACE
 # The Rust tests read these by their place in the repository.

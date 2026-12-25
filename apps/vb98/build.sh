@@ -12,8 +12,8 @@ REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 SPACE="$REPO_ROOT/target/vb98-workspace"
 HOST="$REPO_ROOT/target/vb98-host"
 
-mkdir -p "$SPACE/apps/vb98" "$SPACE/pkg/engine" "$HOST"
-for package in apps/vb98 pkg/engine; do
+mkdir -p "$SPACE/apps/vb98" "$SPACE/pkg/engine" "$SPACE/pkg/runtime" "$HOST"
+for package in apps/vb98 pkg/engine pkg/runtime; do
     # A source file that no longer exists must not stay in the copy.
     rm -f "$SPACE/$package"/*.blood
     cp "$REPO_ROOT/$package"/*.blood "$SPACE/$package/"
@@ -22,7 +22,7 @@ cp "$REPO_ROOT/apps/vb98/package.lock" "$SPACE/package.lock"
 cat > "$SPACE/workspace.blood" <<'WORKSPACE'
 Workspace {
     toolchain: "0.0.21"
-    members: ["apps/vb98", "pkg/engine"]
+    members: ["apps/vb98", "pkg/engine", "pkg/runtime"]
 }
 WORKSPACE
 [ "${1:-}" != "--workspace-only" ] || exit 0
