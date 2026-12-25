@@ -26,17 +26,6 @@ struct Loan {
     size: u64,
 }
 
-/// Runs a public procedure like `run_entry`, on texts that stay where they are. The error
-/// is the index of the first text that is not UTF-8.
-pub fn run_entry_lent(vp: VerifiedProgram, entry: str, texts: [[u8]], limits: Limits) -> Result<RunOutcome, u64> {
-    let lent: Vec<LentText> = []
-    for bytes in texts {
-        lent.push(LentText { bytes, mark: TextMark.start() })
-    }
-    let outcome = run_on_texts(vp, entry, mut lent, limits)
-    if first_malformed(lent) is .Some(index) { .Err(index) } else { .Ok(move outcome) }
-}
-
 /// Index of the first text that is not UTF-8.
 fn first_malformed(lent: Vec<LentText>) -> Option<u64> {
     for i in 0..lent.len() {
@@ -46,17 +35,6 @@ fn first_malformed(lent: Vec<LentText>) -> Option<u64> {
         }
     }
     .None
-}
-
-priv fn run_on_texts(vp: VerifiedProgram, entry: str, mut lent: Vec<LentText>, limits: Limits) -> RunOutcome {
-    let (id, values) = match vp.lent_arguments(entry, lent) {
-        .Ok(found) => move found,
-        .Err(message) => return entry_failure(vp, message),
-    }
-    match run_lent(vp, id, move values, mut lent, limits) {
-        .Ok(result) => .Completed { output: result.output.clone(), value: result.value.clone() },
-        .Err(diag) => .Failed { diagnostics: [move diag] },
-    }
 }
 
 /// Finds an entry for lent texts and makes its arguments. A String parameter gets "", as
@@ -72,18 +50,6 @@ fn VerifiedProgram.lent_arguments(vp: VerifiedProgram, entry: str, lent: [LentTe
     }
     let values = vp.convert_args(id, move args)?
     .Ok((id, move values))
-}
-
-priv fn run_lent(
-    vp: VerifiedProgram,
-    id: u32,
-    move values: Vec<VbaValue>,
-    mut lent: Vec<LentText>,
-    limits: Limits,
-) -> Result<VmResult, Diagnostic> {
-    let vm = open_vm(vp, limits)?
-    vm.start_lent(vp, id, move values, lent)?
-    vm.run_to_end(vp, mut lent)
 }
 
 /// `start` whose String parameters stand for the lent texts.
@@ -200,7 +166,7 @@ priv fn reads_if_text(ty: VbaArrayElemKind, src: u16) -> TextReads {
 /// An instruction that is not listed here counts as `Unknown`, which is always right and
 /// may cost a copy. The module-level bank never holds a loan, because no entry has its
 /// parameters there and `StoreGlobal` copies.
-priv fn text_reads(instr: Instr) -> TextReads {
+fn text_reads(instr: Instr) -> TextReads {
     match instr {
         .MoveStr { src, .. } | .PrintStr { src } | .ReturnStr { src } => .Registers { first: src, second: src },
         .ConcatStr { lhs, rhs, .. } => .Registers { first: lhs, second: rhs },
@@ -220,74 +186,4 @@ priv fn text_reads(instr: Instr) -> TextReads {
         | .NextInteger { .. } | .CheckInteger { .. } | .DivLong { .. } | .ModLong { .. } | .ModLongImm { .. } | .BinaryDouble { .. } | .MathDouble { .. } => .Nothing,
         _ => .Unknown,
     }
-}
-
-/// `Vm.step` while some slots stand for lent texts. Searches, comparisons, assignments and
-/// calls use the text where it is. Everything else gets a copy first.
-fn Vm.step_lent(mut vm: Vm, prog: Program, linked: Linked, instr: Instr, mut lent: Vec<LentText>) -> Step {
-    let b = vm.frames[vm.top].bases
-    match instr {
-        .FindText { .. } | .CountText { .. } | .CutText { .. } => return stepped(vm.read_text(instr, mut lent)),
-        .CallBuiltin { call } => {
-            if vm.own_arguments(call, prog.args_of(vm.frames[vm.top].proc_id, call.arg_start, call.arg_count.to_u64()), lent) is .Err(fault) {
-                return .Failed { fault: fault.clone() }
-            }
-            return vm.step(prog, linked, instr)
-        },
-        .CmpStr { op, dst, lhs, rhs } => {
-            let x = vm.text_bytes(b.strs + lhs.to_u64(), lent)
-            let y = vm.text_bytes(b.strs + rhs.to_u64(), lent)
-            vm.keep_order(b.bools + dst.to_u64(), compare_bytes(op, x, y))
-            return .Next
-        },
-        .CmpStrConst { op, dst, lhs, const_id } => {
-            let x = vm.text_bytes(b.strs + lhs.to_u64(), lent)
-            let y = prog.string_consts[const_id.to_u64()]
-            vm.keep_order(b.bools + dst.to_u64(), compare_bytes(op, x, y))
-            return .Next
-        },
-        .MoveStr { dst, src } => {
-            if vm.loan_at(b.strs + src.to_u64()) is .Some(loan) {
-                return stepped(vm.lend(b.strs + dst.to_u64(), loan.text, loan.size))
-            }
-        },
-        .Call { proc_id, arg_start, arg_count, .. } => {
-            let first = arg_start.to_u64()
-            let outcome = vm.step(prog, linked, instr)
-            if outcome is .Next {
-                // The parameters got the "" of the slots, and get the loans now.
-                let regs = linked.args.view_of()
-                let kinds = prog.procs[proc_id.to_u64()].param_kinds.view_of()
-                return stepped(vm.lend_params(kinds, regs[first..first + arg_count.to_u64()], b.strs))
-            }
-            return outcome
-        },
-        .LoadRef { src, .. } => if vm.refs[b.refs + src.to_u64()].ty != .Str {
-            return vm.step(prog, linked, instr)
-        },
-        _ => {},
-    }
-    match text_reads(instr) {
-        .Nothing => {},
-        .Registers { first, second } => {
-            vm.own_text(b.strs + first.to_u64(), lent)
-            vm.own_text(b.strs + second.to_u64(), lent)
-        },
-        .Unknown => vm.own_all(lent),
-    }
-    vm.step(prog, linked, instr)
-}
-
-/// Lends to the String parameters of the current frame what the arguments stand for.
-priv fn Vm.lend_params(mut vm: Vm, kinds: [RegKind], regs: [u16], caller_strs: u64) -> Result<(), Fault> {
-    let slot = vm.frames[vm.top].bases.strs
-    for i in 0..regs.len {
-        if kinds[i] == .Str {
-            if vm.loan_at(caller_strs + regs[i].to_u64()) is .Some(loan) {
-                vm.lend(slot, loan.text, loan.size)?
-            }
-            slot = slot + 1
-        }
-    }
-    .Ok(())
 }

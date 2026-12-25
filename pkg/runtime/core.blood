@@ -1,0 +1,601 @@
+/// Shared core types, diagnostics, ASCII helpers, literal decoding, and error text
+/// used by both the pure runtime (`pkg/runtime`) and the frontend/VM (`pkg/engine`).
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_source_bytes: u64 = 1_048_576,
+    pub max_parser_depth: u32 = 128u32,
+    pub max_call_frames: u32 = 256u32,
+    pub max_instructions: u64 = 1_000_000,
+    pub max_output_bytes: u64 = 65_536,
+    /// Bytes of registers, text and arrays held by all live VM frames together.
+    pub max_storage_bytes: u64 = 33_554_432,
+    /// Requests to the host during one call.
+    pub max_host_requests: u64 = 1000,
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_source_bytes: 1_048_576,
+        max_parser_depth: 128u32,
+        max_call_frames: 256u32,
+        max_instructions: 1_000_000,
+        max_output_bytes: 65_536,
+        max_storage_bytes: 33_554_432,
+        max_host_requests: 1000,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub module_id: u32 = 0u32,
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+    pub line: u32 = 1u32,
+    pub col: u32 = 1u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Decode,
+    Lex,
+    Parse,
+    Bind,
+    Verify,
+    Run,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiagKind {
+    InvalidSource,
+    UnsupportedFeature,
+    VbaError,
+    PolicyStop,
+    InternalDefect,
+}
+
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub module_name: str,
+    pub stage: Stage,
+    pub kind: DiagKind,
+    pub code: str,
+    pub message: str,
+    pub span: Span,
+}
+
+pub fn Diagnostic.format(d: Diagnostic) -> str {
+    let stage_s = match d.stage {
+        .Decode => "decode",
+        .Lex => "lex",
+        .Parse => "parse",
+        .Bind => "bind",
+        .Verify => "verify",
+        .Run => "run",
+    }
+    "${d.module_name}:${d.span.line}:${d.span.col}: [$stage_s/${d.code}] ${d.message}"
+}
+
+pub enum CheckOutcome {
+    Ok,
+    Failed { diagnostics: Vec<Diagnostic> },
+}
+
+pub enum RunOutcome {
+    /// `value` is the result of a Function and `.None` for a Sub.
+    Completed { output: str, value: Option<VbaValue> },
+    Failed { diagnostics: Vec<Diagnostic> },
+}
+
+pub fn exit_code_for_kind(kind: DiagKind) -> u8 {
+    match kind {
+        .InvalidSource => 3u8,
+        .VbaError => 4u8,
+        .PolicyStop => 5u8,
+        .UnsupportedFeature => 6u8,
+        .InternalDefect => 70u8,
+    }
+}
+
+pub fn exit_code_for_diagnostics(diagnostics: [Diagnostic]) -> u8 {
+    if diagnostics.len == 0 {
+        return 70u8
+    }
+    exit_code_for_kind(diagnostics[0].kind)
+}
+
+
+/// Message for a program without a start.
+const NO_MAIN: str = "module has no public parameterless Sub Main to run"
+
+
+fn entry_failure(vp: VerifiedProgram, message: str) -> RunOutcome {
+    project_failure(vp.program, .InvalidSource, .Bind, "VB2100", message)
+}
+
+/// Failure that belongs to the project and not to a line.
+fn project_failure(prog: Program, kind: DiagKind, stage: Stage, code: str, message: str) -> RunOutcome {
+    let diag = Diagnostic {
+        module_name: prog.module_name.clone(),
+        stage,
+        kind,
+        code: code.clone(),
+        message: message.clone(),
+        span: Span { module_id: 0u32, start: 0, end: 0, line: 1u32, col: 1u32 },
+    }
+    .Failed { diagnostics: [move diag] }
+}
+
+
+/// Verified wrapper around an immutable `Program`.
+/// Only `verify_program` can construct this value.
+pub struct VerifiedProgram {
+    program: Program,
+    /// Built from `program` once it has passed every check.
+    linked: Linked,
+}
+
+/// A copy of the program that passed the checks, for a tool that translates it.
+pub fn VerifiedProgram.program(vp: VerifiedProgram) -> Program {
+    vp.program.clone()
+}
+
+/// Procedure id of the public parameterless `Sub Main`, if there is one.
+pub fn VerifiedProgram.entry(vp: VerifiedProgram) -> Option<u32> {
+    vp.program.entry_proc
+}
+
+/// Finds the first procedure of a standard module by its case-insensitive name.
+pub fn VerifiedProgram.find_proc(vp: VerifiedProgram, name: str) -> Option<u32> {
+    for i in 0..vp.program.procs.len() {
+        if vp.program.procs[i].class == NO_CLASS && ascii_eq_ignore_case(vp.program.procs[i].name, name) {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+
+/// Finds an entry that can take `count` texts. The error is a message for the user.
+/// `convert_args` reports a wrong count.
+fn VerifiedProgram.resolve_text_entry(vp: VerifiedProgram, entry: str, count: u64) -> Result<u32, str> {
+    let id = vp.resolve_entry(entry)?
+    let proc = vp.program.procs[id.to_u64()]
+    for i in 0..proc.param_kinds.len() {
+        if count == proc.param_kinds.len() && proc.param_kinds[i] != .Str && proc.param_types[i].ty != .Variant {
+            return .Err("parameter ${i + 1} of entry '${proc.name}' must be ByVal, and a String or a Variant")
+        }
+    }
+    .Ok(id)
+}
+
+
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Pow,
+    Mul,
+    Div,
+    IntDiv,
+    Mod,
+    Add,
+    Sub,
+    Concat,
+    Lt,
+    Le,
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    /// Identity of two object references.
+    Is,
+    Like,
+    And,
+    Or,
+    Xor,
+    Eqv,
+    Imp,
+}
+
+
+/// The error "parameter not found" of COM. It reads as `Error 448`, but `CVErr(448)` is
+/// another value.
+const MISSING_CODE: i32 = -2147352572i32
+
+/// Value of a left-out argument for a Variant without a default, for which `IsMissing`
+/// looks.
+const MISSING: VbaValue = .ErrVal(MISSING_CODE)
+
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+/// Compares two strings for ASCII case-insensitive equality without allocating.
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let n = a.len()
+    let i: u64 = 0
+    while i < n {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Returns a copy of `s` with ASCII uppercase letters (`A`-`Z`) lowercased.
+/// Non-ASCII UTF-8 bytes are preserved verbatim.
+pub fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+fn is_octal_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x37u8
+}
+
+fn is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 0x41u8 && b <= 0x46u8) || (b >= 0x61u8 && b <= 0x66u8)
+}
+
+
+fn is_numeric_type_suffix(b: u8) -> bool {
+    b == 0x25u8 || b == 0x26u8 || b == 0x21u8 || b == 0x23u8 || b == 0x40u8
+}
+
+fn is_float_type_suffix(b: u8) -> bool {
+    b == 0x21u8 || b == 0x23u8 || b == 0x40u8
+}
+
+
+fn word_in(list: str, lower_word: str) -> bool {
+    list.contains(" $lower_word ")
+}
+
+fn digit_value(b: u8) -> u64 {
+    if is_ascii_digit(b) {
+        (b - 0x30u8).to_u64()
+    } else {
+        (ascii_lower_byte(b) - 0x61u8).to_u64() + 10
+    }
+}
+
+/// Decoded number. `is_integer` tells a 16-bit Integer from a Long.
+@derive(Copy, Eq, Show)
+enum NumberLiteral {
+    Value { val: i32, is_integer: bool },
+    Big { val: i64 },
+    Double { val: f64 },
+    Single { val: f32 },
+    Currency { raw: i64 },
+    TooLarge,
+    Unsupported,
+}
+
+/// Decodes a Double, Single (`!`), or Currency (`@`) literal.
+fn decode_float_literal(lexeme: str) -> NumberLiteral {
+    let end = lexeme.len()
+    let suffix = lexeme.byte(end - 1)
+    if suffix == 0x40u8 {
+        return match parse_vba_currency_str(lexeme[0..end - 1].clone()) {
+            .Ok(raw) => .Currency { raw },
+            .Err(_) => .TooLarge,
+        }
+    }
+    if suffix == 0x23u8 || suffix == 0x21u8 {
+        end = end - 1
+    }
+    // VBA also accepts `D` as the exponent letter.
+    let digits = ascii_lower(lexeme[0..end].clone()).replace("d", "e")
+    match parse_vba_number_str(digits) {
+        .Ok(val) => {
+            if suffix != 0x21u8 {
+                return .Double { val }
+            }
+            match vba_csng(.Double(val)) {
+                .Ok(small) => .Single { val: small },
+                .Err(_) => .TooLarge,
+            }
+        },
+        .Err(_) => .TooLarge,
+    }
+}
+
+/// Decodes the digits of a literal with the suffix `^`. Hex digits give the bit pattern.
+fn decode_long_long(digits: str) -> NumberLiteral {
+    let is_hex = digits.byte(0) == 0x26u8
+    let radix: u64 = if is_hex { 16 } else { 10 }
+    let first: u64 = if is_hex { 2 } else { 0 }
+    let n: u64 = 0
+    for i in first..digits.len() {
+        n = try {
+            n.checked_mul(radix)?.checked_add(digit_value(digits.byte(i)))?
+        } catch {
+            std.Overflow { .. } => return .TooLarge,
+        }
+    }
+    if !is_hex && n > 0x7FFF_FFFF_FFFF_FFFF {
+        return .TooLarge
+    }
+    .Big { val: if n > 0x7FFF_FFFF_FFFF_FFFF { -1 - (0xFFFF_FFFF_FFFF_FFFF - n).to_i64() } else { n.to_i64() } }
+}
+
+/// Applies the VBA literal rules: a decimal picks Integer or Long by size, while
+/// hex and octal give the bit pattern of the smallest type that holds the digits.
+fn decode_int_literal(lexeme: str) -> NumberLiteral {
+    let end = lexeme.len()
+    let i: u64 = 0
+    let radix: u64 = 10
+    if lexeme.byte(0) == 0x26u8 {
+        radix = if ascii_lower_byte(lexeme.byte(1)) == 0x68u8 { 16 } else { 8 }
+        i = 2
+    }
+    let suffix = lexeme.byte(end - 1)
+    if is_float_type_suffix(suffix) {
+        return decode_float_literal(lexeme)
+    }
+    if suffix == 0x5Eu8 {
+        return decode_long_long(lexeme[0..end - 1])
+    }
+    let has_suffix = is_numeric_type_suffix(suffix)
+    if has_suffix {
+        end = end - 1
+    }
+    let n: u64 = 0
+    while i < end {
+        n = n * radix + digit_value(lexeme.byte(i))
+        if n > 0xFFFF_FFFF {
+            return if radix == 10 && !has_suffix { decode_float_literal(lexeme) } else { .TooLarge }
+        }
+        i = i + 1
+    }
+    let wants_long = has_suffix && suffix == 0x26u8
+    let wants_integer = has_suffix && suffix == 0x25u8
+    if radix == 10 {
+        if n <= 32_767 && !wants_long {
+            return .Value { val: n.to_i32(), is_integer: true }
+        }
+        if wants_integer {
+            return .TooLarge
+        }
+        if n > 2_147_483_647 {
+            // An unsuffixed literal this large is a Double in VBA.
+            return if wants_long { .TooLarge } else { decode_float_literal(lexeme) }
+        }
+        return .Value { val: n.to_i32(), is_integer: false }
+    }
+    if n <= 0xFFFF && !wants_long {
+        return .Value { val: n.to_u16().to_i16().to_i32(), is_integer: true }
+    }
+    if wants_integer {
+        return .TooLarge
+    }
+    .Value { val: n.to_u32().to_i32(), is_integer: false }
+}
+
+
+/// Text that `WScript.Echo` shows. A Boolean is a number there.
+fn echo_text(v: VbaValue) -> Result<str, VbaRuntimeErr> {
+    match v {
+        .Null => .Ok("null"),
+        .Bool(b) => .Ok(if b { "-1" } else { "0" }),
+        .Obj(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        _ => vba_cstr(v),
+    }
+}
+
+/// Source that `Err` names for an error of the language.
+const SCRIPT_ERROR_SOURCE: str = "Microsoft VBScript runtime error"
+
+/// Text of VBScript for an error number, as `cscript.exe` gives it for every number up to
+/// 1058. From 1001 on they are the messages of its compiler.
+fn script_error_text(number: i32) -> str {
+    match number {
+        5i32 => "Invalid procedure call or argument",
+        6i32 => "Overflow",
+        7i32 => "Out of memory",
+        9i32 => "Subscript out of range",
+        10i32 => "This array is fixed or temporarily locked",
+        11i32 => "Division by zero",
+        13i32 => "Type mismatch",
+        14i32 => "Out of string space",
+        17i32 => "Can't perform requested operation",
+        28i32 => "Out of stack space",
+        35i32 => "Sub or Function not defined",
+        48i32 => "Error in loading DLL",
+        51i32 => "Internal error",
+        52i32 => "Bad file name or number",
+        53i32 => "File not found",
+        54i32 => "Bad file mode",
+        55i32 => "File already open",
+        57i32 => "Device I/O error",
+        58i32 => "File already exists",
+        61i32 => "Disk full",
+        62i32 => "Input past end of file",
+        67i32 => "Too many files",
+        68i32 => "Device unavailable",
+        70i32 => "Permission denied",
+        71i32 => "Disk not ready",
+        74i32 => "Can't rename with different drive",
+        75i32 => "Path/File access error",
+        76i32 => "Path not found",
+        91i32 => "Object variable not set",
+        92i32 => "For loop not initialized",
+        94i32 => "Invalid use of Null",
+        322i32 => "Can't create necessary temporary file",
+        424i32 => "Object required",
+        429i32 => "ActiveX component can't create object",
+        430i32 => "Class doesn't support Automation",
+        432i32 => "File name or class name not found during Automation operation",
+        438i32 => "Object doesn't support this property or method",
+        440i32 => "Automation error",
+        445i32 => "Object doesn't support this action",
+        446i32 => "Object doesn't support named arguments",
+        447i32 => "Object doesn't support current locale setting",
+        448i32 => "Named argument not found",
+        449i32 => "Argument not optional",
+        450i32 => "Wrong number of arguments or invalid property assignment",
+        451i32 => "Object not a collection",
+        453i32 => "Specified DLL function not found",
+        455i32 => "Code resource lock error",
+        457i32 => "This key is already associated with an element of this collection",
+        458i32 => "Variable uses an Automation type not supported in VBScript",
+        462i32 => "The remote server machine does not exist or is unavailable",
+        481i32 => "Invalid picture",
+        500i32 => "Variable is undefined",
+        501i32 => "Illegal assignment",
+        502i32 => "Object not safe for scripting",
+        503i32 => "Object not safe for initializing",
+        504i32 => "Object not safe for creating",
+        505i32 => "Invalid or unqualified reference",
+        506i32 => "Class not defined",
+        507i32 => "An exception occurred",
+        1001i32 => "Out of memory",
+        1002i32 => "Syntax error",
+        1003i32 => "Expected ':'",
+        1005i32 => "Expected '('",
+        1006i32 => "Expected ')'",
+        1007i32 => "Expected ']'",
+        1010i32 => "Expected identifier",
+        1011i32 => "Expected '='",
+        1012i32 => "Expected 'If'",
+        1013i32 => "Expected 'To'",
+        1014i32 => "Expected 'End'",
+        1015i32 => "Expected 'Function'",
+        1016i32 => "Expected 'Sub'",
+        1017i32 => "Expected 'Then'",
+        1018i32 => "Expected 'Wend'",
+        1019i32 => "Expected 'Loop'",
+        1020i32 => "Expected 'Next'",
+        1021i32 => "Expected 'Case'",
+        1022i32 => "Expected 'Select'",
+        1023i32 => "Expected expression",
+        1024i32 => "Expected statement",
+        1025i32 => "Expected end of statement",
+        1026i32 => "Expected integer constant",
+        1027i32 => "Expected 'While' or 'Until'",
+        1028i32 => "Expected 'While', 'Until' or end of statement",
+        1029i32 => "Expected 'With'",
+        1030i32 => "Identifier too long",
+        1031i32 => "Invalid number",
+        1032i32 => "Invalid character",
+        1033i32 => "Unterminated string constant",
+        1034i32 => "Unterminated comment",
+        1037i32 => "Invalid use of 'Me' keyword",
+        1038i32 => "'loop' without 'do'",
+        1039i32 => "Invalid 'exit' statement",
+        1040i32 => "Invalid 'for' loop control variable",
+        1041i32 => "Name redefined",
+        1042i32 => "Must be first statement on the line",
+        1043i32 => "Cannot assign to non-ByVal argument",
+        1044i32 => "Cannot use parentheses when calling a Sub",
+        1045i32 => "Expected literal constant",
+        1046i32 => "Expected 'In'",
+        1047i32 => "Expected 'Class'",
+        1048i32 => "Must be defined inside a Class",
+        1049i32 => "Expected Let or Set or Get in property declaration",
+        1050i32 => "Expected 'Property'",
+        1051i32 => "Number of arguments must be consistent across properties specification",
+        1052i32 => "Cannot have multiple default property/method in a Class",
+        1053i32 => "Class initialize or terminate do not have arguments",
+        1054i32 => "Property set or let must have at least one argument",
+        1055i32 => "Unexpected 'Next'",
+        1056i32 => "'Default' can be specified only on 'Property' or 'Function' or 'Sub'",
+        1057i32 => "'Default' specification must also specify 'Public'",
+        1058i32 => "'Default' specification can only be on Property Get",
+        _ => "Unknown runtime error",
+    }
+}
+
+/// Finds a public procedure of a standard module. The error is a message for the user.
+fn VerifiedProgram.resolve_entry(vp: VerifiedProgram, entry: str) -> Result<u32, str> {
+    let prog = vp.program
+    let parts = entry.split(".")
+    let name = parts[parts.len() - 1].clone()
+    let module: Option<u32> = .None
+    if parts.len() > 1 {
+        for i in 0..prog.modules.len() {
+            if parts.len() == 2 && !prog.modules[i].is_class && ascii_eq_ignore_case(prog.modules[i].name, parts[0]) {
+                module = .Some(i.to_u32())
+            }
+        }
+        if module.is_none() {
+            return .Err(if prog.modules.len() == 1 {
+                "entry '$entry' is not in module '${prog.modules[0].name}'"
+            } else {
+                "entry '$entry' names no standard module of the project"
+            })
+        }
+    }
+    let found: Option<u32> = .None
+    let saw_private = false
+    for i in 0..prog.procs.len() {
+        let proc = prog.procs[i]
+        let is_here = module.is_none() || module == .Some(proc.module)
+        if proc.class != NO_CLASS || !is_here || !ascii_eq_ignore_case(proc.name, name) {
+            continue
+        }
+        if !proc.is_public {
+            saw_private = true
+        } else if found.is_some() {
+            return .Err("entry '$name' is public in several modules; write the module name in front of it")
+        } else {
+            found = .Some(i.to_u32())
+        }
+    }
+    match found {
+        .Some(id) => .Ok(id),
+        .None => .Err(if saw_private { "entry '$name' is Private" } else { "module has no procedure '$name'" }),
+    }
+}
+
+/// Checks and converts the arguments of an entry. The error is a message for the user.
+fn VerifiedProgram.convert_args(vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaValue>) -> Result<Vec<VbaValue>, str> {
+    let proc = vp.program.procs[proc_id.to_u64()]
+    let wanted = proc.param_kinds.len()
+    let name = proc.name
+    if args.len() != wanted {
+        return .Err(if args.is_empty() {
+            "entry '$name' has parameters"
+        } else {
+            "entry '$name' has $wanted parameters, got ${args.len()} arguments"
+        })
+    }
+    let converted: Vec<VbaValue> = Vec.with_capacity(wanted)
+    let i: u64 = 0
+    for arg in move args {
+        if proc.param_kinds[i] == .Ref || proc.param_types[i].ty == .Object {
+            return .Err("parameter ${i + 1} of entry '$name' must be ByVal, and no object")
+        }
+        if arg is .Obj(_) {
+            return .Err("argument ${i + 1} of entry '$name' is an object, which cannot enter a session")
+        }
+        let ty = proc.param_types[i].ty
+        if ty == .Variant || (ty == .Str && arg is .Str(_)) {
+            // A long text moves in without a copy.
+            converted.push(move arg)
+        } else {
+            match convert_elem_value(ty, arg) {
+                .Ok(v) => converted.push(v.clone()),
+                .Err(e) => return .Err("argument ${i + 1} of entry '$name' does not fit its parameter: ${e.message}"),
+            }
+        }
+        i = i + 1
+    }
+    .Ok(move converted)
+}

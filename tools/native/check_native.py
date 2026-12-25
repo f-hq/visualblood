@@ -58,8 +58,9 @@ RUNNER = "NativeRunner"
 FRONTEND_WORDS = (b"unterminated string", b"VB2001", b"VB3004")
 # Functions of the engine that no native program may have, with the file that defines each.
 LEFT_OUT = {
-    "Vm.run_fast": "vm", "Vm.step": "vm", "Vm.exec": "vm", "Vm.advance": "vm", "Vm.exec_object": "objects", "Vm.exec_array": "array_ops",
-    "parse_module": "parser", "compile_modules": "compiler", "verify_program": "verifier", "lex_module": "lexer",
+    "Vm.run_fast": "engine/vm", "vm_step": "engine/vm", "vm_advance": "engine/vm",
+    "Vm.exec": "runtime/vm_core", "Vm.exec_object": "runtime/objects", "Vm.exec_array": "runtime/array_ops",
+    "parse_module": "engine/parser", "compile_modules": "engine/compiler", "verify_program": "engine/verifier", "lex_module": "engine/lexer",
 }
 
 Result = tuple[int, str, str]
@@ -330,15 +331,16 @@ def check_repeat(vb: Path, work: Path) -> Report:
 def check_contents(vb: Path, work: Path) -> Report:
     """A build with symbols shows which functions of the engine a program has."""
     report = Report()
-    engine = REPO_ROOT / "pkg" / "engine"
+    pkg = REPO_ROOT / "pkg"
     for name, file in LEFT_OUT.items():
-        source = (engine / f"{file}.blood").read_text(encoding="utf-8")
+        source = (pkg / f"{file}.blood").read_text(encoding="utf-8")
         report.expect(f"{name} in {file}.blood", True, re.search(rf"^(?:pub |priv )?fn {re.escape(name)}\(", source, re.MULTILINE) is not None)
     for word in FRONTEND_WORDS:
         report.expect(f"{word.decode()} in vb", True, word in vb.read_bytes())
     script = check_tasks.TASKS / "vbs-inventory" / "inventory.vbs"
     code, _, message = run([str(vb), "build", str(script), "--emit-blood", str(work / "source")])
     report.expect("source", (0, ""), (code, message))
+    report.expect("emitted workspace has runtime and no engine", (True, False), ((work / "source" / "runtime").is_dir(), (work / "source" / "engine").exists()))
     command = ["blood", "build", "app_main.main", "--opt", "3", "--lto", "thin", "--symbols", "--db", str(work / "db"), "-o", str(work / "program")]
     subprocess.run(command, cwd=work / "source", capture_output=True, timeout=bundle.BUILD_TIMEOUT, check=True)
     data = (work / "program").read_bytes()

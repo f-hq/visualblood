@@ -1,109 +1,6 @@
 /// Core public types and entry points for the Visual Blood engine.
 namespace engine
 
-@derive(Copy, Eq, Show)
-pub struct Limits {
-    pub max_source_bytes: u64 = 1_048_576,
-    pub max_parser_depth: u32 = 128u32,
-    pub max_call_frames: u32 = 256u32,
-    pub max_instructions: u64 = 1_000_000,
-    pub max_output_bytes: u64 = 65_536,
-    /// Bytes of registers, text and arrays held by all live VM frames together.
-    pub max_storage_bytes: u64 = 33_554_432,
-    /// Requests to the host during one call.
-    pub max_host_requests: u64 = 1000,
-}
-
-pub fn Limits.default() -> Limits {
-    Limits {
-        max_source_bytes: 1_048_576,
-        max_parser_depth: 128u32,
-        max_call_frames: 256u32,
-        max_instructions: 1_000_000,
-        max_output_bytes: 65_536,
-        max_storage_bytes: 33_554_432,
-        max_host_requests: 1000,
-    }
-}
-
-@derive(Copy, Eq, Show)
-pub struct Span {
-    pub module_id: u32 = 0u32,
-    pub start: u64 = 0,
-    pub end: u64 = 0,
-    pub line: u32 = 1u32,
-    pub col: u32 = 1u32,
-}
-
-@derive(Copy, Eq, Show)
-pub enum Stage {
-    Decode,
-    Lex,
-    Parse,
-    Bind,
-    Verify,
-    Run,
-}
-
-@derive(Copy, Eq, Show)
-pub enum DiagKind {
-    InvalidSource,
-    UnsupportedFeature,
-    VbaError,
-    PolicyStop,
-    InternalDefect,
-}
-
-@derive(Eq, Show)
-pub struct Diagnostic {
-    pub module_name: str,
-    pub stage: Stage,
-    pub kind: DiagKind,
-    pub code: str,
-    pub message: str,
-    pub span: Span,
-}
-
-pub fn Diagnostic.format(d: Diagnostic) -> str {
-    let stage_s = match d.stage {
-        .Decode => "decode",
-        .Lex => "lex",
-        .Parse => "parse",
-        .Bind => "bind",
-        .Verify => "verify",
-        .Run => "run",
-    }
-    "${d.module_name}:${d.span.line}:${d.span.col}: [$stage_s/${d.code}] ${d.message}"
-}
-
-pub enum CheckOutcome {
-    Ok,
-    Failed { diagnostics: Vec<Diagnostic> },
-}
-
-pub enum RunOutcome {
-    /// `value` is the result of a Function and `.None` for a Sub.
-    Completed { output: str, value: Option<VbaValue> },
-    Failed { diagnostics: Vec<Diagnostic> },
-}
-
-pub fn exit_code_for_kind(kind: DiagKind) -> u8 {
-    match kind {
-        .InvalidSource => 3u8,
-        .VbaError => 4u8,
-        .PolicyStop => 5u8,
-        .UnsupportedFeature => 6u8,
-        .InternalDefect => 70u8,
-    }
-}
-
-pub fn exit_code_for_diagnostics(diagnostics: [Diagnostic]) -> u8 {
-    if diagnostics.len == 0 {
-        return 70u8
-    }
-    exit_code_for_kind(diagnostics[0].kind)
-}
-
 priv fn decode_utf8_source(module_name: str, raw: [u8], limits: Limits) -> Result<str, Diagnostic> {
     if raw.len > limits.max_source_bytes {
         return .Err(Diagnostic {
@@ -268,9 +165,6 @@ pub fn check_buffer(module_name: str, raw: [u8], profile: Profile, limits: Limit
     }
 }
 
-/// Message for a program without a start.
-const NO_MAIN: str = "module has no public parameterless Sub Main to run"
-
 /// Runs the public parameterless `Sub Main` of a compiled program in fresh state.
 pub fn run_main(vp: VerifiedProgram, limits: Limits) -> RunOutcome {
     match vp.entry() {
@@ -279,28 +173,11 @@ pub fn run_main(vp: VerifiedProgram, limits: Limits) -> RunOutcome {
     }
 }
 
-fn entry_failure(vp: VerifiedProgram, message: str) -> RunOutcome {
-    project_failure(vp.program, .InvalidSource, .Bind, "VB2100", message)
-}
-
 priv fn run_proc(vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaValue>, limits: Limits) -> RunOutcome {
     match run_with_args(vp, proc_id, move args, limits) {
         .Ok(result) => .Completed { output: result.output.clone(), value: result.value.clone() },
         .Err(diag) => .Failed { diagnostics: [move diag] },
     }
-}
-
-/// Finds an entry that can take `count` texts. The error is a message for the user.
-/// `convert_args` reports a wrong count.
-fn VerifiedProgram.resolve_text_entry(vp: VerifiedProgram, entry: str, count: u64) -> Result<u32, str> {
-    let id = vp.resolve_entry(entry)?
-    let proc = vp.program.procs[id.to_u64()]
-    for i in 0..proc.param_kinds.len() {
-        if count == proc.param_kinds.len() && proc.param_kinds[i] != .Str && proc.param_types[i].ty != .Variant {
-            return .Err("parameter ${i + 1} of entry '${proc.name}' must be ByVal, and a String or a Variant")
-        }
-    }
-    .Ok(id)
 }
 
 /// Runs a public procedure, named as `Proc` or `Module.Proc`, in fresh state with one

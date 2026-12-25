@@ -24,9 +24,6 @@ priv const UNSUPPORTED_TYPES: str = " any "
 /// Module-level statements that set default types by first letter.
 priv const DEF_TYPE_WORDS: str = " defbool defbyte defcur defdate defdbl defint deflng deflnglng deflngptr defobj defsng defstr defvar "
 
-priv fn word_in(list: str, lower_word: str) -> bool {
-    list.contains(" $lower_word ")
-}
 
 @derive(Eq, Show)
 pub struct ParseOutput {
@@ -453,127 +450,6 @@ priv fn decode_string_literal(lexeme: str) -> str {
     let end = if lexeme.len() > 1 && lexeme.ends_with("\"") { lexeme.len() - 1 } else { lexeme.len() }
     let body = lexeme[1..end].clone()
     body.replace("\"\"", "\"")
-}
-
-priv fn digit_value(b: u8) -> u64 {
-    if is_ascii_digit(b) {
-        (b - 0x30u8).to_u64()
-    } else {
-        (ascii_lower_byte(b) - 0x61u8).to_u64() + 10
-    }
-}
-
-/// Decoded number. `is_integer` tells a 16-bit Integer from a Long.
-@derive(Copy, Eq, Show)
-priv enum NumberLiteral {
-    Value { val: i32, is_integer: bool },
-    Big { val: i64 },
-    Double { val: f64 },
-    Single { val: f32 },
-    Currency { raw: i64 },
-    TooLarge,
-    Unsupported,
-}
-
-/// Decodes a Double, Single (`!`), or Currency (`@`) literal.
-priv fn decode_float_literal(lexeme: str) -> NumberLiteral {
-    let end = lexeme.len()
-    let suffix = lexeme.byte(end - 1)
-    if suffix == 0x40u8 {
-        return match parse_vba_currency_str(lexeme[0..end - 1].clone()) {
-            .Ok(raw) => .Currency { raw },
-            .Err(_) => .TooLarge,
-        }
-    }
-    if suffix == 0x23u8 || suffix == 0x21u8 {
-        end = end - 1
-    }
-    // VBA also accepts `D` as the exponent letter.
-    let digits = ascii_lower(lexeme[0..end].clone()).replace("d", "e")
-    match parse_vba_number_str(digits) {
-        .Ok(val) => {
-            if suffix != 0x21u8 {
-                return .Double { val }
-            }
-            match vba_csng(.Double(val)) {
-                .Ok(small) => .Single { val: small },
-                .Err(_) => .TooLarge,
-            }
-        },
-        .Err(_) => .TooLarge,
-    }
-}
-
-/// Decodes the digits of a literal with the suffix `^`. Hex digits give the bit pattern.
-priv fn decode_long_long(digits: str) -> NumberLiteral {
-    let is_hex = digits.byte(0) == 0x26u8
-    let radix: u64 = if is_hex { 16 } else { 10 }
-    let first: u64 = if is_hex { 2 } else { 0 }
-    let n: u64 = 0
-    for i in first..digits.len() {
-        n = try {
-            n.checked_mul(radix)?.checked_add(digit_value(digits.byte(i)))?
-        } catch {
-            std.Overflow { .. } => return .TooLarge,
-        }
-    }
-    if !is_hex && n > 0x7FFF_FFFF_FFFF_FFFF {
-        return .TooLarge
-    }
-    .Big { val: if n > 0x7FFF_FFFF_FFFF_FFFF { -1 - (0xFFFF_FFFF_FFFF_FFFF - n).to_i64() } else { n.to_i64() } }
-}
-
-/// Applies the VBA literal rules: a decimal picks Integer or Long by size, while
-/// hex and octal give the bit pattern of the smallest type that holds the digits.
-priv fn decode_int_literal(lexeme: str) -> NumberLiteral {
-    let end = lexeme.len()
-    let i: u64 = 0
-    let radix: u64 = 10
-    if lexeme.byte(0) == 0x26u8 {
-        radix = if ascii_lower_byte(lexeme.byte(1)) == 0x68u8 { 16 } else { 8 }
-        i = 2
-    }
-    let suffix = lexeme.byte(end - 1)
-    if is_float_type_suffix(suffix) {
-        return decode_float_literal(lexeme)
-    }
-    if suffix == 0x5Eu8 {
-        return decode_long_long(lexeme[0..end - 1])
-    }
-    let has_suffix = is_numeric_type_suffix(suffix)
-    if has_suffix {
-        end = end - 1
-    }
-    let n: u64 = 0
-    while i < end {
-        n = n * radix + digit_value(lexeme.byte(i))
-        if n > 0xFFFF_FFFF {
-            return if radix == 10 && !has_suffix { decode_float_literal(lexeme) } else { .TooLarge }
-        }
-        i = i + 1
-    }
-    let wants_long = has_suffix && suffix == 0x26u8
-    let wants_integer = has_suffix && suffix == 0x25u8
-    if radix == 10 {
-        if n <= 32_767 && !wants_long {
-            return .Value { val: n.to_i32(), is_integer: true }
-        }
-        if wants_integer {
-            return .TooLarge
-        }
-        if n > 2_147_483_647 {
-            // An unsuffixed literal this large is a Double in VBA.
-            return if wants_long { .TooLarge } else { decode_float_literal(lexeme) }
-        }
-        return .Value { val: n.to_i32(), is_integer: false }
-    }
-    if n <= 0xFFFF && !wants_long {
-        return .Value { val: n.to_u16().to_i16().to_i32(), is_integer: true }
-    }
-    if wants_integer {
-        return .TooLarge
-    }
-    .Value { val: n.to_u32().to_i32(), is_integer: false }
 }
 
 // ---- Expressions --------------------------------------------------------

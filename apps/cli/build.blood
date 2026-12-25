@@ -88,12 +88,16 @@ priv fn parent_of(path: str) -> Option<str> {
     if end == 0 { .None } else { .Some(path[0..end].clone()) }
 }
 
-/// Finds the source of the engine: `VB_ENGINE_DIR`, or `pkg/engine` in a folder above the
+/// Finds the source of the runtime: `VB_ENGINE_DIR`, or `pkg/runtime` in a folder above the
 /// program `vb` or above the current folder.
 priv fn find_engine() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if std.sys.Env.var("VB_ENGINE_DIR") is .Some(dir) && !dir.is_empty() {
         let whole = (try std.sys.Fs.resolve(dir)).unwrap_or(dir.clone())
-        return if has_engine(whole) { .Some(move whole) } else { .None }
+        if has_runtime(whole) {
+            return .Some(move whole)
+        }
+        let sibling = "$whole/../runtime"
+        return if has_runtime(sibling) { .Some(sibling) } else { .None }
     }
     let starts: Vec<str> = [
         (try std.sys.Process.self_path()).unwrap_or(""),
@@ -102,8 +106,8 @@ priv fn find_engine() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     for start in starts {
         let at: Option<str> = .Some(start.clone())
         while at is .Some(dir) {
-            let found = "$dir/pkg/engine"
-            if !dir.is_empty() && has_engine(found) {
+            let found = "$dir/pkg/runtime"
+            if !dir.is_empty() && has_runtime(found) {
                 return .Some(found)
             }
             at = parent_of(dir)
@@ -112,8 +116,8 @@ priv fn find_engine() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     .None
 }
 
-/// Whether a folder has the engine, with the launcher beside it.
-priv fn has_engine(dir: str) -> bool needs { std.sys.Fs } {
+/// Whether a folder has the runtime, with the launcher beside it.
+priv fn has_runtime(dir: str) -> bool needs { std.sys.Fs } {
     exists("$dir/native.blood") && exists("$dir/../launch/launch.blood")
 }
 
@@ -129,10 +133,10 @@ priv fn copy_package(from: str, to: str) needs { std.sys.Fs } fails { std.sys.Io
 
 // ---- Build --------------------------------------------------------------
 
-/// Writes the generated workspace with copies of the engine and the launcher.
-priv fn write_workspace(files: [codegen.File], engine_dir: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    copy_package(engine_dir, "$to/engine")?
-    copy_package("$engine_dir/../launch", "$to/launch")?
+/// Writes the generated workspace with copies of the runtime and the launcher.
+priv fn write_workspace(files: [codegen.File], runtime_dir: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    copy_package(runtime_dir, "$to/runtime")?
+    copy_package("$runtime_dir/../launch", "$to/launch")?
     for file in files {
         std.sys.Fs.make_dir_all("$to/${folder_of(file.path)}")?
         std.sys.Fs.write("$to/${file.path}", std.bytes.of_str(file.text))?
@@ -184,7 +188,7 @@ priv fn build_program(args: BuildArgs) -> u8 needs { std.sys.Fs, std.sys.Env, st
         .Err(message) => return launch.report(engine.entry_failure(program, message)),
     }
     let .Some(engine_dir) = find_engine() else {
-        std.sys.Stdio.eprintln("vb: cannot find the source of the engine; set VB_ENGINE_DIR to the folder pkg/engine of Visual Blood")
+        std.sys.Stdio.eprintln("vb: cannot find the source of the runtime; set VB_ENGINE_DIR to the folder pkg/runtime of Visual Blood")
         return EXIT_BUILD
     }
 
@@ -195,7 +199,7 @@ priv fn build_program(args: BuildArgs) -> u8 needs { std.sys.Fs, std.sys.Env, st
             return refuse_folder(dir)
         }
         let code = try {
-            for part in ["engine", "launch", "vba_prog", "app_main"] {
+            for part in ["runtime", "engine", "launch", "vba_prog", "app_main"] {
                 if exists("$dir/$part") {
                     std.sys.Fs.remove_tree("$dir/$part")?
                 }

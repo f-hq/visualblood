@@ -71,7 +71,7 @@ def build(vb: Path, programs: list[Program], work: Path, level: str = "0") -> Bu
         name = f"p{number}"
         emitted = work / "emitted" / str(number)
         if not names:
-            for part in ("engine", "launch", "app_main", "workspace.blood"):
+            for part in ("runtime", "launch", "app_main", "workspace.blood"):
                 source.mkdir(exist_ok=True)
                 (shutil.copy if part.endswith(".blood") else shutil.copytree)(emitted / part, source / part)
         (source / name).mkdir()
