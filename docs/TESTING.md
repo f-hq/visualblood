@@ -199,7 +199,7 @@ The expected output was read line by line, and the numbers of the log report and
 
 | Section | Check |
 |---|---|
-| `excel`, `scripts`, `probes` | All 156 Excel cases as one project in one executable, all 26 scripts in another, and the 12 probe rows |
+| `excel`, `scripts`, `probes` | All 172 Excel cases as one project in one executable, all 29 scripts in another, and the 12 probe rows |
 | `errors` | Overflow, `Err.Raise`, both limits, the call depth and a `Declare` call give the output, message and exit code of `vb run` |
 | `tasks` | The [whole tasks](#whole-tasks) and vbgrep. Each program runs in a folder with nothing but itself and its arguments, without environment variables, under the watchdog |
 | `refusals` | Bad source, a bad entry, bad options and a missing compiler give a clear message and leave no file |

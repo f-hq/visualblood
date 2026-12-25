@@ -45,6 +45,7 @@ Start with an output buffer and deterministic service providers. Expose no docum
 The CLI may read the selected source file before execution. That permission gives the macro no access to files.
 Keep `Debug.Print` independent of the terminal. Add tests for trailing separators, whitespace and a line without a final newline.
 Provide a separate mock host for tests that records requests and returns predeclared values.
+Pure in-memory automation objects (`Scripting.Dictionary` and `VBScript.RegExp` with `MatchCollection`, `Match`, and `SubMatches`) live in `pkg/host` ([dictionary.blood](../pkg/host/dictionary.blood), [regexp.blood](../pkg/host/regexp.blood), [automation.blood](../pkg/host/automation.blood)). `AutomationHost` stays `caps: []` and denies OS objects (`WScript.Shell`, `Scripting.FileSystemObject`, `Shell`, `FileSystemObject`) by default.
 
 ### Word
 

@@ -68,7 +68,7 @@ After a VBA error that nothing handled, the session goes on with the state that 
 An application implements the trait `Host` ([host.blood](../pkg/engine/host.blood)): the global names it offers, a member call, and the release of a handle.
 `compile_project_for_host` takes those names, so that `ActiveDocument` compiles under `Option Explicit`. `Session.open_with_host` checks the names and returns a `HostSession`, whose `call_entry` and `close` work like those of `Session`. `close` also gives the host back.
 
-The VM never calls the host. It stops with a typed request, the `HostSession` asks the bridge, and the VM goes on with the reply. The VM is the same with and without a host, and a host cannot enter a session that runs.
+The VM never calls the host. It stops with a typed request, the `HostSession` asks the host, and the VM goes on with the reply. The VM is the same with and without a host, and a host cannot enter a session that runs.
 
 | Host answer | Effect | Code | Visible to `On Error` |
 |---|---|---|---|
@@ -256,7 +256,7 @@ An array is a value: `VbaValue.Arr` with its elements, the bounds of each dimens
 - A declared array takes only an array with the same type of elements. In VBScript it takes no other value at all.
 - A `ValuePlace` names a variable and up to 3 offsets into arrays inside of it ([array_ops.blood](../pkg/engine/array_ops.blood)). A reference holds the same path, so `Bump v(1)(2)` changes the element where it is. Every use checks the path again, because the array can have changed.
 - `ReDim Preserve` changes only the last upper bound. All other changes raise Error 9 and keep the array. `ReDim` with bounds that hold no element also raises Error 9, and the old array is gone.
-- Elements that are numbers or Booleans of a declared array are read and written by the main loop itself.
+- Elements that are numbers or Booleans of a declared array (`Byte()`, `Long()`, `Double()`, etc.) are read and written directly by the main loop in unboxed form.
 - An array declared with `As New` makes the object of an element when the element is read or passed on. `For Each`, a copy of the array and `Set` do not make one. `Erase` ends the objects, and the next read makes new ones.
 
 ### The main loop and `step`

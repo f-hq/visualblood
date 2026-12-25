@@ -2,7 +2,7 @@
 
 ## TL;DR
 
-Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 156 test cases and 12 VBA quirk probes it gives the same results as Microsoft Excel, on 26 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
+Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 172 test cases and 12 VBA quirk probes it gives the same results as Microsoft Excel, on 29 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
 Those results cover 64-bit VBA 7.1 and VBScript only. For 32-bit VBA, VBA 6 and VB6 no Microsoft product was at hand, so their rules follow the documentation.
 A real macro often uses something that is missing. It then stops before it runs, with exit code 6 and the name of the feature. The engine knows [every name of the VBA library](#names-of-the-library), also those that it cannot run.
 
@@ -21,8 +21,8 @@ A measured feature matches in the cases that were tried. Other uses of it can st
 
 | Reference | Version | Recorded results |
 |---|---|---|
-| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [156 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 VBA quirk probes](../tests/probes/observations/vba71-win64-excel-en-SG.json), [letters](../tests/fixtures/letters/pairs.json) |
-| Windows Script Host, 64 bits | VBScript 10.0.26100.8457 | [26 scripts](../tests/conformance/observations/vbscript-win64-en-SG.json) |
+| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [172 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 VBA quirk probes](../tests/probes/observations/vba71-win64-excel-en-SG.json), [letters](../tests/fixtures/letters/pairs.json) |
+| Windows Script Host, 64 bits | VBScript 10.0.26100.8457 | [29 scripts](../tests/conformance/observations/vbscript-win64-en-SG.json) |
 | Microsoft Word, 64 bits | 16.0.20729.20116 | [35 scenarios](../tests/host/observations/word-win64-en-SG.json) |
 
 All of them ran on one Windows 11 machine with the locale en-SG. The [test guide](TESTING.md) describes how a result is recorded.
@@ -50,6 +50,7 @@ One engine runs all dialects. `--dialect` and `--target` select the profile. The
 | `Static`, `Collection`, events | Measured, 9 | Prediction only | Prediction only | Prediction only | Not in the language |
 | `#If`, `LongLong`, `LongPtr` and its size | Measured, 2 | Prediction only | Prediction only | Prediction only | Not in the language |
 | `Byte`, `Currency`, `Date`, `Enum`, `Type` (UDT), `Option Compare`, `Then:` | Measured, 18 cases | Prediction only | Prediction only | Prediction only | Measured for `Byte`, `Currency`, `Date` |
+| `Implements`, default class instances (`VB_PredeclaredId = True`), `ParamArray`, `Option Private Module`, `Mid` / `Mid$` statement, type-declaration suffixes, named arguments on library functions | Measured, 16 cases | Prediction only | Prediction only | Prediction only | Measured (3 scripts) |
 | `Declare` | Prediction only. The call is denied | The same | The same | The same | Not in the language |
 | `GoTo` and line labels | Prediction only | Prediction only | Prediction only | Prediction only | Not in the language |
 | Code outside of procedures, `WScript.Echo` | Not in the language | Not in the language | Not in the language | Not in the language | Measured |
@@ -62,19 +63,17 @@ For `vba71` win32, `vba6` and `vb6`, ten [fixtures](../tests/fixtures/profiles/e
 ### Unsupported in every dialect that has it
 
 - Type `Decimal`, date literals, and fixed-length strings.
-- `ParamArray` parameters.
-- `Implements`, and classes with a default instance.
-- `GoSub`, `LSet`, `Mid` as a statement, `DefInt`, and type characters after a name, as in `a%`.
+- `GoSub`, `LSet`, and `DefInt`.
 - `AddressOf`, and forms and controls of any kind.
-- In VBScript: `Execute`, `Eval`, `RegExp`, `CreateObject`, and every member of `WScript` except `Echo`.
+- In VBScript: `Execute`, `Eval`, `CreateObject` for OS objects, and every member of `WScript` except `Echo`. (`Scripting.Dictionary` and `VBScript.RegExp` are available in memory through the host layer.)
 - VB5 and earlier, VB.NET and QuickBASIC are not planned for this engine.
 
 ## Library functions
 
-These work in all dialects: `Abs`, `Array`, `Asc`, `AscW`, `Atn`, `CBool`, `CByte`, `CCur`, `CDate`, `CDbl`, `Chr`, `ChrW`, `CInt`, `CLng`, `Cos`, `CSng`, `CStr`, `Exp`, `Fix`, `Hex`, `InStr`, `InStrRev`, `Int`, `IsArray`, `IsDate`, `IsEmpty`, `IsNull`, `IsNumeric`, `IsObject`, `Join`, `LBound`, `LCase`, `Left`, `Len`, `Log`, `LTrim`, `Mid`, `Randomize`, `Replace` with three arguments, `Right`, `Rnd`, `Round`, `RTrim`, `Sgn`, `Sin`, `Space`, `Split`, `Sqr`, `StrComp`, `String`, `StrReverse`, `Tan`, `Trim`, `TypeName`, `UBound`, `UCase`, `Val` and `VarType`. `InStr`, `InStrRev` and `StrComp` take `vbTextCompare`, and `Option Compare Binary` / `Text` sets the module default.
+These work in all dialects: `Abs`, `Array`, `Asc`, `AscW`, `Atn`, `CBool`, `CByte`, `CCur`, `CDate`, `CDbl`, `Chr`, `ChrW`, `CInt`, `CLng`, `Cos`, `CSng`, `CStr`, `DateAdd`, `DateDiff`, `DatePart`, `DateSerial`, `Day`, `Exp`, `Filter`, `Fix`, `Format`, `Hex`, `Hour`, `InStr`, `InStrRev`, `Int`, `IsArray`, `IsDate`, `IsEmpty`, `IsNull`, `IsNumeric`, `IsObject`, `Join`, `LBound`, `LCase`, `Left`, `Len`, `Log`, `LTrim`, `Mid`, `Minute`, `Month`, `Oct`, `Randomize`, `Replace` with three arguments, `Right`, `Rnd`, `Round`, `RTrim`, `Second`, `Sgn`, `Sin`, `Space`, `Split`, `Sqr`, `StrComp`, `StrConv`, `String`, `StrReverse`, `Tan`, `TimeSerial`, `Trim`, `TypeName`, `UBound`, `UCase`, `Val`, `VarType`, `Weekday` and `Year`. Named arguments work on VBA library functions. `InStr`, `InStrRev`, `StrComp` and `Filter` take `vbTextCompare`, and `Option Compare Binary` / `Text` sets the module default.
 VBA also has `CVar`, `CVErr`, `IIf`, `IsError`, `IsMissing` and `Str`. `CLngLng` works in 64-bit VBA and `CLngPtr` in VBA 7. A script that calls one of these gets Error 13, or Error 500 with `Option Explicit`, as in `cscript.exe`.
 
-All other library functions are unsupported. Macros often need these: `DateAdd`, `Filter`, `Format`, `MsgBox`, `Now`, `StrConv` and `Timer`.
+All other library functions are unsupported. Macros often need clock or UI functions such as `MsgBox`, `Now` and `Timer`.
 
 **Constants.** All 272 constants of the VBA library, such as `vbTextCompare` and `vbYes`, have the value and the `VarType` that Excel gives them. VBScript has its own set, and its values were recorded with `cscript.exe`.
 
@@ -115,6 +114,7 @@ A host gives a program objects such as `ActiveDocument`.
 |---|---|---|
 | Standalone, as in `vb run` | `Debug.Print`, and `WScript.Echo` in scripts | Measured for `WScript.Echo`, prediction only for `Debug.Print` |
 | Word document in memory, `MockWordHost` | `ActiveDocument.Range`, `Range.Text`, `Font.Bold`, `Close` | Measured: 34 of 35 scenarios are [as in Word](HOSTS.md#what-word-did). The other one differs on purpose |
+| Pure in-memory automation objects (`AutomationHost`) | `Scripting.Dictionary` and `VBScript.RegExp` (`MatchCollection`, `Match`, `SubMatches`) | Prediction only, verified against clean-room `cscript.exe` probes. OS objects (`WScript.Shell`, `FileSystemObject`) remain denied |
 | Other objects of Word | | Unsupported |
 | Excel, Access, PowerPoint and Outlook objects | | Unsupported |
 | Running inside Office, or driving Office from outside | | Unsupported |
@@ -122,8 +122,8 @@ A host gives a program objects such as `ActiveDocument`.
 
 | Office file | Label |
 |---|---|
-| List the modules of an `.xlsm`, `.docm` or `vbaProject.bin` | Prediction only |
-| Run a module of an `.xlsm` or `.docm`, from its source text | Prediction only |
+| List the modules of an `.xlsm`, `.xlam`, `.docm`, `.dotm` or `vbaProject.bin` (including CP1250–1258 and CP932/CP936/CP950 DBCS source) | Prediction only |
+| Check or run standard, class, and non-empty document modules (`ThisDocument`, `ThisWorkbook`, `Sheet1`) from source text | Prediction only |
 | Password-protected projects | Unsupported |
 | Compiled code inside a file (p-code) | Unsupported. What Office would run can differ from the source text |
 
