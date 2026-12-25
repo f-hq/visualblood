@@ -1,0 +1,418 @@
+/// Composable in-memory host router for approved COM automation objects:
+/// `Scripting.Dictionary` and `VBScript.RegExp`.
+/// Denies OS automation objects (`WScript.Shell`, `Scripting.FileSystemObject`, etc.) by default.
+namespace host
+
+priv struct DictSlot {
+    object_id: u32,
+    generation: u32,
+    dict: Dictionary,
+    is_released: bool = false,
+}
+
+priv struct RegExpSlot {
+    object_id: u32,
+    generation: u32,
+    regexp: RegExp,
+    is_released: bool = false,
+}
+
+priv struct MatchCollSlot {
+    object_id: u32,
+    generation: u32,
+    match_ids: Vec<u32>,
+    is_released: bool = false,
+}
+
+priv struct MatchSlot {
+    object_id: u32,
+    generation: u32,
+    data: RegExpMatch,
+    sub_id: u32,
+    is_exposed: bool = false,
+    is_released: bool = false,
+}
+
+priv struct SubMatchesSlot {
+    object_id: u32,
+    generation: u32,
+    subs: Vec<Option<str>>,
+    is_exposed: bool = false,
+    is_released: bool = false,
+}
+
+/// Pure in-memory host implementing `engine.Host` for `Scripting.Dictionary` and `VBScript.RegExp`.
+pub struct AutomationHost {
+    pub session_id: u64,
+    pub closed: bool,
+    generation: u32,
+    next_object_id: u32,
+    dictionaries: Vec<DictSlot>,
+    regexps: Vec<RegExpSlot>,
+    collections: Vec<MatchCollSlot>,
+    matches: Vec<MatchSlot>,
+    submatches: Vec<SubMatchesSlot>,
+}
+
+/// Creates a fresh `AutomationHost` with object IDs starting at `1`.
+pub fn AutomationHost.new(session_id: u64) -> AutomationHost {
+    AutomationHost.with_base_id(session_id, 1u32)
+}
+
+/// Creates a fresh `AutomationHost` reserving object IDs below `first_object_id` so it can be
+/// composed cleanly with another host (such as `MockWordHost`).
+pub fn AutomationHost.with_base_id(session_id: u64, first_object_id: u32) -> AutomationHost {
+    AutomationHost {
+        session_id,
+        closed: false,
+        generation: 1u32,
+        next_object_id: first_object_id,
+        dictionaries: [],
+        regexps: [],
+        collections: [],
+        matches: [],
+        submatches: [],
+    }
+}
+
+priv fn alloc_handle(mut a: AutomationHost) -> engine.HostHandle {
+    let oid = a.next_object_id
+    a.next_object_id += 1u32
+    engine.HostHandle { session_id: a.session_id, object_id: oid, generation: a.generation }
+}
+
+/// Instantiates a permitted pure-memory COM automation object by ProgID.
+pub fn AutomationHost.create_object(mut a: AutomationHost, prog_id: str) -> Result<engine.HostHandle, engine.HostError> {
+    if a.closed {
+        return .Err(.StaleHandle)
+    }
+    if ascii_eq_ci(prog_id, "Scripting.Dictionary") {
+        let h = alloc_handle(mut a)
+        a.dictionaries.push(DictSlot { object_id: h.object_id, generation: h.generation, dict: Dictionary.new() })
+        return .Ok(h)
+    }
+    if ascii_eq_ci(prog_id, "VBScript.RegExp") {
+        let h = alloc_handle(mut a)
+        a.regexps.push(RegExpSlot { object_id: h.object_id, generation: h.generation, regexp: RegExp.new() })
+        return .Ok(h)
+    }
+    .Err(.Denied { message: "object not permitted: $prog_id" })
+}
+
+/// Returns whether `handle` currently belongs to an active object owned by this host.
+pub fn AutomationHost.owns_handle(a: AutomationHost, handle: engine.HostHandle) -> bool {
+    if a.closed || handle.session_id != a.session_id || handle.generation != a.generation {
+        return false
+    }
+    for s in a.dictionaries {
+        if s.object_id == handle.object_id && !s.is_released { return true }
+    }
+    for s in a.regexps {
+        if s.object_id == handle.object_id && !s.is_released { return true }
+    }
+    for s in a.collections {
+        if s.object_id == handle.object_id && !s.is_released { return true }
+    }
+    for s in a.matches {
+        if s.object_id == handle.object_id && !s.is_released { return true }
+    }
+    for s in a.submatches {
+        if s.object_id == handle.object_id && !s.is_released { return true }
+    }
+    false
+}
+
+/// Returns the number of unreleased handles handed out by this host.
+pub fn AutomationHost.live_handles(a: AutomationHost) -> u64 {
+    let live: u64 = 0
+    for s in a.dictionaries {
+        if !s.is_released { live += 1 }
+    }
+    for s in a.regexps {
+        if !s.is_released { live += 1 }
+    }
+    for s in a.collections {
+        if !s.is_released { live += 1 }
+    }
+    for s in a.matches {
+        if s.is_exposed && !s.is_released { live += 1 }
+    }
+    for s in a.submatches {
+        if s.is_exposed && !s.is_released { live += 1 }
+    }
+    live
+}
+
+/// Invalidates all live handles on this host.
+pub fn AutomationHost.close(mut a: AutomationHost) {
+    a.closed = true
+    a.generation += 1u32
+}
+
+priv fn AutomationHost.store_matches(mut a: AutomationHost, move found: Vec<RegExpMatch>) -> engine.HostHandle {
+    let match_ids: Vec<u32> = Vec.with_capacity(found.len())
+    for m in found {
+        let sub_h = alloc_handle(mut a)
+        a.submatches.push(SubMatchesSlot {
+            object_id: sub_h.object_id,
+            generation: sub_h.generation,
+            subs: m.sub_matches.clone(),
+        })
+        let m_h = alloc_handle(mut a)
+        a.matches.push(MatchSlot {
+            object_id: m_h.object_id,
+            generation: m_h.generation,
+            data: m.clone(),
+            sub_id: sub_h.object_id,
+        })
+        match_ids.push(m_h.object_id)
+    }
+    let coll_h = alloc_handle(mut a)
+    a.collections.push(MatchCollSlot {
+        object_id: coll_h.object_id,
+        generation: coll_h.generation,
+        match_ids: move match_ids,
+    })
+    coll_h
+}
+
+priv fn AutomationHost.invoke_regexp(
+    mut a: AutomationHost,
+    idx: u64,
+    member: str,
+    call_kind: engine.InvokeKind,
+    args: [engine.HostValue],
+) -> Result<engine.HostValue, engine.HostError> {
+    if ascii_eq_ci(member, "Pattern") {
+        if call_kind is .PropertyGet && args.len() == 0 {
+            return .Ok(.Str(a.regexps[idx].regexp.pattern.clone()))
+        }
+        if call_kind is .PropertyLet && args.len() == 1 {
+            a.regexps[idx].regexp.pattern = re_str_arg(args[0])?
+            return .Ok(.Empty)
+        }
+        return .Err(.InvalidArgs { message: "RegExp.Pattern requires PropertyGet or PropertyLet" })
+    }
+    if ascii_eq_ci(member, "Global") {
+        if call_kind is .PropertyGet && args.len() == 0 {
+            return .Ok(.Bool(a.regexps[idx].regexp.global))
+        }
+        if call_kind is .PropertyLet && args.len() == 1 {
+            a.regexps[idx].regexp.global = re_bool_arg(args[0])?
+            return .Ok(.Empty)
+        }
+        return .Err(.InvalidArgs { message: "RegExp.Global requires PropertyGet or PropertyLet" })
+    }
+    if ascii_eq_ci(member, "IgnoreCase") {
+        if call_kind is .PropertyGet && args.len() == 0 {
+            return .Ok(.Bool(a.regexps[idx].regexp.ignore_case))
+        }
+        if call_kind is .PropertyLet && args.len() == 1 {
+            a.regexps[idx].regexp.ignore_case = re_bool_arg(args[0])?
+            return .Ok(.Empty)
+        }
+        return .Err(.InvalidArgs { message: "RegExp.IgnoreCase requires PropertyGet or PropertyLet" })
+    }
+    if ascii_eq_ci(member, "MultiLine") {
+        if call_kind is .PropertyGet && args.len() == 0 {
+            return .Ok(.Bool(a.regexps[idx].regexp.multi_line))
+        }
+        if call_kind is .PropertyLet && args.len() == 1 {
+            a.regexps[idx].regexp.multi_line = re_bool_arg(args[0])?
+            return .Ok(.Empty)
+        }
+        return .Err(.InvalidArgs { message: "RegExp.MultiLine requires PropertyGet or PropertyLet" })
+    }
+    if ascii_eq_ci(member, "Test") {
+        if !(call_kind is .Method) && !(call_kind is .PropertyGet) {
+            return .Err(.InvalidArgs { message: "RegExp.Test requires Method or PropertyGet" })
+        }
+        if args.len() != 1 {
+            return .Err(.VbaError { number: 450i32, message: "Wrong number of arguments or invalid property assignment" })
+        }
+        let text = re_str_arg(args[0])?
+        return .Ok(.Bool(a.regexps[idx].regexp.test_str(text)?))
+    }
+    if ascii_eq_ci(member, "Execute") {
+        if !(call_kind is .Method) && !(call_kind is .PropertyGet) {
+            return .Err(.InvalidArgs { message: "RegExp.Execute requires Method or PropertyGet" })
+        }
+        if args.len() != 1 {
+            return .Err(.VbaError { number: 450i32, message: "Wrong number of arguments or invalid property assignment" })
+        }
+        let text = re_str_arg(args[0])?
+        let found = a.regexps[idx].regexp.execute(text)?
+        return .Ok(.Obj(a.store_matches(move found)))
+    }
+    if ascii_eq_ci(member, "Replace") {
+        if !(call_kind is .Method) && !(call_kind is .PropertyGet) {
+            return .Err(.InvalidArgs { message: "RegExp.Replace requires Method or PropertyGet" })
+        }
+        if args.len() != 2 {
+            return .Err(.VbaError { number: 450i32, message: "Wrong number of arguments or invalid property assignment" })
+        }
+        let text = re_str_arg(args[0])?
+        let repl = re_str_arg(args[1])?
+        return .Ok(.Str(a.regexps[idx].regexp.replace(text, repl)?))
+    }
+    .Err(.Denied { message: "member not permitted on RegExp: $member" })
+}
+
+priv fn AutomationHost.compact(mut a: AutomationHost) {
+    let next_d: Vec<DictSlot> = []
+    for s in a.dictionaries {
+        if !s.is_released { next_d.push(s.clone()) }
+    }
+    let next_r: Vec<RegExpSlot> = []
+    for s in a.regexps {
+        if !s.is_released { next_r.push(s.clone()) }
+    }
+    let next_c: Vec<MatchCollSlot> = []
+    for s in a.collections {
+        if !s.is_released { next_c.push(s.clone()) }
+    }
+    let next_m: Vec<MatchSlot> = []
+    for s in a.matches {
+        let used = s.is_exposed && !s.is_released
+        for c in next_c {
+            for mid in c.match_ids {
+                used = used || mid == s.object_id
+            }
+        }
+        if used { next_m.push(s.clone()) }
+    }
+    let next_s: Vec<SubMatchesSlot> = []
+    for s in a.submatches {
+        let used = s.is_exposed && !s.is_released
+        for m in next_m {
+            used = used || m.sub_id == s.object_id
+        }
+        if used { next_s.push(s.clone()) }
+    }
+    a.dictionaries = move next_d
+    a.regexps = move next_r
+    a.collections = move next_c
+    a.matches = move next_m
+    a.submatches = move next_s
+}
+
+impl engine.Host for AutomationHost {
+    fn host_session_id(a: AutomationHost) -> u64 {
+        a.session_id
+    }
+
+    fn host_roots(_a: AutomationHost) -> Vec<str> {
+        ["Scripting.Dictionary", "VBScript.RegExp"]
+    }
+
+    fn resolve_root(mut a: AutomationHost, name: str) -> Result<engine.HostHandle, engine.HostError> {
+        if ascii_eq_ci(name, "Scripting.Dictionary") || ascii_eq_ci(name, "VBScript.RegExp") {
+            return a.create_object(name)
+        }
+        if ascii_eq_ci(name, "Shell") || ascii_eq_ci(name, "WScript")
+            || ascii_eq_ci(name, "WScript.Shell") || ascii_eq_ci(name, "FileSystemObject")
+            || ascii_eq_ci(name, "Scripting.FileSystemObject") {
+            return .Err(.Denied { message: "root not permitted: $name" })
+        }
+        .Err(.UnknownRoot { name: name.clone() })
+    }
+
+    fn invoke(
+        mut a: AutomationHost,
+        receiver: engine.HostHandle,
+        member: str,
+        call_kind: engine.InvokeKind,
+        args: [engine.HostValue],
+    ) -> Result<engine.HostValue, engine.HostError> {
+        if a.closed || receiver.session_id != a.session_id || receiver.generation != a.generation {
+            return .Err(.StaleHandle)
+        }
+        for i in 0..a.dictionaries.len() {
+            if a.dictionaries[i].object_id == receiver.object_id && !a.dictionaries[i].is_released {
+                return invoke_dictionary(mut a.dictionaries[i].dict, member, call_kind, args)
+            }
+        }
+        for i in 0..a.regexps.len() {
+            if a.regexps[i].object_id == receiver.object_id && !a.regexps[i].is_released {
+                return a.invoke_regexp(i, member, call_kind, args)
+            }
+        }
+        for i in 0..a.collections.len() {
+            if a.collections[i].object_id == receiver.object_id && !a.collections[i].is_released {
+                let handles: Vec<engine.HostHandle> = Vec.with_capacity(a.collections[i].match_ids.len())
+                for mid in a.collections[i].match_ids {
+                    handles.push(engine.HostHandle {
+                        session_id: a.session_id,
+                        object_id: mid,
+                        generation: a.generation,
+                    })
+                }
+                let res = invoke_match_collection(handles.view_of(), member, call_kind, args)
+                if res is .Ok(.Obj(mh)) {
+                    for mi in 0..a.matches.len() {
+                        if a.matches[mi].object_id == mh.object_id {
+                            a.matches[mi].is_exposed = true
+                        }
+                    }
+                }
+                return res
+            }
+        }
+        for i in 0..a.matches.len() {
+            if a.matches[i].object_id == receiver.object_id && !a.matches[i].is_released {
+                let sub_h = engine.HostHandle {
+                    session_id: a.session_id,
+                    object_id: a.matches[i].sub_id,
+                    generation: a.generation,
+                }
+                let res = invoke_match(a.matches[i].data, sub_h, member, call_kind, args)
+                if res is .Ok(.Obj(sh)) {
+                    for si in 0..a.submatches.len() {
+                        if a.submatches[si].object_id == sh.object_id {
+                            a.submatches[si].is_exposed = true
+                        }
+                    }
+                }
+                return res
+            }
+        }
+        for i in 0..a.submatches.len() {
+            if a.submatches[i].object_id == receiver.object_id && !a.submatches[i].is_released {
+                return invoke_submatches(a.submatches[i].subs.view_of(), member, call_kind, args)
+            }
+        }
+        .Err(.StaleHandle)
+    }
+
+    fn release(mut a: AutomationHost, handle: engine.HostHandle) {
+        if handle.session_id != a.session_id {
+            return
+        }
+        for i in 0..a.dictionaries.len() {
+            if a.dictionaries[i].object_id == handle.object_id {
+                a.dictionaries[i].is_released = true
+            }
+        }
+        for i in 0..a.regexps.len() {
+            if a.regexps[i].object_id == handle.object_id {
+                a.regexps[i].is_released = true
+            }
+        }
+        for i in 0..a.collections.len() {
+            if a.collections[i].object_id == handle.object_id {
+                a.collections[i].is_released = true
+            }
+        }
+        for i in 0..a.matches.len() {
+            if a.matches[i].object_id == handle.object_id {
+                a.matches[i].is_released = true
+            }
+        }
+        for i in 0..a.submatches.len() {
+            if a.submatches[i].object_id == handle.object_id {
+                a.submatches[i].is_released = true
+            }
+        }
+        a.compact()
+    }
+}

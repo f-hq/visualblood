@@ -1,0 +1,304 @@
+/// Pure in-memory implementation of Microsoft `Scripting.Dictionary`.
+/// Follows `cscript.exe` semantics verified against Windows Script Host.
+namespace host
+
+priv const ERR_INVALID_PROC_CALL: i32 = 5i32
+priv const ERR_KEY_EXISTS: i32 = 457i32
+priv const ERR_ELEMENT_NOT_FOUND: i32 = 32811i32
+
+pub const VB_BINARY_COMPARE: i32 = 0i32
+pub const VB_TEXT_COMPARE: i32 = 1i32
+
+/// One stored key/value entry inside a `Dictionary`.
+pub struct DictEntry {
+    pub key: str,
+    folded: str,
+    pub value: engine.HostValue,
+}
+
+/// In-memory `Scripting.Dictionary` instance.
+pub struct Dictionary {
+    pub compare_mode: i32,
+    pub entries: Vec<DictEntry>,
+}
+
+/// Creates an empty `Dictionary` defaulting to binary comparison (`0`).
+pub fn Dictionary.new() -> Dictionary {
+    Dictionary { compare_mode: VB_BINARY_COMPARE, entries: [] }
+}
+
+priv fn dict_key_text(v: engine.HostValue) -> Result<str, engine.HostError> {
+    match v {
+        .Str(s) => .Ok(s.clone()),
+        .Empty => .Ok(""),
+        .Bool(true) => .Ok("True"),
+        .Bool(false) => .Ok("False"),
+        .Byte(b) => .Ok("$b"),
+        .Integer(n) => .Ok("$n"),
+        .Long(n) => .Ok("$n"),
+        .Currency(raw) => .Ok(engine.format_vba_currency(raw)),
+        .Date(d) => .Ok("$d"),
+        .Double(x) => .Ok("$x"),
+        .Null => .Err(.VbaError { number: 94i32, message: "Invalid use of Null" }),
+        .Obj(_) | .Nothing => .Err(.VbaError { number: 450i32, message: "Wrong number of arguments or invalid property assignment" }),
+    }
+}
+
+priv fn dict_find_index(d: Dictionary, key: str) -> Option<u64> {
+    if d.compare_mode == VB_BINARY_COMPARE {
+        for i in 0..d.entries.len() {
+            if d.entries[i].key == key {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    let folded = engine.vba_lcase(key)
+    for i in 0..d.entries.len() {
+        if d.entries[i].folded == folded {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Adds a new key/item pair. Raises Error 457 if the key already exists.
+pub fn Dictionary.add(mut d: Dictionary, key: str, move value: engine.HostValue) -> Result<(), engine.HostError> {
+    if dict_find_index(d, key).is_some() {
+        return .Err(.VbaError {
+            number: ERR_KEY_EXISTS,
+            message: "This key is already associated with an element of this collection",
+        })
+    }
+    d.entries.push(DictEntry {
+        key: key.clone(),
+        folded: engine.vba_lcase(key),
+        value: move value,
+    })
+    .Ok(())
+}
+
+/// Reads an item by key. Missing keys are auto-inserted as `Empty`, matching `cscript.exe`.
+pub fn Dictionary.item_get(mut d: Dictionary, key: str) -> engine.HostValue {
+    match dict_find_index(d, key) {
+        .Some(idx) => d.entries[idx].value.clone(),
+        .None => {
+            d.entries.push(DictEntry {
+                key: key.clone(),
+                folded: engine.vba_lcase(key),
+                value: .Empty,
+            })
+            .Empty
+        },
+    }
+}
+
+/// Assigns an item by key, inserting a new entry when absent.
+pub fn Dictionary.item_set(mut d: Dictionary, key: str, move value: engine.HostValue) {
+    match dict_find_index(d, key) {
+        .Some(idx) => d.entries[idx].value = move value,
+        .None => d.entries.push(DictEntry {
+            key: key.clone(),
+            folded: engine.vba_lcase(key),
+            value: move value,
+        }),
+    }
+}
+
+/// Checks whether a key exists without inserting it.
+pub fn Dictionary.exists(d: Dictionary, key: str) -> bool {
+    dict_find_index(d, key).is_some()
+}
+
+/// Removes an entry by key. Raises Error 32811 if the key does not exist.
+pub fn Dictionary.remove(mut d: Dictionary, key: str) -> Result<(), engine.HostError> {
+    let .Some(idx) = dict_find_index(d, key) else {
+        return .Err(.VbaError {
+            number: ERR_ELEMENT_NOT_FOUND,
+            message: "Element not found",
+        })
+    }
+    let next: Vec<DictEntry> = Vec.with_capacity(d.entries.len() - 1)
+    for i in 0..d.entries.len() {
+        if i != idx {
+            next.push(d.entries[i].clone())
+        }
+    }
+    d.entries = move next
+    .Ok(())
+}
+
+/// Removes all entries.
+pub fn Dictionary.remove_all(mut d: Dictionary) {
+    d.entries = []
+}
+
+/// Returns the number of entries.
+pub fn Dictionary.count(d: Dictionary) -> i32 {
+    d.entries.len().to_i32()
+}
+
+/// Returns all stored keys in insertion order.
+pub fn Dictionary.keys(d: Dictionary) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(d.entries.len())
+    for e in d.entries {
+        out.push(e.key.clone())
+    }
+    out
+}
+
+/// Returns all stored values in insertion order.
+pub fn Dictionary.items(d: Dictionary) -> Vec<engine.HostValue> {
+    let out: Vec<engine.HostValue> = Vec.with_capacity(d.entries.len())
+    for e in d.entries {
+        out.push(e.value.clone())
+    }
+    out
+}
+
+/// Updates `CompareMode`. Raises Error 5 if the dictionary is non-empty or `mode < 0`.
+pub fn Dictionary.set_compare_mode(mut d: Dictionary, mode: i32) -> Result<(), engine.HostError> {
+    if d.entries.len() > 0 || mode < 0i32 {
+        return .Err(.VbaError {
+            number: ERR_INVALID_PROC_CALL,
+            message: "Invalid procedure call or argument",
+        })
+    }
+    d.compare_mode = mode
+    .Ok(())
+}
+
+/// Renames an existing key. Raises Error 32811 if `old_key` is missing, or Error 457 if
+/// `new_key` already belongs to a different entry.
+pub fn Dictionary.rename_key(mut d: Dictionary, old_key: str, new_key: str) -> Result<(), engine.HostError> {
+    let .Some(old_idx) = dict_find_index(d, old_key) else {
+        return .Err(.VbaError {
+            number: ERR_ELEMENT_NOT_FOUND,
+            message: "Element not found",
+        })
+    }
+    match dict_find_index(d, new_key) {
+        .Some(new_idx) if new_idx != old_idx => {
+            return .Err(.VbaError {
+                number: ERR_KEY_EXISTS,
+                message: "This key is already associated with an element of this collection",
+            })
+        },
+        _ => {},
+    }
+    d.entries[old_idx].key = new_key.clone()
+    d.entries[old_idx].folded = engine.vba_lcase(new_key)
+    .Ok(())
+}
+
+priv fn dict_long_arg(v: engine.HostValue) -> Result<i32, engine.HostError> {
+    let res = match v {
+        .Long(n) => return .Ok(n),
+        .Integer(n) => return .Ok(n.to_i32()),
+        .Byte(b) => return .Ok(b.to_i32()),
+        .Bool(b) => engine.vba_clng(.Bool(b)),
+        .Double(x) => engine.vba_clng(.Double(x)),
+        .Str(s) => engine.vba_clng(.Str(s.clone())),
+        _ => return .Err(.VbaError { number: 13i32, message: "Type mismatch" }),
+    }
+    match res {
+        .Ok(n) => .Ok(n),
+        .Err(e) => .Err(.VbaError { number: e.number, message: e.message.clone() }),
+    }
+}
+
+/// Dispatches a COM member call against a `Dictionary`.
+pub fn invoke_dictionary(
+    mut d: Dictionary,
+    member: str,
+    call_kind: engine.InvokeKind,
+    args: [engine.HostValue],
+) -> Result<engine.HostValue, engine.HostError> {
+    if ascii_eq_ci(member, "Add") {
+        if !(call_kind is .Method) {
+            return .Err(.InvalidArgs { message: "Dictionary.Add requires Method call kind" })
+        }
+        if args.len() != 2 {
+            return .Err(.VbaError { number: 450i32, message: "Wrong number of arguments or invalid property assignment" })
+        }
+        let key = dict_key_text(args[0])?
+        d.add(key, args[1].clone())?
+        return .Ok(.Empty)
+    }
+    if ascii_eq_ci(member, "Item") || member.is_empty() {
+        if call_kind is .PropertyGet {
+            if args.len() != 1 {
+                return .Err(.VbaError { number: 450i32, message: "Wrong number of arguments or invalid property assignment" })
+            }
+            let key = dict_key_text(args[0])?
+            return .Ok(d.item_get(key))
+        }
+        if (call_kind is .PropertyLet) || (call_kind is .PropertySet) {
+            if args.len() != 2 {
+                return .Err(.VbaError { number: 450i32, message: "Wrong number of arguments or invalid property assignment" })
+            }
+            let key = dict_key_text(args[0])?
+            d.item_set(key, args[1].clone())
+            return .Ok(.Empty)
+        }
+        return .Err(.InvalidArgs { message: "Dictionary.Item requires PropertyGet, PropertyLet, or PropertySet" })
+    }
+    if ascii_eq_ci(member, "Exists") {
+        if !(call_kind is .Method) && !(call_kind is .PropertyGet) {
+            return .Err(.InvalidArgs { message: "Dictionary.Exists requires Method or PropertyGet" })
+        }
+        if args.len() != 1 {
+            return .Err(.VbaError { number: 450i32, message: "Wrong number of arguments or invalid property assignment" })
+        }
+        let key = dict_key_text(args[0])?
+        return .Ok(.Bool(d.exists(key)))
+    }
+    if ascii_eq_ci(member, "Remove") {
+        if !(call_kind is .Method) {
+            return .Err(.InvalidArgs { message: "Dictionary.Remove requires Method" })
+        }
+        if args.len() != 1 {
+            return .Err(.VbaError { number: 450i32, message: "Wrong number of arguments or invalid property assignment" })
+        }
+        let key = dict_key_text(args[0])?
+        d.remove(key)?
+        return .Ok(.Empty)
+    }
+    if ascii_eq_ci(member, "RemoveAll") {
+        if !(call_kind is .Method) || args.len() != 0 {
+            return .Err(.InvalidArgs { message: "Dictionary.RemoveAll takes no arguments" })
+        }
+        d.remove_all()
+        return .Ok(.Empty)
+    }
+    if ascii_eq_ci(member, "Count") {
+        if !(call_kind is .PropertyGet) || args.len() != 0 {
+            return .Err(.InvalidArgs { message: "Dictionary.Count is a read-only property" })
+        }
+        return .Ok(.Long(d.count()))
+    }
+    if ascii_eq_ci(member, "CompareMode") {
+        if call_kind is .PropertyGet && args.len() == 0 {
+            return .Ok(.Long(d.compare_mode))
+        }
+        if call_kind is .PropertyLet && args.len() == 1 {
+            let mode = dict_long_arg(args[0])?
+            d.set_compare_mode(mode)?
+            return .Ok(.Empty)
+        }
+        return .Err(.InvalidArgs { message: "Dictionary.CompareMode requires PropertyGet or PropertyLet" })
+    }
+    if ascii_eq_ci(member, "Key") {
+        if !(call_kind is .PropertyLet) || args.len() != 2 {
+            return .Err(.InvalidArgs { message: "Dictionary.Key expects old and new key arguments" })
+        }
+        let old_key = dict_key_text(args[0])?
+        let new_key = dict_key_text(args[1])?
+        d.rename_key(old_key, new_key)?
+        return .Ok(.Empty)
+    }
+    if ascii_eq_ci(member, "Keys") || ascii_eq_ci(member, "Items") {
+        return .Err(.InvalidArgs { message: "host array return is not supported for Dictionary.$member" })
+    }
+    .Err(.Denied { message: "member not permitted on Dictionary: $member" })
+}

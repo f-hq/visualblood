@@ -1,0 +1,175 @@
+/// Tests for `Scripting.Dictionary`, `VBScript.RegExp`, and `AutomationHost`.
+/// Verified against `cscript.exe` (Windows Script Host) semantics.
+namespace host
+
+test "Dictionary binary mode, duplicate Error 457, Key rename, Remove Error 32811, and CompareMode Error 5" {
+    let d = Dictionary.new()
+    assert d.compare_mode == VB_BINARY_COMPARE
+    assert d.count() == 0i32
+
+    assert d.add("Foo", .Long(1i32)).is_ok()
+    assert d.add("FOO", .Long(2i32)).is_ok()
+    assert d.add("Foo", .Long(3i32)) is .Err(.VbaError { number: 457i32, .. })
+    assert d.set_compare_mode(VB_TEXT_COMPARE) is .Err(.VbaError { number: 5i32, .. })
+
+    assert d.rename_key("Foo", "Bar").is_ok()
+    assert d.exists("Bar") && !d.exists("Foo")
+    assert d.rename_key("Bar", "Bar").is_ok()
+    assert d.rename_key("Bar", "FOO") is .Err(.VbaError { number: 457i32, .. })
+    assert d.rename_key("Missing", "X") is .Err(.VbaError { number: 32811i32, .. })
+    assert d.remove("Missing") is .Err(.VbaError { number: 32811i32, .. })
+
+    assert d.remove("Bar").is_ok()
+    assert d.remove("FOO").is_ok()
+    assert d.count() == 0i32
+    assert d.set_compare_mode(VB_TEXT_COMPARE).is_ok()
+    assert d.compare_mode == VB_TEXT_COMPARE
+
+    assert d.add("Hello", .Long(10i32)).is_ok()
+    assert d.add("hello", .Long(20i32)) is .Err(.VbaError { number: 457i32, .. })
+    assert d.add("café", .Long(30i32)).is_ok()
+    assert d.exists("CAFÉ")
+    assert !d.exists("NoSuch")
+    assert d.count() == 2i32
+
+    // Reading a missing key auto-inserts Empty, matching cscript.exe.
+    assert d.item_get("NoSuch") == .Empty
+    assert d.exists("NoSuch")
+    assert d.count() == 3i32
+
+    d.item_set("Auto", .Long(99i32))
+    assert d.item_get("auto") == .Long(99i32)
+    assert d.keys().len() == 4
+    assert d.items().len() == 4
+
+    d.remove_all()
+    assert d.count() == 0i32
+}
+
+test "RegExp Test, Execute, Match, SubMatches, UTF-16 FirstIndex, and Replace match cscript.exe" {
+    let re = RegExp { pattern: "([a-z]+)(\\d+)", global: true, ignore_case: true, multi_line: false }
+    assert re.test_str("abc123") == .Ok(true)
+    assert re.test_str("onlyletters") == .Ok(false)
+
+    let ms = match re.execute("ab12 cd34") {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    assert ms.len() == 2
+    assert ms[0].value == "ab12"
+    assert ms[0].first_index == 0u32
+    assert ms[0].length == 4u32
+    assert ms[1].value == "cd34"
+    assert ms[1].first_index == 5u32
+    assert ms[1].length == 4u32
+    assert ms[1].sub_matches.len() == 2
+    assert ms[1].sub_matches[0] == .Some("cd")
+    assert ms[1].sub_matches[1] == .Some("34")
+
+    assert re.replace("x ab12 y", r#"[$1:$2|$&|$`|$'|$$|$9]"#) == .Ok(r#"x [ab:12|ab12|x | y|$|$9] y"#)
+
+    // Unmatched optional capture group is Empty in SubMatches and "" in Replace.
+    let opt = RegExp { pattern: "([a-z]+)(\\d+)?", global: true, ignore_case: true, multi_line: false }
+    let om = match opt.execute("hi") {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    assert om.len() == 1
+    assert om[0].sub_matches[0] == .Some("hi")
+    assert om[0].sub_matches[1] == .None
+    assert opt.replace("hi", r#"[$1|$2]"#) == .Ok("[hi|]")
+
+    // $01, $_, $+, and Global = False.
+    let single = RegExp { pattern: "a", global: false, ignore_case: false, multi_line: false }
+    assert single.replace("aaa", "b") == .Ok("baa")
+    let grp = RegExp { pattern: "(a)", global: true, ignore_case: false, multi_line: false }
+    assert grp.replace("xax", r#"$01|$1|$2"#) == .Ok(r#"xa|a|$2x"#)
+    assert grp.replace("a", r#"$_|$+"#) == .Ok("a|a")
+
+    // UTF-16 FirstIndex/Length count astral characters as 2 code units.
+    let u = RegExp { pattern: "b", global: false, ignore_case: false, multi_line: false }
+    let um = match u.execute("a😀b") {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    assert um.len() == 1
+    assert um[0].first_index == 3u32
+    assert um[0].length == 1u32
+}
+
+test "RegExp MultiLine, lazy quantifiers, syntax errors, and ReDoS resistance" {
+    let ml = RegExp { pattern: "^foo", global: true, ignore_case: false, multi_line: true }
+    assert match ml.execute("a\nfoo\nfoo") { .Ok(v) => v.len(), .Err(_) => 0 } == 2
+    let noml = RegExp { pattern: "^foo", global: true, ignore_case: false, multi_line: false }
+    assert match noml.execute("a\nfoo") { .Ok(v) => v.len(), .Err(_) => 99 } == 0
+
+    let lazy = RegExp { pattern: "a.*?", global: false, ignore_case: false, multi_line: false }
+    assert match lazy.execute("ababa") { .Ok(v) => v[0].value.clone(), .Err(_) => "" } == "a"
+    let greedy = RegExp { pattern: "a.*", global: false, ignore_case: false, multi_line: false }
+    assert match greedy.execute("ababa") { .Ok(v) => v[0].value.clone(), .Err(_) => "" } == "ababa"
+
+    let bounded = RegExp { pattern: "a{2,3}", global: false, ignore_case: false, multi_line: false }
+    assert match bounded.execute("aaaa") { .Ok(v) => v[0].value.clone(), .Err(_) => "" } == "aaa"
+    assert bounded.test_str("a") == .Ok(false)
+
+    let bad_bracket = RegExp { pattern: "[unclosed", global: false, ignore_case: false, multi_line: false }
+    assert bad_bracket.test_str("a") is .Err(.VbaError { number: 5019i32, .. })
+    let bad_paren = RegExp { pattern: "(abc", global: false, ignore_case: false, multi_line: false }
+    assert bad_paren.test_str("abc") is .Err(.VbaError { number: 5020i32, .. })
+    let bad_quant = RegExp { pattern: "*abc", global: false, ignore_case: false, multi_line: false }
+    assert bad_quant.test_str("abc") is .Err(.VbaError { number: 5018i32, .. })
+
+    // ReDoS patterns terminate quickly in linear time via Pike VM.
+    let evil = RegExp { pattern: "(a+)+$", global: false, ignore_case: false, multi_line: false }
+    let input = ""
+    for _ in 0..45 {
+        input.push("a")
+    }
+    input.push("!")
+    assert evil.test_str(input) == .Ok(false)
+}
+
+test "AutomationHost routes Dictionary and RegExp, denies OS objects, and releases handles cleanly" {
+    let a = AutomationHost.new(5u64)
+    assert a.create_object("WScript.Shell") is .Err(.Denied { .. })
+    assert a.create_object("Scripting.FileSystemObject") is .Err(.Denied { .. })
+    assert a.resolve_root("Shell") is .Err(.Denied { .. })
+    assert a.resolve_root("FileSystemObject") is .Err(.Denied { .. })
+
+    let dict = expect_handle(a.resolve_root("Scripting.Dictionary"))
+    assert a.owns_handle(dict)
+    assert a.invoke(dict, "CompareMode", .PropertyLet, [.Long(1i32)]) == .Ok(.Empty)
+    assert a.invoke(dict, "Add", .Method, [.Str("Key1"), .Str("val")]) == .Ok(.Empty)
+    assert a.invoke(dict, "", .PropertyGet, [.Str("KEY1")]) == .Ok(.Str("val"))
+    assert a.invoke(dict, "Count", .PropertyGet, []) == .Ok(.Long(1i32))
+    assert a.invoke(dict, "Keys", .Method, []) is .Err(.InvalidArgs { .. })
+    assert a.invoke(dict, "Items", .Method, []) is .Err(.InvalidArgs { .. })
+
+    let re = expect_handle(a.resolve_root("VBScript.RegExp"))
+    assert a.invoke(re, "Pattern", .PropertyLet, [.Str("([a-z]+)(\\d+)")]) == .Ok(.Empty)
+    assert a.invoke(re, "Global", .PropertyLet, [.Bool(true)]) == .Ok(.Empty)
+    assert a.invoke(re, "Test", .Method, [.Str("xy99")]) == .Ok(.Bool(true))
+    let coll = expect_obj(a.invoke(re, "Execute", .Method, [.Str("ab12 cd34")]))
+    assert a.invoke(coll, "Count", .PropertyGet, []) == .Ok(.Long(2i32))
+    let m1 = expect_obj(a.invoke(coll, "Item", .PropertyGet, [.Long(1i32)]))
+    assert a.invoke(m1, "Value", .PropertyGet, []) == .Ok(.Str("cd34"))
+    assert a.invoke(m1, "FirstIndex", .PropertyGet, []) == .Ok(.Long(5i32))
+    assert a.invoke(m1, "Length", .PropertyGet, []) == .Ok(.Long(4i32))
+    let subs = expect_obj(a.invoke(m1, "SubMatches", .PropertyGet, []))
+    assert a.invoke(subs, "Count", .PropertyGet, []) == .Ok(.Long(2i32))
+    assert a.invoke(subs, "", .PropertyGet, [.Long(0i32)]) == .Ok(.Str("cd"))
+    assert a.invoke(subs, "", .PropertyGet, [.Long(1i32)]) == .Ok(.Str("34"))
+    assert a.invoke(re, "Replace", .Method, [.Str("x ab12 y"), .Str(r#"$1:$2"#)]) == .Ok(.Str("x ab:12 y"))
+
+    assert a.live_handles() == 5u64
+    a.release(subs)
+    a.release(m1)
+    a.release(coll)
+    a.release(re)
+    a.release(dict)
+    assert a.live_handles() == 0u64
+
+    let d2 = expect_handle(a.create_object("Scripting.Dictionary"))
+    a.close()
+    assert a.invoke(d2, "Count", .PropertyGet, []) is .Err(.StaleHandle)
+}

@@ -147,7 +147,8 @@ priv fn has_code(text: str) -> bool {
     false
 }
 
-/// Takes every standard and class module, or only the one that `--module` names.
+/// Takes every standard, class, and non-empty document module, or only the one that
+/// `--module` names. Form modules stay skipped with a warning.
 priv fn load_project(path: str, data: [u8], only: Option<str>) -> Result<LoadedProject, Problem> {
     let project = match open_project(data, false) {
         .Ok(opened) => move opened,
@@ -156,22 +157,23 @@ priv fn load_project(path: str, data: [u8], only: Option<str>) -> Result<LoadedP
     let modules: Vec<engine.ModuleSource> = []
     let warnings: Vec<str> = []
     let names: Vec<str> = []
-    let has_standard = false
+    let has_runnable = false
     for m in project.modules {
         let name = printable(m.name)
         let is_wanted = if only is .Some(chosen) { engine.ascii_eq_ignore_case(m.name, chosen) } else { true }
-        let can_run = m.kind == .Standard || m.kind == .Class
-        if m.kind == .Standard {
+        let is_standard = m.kind == .Standard
+        let is_class = m.kind == .Class
+        let is_document = m.kind == .Document
+        if is_standard {
             names.push(name.clone())
         }
         if !is_wanted {
             continue
         }
-        if !can_run {
+        if !is_standard && !is_class && !is_document {
             if only.is_some() {
                 return .Err(unsupported("module '$name' is a ${kind_name(m.kind)} module, which cannot run yet"))
             }
-            // Its procedures react to events of the document, which never happen here.
             if has_code(m.text ?? "x") {
                 warnings.push("${kind_name(m.kind)} module '$name' is left out")
             }
@@ -180,10 +182,20 @@ priv fn load_project(path: str, data: [u8], only: Option<str>) -> Result<LoadedP
         let .Some(text) = m.text else {
             return .Err(unsupported("source of '$name' uses code page ${project.code_page}, which cannot be decoded yet"))
         }
-        has_standard = has_standard || m.kind == .Standard
+        if is_document {
+            let coded = has_code(text)
+            if !coded {
+                if only.is_some() {
+                    return .Err(unsupported("document module '$name' has no code"))
+                }
+                continue
+            }
+            names.push(name.clone())
+        }
+        has_runnable = has_runnable || is_standard || is_document
         modules.push(engine.ModuleSource {
             label: "$path!$name",
-            kind: if m.kind == .Class { .Class } else { .Standard },
+            kind: if is_class { .Class } else { .Standard },
             bytes: std.bytes.of_str(text),
         })
         for d in project.diagnostics {
@@ -192,7 +204,7 @@ priv fn load_project(path: str, data: [u8], only: Option<str>) -> Result<LoadedP
             }
         }
     }
-    if !has_standard {
+    if !has_runnable {
         let list = if names.is_empty() { "none" } else { std.text.join(names, ", ") }
         return .Err(invalid(if only is .Some(chosen) {
             "file has no standard module '$chosen'; standard modules: $list"

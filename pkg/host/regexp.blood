@@ -1,0 +1,1021 @@
+/// Pure in-memory implementation of Microsoft `VBScript.RegExp`.
+/// Uses a bounded Thompson NFA (Pike VM) simulation to guarantee linear-time matching
+/// with zero catastrophic backtracking (ReDoS-safe).
+namespace host
+
+priv const RE_ERR_SYNTAX: i32 = 5017i32
+priv const RE_ERR_QUANTIFIER: i32 = 5018i32
+priv const RE_ERR_EXPECTED_BRACKET: i32 = 5019i32
+priv const RE_ERR_EXPECTED_PAREN: i32 = 5020i32
+
+priv const RE_MAX_STATES: u64 = 512
+priv const RE_MAX_REPEAT: u32 = 128u32
+priv const RE_MAX_CAPTURES: u32 = 32u32
+priv const RE_MAX_MATCHES: u64 = 100_000
+priv const RE_MAX_STEPS: u64 = 4_000_000
+
+/// One compiled match result with UTF-16 indices and optional capture groups.
+@derive(Eq, Show)
+pub struct RegExpMatch {
+    pub value: str,
+    pub first_index: u32,
+    pub length: u32,
+    pub sub_matches: Vec<Option<str>>,
+    start_byte: u64,
+    end_byte: u64,
+}
+
+/// Configuration for a `VBScript.RegExp` object.
+pub struct RegExp {
+    pub pattern: str,
+    pub global: bool,
+    pub ignore_case: bool,
+    pub multi_line: bool,
+}
+
+pub fn RegExp.new() -> RegExp {
+    RegExp {
+        pattern: "",
+        global: false,
+        ignore_case: false,
+        multi_line: false,
+    }
+}
+
+@derive(Copy)
+priv enum ClassAtom {
+    Single { ch: u32 },
+    Range { lo: u32, hi: u32 },
+    Digit { negated: bool },
+    Word { negated: bool },
+    Space { negated: bool },
+}
+
+priv struct CharClass {
+    negated: bool,
+    atoms: Vec<ClassAtom>,
+}
+
+@derive(Copy)
+priv enum Inst {
+    Char { ch: u32, next: u32 },
+    Any { next: u32 },
+    Class { cls_idx: u32, next: u32 },
+    Split { first: u32, second: u32 },
+    Jmp { target: u32 },
+    Save { slot: u32, next: u32 },
+    AnchorStart { next: u32 },
+    AnchorEnd { next: u32 },
+    WordBoundary { negated: bool, next: u32 },
+    Accept,
+}
+
+priv struct Prog {
+    insts: Vec<Inst>,
+    classes: Vec<CharClass>,
+    num_captures: u32,
+    ignore_case: bool,
+    multi_line: bool,
+}
+
+priv struct Fragment {
+    start: u32,
+    exits: Vec<u32>,
+}
+
+priv struct Parser {
+    chars: Vec<u32>,
+    pos: u64,
+    insts: Vec<Inst>,
+    classes: Vec<CharClass>,
+    num_captures: u32,
+    ignore_case: bool,
+    multi_line: bool,
+}
+
+priv fn re_err(number: i32, message: str) -> engine.HostError {
+    .VbaError { number, message: message.clone() }
+}
+
+priv fn fold_scalar(ch: u32) -> u32 {
+    if ch < 0x80u32 {
+        return if ch >= 0x41u32 && ch <= 0x5Au32 { ch + 32u32 } else { ch }
+    }
+    let bytes: Vec<u8> = []
+    push_utf8_scalar(mut bytes, ch)
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => return ch,
+    }
+    let lower = engine.vba_lcase(text)
+    for c in lower.chars() {
+        return c
+    }
+    ch
+}
+
+priv fn is_digit_char(ch: u32) -> bool {
+    ch >= 0x30u32 && ch <= 0x39u32
+}
+
+priv fn is_word_char(ch: u32) -> bool {
+    (ch >= 0x30u32 && ch <= 0x39u32)
+        || (ch >= 0x41u32 && ch <= 0x5Au32)
+        || (ch >= 0x61u32 && ch <= 0x7Au32)
+        || ch == 0x5Fu32
+}
+
+priv fn is_space_char(ch: u32) -> bool {
+    ch == 0x20u32 || ch == 0x09u32 || ch == 0x0Au32 || ch == 0x0Du32 || ch == 0x0Cu32 || ch == 0x0Bu32
+}
+
+priv fn is_line_break(ch: u32) -> bool {
+    ch == 0x0Au32 || ch == 0x0Du32
+}
+
+priv fn hex_digit_val(ch: u32) -> Option<u32> {
+    if ch >= 0x30u32 && ch <= 0x39u32 {
+        .Some(ch - 0x30u32)
+    } else if ch >= 0x41u32 && ch <= 0x46u32 {
+        .Some(ch - 0x41u32 + 10u32)
+    } else if ch >= 0x61u32 && ch <= 0x66u32 {
+        .Some(ch - 0x61u32 + 10u32)
+    } else {
+        .None
+    }
+}
+
+priv fn Parser.emit(mut p: Parser, move inst: Inst) -> Result<u32, engine.HostError> {
+    if p.insts.len() >= RE_MAX_STATES {
+        return .Err(re_err(RE_ERR_SYNTAX, "Regular expression is too complex"))
+    }
+    let idx = p.insts.len().to_u32()
+    p.insts.push(move inst)
+    .Ok(idx)
+}
+
+priv fn Parser.patch(mut p: Parser, exits: [u32], target: u32) {
+    for idx in exits {
+        let i = idx.to_u64()
+        p.insts[i] = match p.insts[i] {
+            .Char { ch, .. } => .Char { ch, next: target },
+            .Any { .. } => .Any { next: target },
+            .Class { cls_idx, .. } => .Class { cls_idx, next: target },
+            .Jmp { .. } => .Jmp { target },
+            .Save { slot, .. } => .Save { slot, next: target },
+            .AnchorStart { .. } => .AnchorStart { next: target },
+            .AnchorEnd { .. } => .AnchorEnd { next: target },
+            .WordBoundary { negated, .. } => .WordBoundary { negated, next: target },
+            .Split { first, second } => {
+                if first == 0xFFFFFFFFu32 {
+                    .Split { first: target, second }
+                } else {
+                    .Split { first, second: target }
+                }
+            },
+            .Accept => .Accept,
+        }
+    }
+}
+
+priv fn Parser.peek(p: Parser) -> Option<u32> {
+    if p.pos < p.chars.len() { .Some(p.chars[p.pos]) } else { .None }
+}
+
+priv fn Parser.parse_hex(mut p: Parser, digits: u64) -> Option<u32> {
+    if p.pos + digits > p.chars.len() {
+        return .None
+    }
+    let val: u32 = 0u32
+    for i in 0..digits {
+        let .Some(d) = hex_digit_val(p.chars[p.pos + i]) else { return .None }
+        val = (val << 4) | d
+    }
+    p.pos += digits
+    .Some(val)
+}
+
+priv fn Parser.parse_escape_atom(mut p: Parser) -> Result<ClassAtom, engine.HostError> {
+    let .Some(ch) = p.peek() else {
+        return .Err(re_err(RE_ERR_SYNTAX, "Syntax error in regular expression"))
+    }
+    p.pos += 1
+    match ch {
+        0x64u32 => .Ok(.Digit { negated: false }),
+        0x44u32 => .Ok(.Digit { negated: true }),
+        0x77u32 => .Ok(.Word { negated: false }),
+        0x57u32 => .Ok(.Word { negated: true }),
+        0x73u32 => .Ok(.Space { negated: false }),
+        0x53u32 => .Ok(.Space { negated: true }),
+        0x74u32 => .Ok(.Single { ch: 0x09u32 }),
+        0x6Eu32 => .Ok(.Single { ch: 0x0Au32 }),
+        0x72u32 => .Ok(.Single { ch: 0x0Du32 }),
+        0x66u32 => .Ok(.Single { ch: 0x0Cu32 }),
+        0x76u32 => .Ok(.Single { ch: 0x0Bu32 }),
+        0x78u32 => match p.parse_hex(2) {
+            .Some(v) => .Ok(.Single { ch: v }),
+            .None => .Ok(.Single { ch: 0x78u32 }),
+        },
+        0x75u32 => match p.parse_hex(4) {
+            .Some(v) => .Ok(.Single { ch: v }),
+            .None => .Ok(.Single { ch: 0x75u32 }),
+        },
+        _ => .Ok(.Single { ch }),
+    }
+}
+
+priv fn Parser.parse_class(mut p: Parser) -> Result<u32, engine.HostError> {
+    let negated = false
+    if p.peek() == .Some(0x5Eu32) {
+        negated = true
+        p.pos += 1
+    }
+    let atoms: Vec<ClassAtom> = []
+    loop {
+        let .Some(ch) = p.peek() else {
+            return .Err(re_err(RE_ERR_EXPECTED_BRACKET, "Expected ']' in regular expression"))
+        }
+        if ch == 0x5Du32 {
+            p.pos += 1
+            break
+        }
+        p.pos += 1
+        let atom: ClassAtom = if ch == 0x5Cu32 {
+            p.parse_escape_atom()?
+        } else {
+            .Single { ch }
+        }
+        if atom is .Single { ch: lo } && p.peek() == .Some(0x2Du32) && p.pos + 1 < p.chars.len() && p.chars[p.pos + 1] != 0x5Du32 {
+            p.pos += 1
+            let hi_ch = p.chars[p.pos]
+            p.pos += 1
+            let hi = if hi_ch == 0x5Cu32 {
+                match p.parse_escape_atom()? {
+                    .Single { ch: c } => c,
+                    _ => return .Err(re_err(RE_ERR_SYNTAX, "Invalid range in character class")),
+                }
+            } else {
+                hi_ch
+            }
+            if hi < lo {
+                return .Err(re_err(RE_ERR_SYNTAX, "Invalid range in character class"))
+            }
+            atoms.push(.Range { lo: if p.ignore_case { fold_scalar(lo) } else { lo }, hi: if p.ignore_case { fold_scalar(hi) } else { hi } })
+        } else if atom is .Single { ch: c } {
+            atoms.push(.Single { ch: if p.ignore_case { fold_scalar(c) } else { c } })
+        } else {
+            atoms.push(move atom)
+        }
+    }
+    let idx = p.classes.len().to_u32()
+    p.classes.push(CharClass { negated, atoms: move atoms })
+    .Ok(idx)
+}
+
+priv fn Parser.parse_uint(mut p: Parser) -> Option<u32> {
+    let start = p.pos
+    let val: u32 = 0u32
+    while p.peek() is .Some(ch) && is_digit_char(ch) {
+        let digit = ch - 0x30u32
+        if val <= 10_000u32 {
+            val = val * 10u32 + digit
+        }
+        p.pos += 1
+    }
+    if p.pos == start { .None } else { .Some(val) }
+}
+
+priv fn Parser.empty_frag(mut p: Parser) -> Result<Fragment, engine.HostError> {
+    let j = p.emit(.Jmp { target: 0xFFFFFFFFu32 })?
+    .Ok(Fragment { start: j, exits: [j] })
+}
+
+priv fn Parser.clone_slice(mut p: Parser, start_pos: u64, end_pos: u64) -> Result<Fragment, engine.HostError> {
+    let saved_pos = p.pos
+    let saved_chars = p.chars.clone()
+    let sub_chars: Vec<u32> = Vec.with_capacity(end_pos - start_pos)
+    for i in start_pos..end_pos {
+        sub_chars.push(saved_chars[i])
+    }
+    p.chars = move sub_chars
+    p.pos = 0
+    let saved_caps = p.num_captures
+    let frag = p.parse_atom_only()?
+    p.chars = move saved_chars
+    p.pos = saved_pos
+    p.num_captures = saved_caps
+    .Ok(move frag)
+}
+
+priv fn concat_frags(mut p: Parser, move a: Fragment, move b: Fragment) -> Fragment {
+    p.patch(a.exits.view_of(), b.start)
+    Fragment { start: a.start, exits: move b.exits }
+}
+
+priv fn Parser.parse_atom_only(mut p: Parser) -> Result<Fragment, engine.HostError> {
+    let .Some(ch) = p.peek() else {
+        return .Err(re_err(RE_ERR_SYNTAX, "Syntax error in regular expression"))
+    }
+    if ch == 0x2Au32 || ch == 0x2Bu32 || ch == 0x3Fu32 {
+        return .Err(re_err(RE_ERR_QUANTIFIER, "Unexpected quantifier"))
+    }
+    if ch == 0x5Eu32 {
+        p.pos += 1
+        let idx = p.emit(.AnchorStart { next: 0xFFFFFFFFu32 })?
+        return .Ok(Fragment { start: idx, exits: [idx] })
+    }
+    if ch == 0x24u32 {
+        p.pos += 1
+        let idx = p.emit(.AnchorEnd { next: 0xFFFFFFFFu32 })?
+        return .Ok(Fragment { start: idx, exits: [idx] })
+    }
+    if ch == 0x2Eu32 {
+        p.pos += 1
+        let idx = p.emit(.Any { next: 0xFFFFFFFFu32 })?
+        return .Ok(Fragment { start: idx, exits: [idx] })
+    }
+    if ch == 0x5Bu32 {
+        p.pos += 1
+        let cls_idx = p.parse_class()?
+        let idx = p.emit(.Class { cls_idx, next: 0xFFFFFFFFu32 })?
+        return .Ok(Fragment { start: idx, exits: [idx] })
+    }
+    if ch == 0x28u32 {
+        p.pos += 1
+        let capturing = true
+        if p.peek() == .Some(0x3Fu32) && p.pos + 1 < p.chars.len() && p.chars[p.pos + 1] == 0x3Au32 {
+            capturing = false
+            p.pos += 2
+        }
+        let slot_open = 0u32
+        let slot_close = 0u32
+        if capturing {
+            if p.num_captures >= RE_MAX_CAPTURES {
+                return .Err(re_err(RE_ERR_SYNTAX, "Too many capture groups"))
+            }
+            let cap_idx = p.num_captures
+            p.num_captures += 1u32
+            slot_open = cap_idx * 2u32
+            slot_close = slot_open + 1u32
+        }
+        let inner = p.parse_alt()?
+        if p.peek() != .Some(0x29u32) {
+            return .Err(re_err(RE_ERR_EXPECTED_PAREN, "Expected ')' in regular expression"))
+        }
+        p.pos += 1
+        if !capturing {
+            return .Ok(move inner)
+        }
+        let open_id = p.emit(.Save { slot: slot_open, next: inner.start })?
+        let close_id = p.emit(.Save { slot: slot_close, next: 0xFFFFFFFFu32 })?
+        p.patch(inner.exits.view_of(), close_id)
+        return .Ok(Fragment { start: open_id, exits: [close_id] })
+    }
+    if ch == 0x5Cu32 {
+        p.pos += 1
+        let .Some(next_ch) = p.peek() else {
+            return .Err(re_err(RE_ERR_SYNTAX, "Syntax error in regular expression"))
+        }
+        if next_ch == 0x62u32 || next_ch == 0x42u32 {
+            p.pos += 1
+            let idx = p.emit(.WordBoundary { negated: next_ch == 0x42u32, next: 0xFFFFFFFFu32 })?
+            return .Ok(Fragment { start: idx, exits: [idx] })
+        }
+        let atom = p.parse_escape_atom()?
+        if atom is .Single { ch: c } {
+            let folded = if p.ignore_case { fold_scalar(c) } else { c }
+            let idx = p.emit(.Char { ch: folded, next: 0xFFFFFFFFu32 })?
+            return .Ok(Fragment { start: idx, exits: [idx] })
+        }
+        let cls_idx = p.classes.len().to_u32()
+        p.classes.push(CharClass { negated: false, atoms: [move atom] })
+        let idx = p.emit(.Class { cls_idx, next: 0xFFFFFFFFu32 })?
+        return .Ok(Fragment { start: idx, exits: [idx] })
+    }
+    p.pos += 1
+    let folded = if p.ignore_case { fold_scalar(ch) } else { ch }
+    let idx = p.emit(.Char { ch: folded, next: 0xFFFFFFFFu32 })?
+    .Ok(Fragment { start: idx, exits: [idx] })
+}
+
+priv fn Parser.parse_quantified(mut p: Parser) -> Result<Fragment, engine.HostError> {
+    let atom_start = p.pos
+    let frag = p.parse_atom_only()?
+    let atom_end = p.pos
+    let .Some(q) = p.peek() else { return .Ok(move frag) }
+    if q == 0x2Au32 {
+        p.pos += 1
+        let lazy = p.peek() == .Some(0x3Fu32)
+        if lazy { p.pos += 1 }
+        let s = if lazy {
+            p.emit(.Split { first: 0xFFFFFFFFu32, second: frag.start })?
+        } else {
+            p.emit(.Split { first: frag.start, second: 0xFFFFFFFFu32 })?
+        }
+        p.patch(frag.exits.view_of(), s)
+        return .Ok(Fragment { start: s, exits: [s] })
+    }
+    if q == 0x2Bu32 {
+        p.pos += 1
+        let lazy = p.peek() == .Some(0x3Fu32)
+        if lazy { p.pos += 1 }
+        let s = if lazy {
+            p.emit(.Split { first: 0xFFFFFFFFu32, second: frag.start })?
+        } else {
+            p.emit(.Split { first: frag.start, second: 0xFFFFFFFFu32 })?
+        }
+        p.patch(frag.exits.view_of(), s)
+        return .Ok(Fragment { start: frag.start, exits: [s] })
+    }
+    if q == 0x3Fu32 {
+        p.pos += 1
+        let lazy = p.peek() == .Some(0x3Fu32)
+        if lazy { p.pos += 1 }
+        let s = if lazy {
+            p.emit(.Split { first: 0xFFFFFFFFu32, second: frag.start })?
+        } else {
+            p.emit(.Split { first: frag.start, second: 0xFFFFFFFFu32 })?
+        }
+        let exits = frag.exits
+        exits.push(s)
+        return .Ok(Fragment { start: s, exits: move exits })
+    }
+    if q == 0x7Bu32 {
+        let save = p.pos
+        p.pos += 1
+        let .Some(min_n) = p.parse_uint() else {
+            p.pos = save
+            return .Ok(move frag)
+        }
+        let max_n: Option<u32> = .Some(min_n)
+        if p.peek() == .Some(0x2Cu32) {
+            p.pos += 1
+            max_n = p.parse_uint()
+        }
+        if p.peek() != .Some(0x7Du32) {
+            p.pos = save
+            return .Ok(move frag)
+        }
+        p.pos += 1
+        let lazy = p.peek() == .Some(0x3Fu32)
+        if lazy { p.pos += 1 }
+        if min_n > RE_MAX_REPEAT {
+            return .Err(re_err(RE_ERR_SYNTAX, "Quantifier bound exceeds limit"))
+        }
+        if max_n is .Some(mx) && (mx < min_n || mx > RE_MAX_REPEAT) {
+            return .Err(re_err(RE_ERR_SYNTAX, "Quantifier bound out of range"))
+        }
+        let acc = if min_n == 0u32 {
+            p.empty_frag()?
+        } else {
+            let cur = frag.clone()
+            for _ in 1u32..min_n {
+                let copy = p.clone_slice(atom_start, atom_end)?
+                cur = concat_frags(mut p, move cur, move copy)
+            }
+            move cur
+        }
+        match max_n {
+            .Some(mx) => {
+                for _ in min_n..mx {
+                    let copy = p.clone_slice(atom_start, atom_end)?
+                    let s = if lazy {
+                        p.emit(.Split { first: 0xFFFFFFFFu32, second: copy.start })?
+                    } else {
+                        p.emit(.Split { first: copy.start, second: 0xFFFFFFFFu32 })?
+                    }
+                    let opt_exits = copy.exits
+                    opt_exits.push(s)
+                    let opt = Fragment { start: s, exits: move opt_exits }
+                    acc = concat_frags(mut p, move acc, move opt)
+                }
+            },
+            .None => {
+                let copy = if min_n == 0u32 { frag.clone() } else { p.clone_slice(atom_start, atom_end)? }
+                let s = if lazy {
+                    p.emit(.Split { first: 0xFFFFFFFFu32, second: copy.start })?
+                } else {
+                    p.emit(.Split { first: copy.start, second: 0xFFFFFFFFu32 })?
+                }
+                p.patch(copy.exits.view_of(), s)
+                let star = Fragment { start: s, exits: [s] }
+                acc = concat_frags(mut p, move acc, move star)
+            },
+        }
+        return .Ok(move acc)
+    }
+    .Ok(move frag)
+}
+
+priv fn Parser.parse_seq(mut p: Parser) -> Result<Fragment, engine.HostError> {
+    let has_any = false
+    let acc = Fragment { start: 0u32, exits: [] }
+    while p.peek() is .Some(ch) && ch != 0x7Cu32 && ch != 0x29u32 {
+        let part = p.parse_quantified()?
+        if !has_any {
+            acc = move part
+            has_any = true
+        } else {
+            acc = concat_frags(mut p, move acc, move part)
+        }
+    }
+    if !has_any {
+        return p.empty_frag()
+    }
+    .Ok(move acc)
+}
+
+priv fn Parser.parse_alt(mut p: Parser) -> Result<Fragment, engine.HostError> {
+    let acc = p.parse_seq()?
+    while p.peek() == .Some(0x7Cu32) {
+        p.pos += 1
+        let rhs = p.parse_seq()?
+        let s = p.emit(.Split { first: acc.start, second: rhs.start })?
+        let exits = acc.exits
+        for e in rhs.exits {
+            exits.push(e)
+        }
+        acc = Fragment { start: s, exits: move exits }
+    }
+    .Ok(move acc)
+}
+
+priv fn compile_pattern(pattern: str, ignore_case: bool, multi_line: bool) -> Result<Prog, engine.HostError> {
+    let chars: Vec<u32> = []
+    for c in pattern.chars() {
+        let cu: u32 = c
+        chars.push(cu)
+    }
+    let p = Parser {
+        chars: move chars,
+        pos: 0,
+        insts: [],
+        classes: [],
+        num_captures: 1u32,
+        ignore_case,
+        multi_line,
+    }
+    let open = p.emit(.Save { slot: 0u32, next: 0u32 })?
+    let body = p.parse_alt()?
+    if p.peek() is .Some(0x29u32) {
+        return .Err(re_err(RE_ERR_SYNTAX, "Unmatched ')' in regular expression"))
+    }
+    p.insts[open.to_u64()] = .Save { slot: 0u32, next: body.start }
+    let close = p.emit(.Save { slot: 1u32, next: 0xFFFFFFFFu32 })?
+    let accept = p.emit(.Accept)?
+    p.patch(body.exits.view_of(), close)
+    p.patch([close], accept)
+    .Ok(Prog {
+        insts: move p.insts,
+        classes: move p.classes,
+        num_captures: p.num_captures,
+        ignore_case,
+        multi_line,
+    })
+}
+
+priv fn class_matches(cls: CharClass, ch: u32, ignore_case: bool) -> bool {
+    let folded = if ignore_case { fold_scalar(ch) } else { ch }
+    let hit = false
+    for atom in cls.atoms {
+        match atom {
+            .Single { ch: c } => hit = hit || folded == c,
+            .Range { lo, hi } => hit = hit || (folded >= lo && folded <= hi),
+            .Digit { negated } => {
+                let d = is_digit_char(ch)
+                hit = hit || (if negated { !d } else { d })
+            },
+            .Word { negated } => {
+                let w = is_word_char(ch)
+                hit = hit || (if negated { !w } else { w })
+            },
+            .Space { negated } => {
+                let s = is_space_char(ch)
+                hit = hit || (if negated { !s } else { s })
+            },
+        }
+        if hit {
+            break
+        }
+    }
+    if cls.negated { !hit } else { hit }
+}
+
+priv struct Thread {
+    pc: u32,
+    saves: Vec<i64>,
+}
+
+priv fn add_thread(
+    prog: Prog,
+    chars: [u32],
+    pos: u64,
+    pc: u32,
+    saves: [i64],
+    mut list: Vec<Thread>,
+    mut seen: Vec<bool>,
+    mut steps: u64,
+) -> Result<(), engine.HostError> {
+    if steps >= RE_MAX_STEPS {
+        return .Err(re_err(RE_ERR_SYNTAX, "Regular expression execution limit exceeded"))
+    }
+    steps += 1
+    let idx = pc.to_u64()
+    if seen[idx] {
+        return .Ok(())
+    }
+    seen[idx] = true
+    match prog.insts[idx] {
+        .Jmp { target } => add_thread(prog, chars, pos, target, saves, mut list, mut seen, mut steps),
+        .Split { first, second } => {
+            add_thread(prog, chars, pos, first, saves, mut list, mut seen, mut steps)?;
+            add_thread(prog, chars, pos, second, saves, mut list, mut seen, mut steps)
+        },
+        .Save { slot, next } => {
+            let next_saves = saves.to_vec()
+            next_saves[slot.to_u64()] = pos.to_i64()
+            add_thread(prog, chars, pos, next, next_saves.view_of(), mut list, mut seen, mut steps)
+        },
+        .AnchorStart { next } => {
+            let ok = pos == 0 || (prog.multi_line && is_line_break(chars[pos - 1]))
+            if ok {
+                add_thread(prog, chars, pos, next, saves, mut list, mut seen, mut steps)
+            } else {
+                .Ok(())
+            }
+        },
+        .AnchorEnd { next } => {
+            let ok = pos == chars.len || (prog.multi_line && is_line_break(chars[pos]))
+            if ok {
+                add_thread(prog, chars, pos, next, saves, mut list, mut seen, mut steps)
+            } else {
+                .Ok(())
+            }
+        },
+        .WordBoundary { negated, next } => {
+            let prev_w = pos > 0 && is_word_char(chars[pos - 1])
+            let cur_w = pos < chars.len && is_word_char(chars[pos])
+            let is_b = prev_w != cur_w
+            if (if negated { !is_b } else { is_b }) {
+                add_thread(prog, chars, pos, next, saves, mut list, mut seen, mut steps)
+            } else {
+                .Ok(())
+            }
+        },
+        _ => {
+            list.push(Thread { pc, saves: saves.to_vec() })
+            .Ok(())
+        },
+    }
+}
+
+priv fn pike_match_at(
+    prog: Prog,
+    chars: [u32],
+    start_pos: u64,
+    mut steps: u64,
+) -> Result<Option<Vec<i64>>, engine.HostError> {
+    let n_states = prog.insts.len()
+    let n_slots = (prog.num_captures * 2u32).to_u64()
+    let init_saves: Vec<i64> = Vec.with_capacity(n_slots)
+    for _ in 0..n_slots {
+        init_saves.push(-1i64)
+    }
+    let seen: Vec<bool> = Vec.with_capacity(n_states)
+    for _ in 0..n_states {
+        seen.push(false)
+    }
+    let clist: Vec<Thread> = []
+    add_thread(prog, chars, start_pos, 0u32, init_saves.view_of(), mut clist, mut seen, mut steps)?;
+    let best: Option<Vec<i64>> = .None
+    let pos = start_pos
+    loop {
+        if clist.is_empty() {
+            return .Ok(move best)
+        }
+        let nlist: Vec<Thread> = []
+        let nseen: Vec<bool> = Vec.with_capacity(n_states)
+        for _ in 0..n_states {
+            nseen.push(false)
+        }
+        let has_ch = pos < chars.len
+        let raw_ch = if has_ch { chars[pos] } else { 0u32 }
+        let cmp_ch = if has_ch && prog.ignore_case { fold_scalar(raw_ch) } else { raw_ch }
+        for ti in 0..clist.len() {
+            let pc = clist[ti].pc
+            match prog.insts[pc.to_u64()] {
+                .Accept => {
+                    best = .Some(clist[ti].saves.clone())
+                    break
+                },
+                .Char { ch, next } => {
+                    if has_ch && cmp_ch == ch {
+                        add_thread(prog, chars, pos + 1, next, clist[ti].saves.view_of(), mut nlist, mut nseen, mut steps)?;
+                    }
+                },
+                .Any { next } => {
+                    if has_ch && !is_line_break(raw_ch) {
+                        add_thread(prog, chars, pos + 1, next, clist[ti].saves.view_of(), mut nlist, mut nseen, mut steps)?;
+                    }
+                },
+                .Class { cls_idx, next } => {
+                    if has_ch && class_matches(prog.classes[cls_idx.to_u64()], raw_ch, prog.ignore_case) {
+                        add_thread(prog, chars, pos + 1, next, clist[ti].saves.view_of(), mut nlist, mut nseen, mut steps)?;
+                    }
+                },
+                _ => {},
+            }
+        }
+        if !has_ch {
+            return .Ok(move best)
+        }
+        clist = move nlist
+        pos += 1
+    }
+}
+
+priv fn index_input(text: str) -> (Vec<u32>, Vec<u64>, Vec<u32>) {
+    let chars: Vec<u32> = []
+    let byte_offs: Vec<u64> = []
+    let utf16_offs: Vec<u32> = []
+    let bpos: u64 = 0
+    let u16pos: u32 = 0u32
+    for ch in text.chars() {
+        let cu: u32 = ch
+        chars.push(cu)
+        byte_offs.push(bpos)
+        utf16_offs.push(u16pos)
+        let blen: u64 = if cu < 0x80u32 { 1 } else if cu < 0x800u32 { 2 } else if cu < 0x10000u32 { 3 } else { 4 }
+        bpos += blen
+        u16pos += if cu >= 0x10000u32 { 2u32 } else { 1u32 }
+    }
+    byte_offs.push(text.len())
+    utf16_offs.push(u16pos)
+    (move chars, move byte_offs, move utf16_offs)
+}
+
+priv fn make_match(
+    text: str,
+    byte_offs: [u64],
+    utf16_offs: [u32],
+    saves: [i64],
+    num_captures: u32,
+) -> RegExpMatch {
+    let s0 = saves[0].to_u64()
+    let e0 = saves[1].to_u64()
+    let sb = byte_offs[s0]
+    let eb = byte_offs[e0]
+    let fi = utf16_offs[s0]
+    let len = utf16_offs[e0] - fi
+    let subs: Vec<Option<str>> = []
+    for g in 1u32..num_captures {
+        let gs = saves[(g * 2u32).to_u64()]
+        let ge = saves[(g * 2u32 + 1u32).to_u64()]
+        if gs < 0 || ge < gs {
+            subs.push(.None)
+        } else {
+            subs.push(.Some(text[byte_offs[gs.to_u64()]..byte_offs[ge.to_u64()]].clone()))
+        }
+    }
+    RegExpMatch {
+        value: text[sb..eb].clone(),
+        first_index: fi,
+        length: len,
+        sub_matches: move subs,
+        start_byte: sb,
+        end_byte: eb,
+    }
+}
+
+/// Runs `Execute` and returns all matches (or just the first when `global` is false).
+pub fn RegExp.execute(re: RegExp, text: str) -> Result<Vec<RegExpMatch>, engine.HostError> {
+    let prog = compile_pattern(re.pattern, re.ignore_case, re.multi_line)?
+    let (chars, byte_offs, utf16_offs) = index_input(text)
+    let matches: Vec<RegExpMatch> = []
+    let pos: u64 = 0
+    let steps: u64 = 0
+    while pos <= chars.len() && matches.len() < RE_MAX_MATCHES {
+        let found = pike_match_at(prog, chars.view_of(), pos, mut steps)?
+        match found {
+            .Some(saves) => {
+                let end_pos = saves[1].to_u64()
+                matches.push(make_match(text, byte_offs.view_of(), utf16_offs.view_of(), saves.view_of(), prog.num_captures))
+                if !re.global {
+                    break
+                }
+                pos = if end_pos > pos { end_pos } else { pos + 1 }
+            },
+            .None => pos += 1,
+        }
+    }
+    .Ok(move matches)
+}
+
+/// Runs `Test` and returns whether at least one match exists.
+pub fn RegExp.test_str(re: RegExp, text: str) -> Result<bool, engine.HostError> {
+    let prog = compile_pattern(re.pattern, re.ignore_case, re.multi_line)?
+    let (chars, _, _) = index_input(text)
+    let pos: u64 = 0
+    let steps: u64 = 0
+    while pos <= chars.len() {
+        if pike_match_at(prog, chars.view_of(), pos, mut steps)?.is_some() {
+            return .Ok(true)
+        }
+        pos += 1
+    }
+    .Ok(false)
+}
+
+priv fn expand_replacement(replacement: str, input: str, m: RegExpMatch) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = replacement.len()
+    while i < n {
+        let b = replacement.byte(i)
+        if b != 0x24u8 || i + 1 >= n {
+            out.push(replacement[i..i + 1])
+            i += 1
+            continue
+        }
+        let nxt = replacement.byte(i + 1)
+        if nxt == 0x24u8 {
+            out.push("$")
+            i += 2
+        } else if nxt == 0x26u8 {
+            out.push(m.value)
+            i += 2
+        } else if nxt == 0x60u8 {
+            out.push(input[0..m.start_byte])
+            i += 2
+        } else if nxt == 0x27u8 {
+            out.push(input[m.end_byte..input.len()])
+            i += 2
+        } else if nxt == 0x5Fu8 {
+            out.push(input)
+            i += 2
+        } else if nxt == 0x2Bu8 {
+            let last = ""
+            for s in m.sub_matches {
+                if s is .Some(t) {
+                    last = t.clone()
+                }
+            }
+            out.push(last)
+            i += 2
+        } else if nxt >= 0x30u8 && nxt <= 0x39u8 {
+            let d1 = (nxt - 0x30u8).to_u64()
+            let used: u64 = 2
+            let group = d1
+            if i + 2 < n {
+                let b2 = replacement.byte(i + 2)
+                if b2 >= 0x30u8 && b2 <= 0x39u8 {
+                    let two = d1 * 10 + (b2 - 0x30u8).to_u64()
+                    if two >= 1 && two <= m.sub_matches.len() {
+                        group = two
+                        used = 3
+                    }
+                }
+            }
+            if group >= 1 && group <= m.sub_matches.len() {
+                if m.sub_matches[group - 1] is .Some(t) {
+                    out.push(t)
+                }
+                i += used
+            } else {
+                out.push(replacement[i..i + used])
+                i += used
+            }
+        } else {
+            out.push("$")
+            i += 1
+        }
+    }
+    out
+}
+
+/// Runs `Replace` honoring `Global`, `IgnoreCase`, `MultiLine`, and `$` substitutions.
+pub fn RegExp.replace(re: RegExp, text: str, replacement: str) -> Result<str, engine.HostError> {
+    let matches = re.execute(text)?
+    if matches.is_empty() {
+        return .Ok(text.clone())
+    }
+    let out = ""
+    let cursor: u64 = 0
+    for m in matches {
+        out.push(text[cursor..m.start_byte])
+        out.push(expand_replacement(replacement, text, m))
+        cursor = m.end_byte
+    }
+    out.push(text[cursor..text.len()])
+    .Ok(move out)
+}
+
+priv fn re_str_arg(v: engine.HostValue) -> Result<str, engine.HostError> {
+    match v {
+        .Str(s) => .Ok(s.clone()),
+        .Empty => .Ok(""),
+        .Bool(true) => .Ok("True"),
+        .Bool(false) => .Ok("False"),
+        .Byte(b) => .Ok("$b"),
+        .Integer(n) => .Ok("$n"),
+        .Long(n) => .Ok("$n"),
+        .Double(x) => .Ok("$x"),
+        .Currency(raw) => .Ok(engine.format_vba_currency(raw)),
+        .Date(d) => .Ok("$d"),
+        _ => .Err(.VbaError { number: 13i32, message: "Type mismatch" }),
+    }
+}
+
+priv fn re_bool_arg(v: engine.HostValue) -> Result<bool, engine.HostError> {
+    match v {
+        .Bool(b) => .Ok(b),
+        .Byte(b) => .Ok(b != 0u8),
+        .Integer(n) => .Ok(n != 0i16),
+        .Long(n) => .Ok(n != 0i32),
+        .Double(x) => .Ok(x != 0.0),
+        .Empty => .Ok(false),
+        _ => .Err(.VbaError { number: 13i32, message: "Type mismatch" }),
+    }
+}
+
+/// Dispatches `MatchCollection` member calls.
+pub fn invoke_match_collection(
+    items: [engine.HostHandle],
+    member: str,
+    call_kind: engine.InvokeKind,
+    args: [engine.HostValue],
+) -> Result<engine.HostValue, engine.HostError> {
+    if ascii_eq_ci(member, "Count") {
+        if !(call_kind is .PropertyGet) || args.len() != 0 {
+            return .Err(.InvalidArgs { message: "MatchCollection.Count is read-only" })
+        }
+        return .Ok(.Long(items.len().to_i32()))
+    }
+    if ascii_eq_ci(member, "Item") || member.is_empty() {
+        if !(call_kind is .PropertyGet) || args.len() != 1 {
+            return .Err(.InvalidArgs { message: "MatchCollection.Item expects 1 index" })
+        }
+        let idx = dict_long_arg(args[0])?
+        if idx < 0i32 || idx.to_u64() >= items.len {
+            return .Err(.VbaError { number: 5i32, message: "Invalid procedure call or argument" })
+        }
+        return .Ok(.Obj(items[idx.to_u64()]))
+    }
+    .Err(.Denied { message: "member not permitted on MatchCollection: $member" })
+}
+
+/// Dispatches `Match` member calls.
+pub fn invoke_match(
+    m: RegExpMatch,
+    sub_handle: engine.HostHandle,
+    member: str,
+    call_kind: engine.InvokeKind,
+    args: [engine.HostValue],
+) -> Result<engine.HostValue, engine.HostError> {
+    if !(call_kind is .PropertyGet) || args.len() != 0 {
+        return .Err(.InvalidArgs { message: "Match properties are read-only" })
+    }
+    if ascii_eq_ci(member, "Value") || member.is_empty() {
+        return .Ok(.Str(m.value.clone()))
+    }
+    if ascii_eq_ci(member, "FirstIndex") {
+        return .Ok(.Long(m.first_index.to_i32()))
+    }
+    if ascii_eq_ci(member, "Length") {
+        return .Ok(.Long(m.length.to_i32()))
+    }
+    if ascii_eq_ci(member, "SubMatches") {
+        return .Ok(.Obj(sub_handle))
+    }
+    .Err(.Denied { message: "member not permitted on Match: $member" })
+}
+
+/// Dispatches `SubMatches` member calls.
+pub fn invoke_submatches(
+    subs: [Option<str>],
+    member: str,
+    call_kind: engine.InvokeKind,
+    args: [engine.HostValue],
+) -> Result<engine.HostValue, engine.HostError> {
+    if ascii_eq_ci(member, "Count") {
+        if !(call_kind is .PropertyGet) || args.len() != 0 {
+            return .Err(.InvalidArgs { message: "SubMatches.Count is read-only" })
+        }
+        return .Ok(.Long(subs.len.to_i32()))
+    }
+    if ascii_eq_ci(member, "Item") || member.is_empty() {
+        if !(call_kind is .PropertyGet) || args.len() != 1 {
+            return .Err(.InvalidArgs { message: "SubMatches.Item expects 1 index" })
+        }
+        let idx = dict_long_arg(args[0])?
+        if idx < 0i32 || idx.to_u64() >= subs.len {
+            return .Err(.VbaError { number: 5i32, message: "Invalid procedure call or argument" })
+        }
+        return match subs[idx.to_u64()] {
+            .Some(s) => .Ok(.Str(s.clone())),
+            .None => .Ok(.Empty),
+        }
+    }
+    .Err(.Denied { message: "member not permitted on SubMatches: $member" })
+}
