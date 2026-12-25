@@ -1,13 +1,15 @@
 //! Links the library that `tools/check-c-abi.sh` builds.
 //!
-//! Set `VISUALBLOOD_LIB_DIR` to use the library from another folder. It is `libvisualblood.a`. Blood
-//! builds no static library for Windows, so there it is `visualblood.lib`, which belongs to
-//! `visualblood.dll`. A program then needs the DLL next to it or in `PATH`.
+//! Set `VISUALBLOOD_LIB_DIR` to point to the folder holding `libvisualblood.a` (Linux/macOS) or
+//! `visualblood.lib` + `visualblood.dll` (Windows).
 
 use std::{env, path::PathBuf};
 
 fn main() {
     println!("cargo::rerun-if-env-changed=VISUALBLOOD_LIB_DIR");
+    if env::var_os("DOCS_RS").is_some() {
+        return;
+    }
     let dir = env::var_os("VISUALBLOOD_LIB_DIR").map_or_else(
         || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/cabi"),
         PathBuf::from,
@@ -21,7 +23,7 @@ fn main() {
     println!("cargo::rerun-if-changed={}", lib.display());
     assert!(
         lib.is_file(),
-        "{} is missing: run tools/check-c-abi.sh or set VISUALBLOOD_LIB_DIR",
+        "{} is missing: download libvisualblood from https://github.com/f-hq/visualblood/releases or run tools/check-c-abi.sh, then set VISUALBLOOD_LIB_DIR",
         lib.display()
     );
     println!("cargo::rustc-link-search=native={}", dir.display());

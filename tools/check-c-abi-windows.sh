@@ -41,7 +41,7 @@ cp -R pkg/runtime "$SPACE/pkg/runtime"
 cp -R formats/ovba "$SPACE/formats/ovba"
 cp -R bindings/c "$SPACE/bindings/c"
 mkdir -p "$SPACE/bindings/rust"
-cp -R bindings/rust/{Cargo.toml,Cargo.lock,build.rs,src,tests,examples} "$SPACE/bindings/rust/"
+cp -R bindings/rust/{Cargo.toml,Cargo.lock,LICENSE,README.md,build.rs,src,tests,examples} "$SPACE/bindings/rust/"
 cp package.lock "$SPACE/package.lock"
 cat > "$SPACE/workspace.blood" <<'WORKSPACE'
 Workspace {

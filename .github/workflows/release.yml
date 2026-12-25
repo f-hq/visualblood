@@ -1,0 +1,202 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and publish (e.g. v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: meta
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${EVENT_TAG:-$INPUT_TAG}"
+          VERSION="${TAG#v}"
+          if [ "v${VERSION}" != "${TAG}" ]; then
+            echo "Tag must start with v (got ${TAG})" >&2
+            exit 1
+          fi
+          git fetch origin main --depth=50 || true
+          git merge-base --is-ancestor "${TAG}" origin/main || {
+            echo "Tag ${TAG} is not on main" >&2
+            exit 1
+          }
+          RUST_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' bindings/rust/Cargo.toml | head -n1)"
+          NPM_VER="$(node -p 'require("./bindings/wasm/package.json").version')"
+          if [ "${RUST_VER}" != "${VERSION}" ] || [ "${NPM_VER}" != "${VERSION}" ]; then
+            echo "Version mismatch: tag=${VERSION} rust=${RUST_VER} npm=${NPM_VER}" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: verify-tag
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: linux-x86_64
+            build_wasm: true
+          - runner: ubuntu-24.04-arm
+            target: linux-aarch64
+            build_wasm: false
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.tag }}
+          persist-credentials: false
+      - name: Install lld and clang runtime
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends lld libclang-rt-dev
+      - name: Install pinned Blood v0.0.21
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.21/tools/install/install.sh
+          sh install.sh --version 0.0.21
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - name: Build CLI, C library, and optional WASM
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          BUILD_WASM: ${{ matrix.build_wasm }}
+        run: |
+          mkdir -p dist stage/vb/bin stage/vb/share/visualblood/pkg stage/lib/include stage/lib/lib
+          blood build apps/cli --opt 3 --lto thin -o stage/vb/bin/vb
+          cp -R pkg/runtime pkg/launch stage/vb/share/visualblood/pkg/
+          cp package.lock LICENSE stage/vb/share/visualblood/
+          tar -C stage/vb -czf "dist/vb-${VERSION}-${TARGET}.tar.gz" .
+
+          blood build bindings/c --emit cdylib --rt-prefix vb_rt -o stage/lib/lib/libvisualblood.so
+          blood build bindings/c --emit staticlib --rt-prefix vb_rt -o stage/lib/lib/libvisualblood.a
+          cp bindings/c/include/visualblood.h stage/lib/include/
+          cp LICENSE stage/lib/
+          tar -C stage/lib -czf "dist/libvisualblood-${VERSION}-${TARGET}.tar.gz" .
+
+          if [ "${BUILD_WASM}" = "true" ]; then
+            blood build bindings/wasm --target wasm32-unknown --emit cdylib --opt 3 --lto thin -o dist/visualblood.wasm
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+
+  publish-release-assets:
+    needs: [verify-tag, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS and upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+        run: |
+          cd artifacts
+          sha256sum vb-*.tar.gz libvisualblood-*.tar.gz visualblood.wasm > SHA256SUMS.txt
+          gh release upload "${TAG}" vb-*.tar.gz libvisualblood-*.tar.gz visualblood.wasm SHA256SUMS.txt --clobber
+
+  publish-crates:
+    needs: [verify-tag, publish-release-assets]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: artifacts
+      - name: Check if already published on crates.io
+        id: check
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          if curl -fsS -H "User-Agent: visualblood-release/1.0" "https://crates.io/api/v1/crates/visualblood/${VERSION}" >/dev/null 2>&1; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Authenticate with crates.io via OIDC
+        if: steps.check.outputs.already_published != 'true'
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish visualblood crate
+        if: steps.check.outputs.already_published != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          mkdir -p /tmp/vb-lib
+          tar -xzf "artifacts/libvisualblood-${VERSION}-linux-x86_64.tar.gz" -C /tmp/vb-lib
+          VISUALBLOOD_LIB_DIR=/tmp/vb-lib/lib cargo publish --manifest-path bindings/rust/Cargo.toml --locked
+
+  publish-npm:
+    needs: [verify-tag, publish-release-assets]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: artifacts
+      - name: Check if already published on npm
+        id: check
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          if npm view "visualblood@${VERSION}" version >/dev/null 2>&1; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify and publish visualblood to npm
+        if: steps.check.outputs.already_published != 'true'
+        run: |
+          cp artifacts/visualblood.wasm bindings/wasm/visualblood.wasm
+          npx --yes publint bindings/wasm
+          cd bindings/wasm
+          npm publish --provenance --access public
