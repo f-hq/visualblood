@@ -179,12 +179,18 @@ fn Compiler.is_procedure(c: Compiler, key: str) -> bool {
     c.find_symbol(key) is .Some(Symbol { kind: .Proc { .. } | .Property { .. }, .. })
 }
 
-/// Module with the name `name`, unless a variable hides it.
+/// Module with the name `name`, unless a variable or predeclared class hides it.
 fn Compiler.find_module(c: Compiler, name: str) -> Option<u32> {
-    if c.vars.contains(ascii_lower(name)) {
+    let key = ascii_lower(name)
+    if c.vars.contains(key) || c.predeclared.contains(key) {
         return .None
     }
-    c.module_ids.lookup(ascii_lower(name))
+    if c.module_ids.lookup(key) is .Some(module) {
+        if c.scopes[module.to_u64()].class == NO_CLASS {
+            return .Some(module)
+        }
+    }
+    .None
 }
 
 /// Class with the name `name`. An unknown one is reported.
@@ -619,6 +625,7 @@ priv fn Compiler.param_sigs(mut c: Compiler, decls: [ParamDecl]) -> Vec<ParamSig
             class,
             is_array: param.is_array,
             is_optional: param.is_optional,
+            is_param_array: param.is_param_array,
         })
     }
     params
@@ -847,6 +854,66 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
         if c.class != NO_CLASS {
             c.finish_class(modules[i])
             c.add_handlers(modules[i])
+        }
+    }
+    for i in 0..modules.len {
+        c.select_module(i.to_u32())
+        if c.class != NO_CLASS && !modules[i].implements.is_empty() {
+            c.finish_implements(modules[i])
+        }
+    }
+    // Register default-instance globals for classes with Attribute VB_PredeclaredId = True.
+    for i in 0..modules.len {
+        let class = c.scopes[i].class
+        if class != NO_CLASS && modules[i].predeclared {
+            let slot = c.global_banks.vars.next.to_u16()
+            c.global_banks.vars.next = c.global_banks.vars.next + 1u32
+            c.global_objects.push(slot)
+            let v = Variable { ty: .Object, place: .Global { slot }, class, is_new: true }
+            c.predeclared.insert(ascii_lower(c.scopes[i].name), v)
+        }
+    }
+}
+
+/// Resolves `Implements Interface` declarations and maps `Interface_Member` procedures.
+priv fn Compiler.finish_implements(mut c: Compiler, m: Module) {
+    let class = c.class.to_u64()
+    let module = c.module.to_u64()
+    for iface_name in m.implements {
+        let .Some(iface) = c.class_named(iface_name, Span {}) else { continue }
+        if iface == NO_CLASS || iface == c.class {
+            c.invalid("VB2124", "cannot implement '$iface_name'", Span {})
+            continue
+        }
+        c.classes[class].implements.push(iface)
+        c.classes[iface.to_u64()].is_interface = true
+        let iface_mod = c.class_modules[iface.to_u64()].to_u64()
+        let iface_keys: Vec<str> = []
+        for k in c.scopes[iface_mod].names.keys_view() {
+            iface_keys.push(k.clone())
+        }
+        for key in iface_keys {
+            let iface_sym = c.symbols[(c.scopes[iface_mod].names.lookup(key) ?? 0u32).to_u64()]
+            if !iface_sym.is_public {
+                continue
+            }
+            let impl_key = ascii_lower("${iface_name}_$key")
+            let .Some(sym_id) = c.scopes[module].names.lookup(impl_key) else {
+                c.invalid("VB2123", "class '${c.classes[class].name}' must implement '${iface_name}_$key'", Span {})
+                continue
+            }
+            let impl_sym = c.symbols[sym_id.to_u64()]
+            let target: MemberTarget = match impl_sym.kind {
+                .Proc { proc_id } => .Method { proc_id },
+                .Property { get_proc, let_proc, set_proc } => .Property { get_proc, let_proc, set_proc },
+                .Var { var } => match var.place {
+                    .Field { field } => .Field { field, ty: var.ty, class: var.class, is_new: var.is_new },
+                    _ => continue,
+                },
+                .Const { .. } => continue,
+            }
+            let member_id = c.member_name(key)
+            c.classes[class].iface_members.push(IfaceMember { iface, name: member_id, target })
         }
     }
 }

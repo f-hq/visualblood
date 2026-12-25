@@ -134,10 +134,10 @@ fn Vm.instance_in(vm: Vm, at: u64, class: u16) -> Result<u64, Fault> {
     .Ok(object)
 }
 
-/// Error 13 for an object that is not of the wanted class. Nothing fits every class.
-fn Vm.check_object(vm: Vm, v: VbaValue, class: u16) -> Result<(), Fault> {
+/// Error 13 for an object that is not of the wanted class (or implementing it). Nothing fits every class.
+fn Vm.check_object(vm: Vm, prog: Program, v: VbaValue, class: u16) -> Result<(), Fault> {
     let .Obj(r) = v else { return .Err(vba_fault(VbaRuntimeErr.numbered(424i32))) }
-    if class != NO_CLASS && !r.is_nothing() && vm.objects[r.index.to_u64()].class != class {
+    if class != NO_CLASS && !r.is_nothing() && !class_is_or_implements(prog.classes.view_of(), vm.objects[r.index.to_u64()].class, class) {
         return .Err(vba_fault(VbaRuntimeErr.type_mismatch()))
     }
     .Ok(())
@@ -392,21 +392,21 @@ fn Vm.exec_object(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Re
         .RequireObject { src } => {
             let _ = vm.object_in(b.vars + src.to_u64())?
         },
-        .CheckObject { src, class } => return vm.check_object(vm.vars[b.vars + src.to_u64()], class),
+        .CheckObject { src, class } => return vm.check_object(prog, vm.vars[b.vars + src.to_u64()], class),
         .ConstMissing { dst } => return vm.store_var(b.vars + dst.to_u64(), MISSING.clone()),
         .PlainValue { dst, src, how } => return vm.plain_value(prog, linked, dst, src, how),
-        .IsSame { dst, lhs, rhs } => vm.bools[b.bools + dst.to_u64()] = vm.is_same_object(lhs, rhs)?,
+        .IsSame { dst, lhs, rhs } => vm.bools[b.bools + dst.to_u64()] = vm.is_same_object(prog, lhs, rhs)?,
         .IsNothing { dst, src } => {
             vm.bools[b.bools + dst.to_u64()] = vm.vars[b.vars + src.to_u64()] == .Obj(NOTHING)
         },
-        .IsClass { dst, src, class } => vm.bools[b.bools + dst.to_u64()] = vm.has_class(src, class)?,
+        .IsClass { dst, src, class } => vm.bools[b.bools + dst.to_u64()] = vm.has_class(prog, src, class)?,
         .TypeNameOf { dst, src } => {
             let text = vm.type_name(prog, vm.vars[b.vars + src.to_u64()])
             return vm.store_str(b.strs + dst.to_u64(), move text)
         },
-        .CallMember { obj, name, mode, arg_start, arg_count, dst } => {
+        .CallMember { obj, name, mode, arg_start, arg_count, dst, iface } => {
             let args = prog.args_of(vm.frames[vm.top].proc_id, arg_start, arg_count.to_u64())
-            return vm.call_member(prog, linked, obj, name, mode, args, dst)
+            return vm.call_member_on(prog, linked, obj, name, mode, args, dst, iface)
         },
         .ForEachStart { dst, src } => return vm.start_each(prog, linked, dst, src),
         .ForEachArray { dst, array } => {

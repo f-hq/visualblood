@@ -129,15 +129,25 @@ priv fn is_ident_type_suffix(b: u8) -> bool {
 }
 
 /// End of a name in brackets that starts at `pos`, or `pos` when there is none.
+/// Allows identifier characters and internal spaces (e.g. `.[_NewEnum]`, `[My Name]`).
 priv fn bracketed_name_end(text: str, pos: u64, n: u64) -> u64 {
     if pos >= n || text.byte(pos) != 0x5Bu8 {
         return pos
     }
     let end = pos + 1
-    while end < n && is_ident_continue(text.byte(end)) {
-        end = end + 1
+    let saw_non_space = false
+    while end < n {
+        let cb = text.byte(end)
+        if is_ident_continue(cb) {
+            saw_non_space = true
+            end = end + 1
+        } else if cb == 0x20u8 {
+            end = end + 1
+        } else {
+            break
+        }
     }
-    if end > pos + 1 && end < n && text.byte(end) == 0x5Du8 { end + 1 } else { pos }
+    if saw_non_space && end < n && text.byte(end) == 0x5Du8 { end + 1 } else { pos }
 }
 
 priv fn push_diag(
@@ -393,6 +403,17 @@ pub fn lex_module(module_id: u32, module_name: str, text: str, profile: Profile)
                 }
                 if attach {
                     pos = pos + 1
+                }
+            } else if pos < n && sf.text.byte(pos) == 0x5Eu8 && profile.has_long_long() {
+                // Attach `^` as LongLong type suffix only when not followed by an exponent operand.
+                let after = pos + 1
+                if after >= n {
+                    pos = pos + 1
+                } else {
+                    let ab = sf.text.byte(after)
+                    if is_horiz_space(ab) || is_line_break(ab) || ab == 0x2Cu8 || ab == 0x29u8 || ab == 0x3Au8 || ab == 0x3Du8 {
+                        pos = pos + 1
+                    }
                 }
             }
             let lex = sf.text[start..pos].clone()
@@ -740,6 +761,19 @@ pub fn lex_module(module_id: u32, module_name: str, text: str, profile: Profile)
             saw_space = false
             at_stmt_start = false
             continue
+        }
+
+        // Standalone bracketed identifier ([My Name], [_foo], [A1])
+        if b == 0x5Bu8 {
+            let close = bracketed_name_end(sf.text, pos, n)
+            if close > pos {
+                let inner = sf.text[pos + 1..close - 1].clone()
+                push_token(mut tokens, mut cursor, sf, .Ident, move inner, pos, close, lead)
+                pos = close
+                saw_space = false
+                at_stmt_start = false
+                continue
+            }
         }
 
         // Unrecognized character: emit bounded diagnostic and advance one full UTF-8 scalar

@@ -42,7 +42,7 @@ fn HotLongArray.flush(mut h: HotLongArray, mut vars: Vec<VbaValue>) {
     vars[slot] = .Arr(move a)
 }
 
-@inline(never)
+@inline(always)
 fn HotLongArray.checkout(mut h: HotLongArray, mut vars: Vec<VbaValue>, slot: u64) -> bool {
     if h.slot == slot {
         return true
@@ -58,6 +58,63 @@ fn HotLongArray.checkout(mut h: HotLongArray, mut vars: Vec<VbaValue>, slot: u64
         let hi = info_r.dims[0].upper
         let info = a.info.view_of_mut()
         h.data = std.mem.take(mut info[0].longs)
+        h.slot = slot
+        h.lo = lo
+        h.hi = hi
+        ok = true
+    }
+    vars[slot] = .Arr(move a)
+    ok
+}
+
+/// Temporarily checks out the `Vec<u8>` backing a single 1-D `.Bytes` array inside `vm.vars`
+/// so hot `Byte()` loops index it directly without `std.mem.replace` swaps or `vba_cbyte` calls.
+struct HotByteArray {
+    slot: u64,
+    lo: i32,
+    hi: i32,
+    data: Vec<u8>,
+}
+
+@inline(always)
+fn HotByteArray.empty() -> HotByteArray {
+    HotByteArray { slot: NO_HOT_SLOT, lo: 0i32, hi: -1i32, data: [] }
+}
+
+@inline(always)
+fn HotByteArray.flush_if_active(mut h: HotByteArray, mut vars: Vec<VbaValue>) {
+    if h.slot != NO_HOT_SLOT {
+        h.flush(mut vars)
+    }
+}
+
+@inline(never)
+fn HotByteArray.flush(mut h: HotByteArray, mut vars: Vec<VbaValue>) {
+    let slot = h.slot
+    h.slot = NO_HOT_SLOT
+    let data = std.mem.take(mut h.data)
+    let .Arr(a) = std.mem.replace(mut vars[slot], .Empty) else { return }
+    let info = a.info.view_of_mut()
+    info[0].bytes = move data
+    vars[slot] = .Arr(move a)
+}
+
+@inline(never)
+fn HotByteArray.checkout(mut h: HotByteArray, mut vars: Vec<VbaValue>, slot: u64) -> bool {
+    if h.slot == slot {
+        return true
+    }
+    if h.slot != NO_HOT_SLOT {
+        h.flush(mut vars)
+    }
+    let .Arr(a) = std.mem.replace(mut vars[slot], .Empty) else { return false }
+    let ok = false
+    let info_r = a.info.view()
+    if info_r.storage == .Bytes && info_r.elem_kind == .Byte && info_r.dims.len() == 1 {
+        let lo = info_r.dims[0].lower
+        let hi = info_r.dims[0].upper
+        let info = a.info.view_of_mut()
+        h.data = std.mem.take(mut info[0].bytes)
         h.slot = slot
         h.lo = lo
         h.hi = hi
@@ -145,6 +202,59 @@ fn offset_in_1d(v: VbaValue, index: i32) -> Option<u64> {
         return .None
     }
     .Some((index.to_i64() - dims[0].lower.to_i64()).to_u64())
+}
+
+/// Reads a `Byte` element from a 1-D packed `Byte()` array in one match and one `ArrayInfo` lookup.
+@inline(always)
+fn load_byte_1d(v: VbaValue, index: i32) -> Option<u8> {
+    let .Arr(a) = v else { return .None }
+    let info = a.info.view()
+    let dims = info.dims.view_of()
+    if info.storage != .Bytes || dims.len != 1 || index < dims[0].lower || index > dims[0].upper {
+        return .None
+    }
+    let at = (index.to_i64() - dims[0].lower.to_i64()).to_u64()
+    .Some(info.bytes[at])
+}
+
+/// Stores a `Byte` element into a 1-D packed `Byte()` array in one match and one `ArrayInfo` lookup.
+@inline(always)
+fn store_byte_1d(mut v: VbaValue, index: i32, b: u8) -> bool {
+    let .Arr(a) = std.mem.replace(mut v, .Empty) else { return false }
+    let fits = false
+    let info_r = a.info.view()
+    let dims = info_r.dims.view_of()
+    if info_r.storage == .Bytes && dims.len == 1 && index >= dims[0].lower && index <= dims[0].upper {
+        let at = (index.to_i64() - dims[0].lower.to_i64()).to_u64()
+        let info = a.info.view_of_mut()
+        info[0].bytes[at] = b
+        fits = true
+    }
+    v = .Arr(move a)
+    fits
+}
+
+/// Element of a packed `Byte()` array.
+@inline(always)
+fn byte_at(v: VbaValue, at: u64) -> Option<u8> {
+    let .Arr(a) = v else { return .None }
+    let info = a.info.view()
+    if info.storage == .Bytes && at < info.bytes.len() { .Some(info.bytes[at]) } else { .None }
+}
+
+/// Stores a `Byte` directly in a packed `Byte()` array.
+@inline(always)
+fn put_byte_at(mut v: VbaValue, at: u64, b: u8) -> bool {
+    let .Arr(a) = std.mem.replace(mut v, .Empty) else { return false }
+    let fits = false
+    let info_r = a.info.view()
+    if info_r.storage == .Bytes && at < info_r.bytes.len() {
+        let info = a.info.view_of_mut()
+        info[0].bytes[at] = b
+        fits = true
+    }
+    v = .Arr(move a)
+    fits
 }
 
 /// Reads a `Long` element from a 1-D array in one match and one `ArrayInfo` lookup.
@@ -652,7 +762,7 @@ fn quick_number(text: [u8]) -> Option<i32> {
 @inline(always)
 fn is_simple(v: VbaValue) -> bool {
     match v {
-        .Empty | .Null | .Integer(_) | .Long(_) | .Double(_) | .Bool(_) | .Single(_) | .LongLong(_) => true,
+        .Empty | .Null | .Byte(_) | .Integer(_) | .Long(_) | .Currency(_) | .Date(_) | .Double(_) | .Bool(_) | .Single(_) | .LongLong(_) => true,
         _ => false,
     }
 }
@@ -721,6 +831,8 @@ fn quick_variant(
             match vars[b.vars + src.to_u64()] {
                 .Long(n) if ty == .Long => longs[b.longs + to] = n,
                 .Integer(n) if ty == .Long || ty == .Integer => longs[b.longs + to] = n.to_i32(),
+                .Byte(x) if ty == .Long || ty == .Integer => longs[b.longs + to] = x.to_i32(),
+                .Byte(x) if ty == .Double => doubles[b.doubles + to] = x.to_f64(),
                 .Double(x) if ty == .Double => doubles[b.doubles + to] = x,
                 .Bool(x) if ty == .Bool => bools[b.bools + to] = x,
                 _ => return false,

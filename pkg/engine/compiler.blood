@@ -55,6 +55,7 @@ struct Variable {
     flag: u16 = NO_FLAG,
     /// `ty` is the type of the elements of an array.
     array: ArrayShape = .Scalar,
+    is_param_array: bool = false,
 }
 
 /// Whether arguments behind the variable go to the default member of its object.
@@ -120,6 +121,7 @@ struct ParamSig {
     class: u16,
     is_array: bool = false,
     is_optional: bool = false,
+    is_param_array: bool = false,
 }
 
 /// What a call by name or with left-out arguments needs to know about a parameter.
@@ -178,6 +180,8 @@ struct Compiler {
     classes: Vec<ClassInfo>,
     /// Module of each class module. The classes of the library come after them.
     class_modules: Vec<u32>,
+    /// Lazy default-instance globals for classes with `Attribute VB_PredeclaredId = True`.
+    predeclared: Map<str, Variable>,
     /// Names that the host offers.
     host_roots: Vec<str>,
     /// Those that the program names, and outward names.
@@ -627,7 +631,10 @@ fn Compiler.find_variable(c: Compiler, name: str) -> Option<Variable> {
     if c.result.is_some() && ascii_eq_ignore_case(name, c.sigs[c.proc_id.to_u64()].name) {
         return c.result
     }
-    if c.find_symbol(key) is .Some(Symbol { kind: .Var { var }, .. }) { .Some(var) } else { .None }
+    if c.find_symbol(key) is .Some(Symbol { kind: .Var { var }, .. }) {
+        return .Some(var)
+    }
+    c.predeclared.lookup(key)
 }
 
 /// `find_variable` for code that reads or writes it.
@@ -642,7 +649,10 @@ fn Compiler.indexed_variable(c: Compiler, name: str) -> Option<Variable> {
     if c.vars.lookup(key) is .Some(v) {
         return .Some(v)
     }
-    if c.find_symbol(key) is .Some(Symbol { kind: .Var { var }, .. }) { .Some(var) } else { .None }
+    if c.find_symbol(key) is .Some(Symbol { kind: .Var { var }, .. }) {
+        return .Some(var)
+    }
+    c.predeclared.lookup(key)
 }
 
 /// Like `find_variable`, but declares an unknown name as a Variant when the
@@ -725,6 +735,9 @@ fn Compiler.write_variable(mut c: Compiler, dst: Variable, v: Value) {
 /// Whether evaluating an expression can run user code, which may change this
 /// procedure's variables through ByRef.
 fn Compiler.may_call(c: Compiler, m: Module, id: u32) -> bool {
+    if id == MISSING_ARG_SENTINEL {
+        return false
+    }
     match m.exprs[id.to_u64()].kind {
         .Paren { inner } => c.may_call(m, inner),
         .Unary { operand, .. } | .TypeOf { operand, .. } => c.may_call(m, operand),
@@ -1147,6 +1160,9 @@ struct Literal {
 }
 
 fn Compiler.literal_operand(c: Compiler, m: Module, id: u32) -> Option<Literal> {
+    if id == MISSING_ARG_SENTINEL {
+        return .None
+    }
     match m.exprs[id.to_u64()].kind {
         .IntLit { val, is_integer } => .Some(Literal { val, is_integer }),
         .Paren { inner } => c.literal_operand(m, inner),
@@ -1428,8 +1444,7 @@ fn Compiler.bind_callee(mut c: Compiler, m: Module, name: str, args: [u32], span
 /// Evaluates arguments left to right and writes them to the argument table.
 fn Compiler.bind_args(mut c: Compiler, m: Module, callee: u32, args: [u32], span: Span) -> Option<CallArgs> {
     let sig = c.sigs[callee.to_u64()].clone()
-    let .Some(slots) = c.order_args(m, sig.name, sig.params.view_of(), sig.infos.view_of(), args, span) else { return .None }
-    let .Some(regs) = c.bind_arg_regs(m, .Some(callee), sig.params.view_of(), slots.view_of()) else { return .None }
+    let .Some(regs) = c.bind_sig_args(m, .Some(callee), sig, args, span) else { return .None }
     // Nested calls have already added their own slices, so this one is contiguous.
     c.pack_args(m, callee, .Own, regs.view_of())
 }
@@ -1593,6 +1608,7 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
         },
         .Assign { name, value } => c.bind_assign(m, name, value, span),
         .AssignElem { name, index, value } => c.bind_elem_assign(m, name, index, value, span),
+        .MidAssign { target, start, length, value } => c.bind_mid_assign(m, target, start, length, value, span),
         .DebugPrint { value } => c.bind_print(m, value),
         .If { arms, else_body } => c.bind_if(m, arms.view_of(), else_body.view_of()),
         .For { var_name, from, to, step, body, end_line } => {
@@ -1812,6 +1828,72 @@ fn Compiler.bind_print(mut c: Compiler, m: Module, value: Option<u32>) {
             let text = c.convert(v, .Str, .None)
             c.emit(.PrintStr { src: text.reg })
         },
+    }
+}
+
+/// Binds `Mid(target, start[, length]) = value` by computing the replaced string via
+/// `Builtin.MidAssign` and storing it back into the target variable/element/field.
+priv fn Compiler.bind_mid_assign(
+    mut c: Compiler,
+    m: Module,
+    target: u32,
+    start: u32,
+    length: Option<u32>,
+    value: u32,
+    span: Span,
+) {
+    let args: Vec<u32> = [target, start]
+    if length is .Some(len_id) {
+        args.push(len_id)
+    }
+    args.push(value)
+    let .Some(updated) = c.bind_library_function_ordered(m, .MidAssign, .Str, args.view_of(), .None) else { return }
+    match m.exprs[target.to_u64()].kind {
+        .Name { name } => {
+            let .Some(v) = c.use_variable(name) else {
+                c.report_unknown(name, false, span)
+                return
+            }
+            c.store_place(v, c.convert(updated, v.ty, .None))
+        },
+        .Call { name, args: idx_args } => {
+            let .Some(v) = c.indexed_variable(name) else {
+                c.report_unknown(name, false, span)
+                return
+            }
+            if v.ty == .Object && !v.is_array() {
+                c.bind_default_put(m, .Variable { v }, idx_args.view_of(), NewValue { id: value, bound: .Some(updated) }, false, span)
+            } else {
+                let converted = c.convert(updated, v.ty, .None)
+                let .Some(index) = c.bind_put_indices(m, ItemChain { v: c.shadowed(name, v), name: name.clone(), groups: [idx_args.clone()] }, value, span) else { return }
+                c.emit_on(v, .StoreElem { array: SOME_ARRAY, index, rank: idx_args.len().to_u8(), src: converted.reg, ty: v.ty })
+            }
+        },
+        .Member { object, name, args: margs } => {
+            let new = NewValue { id: value, bound: .Some(updated) }
+            match c.owner_of(m, whole(object)) {
+                .Module { module } => {
+                    let symbol = c.module_symbol(module, name)
+                    if symbol is .Some(Symbol { kind: .Var { var }, .. }) && margs.is_empty() {
+                        c.store_place(var, c.convert(updated, var.ty, .None))
+                    } else {
+                        c.bind_property_put(m, symbol, name, .Own, margs.view_of(), new, false, span)
+                    }
+                },
+                .Object { class } if class != NO_CLASS => {
+                    let symbol = c.class_symbol(class, name)
+                    if symbol is .Some(Symbol { kind: .Var { var }, .. }) && margs.is_empty() {
+                        c.bind_field_put(m, whole(object), class, var, new, false, span)
+                    } else {
+                        c.bind_property_put(m, symbol, name, whole(object), margs.view_of(), new, false, span)
+                    }
+                },
+                _ => {
+                    let _ = c.bind_late(m, whole(object), name, margs.view_of(), .Let, .Some(new))
+                },
+            }
+        },
+        _ => c.invalid("VB2108", "'Mid' statement needs a writable string variable", span),
     }
 }
 
@@ -2524,7 +2606,7 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
         let reg = c.new_slot(kind)
         let place: Place = if sig.by_ref { .Ref { reg } } else { .Reg { reg } }
         let array: ArrayShape = if sig.is_array { .Dynamic } else { .Scalar }
-        c.declare(param.name, Variable { ty: sig.ty, place, class: sig.class, array }, "parameter", param.span)
+        c.declare(param.name, Variable { ty: sig.ty, place, class: sig.class, array, is_param_array: sig.is_param_array }, "parameter", param.span)
     }
     let param_count = c.locals.len()
     let return_kind: ReturnKind = .Void
@@ -2652,6 +2734,7 @@ priv fn new_compiler() -> Compiler {
         consts: [],
         classes: [],
         class_modules: [],
+        predeclared: Map.new(),
         host_roots: [],
         used_roots: [],
         has_host: false,

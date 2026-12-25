@@ -17,6 +17,15 @@ priv fn find_member(class: ClassInfo, name: u16) -> Option<MemberTarget> {
     .None
 }
 
+priv fn find_iface_member(class: ClassInfo, iface: u16, name: u16) -> Option<MemberTarget> {
+    for member in class.iface_members {
+        if member.iface == iface && member.name == name {
+            return .Some(member.target)
+        }
+    }
+    .None
+}
+
 /// How to read a member without arguments.
 @derive(Copy)
 priv enum Getter {
@@ -152,6 +161,20 @@ fn Vm.call_member(
     args: [u16],
     dst: u16,
 ) -> Result<(), Fault> {
+    vm.call_member_on(prog, linked, obj, name, mode, args, dst, NO_CLASS)
+}
+
+fn Vm.call_member_on(
+    mut vm: Vm,
+    prog: Program,
+    linked: Linked,
+    obj: u16,
+    name: u16,
+    mode: MemberMode,
+    args: [u16],
+    dst: u16,
+    iface: u16,
+) -> Result<(), Fault> {
     let is_again = std.mem.take(mut vm.frames[vm.top].is_redirected)
     let b = vm.frames[vm.top].bases
     if !vm.frames[vm.top].has_spares {
@@ -181,7 +204,13 @@ fn Vm.call_member(
         .Instance => {},
     }
     let class = prog.classes[vm.objects[object].class.to_u64()]
-    let found = if wanted_name == DEFAULT_NAME { class.default_member } else { find_member(class, wanted_name) }
+    let found = if wanted_name == DEFAULT_NAME {
+        class.default_member
+    } else if iface != NO_CLASS && vm.objects[object].class != iface {
+        find_iface_member(class, iface, wanted_name)
+    } else {
+        find_member(class, wanted_name)
+    }
     let .Some(target) = found else { return .Err(numbered_fault(438i32)) }
     if mode == .Get && !is_again {
         vm.store_var(b.vars + dst.to_u64(), .Empty)?
@@ -216,7 +245,7 @@ fn Vm.call_member(
                 if ty != .Object && ty != .Variant {
                     return .Err(numbered_fault(451i32))
                 }
-                vm.check_object(v, wanted)?
+                vm.check_object(prog, v, wanted)?
             } else if v is .Obj(_) {
                 return vm.plain_argument(prog, linked, args[0], v, is_again)
             }
@@ -287,7 +316,7 @@ fn Vm.call_member(
         if callee.param_kinds[i + 1] != .Ref {
             let v = vm.load_ref(from)?
             if param.ty == .Object {
-                vm.check_object(v, param.class)?
+                vm.check_object(prog, v, param.class)?
             }
             vm.write_slot(param.ty, to.slot(param.ty, 0u16), v)?
             to = to.after_one(bank_of(param.ty))
@@ -295,7 +324,7 @@ fn Vm.call_member(
         }
         if param.ty == .Object {
             let v = vm.load_ref(from)?
-            vm.check_object(v, param.class)?
+            vm.check_object(prog, v, param.class)?
         } else if from.ty != param.ty && param.ty != .Variant {
             if !from.is_temp {
                 return .Err(vba_fault(VbaRuntimeErr.type_mismatch()))

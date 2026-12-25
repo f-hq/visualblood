@@ -1,0 +1,881 @@
+/// Pure MS-VBAL extensions (`caps: []`, no OS clock):
+/// - `Mid` statement helper (`vba_mid_assign`)
+/// - `Oct` / `Oct$`
+/// - `Filter`
+/// - `StrConv` (`vbUpperCase`, `vbLowerCase`, `vbProperCase`, `vbUnicode`, `vbFromUnicode`)
+/// - Date/Time arithmetic and extraction (`DateSerial`, `TimeSerial`, `Year`, `Month`,
+///   `Day`, `Hour`, `Minute`, `Second`, `Weekday`, `DateAdd`, `DateDiff`, `DatePart`)
+/// - `Format` / `Format$` (common number, currency, percent, scientific, boolean,
+///   date/time, and string format specs)
+namespace engine
+
+// ---- Mid statement ------------------------------------------------------
+
+/// Implements the `Mid(target, start[, length]) = repl` statement over UTF-16 code units.
+/// Never changes the UTF-16 length of `target`; raises Error 5 if `start < 1`,
+/// `start > Len(target)`, or `length < 0`.
+pub fn vba_mid_assign(target: str, start: i32, length: Option<i32>, repl: str) -> Result<str, VbaRuntimeErr> {
+    let t_units = vba_len(target)
+    if start < 1i32 || start > t_units {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let max_len = t_units - start + 1i32
+    let span_len = match length {
+        .Some(l) => {
+            if l < 0i32 {
+                return .Err(VbaRuntimeErr.invalid_procedure_call())
+            }
+            if l < max_len { l } else { max_len }
+        },
+        .None => max_len,
+    }
+    let r_units = vba_len(repl)
+    let copy_len = if r_units < span_len { r_units } else { span_len }
+    if copy_len == 0i32 {
+        return .Ok(target.clone())
+    }
+    let prefix = vba_left(target, start - 1i32)?
+    let middle = vba_left(repl, copy_len)?
+    let suffix = vba_mid(target, start + copy_len, .None)?
+    let out = std.text.Builder.with_capacity(prefix.len() + middle.len() + suffix.len())
+    out.push_str(prefix)
+    out.push_str(middle)
+    out.push_str(suffix)
+    .Ok(std.text.Builder.finish(move out))
+}
+
+// ---- Oct / Oct$ ---------------------------------------------------------
+
+priv fn fmt_oct_u64(val: u64) -> str {
+    if val == 0u64 {
+        return "0"
+    }
+    let rev: Vec<u8> = []
+    let x = val
+    while x > 0u64 {
+        rev.push((0x30u8 + (x & 7u64).to_u8()))
+        x = x >> 3
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i = i - 1
+        out.push_byte(rev[i])
+    }
+    out.into_str_lossy()
+}
+
+/// `Oct` / `Oct$`: 16-bit for Integer/Byte/Bool, 32-bit for Long, 64-bit for LongLong.
+pub fn vba_oct(v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    match v {
+        .Null => .Ok(.Null),
+        .Empty => .Ok(.Str("0")),
+        .Byte(b) => .Ok(.Str(fmt_oct_u64(b.to_u64()))),
+        .Integer(n) => .Ok(.Str(fmt_oct_u64(n.to_u64() & 0xFFFFu64))),
+        .Bool(true) => .Ok(.Str("177777")),
+        .Bool(false) => .Ok(.Str("0")),
+        .Long(n) => .Ok(.Str(fmt_oct_u64(n.to_u64() & 0xFFFF_FFFFu64))),
+        .LongLong(n) => .Ok(.Str(fmt_oct_u64(n.to_u64()))),
+        _ => match vba_clnglng(v) {
+            .Ok(n) => {
+                if n >= -32768 && n <= 32767 {
+                    .Ok(.Str(fmt_oct_u64(n.to_u64() & 0xFFFFu64)))
+                } else if n >= -2_147_483_648 && n <= 2_147_483_647 {
+                    .Ok(.Str(fmt_oct_u64(n.to_u64() & 0xFFFF_FFFFu64)))
+                } else {
+                    .Ok(.Str(fmt_oct_u64(n.to_u64())))
+                }
+            },
+            .Err(e) => .Err(e),
+        },
+    }
+}
+
+// ---- Filter -------------------------------------------------------------
+
+/// `Filter(sourcearray, match, [include], [compare])`. Returns a 0-based `String()` array.
+pub fn vba_filter(source: VbaValue, needle: str, include: bool, compare: TextCompare) -> Result<VbaValue, VbaRuntimeErr> {
+    let .Arr(a) = source else { return .Err(VbaRuntimeErr.type_mismatch()) }
+    if a.info.view().dims.len() > 1 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let out: Vec<VbaValue> = []
+    let n = a.item_len()
+    for i in 0..n {
+        let item = a.get_item(i)
+        if item is .Null {
+            return .Err(VbaRuntimeErr.invalid_use_of_null())
+        }
+        let s = vba_cstr(item)?
+        let mark = TextMark.start()
+        let matched = if compare == .Binary {
+            vba_instr_from(1i32, s, needle, mut mark)? > 0i32
+        } else {
+            vba_instr_text(1i32, s, needle, mut mark)? > 0i32
+        }
+        if matched == include {
+            out.push(.Str(move s))
+        }
+    }
+    .Ok(.Arr(VbaArray.from_values(.Str, move out)))
+}
+
+// ---- StrConv ------------------------------------------------------------
+
+priv fn is_word_sep(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x0Au8 || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+priv fn proper_case(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len())
+    let new_word = true
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x80u8 {
+            if is_word_sep(b) {
+                new_word = true
+                out.push_byte(b)
+            } else if new_word {
+                let up = if b >= 0x61u8 && b <= 0x7Au8 { b - 32u8 } else { b }
+                out.push_byte(up)
+                new_word = false
+            } else {
+                let lo = if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+                out.push_byte(lo)
+            }
+            i = i + 1
+        } else {
+            let size = utf8_scalar_bytes(s, i, s.len())
+            let ch = s[i..i + size].clone()
+            out.push_str(if new_word { vba_ucase(ch) } else { vba_lcase(ch) })
+            new_word = false
+            i = i + size
+        }
+    }
+    std.text.Builder.finish(move out)
+}
+
+/// `StrConv(string, conversion)`: supports `vbUpperCase` (1), `vbLowerCase` (2),
+/// `vbProperCase` (3), `vbUnicode` (64), and `vbFromUnicode` (128).
+pub fn vba_strconv(v: VbaValue, conversion: i32) -> Result<VbaValue, VbaRuntimeErr> {
+    if v is .Null {
+        return .Ok(.Null)
+    }
+    if conversion == 128i32 {
+        let s = vba_cstr(v)?
+        let bytes: Vec<u8> = Vec.with_capacity(s.len())
+        let i: u64 = 0
+        while i < s.len() {
+            let b = s.byte(i)
+            if b < 0x80u8 {
+                bytes.push(b)
+                i = i + 1
+            } else {
+                let size = utf8_scalar_bytes(s, i, s.len())
+                let cp = scalar_at(s, i)
+                bytes.push(if cp <= 0xFFu32 { cp.to_u8() } else { 0x3Fu8 })
+                i = i + size
+            }
+        }
+        let upper = bytes.len().to_i32() - 1i32
+        return .Ok(.Arr(new_byte_array([Bounds { lower: 0i32, upper }], move bytes)))
+    }
+    if conversion == 64i32 {
+        if v is .Arr(a) && a.info.view().storage == .Bytes {
+            let out = std.text.Builder.with_capacity(a.info.view().bytes.len())
+            for b in a.info.view().bytes {
+                if b < 0x80u8 {
+                    out.push_byte(b)
+                } else {
+                    let _ = out.push_scalar(b.to_u32())
+                }
+            }
+            return .Ok(.Str(std.text.Builder.finish(move out)))
+        }
+        return .Ok(.Str(vba_cstr(v)?))
+    }
+    let s = vba_cstr(v)?
+    let result = match conversion {
+        1i32 => vba_ucase(s),
+        2i32 => vba_lcase(s),
+        3i32 => proper_case(s),
+        _ => return .Err(VbaRuntimeErr.invalid_procedure_call()),
+    }
+    .Ok(.Str(move result))
+}
+
+// ---- Pure Date/Time functions (no clock) --------------------------------
+
+priv const DATE_EPOCH_DAYS: i64 = 25_569
+
+/// Decomposes an OLE Automation Date serial into `(year, month, day, hour, min, sec)`.
+fn unpack_ole_date(serial: f64) -> (i64, i64, i64, i64, i64, i64) {
+    let whole_days = std.f64.trunc(serial).to_i64()
+    let frac = std.f64.abs(serial - std.f64.trunc(serial))
+    let total_secs = std.f64.round_ties_even(frac * 86_400.0).to_i64()
+    if total_secs == 86_400 {
+        total_secs = 0
+        whole_days = whole_days + (if serial < 0.0 { -1 } else { 1 })
+    }
+    let (yr, mo, dy) = civil_from_days(whole_days - DATE_EPOCH_DAYS)
+    let hour = total_secs / 3600
+    let min = (total_secs % 3600) / 60
+    let sec = total_secs % 60
+    (yr, mo, dy, hour, min, sec)
+}
+
+/// Converts calendar day offset (with arbitrary month/day overflow) into OLE serial.
+priv fn serial_from_ymd(y_in: i64, m_in: i64, d_in: i64, hour: i64, min: i64, sec: i64) -> Result<f64, VbaRuntimeErr> {
+    let total_months = y_in * 12 + (m_in - 1)
+    let yr = if total_months >= 0 { total_months / 12 } else { (total_months - 11) / 12 }
+    let mo = total_months - yr * 12 + 1
+    let ole_day = days_from_civil(yr, mo, 1) + DATE_EPOCH_DAYS + (d_in - 1)
+    let frac = (hour * 3600 + min * 60 + sec).to_f64() / 86_400.0
+    let serial = if ole_day < 0 { ole_day.to_f64() - frac } else { ole_day.to_f64() + frac }
+    checked_date_serial(serial)
+}
+
+/// `DateSerial(year, month, day)`. Handles 2-digit years and overflowing/negative month/day.
+pub fn vba_date_serial(y: i32, m: i32, d: i32) -> Result<f64, VbaRuntimeErr> {
+    let yr = y.to_i64()
+    if yr >= 0 && yr <= 29 {
+        yr = yr + 2000
+    } else if yr >= 30 && yr <= 99 {
+        yr = yr + 1900
+    }
+    serial_from_ymd(yr, m.to_i64(), d.to_i64(), 0, 0, 0)
+}
+
+/// `TimeSerial(hour, minute, second)`. Handles overflow and negative components.
+pub fn vba_time_serial(h: i32, m: i32, s: i32) -> Result<f64, VbaRuntimeErr> {
+    let total = h.to_i64() * 3600 + m.to_i64() * 60 + s.to_i64()
+    let abs_t = if total < 0 { 0 - total } else { total }
+    let days = abs_t / 86_400
+    let rem = abs_t % 86_400
+    let mag = days.to_f64() + rem.to_f64() / 86_400.0
+    checked_date_serial(if total < 0 { 0.0 - mag } else { mag })
+}
+
+/// 1=Sunday .. 7=Saturday for an OLE whole day number.
+priv fn dow_sun1(ole_day: i64) -> i64 {
+    // 1899-12-30 (ole_day == 0) was a Saturday (7).
+    let raw = (ole_day + 6) % 7
+    if raw < 0 { raw + 7 + 1 } else { raw + 1 }
+}
+
+priv fn resolve_first_dow(first_dow: i32) -> Result<i64, VbaRuntimeErr> {
+    if first_dow == 0i32 {
+        .Ok(1)
+    } else if first_dow >= 1i32 && first_dow <= 7i32 {
+        .Ok(first_dow.to_i64())
+    } else {
+        .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+}
+
+priv fn weekday_number(ole_day: i64, first_dow: i64) -> i64 {
+    let sun1 = dow_sun1(ole_day)
+    ((sun1 - first_dow + 7) % 7) + 1
+}
+
+/// `Year`, `Month`, `Day`, `Hour`, `Minute`, `Second`.
+pub fn vba_date_component(v: VbaValue, id: Builtin) -> Result<VbaValue, VbaRuntimeErr> {
+    if v is .Null {
+        return .Ok(.Null)
+    }
+    let serial = vba_cdate(v)?
+    let (yr, mo, dy, hr, mn, sc) = unpack_ole_date(serial)
+    let val = match id {
+        .Year => yr,
+        .Month => mo,
+        .Day => dy,
+        .Hour => hr,
+        .Minute => mn,
+        .Second => sc,
+        _ => 0,
+    }
+    .Ok(.Integer(val.to_i16()))
+}
+
+/// `Weekday(date, [firstdayofweek])`.
+pub fn vba_weekday(v: VbaValue, first_dow: i32) -> Result<VbaValue, VbaRuntimeErr> {
+    if v is .Null {
+        return .Ok(.Null)
+    }
+    let serial = vba_cdate(v)?
+    let fdow = resolve_first_dow(first_dow)?
+    let ole_day = std.f64.trunc(serial).to_i64()
+    .Ok(.Integer(weekday_number(ole_day, fdow).to_i16()))
+}
+
+/// Adds `delta_months` to `(yr, mo, dy)` clamping day to the target month's length.
+priv fn add_months_clamped(yr: i64, mo: i64, dy: i64, delta_months: i64, hr: i64, mn: i64, sc: i64) -> Result<f64, VbaRuntimeErr> {
+    let total = yr * 12 + (mo - 1) + delta_months
+    let ny = if total >= 0 { total / 12 } else { (total - 11) / 12 }
+    let nm = total - ny * 12 + 1
+    let max_d = days_in_month(ny, nm)
+    let nd = if dy > max_d { max_d } else { dy }
+    if ny < 100 || ny > 9999 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let ole_day = days_from_civil(ny, nm, nd) + DATE_EPOCH_DAYS
+    let frac = (hr * 3600 + mn * 60 + sc).to_f64() / 86_400.0
+    checked_date_serial(if ole_day < 0 { ole_day.to_f64() - frac } else { ole_day.to_f64() + frac })
+}
+
+priv fn add_seconds_to_serial(serial: f64, delta_secs: i64) -> Result<f64, VbaRuntimeErr> {
+    let (yr, mo, dy, hr, mn, sc) = unpack_ole_date(serial)
+    let ole_day = days_from_civil(yr, mo, dy) + DATE_EPOCH_DAYS
+    let base_secs = ole_day * 86_400 + hr * 3600 + mn * 60 + sc
+    let total = base_secs + delta_secs
+    let abs_days = if total >= 0 { total / 86_400 } else { (total - 86_399) / 86_400 }
+    let rem = total - abs_days * 86_400
+    let frac = rem.to_f64() / 86_400.0
+    checked_date_serial(if abs_days < 0 { abs_days.to_f64() - frac } else { abs_days.to_f64() + frac })
+}
+
+/// `DateAdd(interval, number, date)`.
+pub fn vba_date_add(interval: str, number: f64, date_val: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    if date_val is .Null {
+        return .Ok(.Null)
+    }
+    let serial = vba_cdate(date_val)?
+    let n = bankers_round_f64(number)?
+    let (yr, mo, dy, hr, mn, sc) = unpack_ole_date(serial)
+    let result = match ascii_lower(interval) {
+        "yyyy" => add_months_clamped(yr, mo, dy, n * 12, hr, mn, sc)?,
+        "q" => add_months_clamped(yr, mo, dy, n * 3, hr, mn, sc)?,
+        "m" => add_months_clamped(yr, mo, dy, n, hr, mn, sc)?,
+        "y" | "d" | "w" => add_seconds_to_serial(serial, n * 86_400)?,
+        "ww" => add_seconds_to_serial(serial, n * 7 * 86_400)?,
+        "h" => add_seconds_to_serial(serial, n * 3600)?,
+        "n" => add_seconds_to_serial(serial, n * 60)?,
+        "s" => add_seconds_to_serial(serial, n)?,
+        _ => return .Err(VbaRuntimeErr.invalid_procedure_call()),
+    }
+    .Ok(.Date(result))
+}
+
+priv fn week_of_year(ole_day: i64, yr: i64, fdow: i64, fwoy: i32) -> i64 {
+    let jan1 = days_from_civil(yr, 1, 1) + DATE_EPOCH_DAYS
+    let jan1_wd = weekday_number(jan1, fdow)
+    let day_of_year = ole_day - jan1 + 1
+    match fwoy {
+        2i32 => {
+            // First 4-day week (ISO-like).
+            let days_in_first = 8 - jan1_wd
+            if days_in_first >= 4 {
+                ((day_of_year + jan1_wd - 2) / 7) + 1
+            } else {
+                let adj = day_of_year - days_in_first
+                if adj <= 0 {
+                    let py = yr - 1
+                    let prev_dec31 = jan1 - 1
+                    week_of_year(prev_dec31, py, fdow, 2i32)
+                } else {
+                    ((adj - 1) / 7) + 1
+                }
+            }
+        },
+        3i32 => {
+            // First full week.
+            let offset = if jan1_wd == 1 { 0 } else { 8 - jan1_wd }
+            if day_of_year <= offset {
+                let prev_dec31 = jan1 - 1
+                week_of_year(prev_dec31, yr - 1, fdow, 3i32)
+            } else {
+                ((day_of_year - offset - 1) / 7) + 1
+            }
+        },
+        _ => {
+            // vbFirstJan1 (default).
+            ((day_of_year + jan1_wd - 2) / 7) + 1
+        },
+    }
+}
+
+/// `DateDiff(interval, date1, date2, [firstdayofweek], [firstweekofyear])`.
+pub fn vba_date_diff(interval: str, d1_val: VbaValue, d2_val: VbaValue, first_dow: i32, first_woy: i32) -> Result<VbaValue, VbaRuntimeErr> {
+    if d1_val is .Null || d2_val is .Null {
+        return .Ok(.Null)
+    }
+    let _ = first_woy
+    let s1 = vba_cdate(d1_val)?
+    let s2 = vba_cdate(d2_val)?
+    let fdow = resolve_first_dow(first_dow)?
+    let (y1, m1, dy1, h1, mn1, sc1) = unpack_ole_date(s1)
+    let (y2, m2, dy2, h2, mn2, sc2) = unpack_ole_date(s2)
+    let od1 = days_from_civil(y1, m1, dy1) + DATE_EPOCH_DAYS
+    let od2 = days_from_civil(y2, m2, dy2) + DATE_EPOCH_DAYS
+    let ts1 = od1 * 86_400 + h1 * 3600 + mn1 * 60 + sc1
+    let ts2 = od2 * 86_400 + h2 * 3600 + mn2 * 60 + sc2
+    let diff = match ascii_lower(interval) {
+        "yyyy" => y2 - y1,
+        "q" => (y2 - y1) * 4 + ((m2 - 1) / 3 - (m1 - 1) / 3),
+        "m" => (y2 - y1) * 12 + (m2 - m1),
+        "y" | "d" => od2 - od1,
+        "w" => (od2 - od1) / 7,
+        "ww" => {
+            let ws1 = od1 - (weekday_number(od1, fdow) - 1)
+            let ws2 = od2 - (weekday_number(od2, fdow) - 1)
+            (ws2 - ws1) / 7
+        },
+        "h" => (ts2 / 3600) - (ts1 / 3600),
+        "n" => (ts2 / 60) - (ts1 / 60),
+        "s" => ts2 - ts1,
+        _ => return .Err(VbaRuntimeErr.invalid_procedure_call()),
+    }
+    .Ok(.Long(diff.to_i32()))
+}
+
+/// `DatePart(interval, date, [firstdayofweek], [firstweekofyear])`.
+pub fn vba_date_part(interval: str, d_val: VbaValue, first_dow: i32, first_woy: i32) -> Result<VbaValue, VbaRuntimeErr> {
+    if d_val is .Null {
+        return .Ok(.Null)
+    }
+    let serial = vba_cdate(d_val)?
+    let fdow = resolve_first_dow(first_dow)?
+    let fwoy = if first_woy == 0i32 { 1i32 } else { first_woy }
+    if fwoy < 1i32 || fwoy > 3i32 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let (yr, mo, dy, hr, mn, sc) = unpack_ole_date(serial)
+    let od = days_from_civil(yr, mo, dy) + DATE_EPOCH_DAYS
+    let val = match ascii_lower(interval) {
+        "yyyy" => yr,
+        "q" => (mo - 1) / 3 + 1,
+        "m" => mo,
+        "y" => od - (days_from_civil(yr, 1, 1) + DATE_EPOCH_DAYS) + 1,
+        "d" => dy,
+        "w" => weekday_number(od, fdow),
+        "ww" => week_of_year(od, yr, fdow, fwoy),
+        "h" => hr,
+        "n" => mn,
+        "s" => sc,
+        _ => return .Err(VbaRuntimeErr.invalid_procedure_call()),
+    }
+    .Ok(.Integer(val.to_i16()))
+}
+
+// ---- Format / Format$ ---------------------------------------------------
+
+priv const MONTH_LONG: [str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+priv const MONTH_SHORT: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+priv const DAY_LONG: [str; 7] = [
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+]
+priv const DAY_SHORT: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+priv fn format_grouped(int_str: str) -> str {
+    let n = int_str.len()
+    if n <= 3 {
+        return int_str.clone()
+    }
+    let out = std.text.Builder.with_capacity(n + n / 3)
+    let first = n % 3
+    if first > 0 {
+        out.push_str(int_str[0..first])
+    }
+    let i = first
+    while i < n {
+        if i > 0 {
+            out.push_byte(0x2Cu8)
+        }
+        out.push_str(int_str[i..i + 3])
+        i = i + 3
+    }
+    std.text.Builder.finish(move out)
+}
+
+priv fn format_fixed_decimal(val: f64, decimals: u64, group: bool) -> str {
+    let neg = val < 0.0
+    let mag = std.f64.abs(val)
+    let scale: f64 = 1.0
+    for _ in 0..decimals {
+        scale = scale * 10.0
+    }
+    let rounded = std.f64.round_ties_even(mag * scale)
+    let scaled_i = rounded.to_i64()
+    let scale_i: i64 = 1
+    for _ in 0..decimals {
+        scale_i = scale_i * 10
+    }
+    let whole = scaled_i / scale_i
+    let frac = scaled_i % scale_i
+    let whole_s = if group { format_grouped("$whole") } else { "$whole" }
+    let out = if neg && scaled_i != 0 { "-$whole_s" } else { whole_s }
+    if decimals == 0 {
+        return out
+    }
+    let fdigits = "$frac"
+    let padded = std.text.repeat("0", decimals - fdigits.len())
+    padded.push(fdigits)
+    out.push(".")
+    out.push(padded)
+    out
+}
+
+priv fn format_number_section(val: f64, section: str, is_neg_override: bool) -> str {
+    let work = section
+    if !work.contains("0") && !work.contains("#") && !work.contains("@") {
+        // Pure literal section (e.g. "zero" in "0.0;(0.0);zero").
+        let clean = ""
+        for i in 0..work.len() {
+            let b = work.byte(i)
+            if b != 0x22u8 {
+                let size = utf8_scalar_bytes(work, i, work.len())
+                if b < 0x80u8 {
+                    clean.push(work[i..i + 1])
+                } else {
+                    clean.push(work[i..i + size])
+                }
+            }
+        }
+        return clean
+    }
+    let has_pct = work.contains("%")
+    let has_dollar = work.contains("$")
+    let use_group = work.contains(",")
+    let exp_pos: Option<u64> = try {
+        .Some(std.text.find_from(work, "E+", 0)?)
+    } catch {
+        std.NotFound { .. } => try {
+            .Some(std.text.find_from(work, "E-", 0)?)
+        } catch {
+            std.NotFound { .. } => try {
+                .Some(std.text.find_from(work, "e+", 0)?)
+            } catch {
+                std.NotFound { .. } => try {
+                    .Some(std.text.find_from(work, "e-", 0)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                },
+            },
+        },
+    }
+    let mant_end = if exp_pos is .Some(ep) { ep } else { work.len() }
+    let mant = work[0..mant_end]
+    let n = if has_pct { val * 100.0 } else { val }
+    if is_neg_override {
+        n = std.f64.abs(n)
+    }
+    // Extract leading/trailing literal characters outside digit placeholders.
+    let first_ph = mant.len()
+    let last_ph: u64 = 0
+    let found_ph = false
+    for i in 0..mant.len() {
+        let b = mant.byte(i)
+        if b == 0x30u8 || b == 0x23u8 || b == 0x2Eu8 {
+            if !found_ph {
+                first_ph = i
+                found_ph = true
+            }
+            last_ph = i + 1
+        }
+    }
+    let prefix = if first_ph > 0 { mant[0..first_ph] } else { "" }
+    let suffix = if last_ph < mant.len() { mant[last_ph..mant.len()] } else { "" }
+    let dot_pos: Option<u64> = try {
+        .Some(std.text.find_from(mant, ".", 0)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let decimals: u64 = 0
+    if dot_pos is .Some(dp) {
+        for i in dp + 1..mant.len() {
+            let b = mant.byte(i)
+            if b == 0x30u8 || b == 0x23u8 {
+                decimals = decimals + 1
+            }
+        }
+    }
+    let body = ""
+    if exp_pos is .Some(ep) {
+        let e_char = if work.byte(ep) == 0x65u8 { "e" } else { "E" }
+        let e_always_sign = work.byte(ep + 1) == 0x2Bu8
+        let e_digits: u64 = 0
+        for i in ep + 2..work.len() {
+            if work.byte(i) == 0x30u8 {
+                e_digits = e_digits + 1
+            }
+        }
+        let neg = n < 0.0
+        let mag = std.f64.abs(n)
+        let exp: i64 = 0
+        if mag != 0.0 {
+            while mag >= 10.0 {
+                mag = mag / 10.0
+                exp = exp + 1
+            }
+            while mag < 1.0 {
+                mag = mag * 10.0
+                exp = exp - 1
+            }
+        }
+        let esign = if exp < 0 { "-" } else if e_always_sign { "+" } else { "" }
+        let eabs = if exp < 0 { 0 - exp } else { exp }
+        let estr = "$eabs"
+        let epad = if e_digits > estr.len() { std.text.repeat("0", e_digits - estr.len()) } else { "" }
+        epad.push(estr)
+        let sign_p = if neg && mag != 0.0 { "-" } else { "" }
+        body = "$sign_p${format_fixed_decimal(mag, decimals, false)}$e_char$esign$epad"
+    } else {
+        body = format_fixed_decimal(n, decimals, use_group)
+    }
+    if has_dollar {
+        if body.starts_with("-") {
+            return "-$${body[1..body.len()]}"
+        }
+        return "$${body}"
+    }
+    if has_pct && !suffix.contains("%") {
+        let out = "$prefix$body$suffix%"
+        return out
+    }
+    "$prefix$body$suffix"
+}
+
+priv fn format_date_pattern(serial: f64, pattern: str) -> str {
+    let (yr, mo, dy, hr, mn, sc) = unpack_ole_date(serial)
+    let od = days_from_civil(yr, mo, dy) + DATE_EPOCH_DAYS
+    let dow = (dow_sun1(od) - 1).to_u64()
+    let has_ampm = ascii_lower(pattern).contains("am/pm") || ascii_lower(pattern).contains("a/p")
+    let h12 = if hr == 0 { 12 } else if hr > 12 { hr - 12 } else { hr }
+    let out = std.text.Builder.with_capacity(pattern.len() + 16)
+    let i: u64 = 0
+    let n = pattern.len()
+    let prev_was_hour = false
+    while i < n {
+        let ch = pattern.byte(i)
+        if ch == 0x22u8 {
+            i = i + 1
+            let lit_start = i
+            while i < n && pattern.byte(i) != 0x22u8 {
+                i = i + 1
+            }
+            out.push_str(pattern[lit_start..i])
+            if i < n {
+                i = i + 1
+            }
+            continue
+        }
+        if ch == 0x5Cu8 && i + 1 < n {
+            let size = utf8_scalar_bytes(pattern, i + 1, n)
+            out.push_str(pattern[i + 1..i + 1 + size])
+            i = i + 1 + size
+            continue
+        }
+        let low = ascii_lower_byte(ch)
+        if i + 5 <= n && ascii_eq_ignore_case(pattern[i..i + 5], "am/pm") {
+            let is_upper = pattern.byte(i) == 0x41u8
+            out.push_str(if hr >= 12 {
+                if is_upper { "PM" } else { "pm" }
+            } else if is_upper { "AM" } else { "am" })
+            i = i + 5
+            continue
+        }
+        if i + 3 <= n && ascii_eq_ignore_case(pattern[i..i + 3], "a/p") {
+            let is_upper = pattern.byte(i) == 0x41u8
+            out.push_str(if hr >= 12 {
+                if is_upper { "P" } else { "p" }
+            } else if is_upper { "A" } else { "a" })
+            i = i + 3
+            continue
+        }
+        if low == 0x79u8 || low == 0x6Du8 || low == 0x64u8 || low == 0x68u8 || low == 0x6Eu8 || low == 0x73u8 {
+            let start = i
+            while i < n && ascii_lower_byte(pattern.byte(i)) == low {
+                i = i + 1
+            }
+            let count = i - start
+            match low {
+                0x79u8 => {
+                    if count <= 2 {
+                        out.push_str(pad2(yr % 100))
+                    } else {
+                        out.push_str("$yr")
+                    }
+                    prev_was_hour = false
+                },
+                0x6Du8 => {
+                    if count <= 2 && prev_was_hour {
+                        out.push_str(if count == 2 { pad2(mn) } else { "$mn" })
+                    } else if count == 1 {
+                        out.push_str("$mo")
+                    } else if count == 2 {
+                        out.push_str(pad2(mo))
+                    } else if count == 3 {
+                        out.push_str(MONTH_SHORT[(mo - 1).to_u64()])
+                    } else {
+                        out.push_str(MONTH_LONG[(mo - 1).to_u64()])
+                    }
+                    prev_was_hour = false
+                },
+                0x64u8 => {
+                    if count == 1 {
+                        out.push_str("$dy")
+                    } else if count == 2 {
+                        out.push_str(pad2(dy))
+                    } else if count == 3 {
+                        out.push_str(DAY_SHORT[dow])
+                    } else {
+                        out.push_str(DAY_LONG[dow])
+                    }
+                    prev_was_hour = false
+                },
+                0x68u8 => {
+                    let h = if has_ampm { h12 } else { hr }
+                    out.push_str(if count >= 2 { pad2(h) } else { "$h" })
+                    prev_was_hour = true
+                },
+                0x6Eu8 => {
+                    out.push_str(if count >= 2 { pad2(mn) } else { "$mn" })
+                    prev_was_hour = false
+                },
+                0x73u8 => {
+                    out.push_str(if count >= 2 { pad2(sc) } else { "$sc" })
+                    prev_was_hour = false
+                },
+                _ => {},
+            }
+            continue
+        }
+        if ch < 0x80u8 {
+            out.push_byte(ch)
+            if ch != 0x3Au8 {
+                prev_was_hour = false
+            }
+            i = i + 1
+        } else {
+            let size = utf8_scalar_bytes(pattern, i, n)
+            out.push_str(pattern[i..i + size])
+            prev_was_hour = false
+            i = i + size
+        }
+    }
+    std.text.Builder.finish(move out)
+}
+
+/// `Format(expression, [format])` supporting common numeric, currency, percent,
+/// scientific, boolean, date/time, and string format specs.
+pub fn vba_format(v: VbaValue, fmt: str) -> Result<str, VbaRuntimeErr> {
+    if v is .Null || v is .Empty {
+        return .Ok("")
+    }
+    if fmt.is_empty() {
+        return vba_cstr(v)
+    }
+    let key = ascii_lower(fmt)
+    if key == "general date" {
+        return .Ok(format_vba_date(vba_cdate(v)?, .EnSg))
+    }
+    if key == "short date" {
+        return .Ok(format_date_pattern(vba_cdate(v)?, "d/m/yyyy"))
+    }
+    if key == "long date" {
+        return .Ok(format_date_pattern(vba_cdate(v)?, "dddd, d mmmm yyyy"))
+    }
+    if key == "long time" {
+        return .Ok(format_date_pattern(vba_cdate(v)?, "h:nn:ss AM/PM"))
+    }
+    if key == "short time" {
+        return .Ok(format_date_pattern(vba_cdate(v)?, "hh:nn"))
+    }
+    if key == "general number" {
+        return vba_cstr(v)
+    }
+    if key == "currency" {
+        return .Ok(format_number_section(vba_cdbl(v)?, "$#,##0.00", false))
+    }
+    if key == "fixed" {
+        return .Ok(format_fixed_decimal(vba_cdbl(v)?, 2, false))
+    }
+    if key == "standard" {
+        return .Ok(format_fixed_decimal(vba_cdbl(v)?, 2, true))
+    }
+    if key == "percent" {
+        return .Ok(format_number_section(vba_cdbl(v)?, "0.00%", false))
+    }
+    if key == "yes/no" {
+        return .Ok(if vba_cdbl(v)? != 0.0 { "Yes" } else { "No" })
+    }
+    if key == "true/false" {
+        return .Ok(if vba_cdbl(v)? != 0.0 { "True" } else { "False" })
+    }
+    if key == "on/off" {
+        return .Ok(if vba_cdbl(v)? != 0.0 { "On" } else { "Off" })
+    }
+    if key == "scientific" {
+        let x = vba_cdbl(v)?
+        if x == 0.0 {
+            return .Ok("0.00E+00")
+        }
+        let neg = x < 0.0
+        let mag = std.f64.abs(x)
+        let exp: i64 = 0
+        while mag >= 10.0 {
+            mag = mag / 10.0
+            exp = exp + 1
+        }
+        while mag < 1.0 {
+            mag = mag * 10.0
+            exp = exp - 1
+        }
+        let sign = if exp < 0 { "-" } else { "+" }
+        let eabs = if exp < 0 { 0 - exp } else { exp }
+        let prefix = if neg { "-" } else { "" }
+        return .Ok("$prefix${format_fixed_decimal(mag, 2, false)}E$sign${pad2(eabs)}")
+    }
+    if fmt == ">" {
+        return .Ok(vba_ucase(vba_cstr(v)?))
+    }
+    if fmt == "<" {
+        return .Ok(vba_lcase(vba_cstr(v)?))
+    }
+    if fmt == "@" {
+        return vba_cstr(v)
+    }
+    // Right-aligned string placeholder patterns like "@@@@@".
+    let all_at = !fmt.is_empty()
+    for i in 0..fmt.len() {
+        if fmt.byte(i) != 0x40u8 {
+            all_at = false
+        }
+    }
+    if all_at {
+        let s = vba_cstr(v)?
+        if s.len() >= fmt.len() {
+            return .Ok(s)
+        }
+        let pad = std.text.repeat(" ", fmt.len() - s.len())
+        pad.push(s)
+        return .Ok(pad)
+    }
+    // Check date/time format tokens vs numeric format tokens.
+    let is_date_fmt = key.contains("yy") || key.contains("mm") || key.contains("dd")
+        || key.contains("hh") || key.contains("nn") || key.contains("ss")
+        || key.contains("am/pm") || key.contains("a/p")
+    if is_date_fmt && !fmt.contains("0") && !fmt.contains("#") {
+        return .Ok(format_date_pattern(vba_cdate(v)?, fmt))
+    }
+    // Numeric format with optional positive;negative;zero sections.
+    let x = vba_cdbl(v)?
+    let sections: Vec<str> = []
+    for s in fmt.split(";") {
+        sections.push(s.clone())
+    }
+    if sections.len() >= 3 && x == 0.0 {
+        return .Ok(format_number_section(0.0, sections[2], false))
+    }
+    if sections.len() >= 2 && x < 0.0 {
+        return .Ok(format_number_section(x, sections[1], true))
+    }
+    .Ok(format_number_section(x, sections[0], false))
+}

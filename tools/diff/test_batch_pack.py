@@ -184,6 +184,22 @@ EXPECTED_CASES = {
     "types.udt-byref-byval",
     "values.cbyte-ccur-cdate",
     "values.isnumeric-function",
+    "calls.named-library-args",
+    "calls.paramarray-basics",
+    "classes.implements-interface",
+    "classes.implements-two-interfaces",
+    "classes.predeclared-default-instance",
+    "modules.option-private-module",
+    "modules.type-suffixes-and-brackets",
+    "strings.filter-function",
+    "strings.format-dates",
+    "strings.format-numbers",
+    "strings.mid-statement",
+    "strings.oct-function",
+    "strings.strconv-function",
+    "types.date-add",
+    "types.date-diff-and-part",
+    "types.date-serial-and-parts",
 }
 
 

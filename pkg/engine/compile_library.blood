@@ -63,15 +63,97 @@ fn Compiler.bind_library_call(
             c.bind_bound(m, args, upper, want, span)
         },
         .Function { id, result } => {
+            if id == .IsMissing && args.len == 1 && !c.is_script {
+                if m.exprs[args[0].to_u64()].kind is .Name { name: vname } {
+                    if c.find_variable(vname) is .Some(v) && v.is_param_array {
+                        // In Excel VBA, `IsMissing(xs)` is True for an empty ParamArray.
+                        let dim = c.emit_whole(1i32, false, .None)
+                        let lo = c.temp(.Long)
+                        let hi = c.temp(.Long)
+                        c.emit_on(v, .ArrayBound { dst: lo, array: SOME_ARRAY, is_upper: false, dim: dim.reg })
+                        c.emit_on(v, .ArrayBound { dst: hi, array: SOME_ARRAY, is_upper: true, dim: dim.reg })
+                        let dst = c.dest(.Bool, want)
+                        c.emit(.CmpLongLt { dst, lhs: hi, rhs: lo })
+                        return .Some(Value { ty: .Bool, reg: dst })
+                    }
+                }
+            }
+            let ordered = c.order_library_args(m, id, name, args, span)?
             let arity = builtin_arity(id)
-            if !c.check_arg_count(name, args.len, arity.0, arity.1, span) {
+            if !c.check_arg_count(name, ordered.len(), arity.0, arity.1, span) {
                 return .None
             }
-            c.bind_library_function(m, id, result, args, want)
+            c.bind_library_function_ordered(m, id, result, ordered.view_of(), want)
         },
         .MakeArray => c.bind_make_array(m, args, want),
     }
 }
+
+/// Resolves named arguments on a VBA library call using official `VBE7.DLL` parameter names.
+/// Returns a flat list of argument expression IDs (inserting `.Missing` for skipped optional slots).
+priv fn Compiler.order_library_args(
+    mut c: Compiler,
+    m: Module,
+    id: Builtin,
+    name: str,
+    args: [u32],
+    span: Span,
+) -> Option<Vec<u32>> {
+    let has_named = for arg in args {
+        if m.exprs[arg.to_u64()].kind is .NamedArg { .. } {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_named {
+        return .Some(args.to_vec())
+    }
+    let names = builtin_param_names(id)
+    if names.is_empty() {
+        c.unsupported("VB2907", "named arguments are not supported on '$name'", span)
+        return .None
+    }
+    let slots: Vec<Option<u32>> = []
+    let saw_name = false
+    for arg in args {
+        let expr = m.exprs[arg.to_u64()]
+        if expr.kind is .NamedArg { name: wanted, value } {
+            saw_name = true
+            let at = names.len()
+            for i in 0..names.len() {
+                if ascii_eq_ignore_case(names[i], wanted) {
+                    at = i
+                }
+            }
+            if at == names.len() || (at < slots.len() && slots[at].is_some()) {
+                c.invalid("VB2105", "'$name' has no free argument '$wanted'", expr.span)
+                return .None
+            }
+            fill_up(mut slots, at + 1)
+            slots[at] = .Some(value)
+        } else {
+            if saw_name {
+                c.invalid("VB2105", "an argument without a name cannot follow one with a name", expr.span)
+                return .None
+            }
+            slots.push(if expr.kind is .Missing { .None } else { .Some(arg) })
+        }
+    }
+    let out: Vec<u32> = []
+    for i in 0..slots.len() {
+        if slots[i] is .Some(expr_id) {
+            out.push(expr_id)
+        } else {
+            // Represent skipped slot as a sentinel value handled by bind_library_arg.
+            out.push(MISSING_ARG_SENTINEL)
+        }
+    }
+    .Some(move out)
+}
+
+/// Sentinel index passed to `bind_library_arg` for a skipped named argument slot.
+const MISSING_ARG_SENTINEL: u32 = 0xFFFF_FFFFu32
 
 /// `Array`, which keeps objects as they are.
 priv fn Compiler.bind_make_array(mut c: Compiler, m: Module, args: [u32], want: Option<Value>) -> Option<Value> {
@@ -113,6 +195,17 @@ fn Compiler.bind_library_function(
     args: [u32],
     want: Option<Value>,
 ) -> Option<Value> {
+    c.bind_library_function_ordered(m, id, result, args, want)
+}
+
+fn Compiler.bind_library_function_ordered(
+    mut c: Compiler,
+    m: Module,
+    id: Builtin,
+    result: VbaArrayElemKind,
+    args: [u32],
+    want: Option<Value>,
+) -> Option<Value> {
     if id == .InStr && args.len == 4 && !c.option_compare_text && c.literal_operand(m, args[3]) is .Some(k) && k.val == 0i32 {
         // `vbBinaryCompare` changes nothing under `Option Compare Binary`.
         return c.bind_library_function(m, id, result, args[0..3], want)
@@ -140,7 +233,7 @@ fn Compiler.bind_library_function(
     }
     if c.is_script {
         for i in 0..args.len {
-            if i < banks.len && banks[i] != .Variant && banks[i] != .Text {
+            if args[i] == MISSING_ARG_SENTINEL || (i < banks.len && banks[i] != .Variant && banks[i] != .Text) {
                 // Nothing after it can change it.
                 continue
             }
@@ -197,13 +290,17 @@ fn Compiler.bind_library_function(
 
 /// Binds argument `i` of a library function, or its default when the call leaves it out.
 priv fn Compiler.bind_library_arg(mut c: Compiler, m: Module, id: Builtin, args: [u32], i: u64) -> Option<Value> {
-    if m.exprs[args[i].to_u64()].kind is .Missing {
+    if args[i] == MISSING_ARG_SENTINEL || m.exprs[args[i].to_u64()].kind is .Missing {
         if builtin_default(id, i) is .Some(v) {
             if c.is_script {
                 // VBScript takes a left-out argument for a wrong one.
                 c.raise(13i32)
             }
             return c.emit_const(v, .None)
+        }
+        if args[i] == MISSING_ARG_SENTINEL {
+            c.invalid("VB2105", "a required argument was omitted", Span { line: c.line, ..Span {} })
+            return .None
         }
     }
     let .Some(bound) = c.bind_expr(m, args[i], .None) else { return .None }
@@ -281,7 +378,7 @@ struct PlaceOfText {
 /// Place of argument `i` when it is a ByRef parameter, a module-level variable or a field
 /// that holds a text. Loading those would copy it. A local variable has a register anyway.
 fn Compiler.text_place(mut c: Compiler, m: Module, id: Builtin, args: [u32], i: u64) -> Option<PlaceOfText> {
-    if i != text_argument(id, args.len) || !reads_text(id) || c.any_may_call(m, args[i + 1..args.len]) {
+    if i != text_argument(id, args.len) || args[i] == MISSING_ARG_SENTINEL || !reads_text(id) || c.any_may_call(m, args[i + 1..args.len]) {
         return .None
     }
     let expr = m.exprs[args[i].to_u64()]

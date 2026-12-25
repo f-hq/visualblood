@@ -56,6 +56,24 @@ pub enum Builtin {
     Hex,
     Val,
     StrComp,
+    Oct,
+    Filter,
+    StrConv,
+    Format,
+    DateSerial,
+    TimeSerial,
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Weekday,
+    DateAdd,
+    DateDiff,
+    DatePart,
+    /// Internal target for the `Mid(target, start[, len]) = repl` statement.
+    MidAssign,
 }
 
 /// What a library name stands for.
@@ -74,17 +92,52 @@ pub enum LibraryName {
 /// Fewest and most arguments a function takes.
 pub fn builtin_arity(id: Builtin) -> (u64, u64) {
     match id {
-        .Left | .Right => (2, 2),
+        .Left | .Right | .StringOf | .Like | .Weekday => (2, 2),
         .Mid => (2, 3),
-        .InStr | .InStrRev => (2, 4),
+        .InStr | .InStrRev | .Filter => (2, 4),
         .Split => (1, 4),
         .Replace => (3, 6),
-        .IIf => (3, 3),
-        .StrComp => (2, 3),
-        .StringOf | .Like => (2, 2),
+        .IIf | .DateSerial | .TimeSerial | .DateAdd => (3, 3),
+        .StrComp | .StrConv => (2, 3),
+        .Format => (1, 4),
+        .DateDiff => (3, 5),
+        .DatePart => (2, 4),
         .Join | .Round => (1, 2),
         .Rnd | .Randomize => (0, 1),
+        .MidAssign => (3, 4),
         _ => (1, 1),
+    }
+}
+
+/// Official `VBE7.DLL` parameter names for named-argument library calls.
+pub fn builtin_param_names(id: Builtin) -> Vec<str> {
+    match id {
+        .Left | .Right => ["String", "Length"],
+        .Mid => ["String", "Start", "Length"],
+        .InStrRev => ["StringCheck", "StringMatch", "Start", "Compare"],
+        .Replace => ["Expression", "Find", "Replace", "Start", "Count", "Compare"],
+        .Split => ["Expression", "Delimiter", "Limit", "Compare"],
+        .Join => ["SourceArray", "Delimiter"],
+        .Filter => ["SourceArray", "Match", "Include", "Compare"],
+        .StrComp => ["String1", "String2", "Compare"],
+        .StrConv => ["String", "Conversion", "LocaleID"],
+        .Format => ["Expression", "Format", "FirstDayOfWeek", "FirstWeekOfYear"],
+        .DateSerial => ["Year", "Month", "Day"],
+        .TimeSerial => ["Hour", "Minute", "Second"],
+        .Weekday => ["Date", "FirstDayOfWeek"],
+        .DateAdd => ["Interval", "Number", "Date"],
+        .DateDiff => ["Interval", "Date1", "Date2", "FirstDayOfWeek", "FirstWeekOfYear"],
+        .DatePart => ["Interval", "Date", "FirstDayOfWeek", "FirstWeekOfYear"],
+        .Round => ["Number", "NumDigitsAfterDecimal"],
+        .StringOf => ["Number", "Character"],
+        .Space => ["Number"],
+        .Len => ["Expression"],
+        .Trim | .LTrim | .RTrim | .UCase | .LCase | .StrReverse | .Asc | .AscW => ["String"],
+        .Chr | .ChrW => ["CharCode"],
+        .Hex | .Oct | .Int | .Fix | .Abs | .Sgn | .Sqr | .Str => ["Number"],
+        .Val => ["String"],
+        .Year | .Month | .Day | .Hour | .Minute | .Second => ["Date"],
+        _ => [],
     }
 }
 
@@ -98,7 +151,13 @@ pub fn builtin_default(id: Builtin, i: u64) -> Option<VbaValue> {
         } else {
             .None
         },
+        .InStr => if i == 0 { .Some(.Long(1i32)) } else { .None },
         .InStrRev => if i == 2 { .Some(.Integer(-1i16)) } else { .None },
+        .Filter => if i == 2 { .Some(.Bool(true)) } else { .None },
+        .Weekday => if i == 1 { .Some(.Integer(1i16)) } else { .None },
+        .DateDiff => if i == 3 || i == 4 { .Some(.Integer(1i16)) } else { .None },
+        .DatePart => if i == 2 || i == 3 { .Some(.Integer(1i16)) } else { .None },
+        .Format => if i == 1 { .Some(.Str("")) } else { .None },
         .Replace => if i == 3 {
             .Some(.Long(1i32))
         } else if i == 4 {
@@ -138,9 +197,11 @@ priv fn function_name(id: Builtin, result: VbaArrayElemKind) -> Option<LibraryNa
 pub fn builtin_result_type(id: Builtin, arg: VbaArrayElemKind, declared: VbaArrayElemKind) -> VbaArrayElemKind {
     match id {
         .Len | .InStr | .InStrRev => .Long,
-        .Sgn | .StrComp => .Integer,
+        .Sgn | .StrComp | .Year | .Month | .Day | .Hour | .Minute | .Second | .Weekday | .DatePart => .Integer,
         .Like | .IsDate | .IsNumeric => .Bool,
         .Val => .Double,
+        .DateSerial | .TimeSerial => .Date,
+        .MidAssign => .Str,
         .Int | .Fix | .Abs => match arg {
             .Byte => .Byte,
             .Long => .Long,
@@ -162,7 +223,7 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         return match find_library_name(key[0..key.len() - 1].clone()) {
             .Some(.Function { id, result: .Variant }) => match id {
                 .Left | .Right | .Mid | .Trim | .LTrim | .RTrim | .UCase | .LCase | .Space | .Str | .Chr | .ChrW
-                | .StringOf | .Hex => {
+                | .StringOf | .Hex | .Oct | .Format => {
                     function_name(id, .Str)
                 },
                 _ => .None,
@@ -193,6 +254,22 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         "isdate" => function_name(.IsDate, .Bool),
         "isnumeric" => function_name(.IsNumeric, .Bool),
         "hex" => function_name(.Hex, .Variant),
+        "oct" => function_name(.Oct, .Variant),
+        "filter" => function_name(.Filter, .Variant),
+        "strconv" => function_name(.StrConv, .Variant),
+        "format" => function_name(.Format, .Variant),
+        "dateserial" => function_name(.DateSerial, .Date),
+        "timeserial" => function_name(.TimeSerial, .Date),
+        "year" => function_name(.Year, .Variant),
+        "month" => function_name(.Month, .Variant),
+        "day" => function_name(.Day, .Variant),
+        "hour" => function_name(.Hour, .Variant),
+        "minute" => function_name(.Minute, .Variant),
+        "second" => function_name(.Second, .Variant),
+        "weekday" => function_name(.Weekday, .Variant),
+        "dateadd" => function_name(.DateAdd, .Variant),
+        "datediff" => function_name(.DateDiff, .Variant),
+        "datepart" => function_name(.DatePart, .Variant),
         "val" => function_name(.Val, .Double),
         "strcomp" => function_name(.StrComp, .Variant),
         "cverr" => function_name(.CVErr, .Variant),
@@ -403,6 +480,64 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark:
         .IsDate => return .Bool(vba_is_date(first)),
         .IsNumeric => return .Bool(vba_is_numeric(first)),
         .Hex => return vba_hex(first)?,
+        .Oct => return vba_oct(first)?,
+        .Filter => {
+            let needle = made_text(args[1])?
+            let include = if args.len > 2 { vba_cbool(args[2])? } else { true }
+            let default_cmp: TextCompare = if limits.text_compare { .IgnoreCase } else { .Binary }
+            let cmp: TextCompare = if args.len > 3 { text_compare_of(args[3], .Filter, limits.is_script)? } else { default_cmp }
+            return vba_filter(first, text_of(args[1], needle), include, cmp)?
+        },
+        .StrConv => {
+            let conv = vba_clng(args[1])?
+            return vba_strconv(first, conv)?
+        },
+        .Format => {
+            let fmt_made = if args.len > 1 { made_text(args[1])? } else { "" }
+            let fmt: view str = if args.len > 1 { text_of(args[1], fmt_made) } else { "" }
+            return .Str(vba_format(first, fmt)?)
+        },
+        .DateSerial => {
+            return .Date(vba_date_serial(vba_clng(first)?, vba_clng(args[1])?, vba_clng(args[2])?)?)
+        },
+        .TimeSerial => {
+            return .Date(vba_time_serial(vba_clng(first)?, vba_clng(args[1])?, vba_clng(args[2])?)?)
+        },
+        .Year | .Month | .Day | .Hour | .Minute | .Second => {
+            return vba_date_component(first, id)?
+        },
+        .Weekday => {
+            let fdow = if args.len > 1 { vba_clng(args[1])? } else { 1i32 }
+            return vba_weekday(first, fdow)?
+        },
+        .DateAdd => {
+            let iv_made = made_text(first)?
+            let num = vba_cdbl(args[1])?
+            return vba_date_add(text_of(first, iv_made), num, args[2])?
+        },
+        .DateDiff => {
+            let iv_made = made_text(first)?
+            let fdow = if args.len > 3 { vba_clng(args[3])? } else { 1i32 }
+            let fwoy = if args.len > 4 { vba_clng(args[4])? } else { 1i32 }
+            return vba_date_diff(text_of(first, iv_made), args[1], args[2], fdow, fwoy)?
+        },
+        .DatePart => {
+            let iv_made = made_text(first)?
+            let fdow = if args.len > 2 { vba_clng(args[2])? } else { 1i32 }
+            let fwoy = if args.len > 3 { vba_clng(args[3])? } else { 1i32 }
+            return vba_date_part(text_of(first, iv_made), args[1], fdow, fwoy)?
+        },
+        .MidAssign => {
+            let t_made = made_text(first)?
+            let start = vba_clng(args[1])?
+            let has_len = args.len == 4
+            let length: Option<i32> = if has_len { .Some(vba_clng(args[2])?) } else { .None }
+            let repl_idx = if has_len { 3 } else { 2 }
+            let r_made = made_text(args[repl_idx])?
+            let target_s = if first is .Str(s) { s.clone() } else { t_made }
+            let repl_s = if args[repl_idx] is .Str(s) { s.clone() } else { r_made }
+            return .Str(vba_mid_assign(target_s, start, length, repl_s)?)
+        },
         .Val => {
             if first is .Null {
                 fail VbaRuntimeErr.invalid_use_of_null()

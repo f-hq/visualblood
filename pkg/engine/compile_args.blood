@@ -125,6 +125,71 @@ priv fn Compiler.emit_left_out(mut c: Compiler, param: ParamSig, v: VbaValue) ->
     if param.by_ref { c.ref_to(ready) } else { ready.reg }
 }
 
+/// Evaluates arguments for a procedure signature, packing trailing arguments into a 0-based
+/// `Variant()` array when the last parameter is `ParamArray`.
+fn Compiler.bind_sig_args(
+    mut c: Compiler,
+    m: Module,
+    callee: Option<u32>,
+    sig: ProcSig,
+    args: [u32],
+    span: Span,
+) -> Option<Vec<u16>> {
+    let pcount = sig.params.len()
+    if pcount == 0 || !sig.params[pcount - 1].is_param_array {
+        let .Some(slots) = c.order_args(m, sig.name, sig.params.view_of(), sig.infos.view_of(), args, span) else { return .None }
+        return c.bind_arg_regs(m, callee, sig.params.view_of(), slots.view_of())
+    }
+    let fixed = pcount - 1
+    for arg in args {
+        let expr = m.exprs[arg.to_u64()]
+        if expr.kind is .NamedArg { .. } {
+            c.invalid("VB2105", "named arguments are not allowed with ParamArray", expr.span)
+            return .None
+        }
+    }
+    let least: u64 = 0
+    for i in 0..fixed {
+        if !sig.params[i].is_optional {
+            least = i + 1
+        }
+    }
+    if args.len < least {
+        c.invalid("VB2105", "'${sig.name}' expects at least $least arguments, got ${args.len}", span)
+        return .None
+    }
+    let fixed_slots: Vec<Option<u32>> = []
+    for i in 0..fixed {
+        if i < args.len && !(m.exprs[args[i].to_u64()].kind is .Missing) {
+            fixed_slots.push(.Some(args[i]))
+        } else {
+            if !sig.params[i].is_optional {
+                c.invalid("VB2105", "argument ${i + 1} of '${sig.name}' is not optional", span)
+                return .None
+            }
+            fixed_slots.push(.None)
+        }
+    }
+    let .Some(regs) = c.bind_arg_regs(m, callee, sig.params.view_of()[0..fixed], fixed_slots.view_of()) else { return .None }
+    let var_regs: Vec<u16> = []
+    if args.len > fixed {
+        let tail = args[fixed..args.len]
+        for i in 0..tail.len {
+            let .Some(v) = c.bind_expr(m, tail[i], .None) else { return .None }
+            let held = c.hold(v, m, tail[i + 1..tail.len])
+            var_regs.push(c.convert(c.read_late(m, tail[i], held, tail[i + 1..tail.len]), .Variant, .None).reg)
+        }
+    }
+    let start = c.call_arg_regs.len().to_u32()
+    for r in var_regs {
+        c.call_arg_regs.push(r)
+    }
+    let arr_dst = c.temp(.Var)
+    c.emit(.MakeArray { dst: arr_dst, arg_start: start, count: var_regs.len().to_u16() })
+    regs.push(c.ref_to(Value { ty: .Variant, reg: arr_dst }))
+    .Some(move regs)
+}
+
 /// Evaluates arguments left to right into registers. `callee` has the defaults of the
 /// left-out ones.
 fn Compiler.bind_arg_regs(mut c: Compiler, m: Module, callee: Option<u32>, params: [ParamSig], args: [Option<u32>]) -> Option<Vec<u16>> {

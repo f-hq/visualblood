@@ -170,7 +170,7 @@ priv fn Compiler.symbol_type(c: Compiler, symbol: Option<Symbol>) -> ObjectType 
 }
 
 /// Public member of a class.
-priv fn Compiler.class_symbol(c: Compiler, class: u16, name: str) -> Option<Symbol> {
+fn Compiler.class_symbol(c: Compiler, class: u16, name: str) -> Option<Symbol> {
     if class.to_u64() >= c.class_modules.len() {
         return .None
     }
@@ -275,10 +275,13 @@ fn Compiler.to_object(mut c: Compiler, v: Value, class: u16, span: Span) -> Opti
         return .None
     } else if class != NO_CLASS && v.class != class && !v.is_nothing {
         if v.class != NO_CLASS {
-            c.invalid("VB2125", "type mismatch: the object is of another class", span)
-            return .None
+            if !class_is_or_implements(c.classes.view_of(), v.class, class) {
+                c.invalid("VB2125", "type mismatch: the object is of another class", span)
+                return .None
+            }
+        } else {
+            c.emit(.CheckObject { src: v.reg, class })
         }
-        c.emit(.CheckObject { src: v.reg, class })
     }
     .Some(Value { ty: .Object, reg: v.reg, class: if class != NO_CLASS { class } else { v.class } })
 }
@@ -595,6 +598,9 @@ fn Compiler.bind_member_of(
             return .None
         },
     }
+    if class != NO_CLASS && c.classes[class.to_u64()].is_interface {
+        return c.bind_late_iface(m, owner, name, args, if needs_value { .Get } else { .Call }, .None, class)
+    }
     c.bind_method(m, proc_id, name, owner, args, needs_value, want, span)
 }
 
@@ -714,13 +720,12 @@ priv fn Compiler.bind_method(
         return c.bind_default_get(m, result, args, needs_value, want, span)
     }
     let sig = c.sigs[proc_id.to_u64()].clone()
-    let .Some(slots) = c.order_args(m, name, sig.params.view_of(), sig.infos.view_of(), args, span) else { return .None }
     let is_function = c.sigs[proc_id.to_u64()].is_function
     if needs_value && !is_function {
         c.invalid("VB2107", "Sub '$name' does not return a value", span)
         return .None
     }
-    let .Some(regs) = c.bind_arg_regs(m, .Some(proc_id), sig.params.view_of(), slots.view_of()) else { return .None }
+    let .Some(regs) = c.bind_sig_args(m, .Some(proc_id), sig, args, span) else { return .None }
     let .Some(packed) = c.pack_args(m, proc_id, owner, regs.view_of()) else { return .None }
     if !needs_value {
         c.emit(.Call { proc_id, arg_start: packed.start, arg_count: packed.count, has_dst: false, dst: 0u16 })
@@ -758,7 +763,7 @@ fn Compiler.pack_args(mut c: Compiler, m: Module, proc_id: u32, owner: Receiver,
 
 /// Binds an access that finds its member at run time. Arguments come first, then the
 /// new value, and the object last, as in Excel. An empty name is the default member.
-priv fn Compiler.bind_late(
+fn Compiler.bind_late(
     mut c: Compiler,
     m: Module,
     object: Receiver,
@@ -766,6 +771,19 @@ priv fn Compiler.bind_late(
     args: [u32],
     mode: MemberMode,
     value: Option<NewValue>,
+) -> Option<Value> {
+    c.bind_late_iface(m, object, name, args, mode, value, NO_CLASS)
+}
+
+priv fn Compiler.bind_late_iface(
+    mut c: Compiler,
+    m: Module,
+    object: Receiver,
+    name: str,
+    args: [u32],
+    mode: MemberMode,
+    value: Option<NewValue>,
+    iface: u16,
 ) -> Option<Value> {
     let regs: Vec<u16> = []
     let owner: Option<Value> = .None
@@ -822,7 +840,7 @@ priv fn Compiler.bind_late(
     }
     let dst = c.temp(.Var)
     let member = if name.is_empty() { DEFAULT_NAME } else { c.member_name(name) }
-    c.emit(.CallMember { obj: found.reg, name: member, mode, arg_count: regs.len().to_u8(), dst, arg_start: start })
+    c.emit(.CallMember { obj: found.reg, name: member, mode, arg_count: regs.len().to_u8(), dst, arg_start: start, iface })
     .Some(Value { ty: .Variant, reg: dst })
 }
 
@@ -968,6 +986,10 @@ priv fn Compiler.bind_member_put(mut c: Compiler, m: Module, target: u32, class:
         return
     }
     if !c.bind_result_put(m, target, args.view_of(), value, is_set, span) {
+        if class != NO_CLASS && c.classes[class.to_u64()].is_interface {
+            let _ = c.bind_late_iface(m, whole(object), name, args.view_of(), if is_set { .Set } else { .Let }, .Some(new), class)
+            return
+        }
         c.bind_property_put(m, symbol, name, whole(object), args.view_of(), new, is_set, span)
     }
 }
@@ -1087,7 +1109,7 @@ priv fn Compiler.bind_set_element(mut c: Compiler, m: Module, v: Variable, name:
 }
 
 /// Assignment to a public variable of an object.
-priv fn Compiler.bind_field_put(
+fn Compiler.bind_field_put(
     mut c: Compiler,
     m: Module,
     object: Receiver,

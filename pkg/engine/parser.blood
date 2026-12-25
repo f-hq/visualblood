@@ -268,23 +268,47 @@ fn Parser.finish_block_item(mut p: Parser) {
 
 // ---- Names, types and literals ------------------------------------------
 
-/// Consumes a declarable or referenced name.
-fn Parser.parse_name(mut p: Parser, what: str) -> Option<str> {
+priv fn suffix_elem_kind(b: u8) -> Option<VbaArrayElemKind> {
+    match b {
+        0x25u8 => .Some(.Integer),
+        0x26u8 => .Some(.Long),
+        0x21u8 => .Some(.Single),
+        0x23u8 => .Some(.Double),
+        0x40u8 => .Some(.Currency),
+        0x24u8 => .Some(.Str),
+        0x5Eu8 => .Some(.LongLong),
+        _ => .None,
+    }
+}
+
+/// Consumes a name and separates any trailing VBA type-declaration character (`%`, `&`, `!`, `#`, `@`, `$`, `^`).
+fn Parser.parse_name_typed(mut p: Parser, what: str) -> Option<(str, Option<VbaArrayElemKind>)> {
     if p.kind() != .Ident || word_in(RESERVED_WORDS, p.word_lower()) {
         p.expected(what)
         return .None
     }
-    let name = p.toks[p.pos].lexeme.clone()
-    if is_ident_type_suffix(name.byte(name.len() - 1)) {
-        let span = p.span()
-        if p.refuse_in_script("the type character in '$name'", span) {
+    let raw = p.toks[p.pos].lexeme.clone()
+    let span = p.span()
+    let last = raw.byte(raw.len() - 1)
+    if suffix_elem_kind(last) is .Some(kind) {
+        if last == 0x5Eu8 && !p.profile.has_long_long() {
+            p.not_in_profile("type character '^'", "64-bit VBA 7", span)
             return .None
         }
-        p.unsupported("VB2902", "type-declaration character in '$name' is not supported yet", span)
-        return .None
+        if p.refuse_in_script("the type character in '$raw'", span) {
+            return .None
+        }
+        p.advance()
+        return .Some((raw[0..raw.len() - 1].clone(), .Some(kind)))
     }
     p.advance()
-    .Some(move name)
+    .Some((move raw, .None))
+}
+
+/// Consumes a declarable or referenced name.
+fn Parser.parse_name(mut p: Parser, what: str) -> Option<str> {
+    let .Some(pair) = p.parse_name_typed(what) else { return .None }
+    .Some(pair.0)
 }
 
 /// Parses an optional `As <type>`. Without one the type is Variant.
@@ -400,7 +424,7 @@ fn Parser.parse_bounds(mut p: Parser) -> Option<Vec<DimBounds>> {
 /// Parses `name[(bounds)] [As type]`.
 fn Parser.parse_var_decl(mut p: Parser) -> Option<VarDecl> {
     let span = p.span()
-    let .Some(name) = p.parse_name("a variable name") else { return .None }
+    let .Some((name, suffix_ty)) = p.parse_name_typed("a variable name") else { return .None }
     let shape: DeclShape = .Scalar
     if p.eat(.LParen) {
         if p.eat(.RParen) {
@@ -410,7 +434,16 @@ fn Parser.parse_var_decl(mut p: Parser) -> Option<VarDecl> {
             shape = .FixedArray { dims: move dims }
         }
     }
-    let .Some(ty) = p.parse_as_type() else { return .None }
+    let ty: TypeRef = if suffix_ty is .Some(kind) {
+        if p.is_word("as") {
+            p.invalid("VB2001", "cannot combine a type-declaration character with 'As'", span)
+            return .None
+        }
+        TypeRef { kind }
+    } else {
+        let .Some(t) = p.parse_as_type() else { return .None }
+        t
+    }
     .Some(VarDecl { name: move name, ty, shape, span })
 }
 
@@ -1172,6 +1205,9 @@ fn Parser.parse_stmt_inner(mut p: Parser, inline: bool) -> Option<u32> {
         if word == "err" && p.kind_at(1) == .Dot {
             return p.parse_err_stmt()
         }
+        if !p.profile.is_script() && (word == "mid" || word == "mid$") && p.kind_after_index() is .Some(.Eq) {
+            return p.parse_mid_assign()
+        }
         return p.parse_name_stmt()
     }
     if word == "dim" || word == "static" {
@@ -1336,7 +1372,7 @@ fn Parser.parse_resume(mut p: Parser) -> Option<u32> {
     p.add_stmt(.Resume { target: .Label { label: move label } }, start)
 }
 
-/// Parses `Err.Clear` or `Err.Raise number[, source][, description]`.
+/// Parses `Err.Clear` or `Err.Raise number[, source][, description]` (positional or named).
 fn Parser.parse_err_stmt(mut p: Parser) -> Option<u32> {
     let start = p.span()
     p.advance()
@@ -1349,8 +1385,38 @@ fn Parser.parse_err_stmt(mut p: Parser) -> Option<u32> {
         return .None
     }
     if p.kind_at(1) == .ColonEq {
-        p.unsupported("VB2907", "named arguments are not supported yet", start)
-        return .None
+        let number: Option<u32> = .None
+        let source: Option<u32> = .None
+        let description: Option<u32> = .None
+        loop {
+            let nspan = p.span()
+            if p.kind() != .Ident || p.kind_at(1) != .ColonEq {
+                p.invalid("VB2105", "a positional argument cannot follow a named argument", nspan)
+                return .None
+            }
+            let arg_name = ascii_lower(p.toks[p.pos].lexeme)
+            p.advance()
+            p.advance()
+            let .Some(val) = p.parse_expr() else { return .None }
+            if arg_name == "number" {
+                number = .Some(val)
+            } else if arg_name == "source" {
+                source = .Some(val)
+            } else if arg_name == "description" {
+                description = .Some(val)
+            } else {
+                p.unsupported("VB2907", "argument '$arg_name' of Err.Raise is not supported yet", nspan)
+                return .None
+            }
+            if !p.eat(.Comma) {
+                break
+            }
+        }
+        let .Some(num) = number else {
+            p.invalid("VB2105", "Err.Raise requires 'Number'", start)
+            return .None
+        }
+        return p.add_stmt(.ErrRaise { number: num, source, description }, start)
     }
     let .Some(number) = p.parse_expr() else { return .None }
     let source: Option<u32> = .None
@@ -1519,6 +1585,27 @@ fn Parser.kind_after_parens(p: Parser, at: u64) -> Option<TokenKind> {
         i = i + 1
     }
     .None
+}
+
+/// Parses `Mid(target, start[, length]) = value` or `Mid$(target, start[, length]) = value`.
+fn Parser.parse_mid_assign(mut p: Parser) -> Option<u32> {
+    let start = p.span()
+    p.advance()
+    let args: Vec<u32> = []
+    if !p.parse_paren_args(mut args) {
+        return .None
+    }
+    if !p.eat(.Eq) {
+        p.expected("'='")
+        return .None
+    }
+    let .Some(value) = p.parse_expr() else { return .None }
+    if args.len() < 2 || args.len() > 3 {
+        p.invalid("VB2105", "'Mid' statement takes 2 or 3 arguments", start)
+        return .None
+    }
+    let length: Option<u32> = if args.len() == 3 { .Some(args[2]) } else { .None }
+    p.add_stmt(.MidAssign { target: args[0], start: args[1], length, value }, start)
 }
 
 /// Parses `name(index) = expr`.
@@ -1693,9 +1780,13 @@ fn Parser.parse_with(mut p: Parser) -> Option<u32> {
 fn Parser.parse_const_list(mut p: Parser, mut decls: Vec<ConstDecl>) -> bool {
     loop {
         let span = p.span()
-        let .Some(name) = p.parse_name("a constant name") else { return false }
-        let ty: Option<VbaArrayElemKind> = .None
+        let .Some((name, suffix_ty)) = p.parse_name_typed("a constant name") else { return false }
+        let ty: Option<VbaArrayElemKind> = suffix_ty
         if p.is_word("as") {
+            if suffix_ty.is_some() {
+                p.invalid("VB2001", "cannot combine a type-declaration character with 'As'", span)
+                return false
+            }
             let .Some(declared) = p.parse_as_type() else { return false }
             if declared.kind == .Object {
                 p.invalid("VB2001", "a constant cannot be an object", span)
@@ -2048,7 +2139,6 @@ fn Parser.parse_select(mut p: Parser) -> Option<u32> {
 /// Parses `Attribute name[.member] = literal[, literal]`. The module name and the
 /// special members of a class are kept; the rest is metadata of the VBA editor.
 fn Parser.parse_attribute(mut p: Parser) {
-    let start = p.span()
     p.advance()
     let is_vb_name = p.is_word("vb_name")
     let is_predeclared = p.is_class && p.is_word("vb_predeclaredid")
@@ -2085,7 +2175,7 @@ fn Parser.parse_attribute(mut p: Parser) {
         p.module.enum_member = owner.clone()
     }
     if is_predeclared && p.is_word("true") {
-        p.unsupported("VB2924", "classes with a default instance are not supported yet", start)
+        p.module.predeclared = true
     }
     if is_vb_name {
         p.module.vb_name = decode_string_literal(p.toks[p.pos].lexeme)
@@ -2147,12 +2237,19 @@ fn Parser.parse_option(mut p: Parser) {
         p.skip_stmt()
         return
     }
-    if p.is_word("private") {
-        let shown = p.toks[p.pos].lexeme.clone()
-        p.unsupported("VB2913", "'Option $shown' is not supported yet", start)
-    } else {
-        p.expected("'Explicit', 'Base' or 'Compare'")
+    if p.eat_word("private") {
+        if p.has_procedures() {
+            p.invalid("VB2006", "'Option Private Module' must come before the first procedure", start)
+        }
+        if !p.eat_word("module") {
+            p.expected("'Module'")
+            p.skip_stmt()
+            return
+        }
+        p.module.option_private = true
+        return
     }
+    p.expected("'Explicit', 'Base', 'Compare' or 'Private'")
     p.skip_stmt()
 }
 
@@ -2186,22 +2283,36 @@ priv fn Parser.parse_param_list(mut p: Parser, mut params: Vec<ParamDecl>) -> bo
         if (p.is_word("optional") || p.is_word("paramarray")) && p.refuse_in_script("'${p.toks[p.pos].lexeme}'", span) {
             return false
         }
-        if p.is_word("paramarray") {
-            p.unsupported("VB2914", "ParamArray parameters are not supported yet", span)
-            return false
-        }
-        let is_optional = p.eat_word("optional")
+        let is_param_array = p.eat_word("paramarray")
+        let is_optional = if is_param_array { false } else { p.eat_word("optional") }
         // A parameter without a keyword is ByRef.
-        let by_ref = !p.eat_word("byval")
-        let _ = by_ref && p.eat_word("byref")
+        let by_ref = if is_param_array { true } else { !p.eat_word("byval") }
+        let _ = !is_param_array && by_ref && p.eat_word("byref")
         let name_span = p.span()
-        let .Some(name) = p.parse_name("a parameter name") else { return false }
+        let .Some((name, suffix_ty)) = p.parse_name_typed("a parameter name") else { return false }
         let is_array = p.kind() == .LParen && p.kind_at(1) == .RParen
         if is_array {
             p.advance()
             p.advance()
         }
-        let .Some(ty) = p.parse_param_type() else { return false }
+        if is_param_array && !is_array {
+            p.invalid("VB2012", "ParamArray parameter '$name' must be an array", name_span)
+            return false
+        }
+        let ty: TypeRef = if suffix_ty is .Some(kind) {
+            if p.is_word("as") {
+                p.invalid("VB2001", "cannot combine a type-declaration character with 'As'", name_span)
+                return false
+            }
+            TypeRef { kind }
+        } else {
+            let .Some(t) = p.parse_param_type() else { return false }
+            t
+        }
+        if is_param_array && ty.kind != .Variant {
+            p.invalid("VB2012", "ParamArray parameter '$name' must be Variant", name_span)
+            return false
+        }
         let default: Option<u32> = .None
         if is_optional && p.eat(.Eq) {
             default = p.parse_expr()
@@ -2209,7 +2320,7 @@ priv fn Parser.parse_param_list(mut p: Parser, mut params: Vec<ParamDecl>) -> bo
                 return false
             }
         }
-        if is_array && !p.profile.is_script() && (!by_ref || is_optional) {
+        if is_array && !is_param_array && !p.profile.is_script() && (!by_ref || is_optional) {
             p.invalid("VB2012", "array parameter '$name' must be ByRef, and not Optional", name_span)
         }
         params.push(ParamDecl {
@@ -2218,9 +2329,14 @@ priv fn Parser.parse_param_list(mut p: Parser, mut params: Vec<ParamDecl>) -> bo
             by_ref,
             is_array: is_array && !p.profile.is_script(),
             is_optional,
+            is_param_array,
             default,
             span: name_span,
         })
+        if is_param_array && p.kind() == .Comma {
+            p.invalid("VB2012", "ParamArray parameter must be the last parameter", name_span)
+            return false
+        }
         if !p.eat(.Comma) {
             break
         }
@@ -2243,15 +2359,33 @@ fn Parser.parse_proc(mut p: Parser, is_public: bool, start: Span) {
         is_function = p.is_word("get")
         p.advance()
     }
-    let name = p.parse_name("a procedure name") ?? ""
+    let name_pair = p.parse_name_typed("a procedure name")
+    let name = ""
+    let name_suffix: Option<VbaArrayElemKind> = .None
+    if name_pair is .Some(pair) {
+        name = pair.0.clone()
+        name_suffix = pair.1
+    }
     let params: Vec<ParamDecl> = []
     let return_type: Option<TypeRef> = .None
     p.in_property_put = is_property && !is_function
     if name.is_empty() || !p.parse_params(mut params) {
         p.skip_stmt()
     } else {
+        if name_suffix is .Some(kind) && !is_function {
+            p.invalid("VB2001", "a Sub or Property Let/Set cannot have a type-declaration character", start)
+        }
         if is_function {
-            return_type = p.parse_as_type()
+            if name_suffix is .Some(kind) {
+                if p.is_word("as") {
+                    p.invalid("VB2001", "cannot combine a type-declaration character with 'As'", start)
+                    p.skip_stmt()
+                } else {
+                    return_type = .Some(TypeRef { kind })
+                }
+            } else {
+                return_type = p.parse_as_type()
+            }
             if return_type is .Some(found) && p.kind() == .LParen && p.kind_at(1) == .RParen {
                 p.advance()
                 p.advance()
@@ -2408,7 +2542,25 @@ fn Parser.parse_module_item(mut p: Parser) {
         p.parse_declare(is_public, start)
         return
     }
-    if word_in(" implements ", word) || first == "version" || word_in(DEF_TYPE_WORDS, word) {
+    if word == "implements" {
+        if !p.is_class {
+            p.invalid("VB2009", "'Implements' is only valid in a class module", start)
+            p.skip_line()
+            return
+        }
+        if p.has_procedures() {
+            p.invalid("VB2006", "'Implements' must come before the first procedure", start)
+        }
+        p.advance()
+        let .Some(iface_name) = p.parse_name("an interface class name") else {
+            p.skip_line()
+            return
+        }
+        p.module.implements.push(move iface_name)
+        p.finish_stmt()
+        return
+    }
+    if first == "version" || word_in(DEF_TYPE_WORDS, word) {
         p.unsupported("VB2915", "'${p.toks[p.pos].lexeme}' at module level is not supported yet", start)
     } else {
         p.expected("a declaration")

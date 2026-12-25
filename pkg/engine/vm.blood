@@ -2066,6 +2066,431 @@ priv fn run_array_loop(
     (top, live_bytes, steps, pc)
 }
 
+/// Focused inner loop for 1-D packed `Byte()` array loops.
+/// Keeps `HotByteArray` isolated from `Vm.run_fast` and `run_array_loop` so Long/object/string
+/// loops pay zero extra register pressure. Always flushes `hot` before returning.
+@overflow(wrap)
+@inline(never)
+priv fn run_byte_array_loop(
+    mut longs: [i32],
+    mut bools: [bool],
+    mut doubles: [f64],
+    mut refs: [VarRef],
+    mut frames: [Frame],
+    mut vars: Vec<VbaValue>,
+    code: [Instr],
+    args: [u16],
+    shapes: [FrameShape],
+    max_steps: u64,
+    max_bytes: u64,
+    max_frames: u64,
+    top_in: u64,
+    live_in: u64,
+    steps_in: u64,
+    pc_in: u64,
+    ns: u64,
+    nv: u64,
+    init_slot: u64,
+) -> (u64, u64, u64, u64) {
+    let top = top_in
+    let live_bytes = live_in
+    let steps = steps_in
+    let pc = pc_in
+    let shape = shapes[frames[top].proc_id.to_u64()]
+    let bl = frames[top].bases.longs
+    let bb = frames[top].bases.bools
+    let bv = frames[top].bases.vars
+    let hot = HotByteArray.empty()
+    if !hot.checkout(mut vars, init_slot) {
+        return (top, live_bytes, steps, pc)
+    }
+
+    while steps < max_steps {
+        steps = steps + 1
+        pc = pc + 1
+        let exit: FastExit = match code[pc - 1] {
+            .ConstLong { dst, val } => {
+                longs[bl + dst.to_u64()] = val
+                continue
+            },
+            .ConstByte { dst, val } => {
+                let to = bv + dst.to_u64()
+                if is_simple(vars[to]) {
+                    vars[to] = .Byte(val)
+                    continue
+                }
+                .Stop
+            },
+            .ConstBool { dst, val } => {
+                bools[bb + dst.to_u64()] = val
+                continue
+            },
+            .MoveLong { dst, src } => {
+                longs[bl + dst.to_u64()] = longs[bl + src.to_u64()]
+                continue
+            },
+            .MoveBool { dst, src } => {
+                bools[bb + dst.to_u64()] = bools[bb + src.to_u64()]
+                continue
+            },
+            .AddLong { dst, lhs, rhs } => {
+                let r = longs[bl + lhs.to_u64()].to_i64() + longs[bl + rhs.to_u64()].to_i64()
+                if fits_long(r) {
+                    longs[bl + dst.to_u64()] = r.to_i32()
+                    continue
+                }
+                .Stop
+            },
+            .SubLong { dst, lhs, rhs } => {
+                let r = longs[bl + lhs.to_u64()].to_i64() - longs[bl + rhs.to_u64()].to_i64()
+                if fits_long(r) {
+                    longs[bl + dst.to_u64()] = r.to_i32()
+                    continue
+                }
+                .Stop
+            },
+            .MulLong { dst, lhs, rhs } => {
+                let r = longs[bl + lhs.to_u64()].to_i64() * longs[bl + rhs.to_u64()].to_i64()
+                if fits_long(r) {
+                    longs[bl + dst.to_u64()] = r.to_i32()
+                    continue
+                }
+                .Stop
+            },
+            .AddLongImm { dst, src, imm } => {
+                let r = longs[bl + src.to_u64()].to_i64() + imm.to_i64()
+                if fits_long(r) {
+                    longs[bl + dst.to_u64()] = r.to_i32()
+                    continue
+                }
+                .Stop
+            },
+            .MulLongImm { dst, src, imm } => {
+                let r = longs[bl + src.to_u64()].to_i64() * imm.to_i64()
+                if fits_long(r) {
+                    longs[bl + dst.to_u64()] = r.to_i32()
+                    continue
+                }
+                .Stop
+            },
+            .ModLongImm { dst, src, imm } => {
+                longs[bl + dst.to_u64()] = longs[bl + src.to_u64()] % imm
+                continue
+            },
+            .AndLong { dst, lhs, rhs } => {
+                longs[bl + dst.to_u64()] = longs[bl + lhs.to_u64()] & longs[bl + rhs.to_u64()]
+                continue
+            },
+            .OrLong { dst, lhs, rhs } => {
+                longs[bl + dst.to_u64()] = longs[bl + lhs.to_u64()] | longs[bl + rhs.to_u64()]
+                continue
+            },
+            .XorLong { dst, lhs, rhs } => {
+                longs[bl + dst.to_u64()] = longs[bl + lhs.to_u64()] ^ longs[bl + rhs.to_u64()]
+                continue
+            },
+            .Jump { target } => {
+                pc = target.to_u64()
+                continue
+            },
+            .JumpIfFalse { cond, target } => {
+                if !bools[bb + cond.to_u64()] {
+                    pc = jump_to(target)
+                }
+                continue
+            },
+            .JumpUnlessLt { lhs, rhs, target } => {
+                if longs[bl + lhs.to_u64()] >= longs[bl + rhs.to_u64()] {
+                    pc = jump_to(target)
+                }
+                continue
+            },
+            .JumpUnlessLe { lhs, rhs, target } => {
+                if longs[bl + lhs.to_u64()] > longs[bl + rhs.to_u64()] {
+                    pc = jump_to(target)
+                }
+                continue
+            },
+            .JumpUnlessEq { lhs, rhs, target } => {
+                if longs[bl + lhs.to_u64()] != longs[bl + rhs.to_u64()] {
+                    pc = jump_to(target)
+                }
+                continue
+            },
+            .JumpUnlessNe { lhs, rhs, target } => {
+                if longs[bl + lhs.to_u64()] == longs[bl + rhs.to_u64()] {
+                    pc = jump_to(target)
+                }
+                continue
+            },
+            .NextLong { counter, limit, step, target } => {
+                let r = longs[bl + counter.to_u64()].to_i64() + step.to_i64()
+                if fits_long(r) {
+                    longs[bl + counter.to_u64()] = r.to_i32()
+                    if loop_goes_on(r, step, longs[bl + limit.to_u64()]) {
+                        pc = jump_to(target)
+                    }
+                    continue
+                }
+                .Stop
+            },
+            .LoadElem { dst, array, index, rank, ty } => {
+                if rank == 1u8 && ty == .Byte {
+                    if array_home(frames, refs, top, array) is .Some(slot) {
+                        let idx = longs[bl + index.to_u64()]
+                        if slot == hot.slot || hot.checkout(mut vars, slot) {
+                            if idx >= hot.lo && idx <= hot.hi {
+                                let to = bv + dst.to_u64()
+                                if is_simple(vars[to]) {
+                                    vars[to] = .Byte(hot.data[(idx.to_i64() - hot.lo.to_i64()).to_u64()])
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                .Stop
+            },
+            .StoreElem { array, index, rank, src, ty } => {
+                if rank == 1u8 && ty == .Byte {
+                    if array_home(frames, refs, top, array) is .Some(slot) {
+                        let idx = longs[bl + index.to_u64()]
+                        if vars[bv + src.to_u64()] is .Byte(bval) {
+                            if slot == hot.slot || hot.checkout(mut vars, slot) {
+                                if idx >= hot.lo && idx <= hot.hi {
+                                    hot.data[(idx.to_i64() - hot.lo.to_i64()).to_u64()] = bval
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                .Stop
+            },
+            .RefElem { dst, array, index, rank } => {
+                if rank == 1u8 {
+                    let from = bl + index.to_u64()
+                    let whole: Option<VarRef> = match array.scope {
+                        .Local => .Some(VarRef { loc: RefLocation.local(top.to_u32(), frames[top].generation, array.index), ty: .Variant }),
+                        .Global => .Some(VarRef { loc: RefLocation.local(0u32, frames[0].generation, array.index), ty: .Variant }),
+                        .Reference => .Some(refs[frames[top].bases.refs + array.index.to_u64()]),
+                        .Field => .None,
+                    }
+                    if whole is .Some(r) {
+                        if target_bases(frames, top, r) is .Some(b) {
+                            let slot = b.vars + r.loc.slot.to_u64()
+                            let idx = longs[from]
+                            if slot == hot.slot || hot.checkout(mut vars, slot) {
+                                if idx >= hot.lo && idx <= hot.hi {
+                                    let at = (idx.to_i64() - hot.lo.to_i64()).to_u32()
+                                    let loc = RefLocation { depth: 1u8, path: [at, 0u32, 0u32], ..r.loc }
+                                    refs[frames[top].bases.refs + dst.to_u64()] = VarRef { loc, ty: .Byte }
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                .Stop
+            },
+            .LoadRef { dst, src, ty } => {
+                let r = refs[frames[top].bases.refs + src.to_u64()]
+                let owner = r.loc.owner_frame.to_u64()
+                if r.ty == ty && r.object.is_nothing() && owner <= top && frames[owner].generation == r.loc.generation {
+                    let b = frames[owner].bases
+                    if r.loc.depth == 0u8 {
+                        let slot = r.loc.slot.to_u64()
+                        match ty {
+                            .Long | .Integer => {
+                                longs[bl + dst.to_u64()] = longs[b.longs + slot]
+                                continue
+                            },
+                            .Bool => {
+                                bools[bb + dst.to_u64()] = bools[b.bools + slot]
+                                continue
+                            },
+                            _ => {},
+                        }
+                    } else if r.loc.depth == 1u8 && ty == .Byte {
+                        let slot = b.vars + r.loc.slot.to_u64()
+                        let at = r.loc.path[0].to_u64()
+                        let to = bv + dst.to_u64()
+                        if slot == hot.slot && at < hot.data.len() && is_simple(vars[to]) {
+                            vars[to] = .Byte(hot.data[at])
+                            continue
+                        }
+                    }
+                }
+                .Stop
+            },
+            .StoreRef { dst, src, ty } => {
+                let r = refs[frames[top].bases.refs + dst.to_u64()]
+                let owner = r.loc.owner_frame.to_u64()
+                if r.ty == ty && r.object.is_nothing() && owner <= top && frames[owner].generation == r.loc.generation {
+                    let b = frames[owner].bases
+                    if r.loc.depth == 0u8 {
+                        let slot = r.loc.slot.to_u64()
+                        match ty {
+                            .Long | .Integer => {
+                                longs[b.longs + slot] = longs[bl + src.to_u64()]
+                                continue
+                            },
+                            .Bool => {
+                                bools[b.bools + slot] = bools[bb + src.to_u64()]
+                                continue
+                            },
+                            _ => {},
+                        }
+                    } else if r.loc.depth == 1u8 && ty == .Byte {
+                        let slot = b.vars + r.loc.slot.to_u64()
+                        let at = r.loc.path[0].to_u64()
+                        if slot == hot.slot && at < hot.data.len() {
+                            if vars[bv + src.to_u64()] is .Byte(bval) {
+                                hot.data[at] = bval
+                                continue
+                            }
+                        }
+                    }
+                }
+                .Stop
+            },
+            .RedimArray { array, first, rank, preserve, .. } => {
+                if preserve && rank == 1u8 {
+                    if array_home(frames, refs, top, array) is .Some(slot) {
+                        if slot == hot.slot {
+                            hot.flush(mut vars)
+                        }
+                        let from = bl + first.to_u64()
+                        if redim_preserve_1d(mut vars[slot], longs[from], longs[from + 1], live_bytes, max_bytes) is .Some(live) {
+                            live_bytes = live
+                            continue
+                        }
+                    }
+                }
+                .Stop
+            },
+            .ToVar { .. } | .FromVar { .. } | .MoveVar { .. } | .BinaryVar { .. } | .CompareVar { .. } | .TruthVar { .. } | .ConstEmpty { .. } => {
+                let b = Bases { longs: bl, bools: bb, vars: bv, ..frames[top].bases }
+                if quick_variant(code[pc - 1], mut vars, b, mut longs, mut bools, mut doubles) {
+                    continue
+                }
+                .Stop
+            },
+            .Call { proc_id, arg_start, has_dst, dst, .. } => {
+                let callee = shapes[proc_id.to_u64()]
+                let nl = bl + shape.longs.to_u64()
+                let nb = bb + shape.bools.to_u64()
+                let cur_b = frames[top].bases
+                let nr = cur_b.refs + shape.refs.to_u64()
+                let first = arg_start.to_u64()
+                let is_open = top + 1 <= max_frames && top + 1 < frames.len &&
+                    callee.bytes.to_u64() <= max_bytes && live_bytes <= max_bytes - callee.bytes.to_u64() &&
+                    nl + callee.longs.to_u64() <= longs.len && nb + callee.bools.to_u64() <= bools.len
+                if is_open && callee.kind == .NumericFrame {
+                    let count = callee.params.to_u64()
+                    for i in 0..count {
+                        longs[nl + i] = longs[bl + args[first + i].to_u64()]
+                    }
+                    for i in count..callee.longs.to_u64() {
+                        longs[nl + i] = 0i32
+                    }
+                    if callee.bools > 0u16 {
+                        for i in 0..callee.bools.to_u64() {
+                            bools[nb + i] = false
+                        }
+                    }
+                } else if is_open && callee.kind == .FastFrame && callee.ref_pos != NO_SINGLE_REF && nr + 1 <= refs.len {
+                    let count = callee.params.to_u64()
+                    let ref_idx = callee.ref_pos.to_u64()
+                    let li: u64 = 0
+                    for i in 0..count {
+                        let reg = args[first + i].to_u64()
+                        if i == ref_idx {
+                            refs[nr] = refs[cur_b.refs + reg]
+                        } else {
+                            longs[nl + li] = longs[bl + reg]
+                            li = li + 1
+                        }
+                    }
+                    if li < callee.longs.to_u64() {
+                        for i in li..callee.longs.to_u64() {
+                            longs[nl + i] = 0i32
+                        }
+                    }
+                    if callee.bools > 0u16 {
+                        for i in 0..callee.bools.to_u64() {
+                            bools[nb + i] = false
+                        }
+                    }
+                } else {
+                    is_open = false
+                }
+                if is_open {
+                    frames[top].ip = pc.to_u32()
+                    top = top + 1
+                    frames[top] = Frame {
+                        proc_id,
+                        ip: callee.entry,
+                        generation: (steps & 0xFFFF_FFFF).to_u32(),
+                        has_dst,
+                        dst,
+                        bases: Bases {
+                            longs: nl,
+                            bools: nb,
+                            doubles: cur_b.doubles,
+                            strs: ns,
+                            vars: nv,
+                            refs: nr,
+                        },
+                        errors: FrameErrorState.new(),
+                    }
+                    live_bytes = live_bytes + callee.bytes.to_u64()
+                    shape = callee
+                    bl = nl
+                    bb = nb
+                    bv = nv
+                    pc = callee.entry.to_u64()
+                    continue
+                }
+                .Stop
+            },
+            .ReturnLong { src } => {
+                if top > 1 && !frames[top].errors.in_handler && (shape.kind == .NumericFrame || shape.kind == .FastFrame) {
+                    if frames[top].has_dst {
+                        let to = frames[top - 1].bases.longs + frames[top].dst.to_u64()
+                        longs[to] = longs[bl + src.to_u64()]
+                    }
+                    .Leave
+                } else {
+                    .Stop
+                }
+            },
+            .ReturnVoid => {
+                if top > 1 && !frames[top].errors.in_handler && (shape.kind == .NumericFrame || shape.kind == .FastFrame) {
+                    .Leave
+                } else {
+                    .Stop
+                }
+            },
+            _ => .Stop,
+        }
+        if exit is .Stop {
+            steps = steps - 1
+            pc = pc - 1
+            break
+        }
+        live_bytes = live_bytes - shape.bytes.to_u64()
+        top = top - 1
+        shape = shapes[frames[top].proc_id.to_u64()]
+        bl = frames[top].bases.longs
+        bb = frames[top].bases.bools
+        bv = frames[top].bases.vars
+        pc = frames[top].ip.to_u64()
+    }
+    hot.flush_if_active(mut vars)
+    (top, live_bytes, steps, pc)
+}
+
 /// Executes instructions until one needs `step`. That one is neither counted nor
 /// started. Every register index is still bounds-checked, and Long arithmetic is
 /// done in 64 bits and range-checked, so wrapping never changes a result here.
@@ -2667,6 +3092,27 @@ priv fn Vm.run_fast(mut vm: Vm, prog: Program, linked: Linked) {
                             bd = frames[top].bases.doubles
                             continue
                         }
+                    } else if rank == 1u8 && ty == .Byte {
+                        if load_byte_1d(vm.vars[slot], longs[from]) is .Some(bval) {
+                            let to = frames[top].bases.vars + dst.to_u64()
+                            if is_simple(vm.vars[to]) {
+                                vm.vars[to] = .Byte(bval)
+                                let done = run_byte_array_loop(
+                                    mut longs, mut bools, mut doubles, mut refs, mut frames, mut vm.vars,
+                                    code, args, shapes, max_steps, max_bytes, max_frames,
+                                    top, live_bytes, steps, pc, vm.strs.len(), vm.vars.len(), slot,
+                                )
+                                top = done.0
+                                live_bytes = done.1
+                                steps = done.2
+                                pc = done.3
+                                shape = shapes[frames[top].proc_id.to_u64()]
+                                bl = frames[top].bases.longs
+                                bb = frames[top].bases.bools
+                                bd = frames[top].bases.doubles
+                                continue
+                            }
+                        }
                     } else if offset_in(vm.vars[slot], longs[from..from + rank.to_u64()]) is .Some(at) {
                         match ty {
                             .Long | .Integer => if long_at(vm.vars[slot], at) is .Some(n) {
@@ -2680,6 +3126,13 @@ priv fn Vm.run_fast(mut vm: Vm, prog: Program, linked: Linked) {
                             .Bool => if bool_at(vm.vars[slot], at) is .Some(x) {
                                 bools[bb + dst.to_u64()] = x
                                 continue
+                            },
+                            .Byte => if byte_at(vm.vars[slot], at) is .Some(bval) {
+                                let to = frames[top].bases.vars + dst.to_u64()
+                                if is_simple(vm.vars[to]) {
+                                    vm.vars[to] = .Byte(bval)
+                                    continue
+                                }
                             },
                             _ => {},
                         }
@@ -2707,12 +3160,36 @@ priv fn Vm.run_fast(mut vm: Vm, prog: Program, linked: Linked) {
                             bd = frames[top].bases.doubles
                             continue
                         }
+                    } else if rank == 1u8 && ty == .Byte {
+                        if vm.vars[frames[top].bases.vars + src.to_u64()] is .Byte(bval) {
+                            if store_byte_1d(mut vm.vars[slot], longs[from], bval) {
+                                let done = run_byte_array_loop(
+                                    mut longs, mut bools, mut doubles, mut refs, mut frames, mut vm.vars,
+                                    code, args, shapes, max_steps, max_bytes, max_frames,
+                                    top, live_bytes, steps, pc, vm.strs.len(), vm.vars.len(), slot,
+                                )
+                                top = done.0
+                                live_bytes = done.1
+                                steps = done.2
+                                pc = done.3
+                                shape = shapes[frames[top].proc_id.to_u64()]
+                                bl = frames[top].bases.longs
+                                bb = frames[top].bases.bools
+                                bd = frames[top].bases.doubles
+                                continue
+                            }
+                        }
                     } else if offset_in(vm.vars[slot], longs[from..from + rank.to_u64()]) is .Some(at) {
                         let is_done = match ty {
                             .Long => put_long_at(mut vm.vars[slot], at, longs[bl + src.to_u64()]),
                             .Integer => put_number(mut vm.vars[slot], at, .Integer(longs[bl + src.to_u64()].to_i16())),
                             .Double => put_double_at(mut vm.vars[slot], at, doubles[bd + src.to_u64()]),
                             .Bool => put_number(mut vm.vars[slot], at, .Bool(bools[bb + src.to_u64()])),
+                            .Byte => if vm.vars[frames[top].bases.vars + src.to_u64()] is .Byte(bval) {
+                                put_byte_at(mut vm.vars[slot], at, bval)
+                            } else {
+                                false
+                            },
                             _ => false,
                         }
                         if is_done {
