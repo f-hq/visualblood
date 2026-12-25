@@ -53,7 +53,7 @@ When asking, show the exact proposed name or signature, say whether a Microsoft 
 - **Canonical repository and releases:** `https://github.com/f-hq/visualblood` (`v0.1.0` live; `.github/workflows/release.yml` publishes release assets and OIDC-trusted packages on `release: [published]`, environment `release`).
 - **Reserved GitHub org:** `https://github.com/visualblood` (defensive brand reserve; active development stays under `f-hq/visualblood`).
 - **Web playground:** `https://vb.f-office.org` (Cloudflare Pages).
-- **crates.io:** `visualblood` (`https://crates.io/crates/visualblood`, claimed at `0.1.0`).
-- **npm:** `visualblood` (layout in `bindings/wasm/`, `0.1.0`, OIDC trusted publishing via `release.yml` / `release`).
+- **crates.io:** `visualblood` (`https://crates.io/crates/visualblood`, live at `0.1.0`, OIDC trusted publishing enabled for `f-hq/visualblood` / `release.yml` / `release`).
+- **npm:** `visualblood` (`https://www.npmjs.com/package/visualblood`, live at `0.1.0`, OIDC trusted publishing enabled for `f-hq/visualblood` / `release.yml` / `release`).
 - **Skipped for now:** PyPI (no Python package planned) and NuGet.
 
