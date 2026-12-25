@@ -33,7 +33,7 @@ pub fn bank_of(ty: VbaArrayElemKind) -> RegKind {
         .Bool => .Bool,
         .Str => .Str,
         .Double => .Double,
-        .Variant | .Object | .LongLong | .Single => .Var,
+        .Variant | .Object | .LongLong | .Single | .Byte | .Currency | .Date | .Udt => .Var,
     }
 }
 
@@ -44,7 +44,7 @@ pub fn return_kind_of(ty: VbaArrayElemKind) -> ReturnKind {
         .Bool => .Bool,
         .Str => .Str,
         .Double => .Double,
-        .Variant | .Object | .LongLong | .Single => .Var,
+        .Variant | .Object | .LongLong | .Single | .Byte | .Currency | .Date | .Udt => .Var,
     }
 }
 
@@ -135,6 +135,7 @@ pub struct BuiltinCall {
     pub banks: [TextBank; 3] = [.Variant, .Variant, .Variant],
     pub dst: u16,
     pub arg_start: u32,
+    pub text_compare: bool = false,
 }
 
 /// Bank of argument `i`. The ones behind the third are always Variants.
@@ -172,9 +173,9 @@ pub enum Instr {
     AndBool { dst: u16, lhs: u16, rhs: u16 },
     OrBool { dst: u16, lhs: u16, rhs: u16 },
     ConcatStr { dst: u16, lhs: u16, rhs: u16 },
-    CmpStr { op: BinaryOp, dst: u16, lhs: u16, rhs: u16 },
+    CmpStr { op: BinaryOp, dst: u16, lhs: u16, rhs: u16, text_compare: bool = false },
     /// Comparison with a text of `string_consts`.
-    CmpStrConst { op: BinaryOp, dst: u16, lhs: u16, const_id: u32 },
+    CmpStrConst { op: BinaryOp, dst: u16, lhs: u16, const_id: u32, text_compare: bool = false },
     /// `CLng` of a String, or an implicit conversion to Long.
     StrToLong { dst: u16, src: u16 },
     DivLong { dst: u16, lhs: u16, rhs: u16 },
@@ -193,6 +194,19 @@ pub enum Instr {
     ConstEmpty { dst: u16 },
     ConstLongLong { dst: u16, val: i64 },
     ConstSingle { dst: u16, val: f32 },
+    ConstByte { dst: u16, val: u8 },
+    ConstCurrency { dst: u16, raw: i64 },
+    ConstDate { dst: u16, serial: f64 },
+    /// Instantiates a default-initialized UDT record into Var register `dst`.
+    NewUdt { dst: u16, udt: u16 },
+    /// Loads a nested UDT field path stored in `call_arg_regs[arg_start..arg_start+depth]`.
+    LoadUdtPath { dst: u16, root: ArrayId, arg_start: u32, depth: u8, ty: VbaArrayElemKind },
+    /// Stores a value into a nested UDT field path stored in `call_arg_regs[arg_start..arg_start+depth]`.
+    StoreUdtPath { root: ArrayId, arg_start: u32, depth: u8, src: u16, ty: VbaArrayElemKind },
+    /// Loads an element from an array inside a UDT field path.
+    LoadUdtElem { dst: u16, root: ArrayId, arg_start: u32, depth: u8, index: u16, rank: u8, ty: VbaArrayElemKind },
+    /// Stores an element into an array inside a UDT field path.
+    StoreUdtElem { root: ArrayId, arg_start: u32, depth: u8, index: u16, rank: u8, src: u16, ty: VbaArrayElemKind },
     /// Whole-number arithmetic on Var registers that hold LongLong values.
     BinaryLongLong { op: BinaryOp, dst: u16, lhs: u16, rhs: u16 },
     ConstNull { dst: u16 },
@@ -205,7 +219,7 @@ pub enum Instr {
     FromVar { dst: u16, src: u16, ty: VbaArrayElemKind },
     BinaryVar { op: BinaryOp, dst: u16, lhs: u16, rhs: u16 },
     /// Leaves a Variant, because comparing Null gives Null.
-    CompareVar { op: BinaryOp, mode: CompareMode, dst: u16, lhs: u16, rhs: u16 },
+    CompareVar { op: BinaryOp, mode: CompareMode, dst: u16, lhs: u16, rhs: u16, text_compare: bool = false },
     NotVar { dst: u16, src: u16 },
     /// Condition value of a Variant. Null counts as False.
     TruthVar { dst: u16, src: u16 },
@@ -444,6 +458,12 @@ pub struct ProcCode {
     pub single_regs: Vec<u16> = [],
     /// Var registers of type LongLong, which start as 0.
     pub long_long_regs: Vec<u16> = [],
+    /// Var registers of type Byte, Currency, Date that start at their zero value.
+    pub byte_regs: Vec<u16> = [],
+    pub currency_regs: Vec<u16> = [],
+    pub date_regs: Vec<u16> = [],
+    /// Var registers of type UDT `(reg, udt_id)` initialized on frame entry.
+    pub udt_regs: Vec<(u16, u16)> = [],
     /// Order in which variables release their objects. The rest follows.
     pub cleanup: Vec<u16> = [],
 }
@@ -527,6 +547,25 @@ pub struct ModuleInfo {
     pub is_class: bool,
 }
 
+/// Compiled field descriptor for a `Type ... End Type` record.
+@derive(Eq, Show)
+pub struct UdtFieldInfo {
+    pub name: str,
+    pub ty: VbaArrayElemKind,
+    /// Index into `Program.udts` when `ty == .Udt`, else `NO_CLASS`.
+    pub udt_id: u16 = NO_CLASS,
+    /// Fixed array bounds when the field is a fixed array; empty for scalar or dynamic.
+    pub dims: Vec<Bounds> = [],
+    pub is_dynamic_array: bool = false,
+}
+
+/// Compiled layout of a `Type ... End Type` record.
+@derive(Eq, Show)
+pub struct UdtInfo {
+    pub name: str,
+    pub fields: Vec<UdtFieldInfo>,
+}
+
 /// Immutable compiled program owned by the engine.
 @derive(Eq, Show)
 pub struct Program {
@@ -537,6 +576,7 @@ pub struct Program {
     pub entry_proc: Option<u32>,
     pub modules: Vec<ModuleInfo> = [],
     pub classes: Vec<ClassInfo> = [],
+    pub udts: Vec<UdtInfo> = [],
     /// Names that late-bound calls use. No two differ only by case.
     pub member_names: Vec<str> = [],
     /// Registers and arrays of the module-level variables. It has no code to run.

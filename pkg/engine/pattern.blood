@@ -47,15 +47,24 @@ priv struct ListMatch {
 /// Matches `s` against `pattern`. A bad list raises Error 93 once a unit has to match it.
 /// The match may take `max_work` steps.
 fn vba_like(s: [u8], pattern: [u8], max_work: u64) -> bool fails { VbaRuntimeErr, TooMuchWork } {
+    vba_like_mode(s, pattern, max_work, false)?
+}
+
+/// Matches `s` against `pattern` honoring `Option Compare Text` when `text_compare` is true.
+fn vba_like_mode(s: [u8], pattern: [u8], max_work: u64, text_compare: bool) -> bool fails { VbaRuntimeErr, TooMuchWork } {
     if std.bytes.is_ascii(s) && std.bytes.is_ascii(pattern) {
-        return match_units(s, pattern, max_work)?
+        return match_units(s, pattern, max_work, text_compare)?
     }
     let text = to_units(s)
     let wanted = to_units(pattern)
-    match_units(text.view_of(), wanted.view_of(), max_work)?
+    match_units(text.view_of(), wanted.view_of(), max_work, text_compare)?
 }
 
-priv fn match_units<T: Unit>(s: [T], pattern: [T], max_work: u64) -> bool fails { VbaRuntimeErr, TooMuchWork } {
+priv fn fold_unit(c: u32, text_compare: bool) -> u32 {
+    if text_compare { small_letter(c) } else { c }
+}
+
+priv fn match_units<T: Unit>(s: [T], pattern: [T], max_work: u64, text_compare: bool) -> bool fails { VbaRuntimeErr, TooMuchWork } {
     let i: u64 = 0
     let p: u64 = 0
     // Where the last `*` stands, and the first unit behind what it covers. Any earlier `*`
@@ -81,7 +90,7 @@ priv fn match_units<T: Unit>(s: [T], pattern: [T], max_work: u64) -> bool fails 
             return is_empty_pattern(pattern, p)
         }
         if p < pattern.len {
-            let found = match_unit(Unit.code(s[i]), pattern, p)?
+            let found = match_unit(Unit.code(s[i]), pattern, p, text_compare)?
             work = work + (found.next - p) / 8
             if found.is_nothing {
                 p = found.next
@@ -116,17 +125,17 @@ priv fn is_empty_pattern<T: Unit>(pattern: [T], from: u64) -> bool {
 }
 
 /// Matches unit `c` with the element of the pattern at `at`, which is no `*`.
-priv fn match_unit<T: Unit>(c: u32, pattern: [T], at: u64) -> ListMatch fails { VbaRuntimeErr } {
+priv fn match_unit<T: Unit>(c: u32, pattern: [T], at: u64, text_compare: bool) -> ListMatch fails { VbaRuntimeErr } {
     match Unit.code(pattern[at]) {
         0x3Fu32 => ListMatch { is_match: true, is_nothing: false, next: at + 1 },
         0x23u32 => ListMatch { is_match: c >= 0x30u32 && c <= 0x39u32, is_nothing: false, next: at + 1 },
-        0x5Bu32 => match_list(c, pattern, at + 1)?,
-        other => ListMatch { is_match: c == other, is_nothing: false, next: at + 1 },
+        0x5Bu32 => match_list(c, pattern, at + 1, text_compare)?,
+        other => ListMatch { is_match: fold_unit(c, text_compare) == fold_unit(other, text_compare), is_nothing: false, next: at + 1 },
     }
 }
 
 /// Matches unit `c` with the list whose first unit is at `from`.
-priv fn match_list<T: Unit>(c: u32, pattern: [T], from: u64) -> ListMatch fails { VbaRuntimeErr } {
+priv fn match_list<T: Unit>(c: u32, pattern: [T], from: u64, text_compare: bool) -> ListMatch fails { VbaRuntimeErr } {
     let end = from
     while end < pattern.len && Unit.code(pattern[end]) != 0x5Du32 {
         end = end + 1
@@ -137,21 +146,22 @@ priv fn match_list<T: Unit>(c: u32, pattern: [T], from: u64) -> ListMatch fails 
     if end == from {
         return ListMatch { is_match: true, is_nothing: true, next: end + 1 }
     }
+    let fc = fold_unit(c, text_compare)
     // `[!]` is the character `!` itself.
     let is_negated = Unit.code(pattern[from]) == 0x21u32 && end > from + 1
     let k = if is_negated { from + 1 } else { from }
     let is_listed = false
     while k < end {
-        let low = Unit.code(pattern[k])
+        let low = fold_unit(Unit.code(pattern[k]), text_compare)
         if k + 2 < end && Unit.code(pattern[k + 1]) == 0x2Du32 {
-            let high = Unit.code(pattern[k + 2])
+            let high = fold_unit(Unit.code(pattern[k + 2]), text_compare)
             if high < low {
                 fail VbaRuntimeErr.numbered(93i32)
             }
-            is_listed = is_listed || (c >= low && c <= high)
+            is_listed = is_listed || (fc >= low && fc <= high)
             k = k + 3
         } else {
-            is_listed = is_listed || c == low
+            is_listed = is_listed || fc == low
             k = k + 1
         }
     }

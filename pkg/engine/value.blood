@@ -128,16 +128,25 @@ pub enum VbaValue {
     /// Whole number of 64 bits. Only 64-bit VBA has it.
     LongLong(i64),
     Single(f32),
+    Byte(u8),
+    /// Fixed-point Currency scaled by 10,000.
+    Currency(i64),
+    /// OLE Automation serial Date (epoch 1899-12-30).
+    Date(f64),
     Arr(VbaArray),
+    Udt(Box<VbaUdt>),
 }
 
 impl std.Eq for VbaValue {
     fn eq(a: VbaValue, b: VbaValue) -> bool {
         match (a, b) {
             (.Empty, .Empty) | (.Null, .Null) => true,
+            (.Byte(x), .Byte(y)) => x == y,
             (.Integer(x), .Integer(y)) => x == y,
             (.Long(x), .Long(y)) => x == y,
             (.LongLong(x), .LongLong(y)) => x == y,
+            (.Currency(x), .Currency(y)) => x == y,
+            (.Date(x), .Date(y)) => x == y,
             (.Double(x), .Double(y)) => x == y,
             (.Single(x), .Single(y)) => x == y,
             (.Str(x), .Str(y)) => x == y,
@@ -146,11 +155,16 @@ impl std.Eq for VbaValue {
             (.Obj(x), .Obj(y)) => x == y,
             (.Arr(x), .Arr(y)) => {
                 let same = x.info.view().dims == y.info.view().dims && x.info.view().elem_kind == y.info.view().elem_kind
-                for i in 0..x.elements.len() {
-                    same = same && x.elements[i] == y.elements[i]
+                if x.info.view().elem_kind == .Byte {
+                    same && x.info.view().bytes == y.info.view().bytes
+                } else {
+                    for i in 0..x.elements.len() {
+                        same = same && x.elements[i] == y.elements[i]
+                    }
+                    same
                 }
-                same
             },
+            (.Udt(x), .Udt(y)) => x.view().type_id == y.view().type_id && x.view().fields == y.view().fields,
             _ => false,
         }
     }
@@ -177,7 +191,11 @@ pub fn vba_var_type(v: VbaValue) -> i32 {
         .Obj(_) => 9i32,
         .LongLong(_) => 20i32,
         .Single(_) => 4i32,
+        .Byte(_) => 17i32,
+        .Currency(_) => 6i32,
+        .Date(_) => 7i32,
         .Arr(a) => 8192i32 + a.info.view().elem_kind.describe().1,
+        .Udt(_) => 36i32,
     }
 }
 
@@ -327,9 +345,15 @@ pub fn vba_cint(v: VbaValue) -> Result<i16, VbaRuntimeErr> {
     match v {
         .Empty => .Ok(0i16),
         .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .Byte(b) => .Ok(b.to_i16()),
         .Integer(n) => .Ok(n),
         .Long(n) => i64_to_i16_checked(n.to_i64()),
         .LongLong(n) => i64_to_i16_checked(n),
+        .Currency(raw) => i64_to_i16_checked(round_currency_to_i64(raw)),
+        .Date(d) => match bankers_round_f64(d) {
+            .Ok(r) => i64_to_i16_checked(r),
+            .Err(e) => .Err(e),
+        },
         .Double(x) => {
             match bankers_round_f64(x) {
                 .Ok(r) => i64_to_i16_checked(r),
@@ -351,7 +375,7 @@ pub fn vba_cint(v: VbaValue) -> Result<i16, VbaRuntimeErr> {
                 },
             }
         },
-        .ErrVal(_) | .Arr(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .ErrVal(_) | .Arr(_) | .Udt(_) => .Err(VbaRuntimeErr.type_mismatch()),
         .Obj(r) => .Err(object_value_error(r)),
     }
 }
@@ -361,9 +385,15 @@ pub fn vba_clng(v: VbaValue) -> Result<i32, VbaRuntimeErr> {
     match v {
         .Empty => .Ok(0i32),
         .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .Byte(b) => .Ok(b.to_i32()),
         .Integer(n) => .Ok(n.to_i32()),
         .Long(n) => .Ok(n),
         .LongLong(n) => i64_to_i32_checked(n),
+        .Currency(raw) => i64_to_i32_checked(round_currency_to_i64(raw)),
+        .Date(d) => match bankers_round_f64(d) {
+            .Ok(r) => i64_to_i32_checked(r),
+            .Err(e) => .Err(e),
+        },
         .Double(x) => {
             match bankers_round_f64(x) {
                 .Ok(r) => i64_to_i32_checked(r),
@@ -385,7 +415,7 @@ pub fn vba_clng(v: VbaValue) -> Result<i32, VbaRuntimeErr> {
                 },
             }
         },
-        .ErrVal(_) | .Arr(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .ErrVal(_) | .Arr(_) | .Udt(_) => .Err(VbaRuntimeErr.type_mismatch()),
         .Obj(r) => .Err(object_value_error(r)),
     }
 }
@@ -394,6 +424,8 @@ pub fn vba_clng(v: VbaValue) -> Result<i32, VbaRuntimeErr> {
 pub fn vba_clnglng(v: VbaValue) -> Result<i64, VbaRuntimeErr> {
     match v {
         .LongLong(n) => .Ok(n),
+        .Currency(raw) => .Ok(round_currency_to_i64(raw)),
+        .Date(d) => bankers_round_f64(d),
         .Double(x) => bankers_round_f64(x),
         .Single(x) => bankers_round_f64(x.to_f64()),
         .Str(s) => {
@@ -423,15 +455,18 @@ pub fn vba_cdbl(v: VbaValue) -> Result<f64, VbaRuntimeErr> {
     match v {
         .Empty => .Ok(0.0),
         .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .Byte(b) => .Ok(b.to_f64()),
         .Integer(n) => .Ok(n.to_f64()),
         .Long(n) => .Ok(n.to_f64()),
         .LongLong(n) => .Ok(n.to_f64()),
+        .Currency(raw) => .Ok(currency_to_f64(raw)),
+        .Date(d) => .Ok(d),
         .Double(x) => .Ok(x),
         .Single(x) => .Ok(x.to_f64()),
         .Bool(true) => .Ok(-1.0),
         .Bool(false) => .Ok(0.0),
         .Str(s) => parse_vba_number_str(s),
-        .ErrVal(_) | .Arr(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .ErrVal(_) | .Arr(_) | .Udt(_) => .Err(VbaRuntimeErr.type_mismatch()),
         .Obj(r) => .Err(object_value_error(r)),
     }
 }
@@ -450,9 +485,12 @@ pub fn vba_cbool(v: VbaValue) -> Result<bool, VbaRuntimeErr> {
     match v {
         .Empty => .Ok(false),
         .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .Byte(b) => .Ok(b != 0u8),
         .Integer(n) => .Ok(n != 0i16),
         .Long(n) => .Ok(n != 0i32),
         .LongLong(n) => .Ok(n != 0),
+        .Currency(raw) => .Ok(raw != 0),
+        .Date(d) => .Ok(d != 0.0),
         .Double(x) => {
             if std.f64.is_nan(x) {
                 .Err(VbaRuntimeErr.overflow())
@@ -475,7 +513,7 @@ pub fn vba_cbool(v: VbaValue) -> Result<bool, VbaRuntimeErr> {
                 }
             }
         },
-        .ErrVal(_) | .Arr(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .ErrVal(_) | .Arr(_) | .Udt(_) => .Err(VbaRuntimeErr.type_mismatch()),
         .Obj(r) => .Err(object_value_error(r)),
     }
 }
@@ -602,23 +640,35 @@ pub fn vba_display(v: VbaValue) -> str {
     if v is .Arr(a) {
         return "${a.info.view().elem_kind.describe().0}()"
     }
+    if v is .Udt(_) {
+        return "UserDefinedType"
+    }
     match vba_cstr(v) {
         .Ok(s) => s,
         .Err(_) => "Null",
     }
 }
 
-/// Converts a VBA value to String. Null produces Error 94.
+/// Converts a VBA value to String using the default locale (`en-SG` for compatibility
+/// with existing captures, or explicit `vba_cstr_locale`). Null produces Error 94.
 pub fn vba_cstr(v: VbaValue) -> Result<str, VbaRuntimeErr> {
+    vba_cstr_locale(v, .EnSg)
+}
+
+/// Converts a VBA value to String with explicit locale for `Date` formatting.
+pub fn vba_cstr_locale(v: VbaValue, locale: Locale) -> Result<str, VbaRuntimeErr> {
     match v {
         .Empty => .Ok(""),
         .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .Byte(b) => .Ok("$b"),
         .Integer(n) => .Ok("$n"),
         .Long(n) => .Ok("$n"),
         .LongLong(n) => .Ok("$n"),
+        .Currency(raw) => .Ok(format_vba_currency(raw)),
+        .Date(d) => .Ok(format_vba_date(d, locale)),
         .Double(x) => .Ok(format_vba_f64(x)),
         .Single(x) => .Ok(format_vba_f32(x)),
-        .Arr(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .Arr(_) | .Udt(_) => .Err(VbaRuntimeErr.type_mismatch()),
         .Str(s) => .Ok(s.clone()),
         .Bool(true) => .Ok("True"),
         .Bool(false) => .Ok("False"),

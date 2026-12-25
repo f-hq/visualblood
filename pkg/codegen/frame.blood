@@ -24,9 +24,9 @@ fn Body.frame_instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) {
         .ConstStr { dst, const_id } => b.check(u, at, "rt.set_text($here, $dst, ${quoted(u.prog.string_consts[const_id.to_u64()])})", ""),
         .MoveStr { dst, src } => b.check(u, at, "rt.copy_text($here, $dst, $src)", ""),
         .ConcatStr { dst, lhs, rhs } => b.check(u, at, "rt.join_text($here, $dst, $lhs, $rhs)", ""),
-        .CmpStr { op, dst, lhs, rhs } => b.set(u, .Bool, dst, "rt.compare_texts(${case_of("$op")}, $lhs, $rhs)"),
-        .CmpStrConst { op, dst, lhs, const_id } => {
-            b.set(u, .Bool, dst, "rt.compare_text_with(${case_of("$op")}, $lhs, ${quoted(u.prog.string_consts[const_id.to_u64()])})")
+        .CmpStr { op, dst, lhs, rhs, text_compare } => b.set(u, .Bool, dst, "rt.compare_texts_mode(${case_of("$op")}, $lhs, $rhs, $text_compare)"),
+        .CmpStrConst { op, dst, lhs, const_id, text_compare } => {
+            b.set(u, .Bool, dst, "rt.compare_text_with_mode(${case_of("$op")}, $lhs, ${quoted(u.prog.string_consts[const_id.to_u64()])}, $text_compare)")
         },
         .StrToLong { dst, src } => {
             let t = b.value(u, at, "rt.text_to_long($here, $src)")
@@ -46,6 +46,46 @@ fn Body.frame_instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) {
         .ConstMissing { dst } => b.set_value(u, at, dst, "engine.left_out()"),
         .ConstLongLong { dst, val } => b.set_value(u, at, dst, ".LongLong($val)"),
         .ConstSingle { dst, val } => b.set_value(u, at, dst, ".Single($val)"),
+        .ConstByte { dst, val } => b.set_value(u, at, dst, ".Byte(${val}u8)"),
+        .ConstCurrency { dst, raw } => b.set_value(u, at, dst, ".Currency($raw)"),
+        .ConstDate { dst, serial } => b.set_value(u, at, dst, ".Date($serial)"),
+        .NewUdt { dst, udt } => b.check(u, at, "rt.new_udt($here, $dst, $udt)", ""),
+        .LoadUdtPath { dst, root, arg_start, depth, ty } => {
+            let path = reg_list(proc.call_arg_regs.view_of()[arg_start.to_u64()..arg_start.to_u64() + depth.to_u64()])
+            let kind = engine.bank_of(ty)
+            if !is_number(kind) {
+                return b.check(u, at, "rt.load_udt_path($here, $dst, ${local_name(root)}, $path, ${case_of("$ty")})", "")
+            }
+            let t = b.value(u, at, "rt.udt_${word(kind)}($here, ${local_name(root)}, $path)")
+            b.set(u, kind, dst, t)
+        },
+        .StoreUdtPath { root, arg_start, depth, src, ty } => {
+            let path = reg_list(proc.call_arg_regs.view_of()[arg_start.to_u64()..arg_start.to_u64() + depth.to_u64()])
+            if !is_number(engine.bank_of(ty)) {
+                return b.check(u, at, "rt.store_udt_path($here, ${local_name(root)}, $path, $src, ${case_of("$ty")})", "")
+            }
+            let v = b.boxed_value(u, src, ty)
+            b.check(u, at, "rt.put_udt_path($here, ${local_name(root)}, $path, $v)", "")
+        },
+        .LoadUdtElem { dst, root, arg_start, depth, index, rank, ty } => {
+            let path = reg_list(proc.call_arg_regs.view_of()[arg_start.to_u64()..arg_start.to_u64() + depth.to_u64()])
+            let indices = b.numbers(u, index, rank.to_u64())
+            let kind = engine.bank_of(ty)
+            if !is_number(kind) {
+                return b.check(u, at, "rt.load_udt_elem($here, $dst, ${local_name(root)}, $path, $indices, ${case_of("$ty")})", "")
+            }
+            let t = b.value(u, at, "rt.udt_elem_${word(kind)}($here, ${local_name(root)}, $path, $indices)")
+            b.set(u, kind, dst, t)
+        },
+        .StoreUdtElem { root, arg_start, depth, index, rank, src, ty } => {
+            let path = reg_list(proc.call_arg_regs.view_of()[arg_start.to_u64()..arg_start.to_u64() + depth.to_u64()])
+            let indices = b.numbers(u, index, rank.to_u64())
+            if !is_number(engine.bank_of(ty)) {
+                return b.check(u, at, "rt.store_udt_elem($here, ${local_name(root)}, $path, $indices, $src, ${case_of("$ty")})", "")
+            }
+            let v = b.boxed_value(u, src, ty)
+            b.check(u, at, "rt.put_udt_elem($here, ${local_name(root)}, $path, $indices, $v)", "")
+        },
         .MoveVar { dst, src } => b.check(u, at, "rt.copy_value($here, $dst, $src)", ""),
         .ToVar { dst, src, ty } => match engine.bank_of(ty) {
             .Str => b.check(u, at, "rt.text_to_value($here, $dst, $src)", ""),
@@ -64,8 +104,8 @@ fn Body.frame_instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) {
             },
         },
         .BinaryVar { op, dst, lhs, rhs } => b.check(u, at, "rt.value_op($here, ${case_of("$op")}, $dst, $lhs, $rhs)", ""),
-        .CompareVar { op, mode, dst, lhs, rhs } => {
-            b.check(u, at, "rt.compare_values($here, ${case_of("$op")}, ${case_of("$mode")}, $dst, $lhs, $rhs)", "")
+        .CompareVar { op, mode, dst, lhs, rhs, text_compare } => {
+            b.check(u, at, "rt.compare_values_mode($here, ${case_of("$op")}, ${case_of("$mode")}, $text_compare, $dst, $lhs, $rhs)", "")
         },
         .BinaryLongLong { op, dst, lhs, rhs } => b.check(u, at, "rt.long_long_op($here, ${case_of("$op")}, $dst, $lhs, $rhs)", ""),
         .NotVar { dst, src } => b.check(u, at, "rt.not_value($here, $dst, $src)", ""),
@@ -78,7 +118,8 @@ fn Body.frame_instruction(mut b: Body, u: Unit, instr: engine.Instr, at: u64) {
             for i in 0..call.arg_count.to_u64() {
                 args.push(source_text(engine.TextSource { bank: call.bank(i), reg: proc.call_arg_regs[call.arg_start.to_u64() + i] }))
             }
-            b.check(u, at, "rt.library($here, ${case_of("${call.id}")}, ${call.dst}, ${call.is_text}, [${std.text.join(args, ", ")}])", "")
+            let flags: u8 = (if call.is_text { 1u8 } else { 0u8 }) | (if call.text_compare { 2u8 } else { 0u8 })
+            b.check(u, at, "rt.library_mode($here, ${case_of("${call.id}")}, ${call.dst}, ${flags}u8, [${std.text.join(args, ", ")}])", "")
         },
         .MakeArray { dst, arg_start, count } => {
             let regs = reg_list(proc.call_arg_regs.view_of()[arg_start.to_u64()..arg_start.to_u64() + count.to_u64()])

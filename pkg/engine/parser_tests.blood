@@ -58,6 +58,8 @@ priv fn show_expr(m: Module, id: u32) -> str {
         },
         .Missing => "",
         .SglLit { val } => "$val!",
+        .CurLit { raw } => "$raw@",
+        .DateLit { serial } => "#$serial#",
         .NamedArg { name, value } => "$name:=${show_expr(m, value)}",
         .Paren { inner } => "[${show_expr(m, inner)}]",
         .Unary { op, operand } => "(${op_name("$op")} ${show_expr(m, operand)})",
@@ -135,7 +137,7 @@ test "literals follow VBA typing" {
     assert decode_int_literal("2147483648") == .Double { val: 2147483648.0 }
     assert decode_int_literal("100000000000000000000") == .Double { val: 1e20 }
     assert decode_int_literal("5#") == .Double { val: 5.0 }
-    assert decode_int_literal("5@") == .Unsupported
+    assert decode_int_literal("5@") == .Currency { raw: 50_000 }
     assert decode_float_literal("2.5") == .Double { val: 2.5 }
     assert decode_float_literal(".5") == .Double { val: 0.5 }
     assert decode_float_literal("1D3") == .Double { val: 1000.0 }
@@ -196,9 +198,8 @@ test "a bad block header does not orphan its terminator" {
 
 test "well-formed unsupported source has its own codes" {
     let cases: [(str, str)] = [
-        ("Dim x As Date", "VB2901@2:10"),
+        ("Dim x As String * 5", "VB2901@2:10"),
         ("Dim x& ", "VB2902@2:5"),
-        ("x = 1.5@", "VB2901@2:5"),
         ("a! = 1", "VB2902@2:1"),
         ("Err.Number = 1", "VB2905@2:1"),
         ("x = AddressOf y", "VB2906@2:5"),
@@ -211,8 +212,11 @@ test "well-formed unsupported source has its own codes" {
         assert parse_codes(in_sub(case.0)) == case.1
     }
     assert parse_codes("Implements Z") == "VB2915@1:1"
-    assert parse_codes("Private Type T\na As Long\nEnd Type\nSub A(ParamArray b())\nEnd Sub") == "VB2915@1:1 VB2914@4:7"
-    assert parse_codes("Option Compare Text") == "VB2913@1:1"
+    assert parse_codes("Sub A(ParamArray b())\nEnd Sub") == "VB2914@1:7"
+    assert parse_codes("Option Private Module") == "VB2913@1:1"
+    // F15 types, UDTs, Currency literals, Date, and Option Compare Text now parse cleanly.
+    assert parse_codes(in_sub("Dim x As Date\nx = 1.5@\nIf True Then: x = #1/2/2026#")) == ""
+    assert parse_codes("Option Compare Text\nPrivate Type T\na As Long\nEnd Type\nPrivate Enum E\nA = 1\nEnd Enum") == ""
 }
 
 test "default members, left-out and named arguments parse" {

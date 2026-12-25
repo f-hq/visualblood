@@ -830,12 +830,16 @@ pub fn Native.join_text(mut rt: Native, at: u32, dst: u16, lhs: u16, rhs: u16) -
 /// A comparison of two Strings.
 @inline(never)
 pub fn Native.compare_texts(mut rt: Native, op: BinaryOp, lhs: u16, rhs: u16) -> bool {
+    rt.compare_texts_mode(op, lhs, rhs, false)
+}
+
+pub fn Native.compare_texts_mode(mut rt: Native, op: BinaryOp, lhs: u16, rhs: u16, text_compare: bool) -> bool {
     let l = rt.text_slot(lhs)
     let r = rt.text_slot(rhs)
-    if rt.vm.loans.is_empty() && first_order(rt.vm.strs[l], rt.vm.strs[r]) is .Some(order) {
+    if !text_compare && rt.vm.loans.is_empty() && first_order(rt.vm.strs[l], rt.vm.strs[r]) is .Some(order) {
         return order_satisfies(op, order)
     }
-    let found = compare_bytes(op, rt.vm.text_bytes(l, rt.lent), rt.vm.text_bytes(r, rt.lent))
+    let found = compare_bytes_mode(op, rt.vm.text_bytes(l, rt.lent), rt.vm.text_bytes(r, rt.lent), text_compare)
     rt.vm.charge_bytes(found.read)
     found.holds
 }
@@ -843,11 +847,16 @@ pub fn Native.compare_texts(mut rt: Native, op: BinaryOp, lhs: u16, rhs: u16) ->
 /// A comparison of a String with a text of the program.
 @inline(never)
 pub fn Native.compare_text_with(mut rt: Native, op: BinaryOp, lhs: u16, text: str) -> bool {
+    rt.compare_text_with_mode(op, lhs, text, false)
+}
+
+@inline(never)
+pub fn Native.compare_text_with_mode(mut rt: Native, op: BinaryOp, lhs: u16, text: str, text_compare: bool) -> bool {
     let l = rt.text_slot(lhs)
-    if rt.vm.loans.is_empty() && first_order(rt.vm.strs[l], text) is .Some(order) {
+    if !text_compare && rt.vm.loans.is_empty() && first_order(rt.vm.strs[l], text) is .Some(order) {
         return order_satisfies(op, order)
     }
-    let found = compare_bytes(op, rt.vm.text_bytes(l, rt.lent), text)
+    let found = compare_bytes_mode(op, rt.vm.text_bytes(l, rt.lent), text, text_compare)
     rt.vm.charge_bytes(found.read)
     found.holds
 }
@@ -928,9 +937,14 @@ priv fn Native.quick_slot(rt: Native, text: TextSource) -> Option<u64> {
 /// A function of the VBA library. Its result goes to a String register, or to a Var one.
 @inline(never)
 pub fn Native.library(mut rt: Native, at: u32, id: Builtin, dst: u16, is_text: bool, args: [TextSource]) -> bool {
+    rt.library_mode(at, id, dst, if is_text { 1u8 } else { 0u8 }, args)
+}
+
+pub fn Native.library_mode(mut rt: Native, at: u32, id: Builtin, dst: u16, flags: u8, args: [TextSource]) -> bool {
+    let is_text = (flags & 1u8) != 0u8
+    let text_compare = (flags & 2u8) != 0u8
     let banks: [TextBank; 3] = [.Variant, .Variant, .Variant]
-    // No function of the library takes more than 4 arguments.
-    let regs: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+    let regs: [u16; 6] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
     for i in 0..args.len {
         if i < banks.len {
             banks[i] = args[i].bank
@@ -938,7 +952,7 @@ pub fn Native.library(mut rt: Native, at: u32, id: Builtin, dst: u16, is_text: b
         regs[i] = args[i].reg
     }
     rt.begin(at)
-    let r = rt.run_library(BuiltinCall { id, is_text, arg_count: args.len.to_u8(), banks, dst, arg_start: 0u32 }, regs[0..args.len])
+    let r = rt.run_library(BuiltinCall { id, is_text, arg_count: args.len.to_u8(), banks, dst, arg_start: 0u32, text_compare }, regs[0..args.len])
     rt.done(at, move r)
 }
 
@@ -1106,9 +1120,282 @@ pub fn Native.value_op(mut rt: Native, at: u32, op: BinaryOp, dst: u16, lhs: u16
 
 @inline(never)
 pub fn Native.compare_values(mut rt: Native, at: u32, op: BinaryOp, mode: CompareMode, dst: u16, lhs: u16, rhs: u16) -> bool {
+    rt.compare_values_mode(at, op, mode, false, dst, lhs, rhs)
+}
+
+pub fn Native.compare_values_mode(mut rt: Native, at: u32, op: BinaryOp, mode: CompareMode, text_compare: bool, dst: u16, lhs: u16, rhs: u16) -> bool {
     rt.begin(at)
-    let r = rt.vm.value_compare(op, mode, dst, lhs, rhs)
+    let r = rt.vm.value_compare_mode(op, mode, text_compare, dst, lhs, rhs)
     rt.done(at, move r)
+}
+
+@inline(never)
+pub fn Native.new_udt(mut rt: Native, at: u32, dst: u16, udt: u16) -> bool {
+    rt.begin(at)
+    let r = rt.vm.new_udt(rt.vp.program, dst, udt)
+    rt.done(at, move r)
+}
+
+@inline(never)
+pub fn Native.load_udt_path(mut rt: Native, at: u32, dst: u16, root: ArrayId, path: [u16], ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    let r = rt.vm.udt_load_path(dst, root, path, ty)
+    rt.done(at, move r)
+}
+
+@inline(never)
+pub fn Native.udt_long(mut rt: Native, at: u32, root: ArrayId, path: [u16]) -> i32 {
+    rt.begin(at)
+    let place = match rt.vm.place_at(root) {
+        .Ok(p) => p,
+        .Err(f) => {
+            let _ = rt.done(at, .Err(f))
+            return 0i32
+        },
+    }
+    match udt_get_path(rt.vm.value_in(place), path) {
+        .Ok(v) => match vba_clng(v) {
+            .Ok(n) => {
+                let _ = rt.done(at, .Ok(()))
+                n
+            },
+            .Err(e) => {
+                let _ = rt.done(at, .Err(vba_fault(e)))
+                0i32
+            },
+        },
+        .Err(e) => {
+            let _ = rt.done(at, .Err(vba_fault(e)))
+            0i32
+        },
+    }
+}
+
+@inline(never)
+pub fn Native.udt_double(mut rt: Native, at: u32, root: ArrayId, path: [u16]) -> f64 {
+    rt.begin(at)
+    let place = match rt.vm.place_at(root) {
+        .Ok(p) => p,
+        .Err(f) => {
+            let _ = rt.done(at, .Err(f))
+            return 0.0
+        },
+    }
+    match udt_get_path(rt.vm.value_in(place), path) {
+        .Ok(v) => match vba_cdbl(v) {
+            .Ok(x) => {
+                let _ = rt.done(at, .Ok(()))
+                x
+            },
+            .Err(e) => {
+                let _ = rt.done(at, .Err(vba_fault(e)))
+                0.0
+            },
+        },
+        .Err(e) => {
+            let _ = rt.done(at, .Err(vba_fault(e)))
+            0.0
+        },
+    }
+}
+
+@inline(never)
+pub fn Native.udt_bool(mut rt: Native, at: u32, root: ArrayId, path: [u16]) -> bool {
+    rt.begin(at)
+    let place = match rt.vm.place_at(root) {
+        .Ok(p) => p,
+        .Err(f) => {
+            let _ = rt.done(at, .Err(f))
+            return false
+        },
+    }
+    match udt_get_path(rt.vm.value_in(place), path) {
+        .Ok(v) => match vba_cbool(v) {
+            .Ok(b) => {
+                let _ = rt.done(at, .Ok(()))
+                b
+            },
+            .Err(e) => {
+                let _ = rt.done(at, .Err(vba_fault(e)))
+                false
+            },
+        },
+        .Err(e) => {
+            let _ = rt.done(at, .Err(vba_fault(e)))
+            false
+        },
+    }
+}
+
+@inline(never)
+pub fn Native.store_udt_path(mut rt: Native, at: u32, root: ArrayId, path: [u16], src: u16, ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    let r = rt.vm.udt_store_path(root, path, src, ty)
+    rt.done(at, move r)
+}
+
+@inline(never)
+pub fn Native.put_udt_path(mut rt: Native, at: u32, root: ArrayId, path: [u16], move val: VbaValue) -> bool {
+    rt.begin(at)
+    let place = match rt.vm.place_at(root) {
+        .Ok(p) => p,
+        .Err(f) => return rt.done(at, .Err(f)),
+    }
+    let whole = match rt.vm.put_in(place, .Empty) {
+        .Ok(w) => move w,
+        .Err(f) => return rt.done(at, .Err(f)),
+    }
+    let res = udt_slot_set(mut whole, path, move val)
+    if rt.vm.put_in(place, move whole) is .Err(f) {
+        return rt.done(at, .Err(f))
+    }
+    rt.done(at, match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(vba_fault(e)),
+    })
+}
+
+@inline(never)
+pub fn Native.load_udt_elem(mut rt: Native, at: u32, dst: u16, root: ArrayId, path: [u16], indices: [i32], ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    let place = match rt.vm.place_at(root) {
+        .Ok(p) => p,
+        .Err(f) => return rt.done(at, .Err(f)),
+    }
+    let val = match udt_elem_read(rt.vm.value_in(place), path, indices) {
+        .Ok(v) => move v,
+        .Err(e) => return rt.done(at, .Err(vba_fault(e))),
+    }
+    let r = rt.vm.keep_element(dst, move val, ty)
+    rt.done(at, move r)
+}
+
+@inline(never)
+pub fn Native.udt_elem_long(mut rt: Native, at: u32, root: ArrayId, path: [u16], indices: [i32]) -> i32 {
+    rt.begin(at)
+    let place = match rt.vm.place_at(root) {
+        .Ok(p) => p,
+        .Err(f) => {
+            let _ = rt.done(at, .Err(f))
+            return 0i32
+        },
+    }
+    match udt_elem_read(rt.vm.value_in(place), path, indices) {
+        .Ok(v) => match vba_clng(v) {
+            .Ok(n) => {
+                let _ = rt.done(at, .Ok(()))
+                n
+            },
+            .Err(e) => {
+                let _ = rt.done(at, .Err(vba_fault(e)))
+                0i32
+            },
+        },
+        .Err(e) => {
+            let _ = rt.done(at, .Err(vba_fault(e)))
+            0i32
+        },
+    }
+}
+
+@inline(never)
+pub fn Native.udt_elem_double(mut rt: Native, at: u32, root: ArrayId, path: [u16], indices: [i32]) -> f64 {
+    rt.begin(at)
+    let place = match rt.vm.place_at(root) {
+        .Ok(p) => p,
+        .Err(f) => {
+            let _ = rt.done(at, .Err(f))
+            return 0.0
+        },
+    }
+    match udt_elem_read(rt.vm.value_in(place), path, indices) {
+        .Ok(v) => match vba_cdbl(v) {
+            .Ok(x) => {
+                let _ = rt.done(at, .Ok(()))
+                x
+            },
+            .Err(e) => {
+                let _ = rt.done(at, .Err(vba_fault(e)))
+                0.0
+            },
+        },
+        .Err(e) => {
+            let _ = rt.done(at, .Err(vba_fault(e)))
+            0.0
+        },
+    }
+}
+
+@inline(never)
+pub fn Native.udt_elem_bool(mut rt: Native, at: u32, root: ArrayId, path: [u16], indices: [i32]) -> bool {
+    rt.begin(at)
+    let place = match rt.vm.place_at(root) {
+        .Ok(p) => p,
+        .Err(f) => {
+            let _ = rt.done(at, .Err(f))
+            return false
+        },
+    }
+    match udt_elem_read(rt.vm.value_in(place), path, indices) {
+        .Ok(v) => match vba_cbool(v) {
+            .Ok(b) => {
+                let _ = rt.done(at, .Ok(()))
+                b
+            },
+            .Err(e) => {
+                let _ = rt.done(at, .Err(vba_fault(e)))
+                false
+            },
+        },
+        .Err(e) => {
+            let _ = rt.done(at, .Err(vba_fault(e)))
+            false
+        },
+    }
+}
+
+@inline(never)
+pub fn Native.store_udt_elem(mut rt: Native, at: u32, root: ArrayId, path: [u16], indices: [i32], src: u16, ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    let b = rt.vm.frames[rt.vm.top].bases
+    let val = rt.vm.read_slot(ty, b.slot(ty, src))
+    let place = match rt.vm.place_at(root) {
+        .Ok(p) => p,
+        .Err(f) => return rt.done(at, .Err(f)),
+    }
+    let whole = match rt.vm.put_in(place, .Empty) {
+        .Ok(w) => move w,
+        .Err(f) => return rt.done(at, .Err(f)),
+    }
+    let res = udt_elem_write(mut whole, path, indices, move val)
+    if rt.vm.put_in(place, move whole) is .Err(f) {
+        return rt.done(at, .Err(f))
+    }
+    rt.done(at, match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(vba_fault(e)),
+    })
+}
+
+@inline(never)
+pub fn Native.put_udt_elem(mut rt: Native, at: u32, root: ArrayId, path: [u16], indices: [i32], move val: VbaValue) -> bool {
+    rt.begin(at)
+    let place = match rt.vm.place_at(root) {
+        .Ok(p) => p,
+        .Err(f) => return rt.done(at, .Err(f)),
+    }
+    let whole = match rt.vm.put_in(place, .Empty) {
+        .Ok(w) => move w,
+        .Err(f) => return rt.done(at, .Err(f)),
+    }
+    let res = udt_elem_write(mut whole, path, indices, move val)
+    if rt.vm.put_in(place, move whole) is .Err(f) {
+        return rt.done(at, .Err(f))
+    }
+    rt.done(at, match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(vba_fault(e)),
+    })
 }
 
 @inline(never)

@@ -40,6 +40,7 @@ pub enum TokenKind {
     Ge,
     ColonEq,
     TypeSuffix,
+    DateLit,
     Eof,
 }
 
@@ -678,8 +679,61 @@ pub fn lex_module(module_id: u32, module_name: str, text: str, profile: Profile)
             continue
         }
 
-        // Standalone VBA type suffix characters (other than '&', handled above)
-        if b == 0x25u8 || b == 0x21u8 || b == 0x23u8 || b == 0x40u8 || b == 0x24u8 {
+        // Date literal (#...#) when not a conditional compilation directive (#If/#Const/...)
+        if b == 0x23u8 {
+            let is_directive_head = false
+            if at_stmt_start {
+                let wstart = pos + 1
+                let wend = wstart
+                while wend < n && is_ascii_alpha(sf.text.byte(wend)) {
+                    wend = wend + 1
+                }
+                if wend > wstart {
+                    let word: view str = sf.text[wstart..wend]
+                    if ascii_eq_ignore_case(word, "if")
+                        || ascii_eq_ignore_case(word, "elseif")
+                        || ascii_eq_ignore_case(word, "else")
+                        || ascii_eq_ignore_case(word, "end")
+                        || ascii_eq_ignore_case(word, "const")
+                    {
+                        is_directive_head = true
+                    }
+                }
+            }
+            if !is_directive_head {
+                let dpos = pos + 1
+                let found_close = false
+                while dpos < n && !is_line_break(sf.text.byte(dpos)) {
+                    let db = sf.text.byte(dpos)
+                    if db == 0x23u8 {
+                        found_close = dpos > pos + 1
+                        break
+                    }
+                    if db == 0x22u8 {
+                        break
+                    }
+                    dpos = dpos + 1
+                }
+                if found_close {
+                    let end = dpos + 1
+                    let lex = sf.text[pos..end].clone()
+                    push_token(mut tokens, mut cursor, sf, .DateLit, move lex, pos, end, lead)
+                    pos = end
+                    saw_space = false
+                    at_stmt_start = false
+                    continue
+                }
+            }
+            let lex = sf.text[pos..pos + 1].clone()
+            push_token(mut tokens, mut cursor, sf, .TypeSuffix, move lex, pos, pos + 1, lead)
+            pos = pos + 1
+            saw_space = false
+            at_stmt_start = false
+            continue
+        }
+
+        // Standalone VBA type suffix characters (other than '&' and '#', handled above)
+        if b == 0x25u8 || b == 0x21u8 || b == 0x40u8 || b == 0x24u8 {
             let lex = sf.text[pos..pos + 1].clone()
             push_token(mut tokens, mut cursor, sf, .TypeSuffix, move lex, pos, pos + 1, lead)
             pos = pos + 1

@@ -19,7 +19,7 @@ priv const RESERVED_WORDS: str = " addressof and any as attribute boolean byref 
 priv const UNSUPPORTED_STATEMENTS: str = " date declare end event get global gosub implements lset open print put return rset stop write "
 
 /// Built-in type names that are valid VBA but not implemented.
-priv const UNSUPPORTED_TYPES: str = " any byte currency date "
+priv const UNSUPPORTED_TYPES: str = " any "
 
 /// Module-level statements that set default types by first letter.
 priv const DEF_TYPE_WORDS: str = " defbool defbyte defcur defdate defdbl defint deflng deflnglng deflngptr defobj defsng defstr defvar "
@@ -321,6 +321,12 @@ fn Parser.parse_as_type(mut p: Parser) -> Option<TypeRef> {
         .Double
     } else if word == "single" {
         .Single
+    } else if word == "byte" {
+        .Byte
+    } else if word == "currency" {
+        .Currency
+    } else if word == "date" {
+        .Date
     } else if word == "boolean" {
         .Bool
     } else if word == "string" {
@@ -431,16 +437,20 @@ priv enum NumberLiteral {
     Big { val: i64 },
     Double { val: f64 },
     Single { val: f32 },
+    Currency { raw: i64 },
     TooLarge,
     Unsupported,
 }
 
-/// Decodes a Double literal. Single (`!`) and Currency (`@`) are not implemented.
+/// Decodes a Double, Single (`!`), or Currency (`@`) literal.
 priv fn decode_float_literal(lexeme: str) -> NumberLiteral {
     let end = lexeme.len()
     let suffix = lexeme.byte(end - 1)
     if suffix == 0x40u8 {
-        return .Unsupported
+        return match parse_vba_currency_str(lexeme[0..end - 1].clone()) {
+            .Ok(raw) => .Currency { raw },
+            .Err(_) => .TooLarge,
+        }
     }
     if suffix == 0x23u8 || suffix == 0x21u8 {
         end = end - 1
@@ -688,6 +698,10 @@ fn Parser.parse_operand(mut p: Parser) -> Option<u32> {
                     p.advance()
                     p.add_expr(.DblLit { val }, start, 0u32)
                 },
+                .Currency { raw } => {
+                    p.advance()
+                    p.add_expr(.CurLit { raw }, start, 0u32)
+                },
                 .TooLarge => {
                     p.invalid("VB2002", "numeric literal is out of range", start)
                     .None
@@ -702,6 +716,17 @@ fn Parser.parse_operand(mut p: Parser) -> Option<u32> {
             let val = decode_string_literal(p.toks[p.pos].lexeme)
             p.advance()
             p.add_expr(.StrLit { val: move val }, start, 0u32)
+        },
+        .DateLit => {
+            let lex = p.toks[p.pos].lexeme.clone()
+            p.advance()
+            match parse_vba_date_str(lex) {
+                .Ok(serial) => p.add_expr(.DateLit { serial }, start, 0u32),
+                .Err(_) => {
+                    p.invalid("VB2002", "invalid date literal", start)
+                    .None
+                },
+            }
         },
         .Dot => {
             p.module.uses_objects = true
@@ -1795,16 +1820,20 @@ fn Parser.parse_if(mut p: Parser) -> Option<u32> {
         p.expected("'Then'")
         p.skip_line()
     }
-    if p.kind() == .Colon {
-        p.unsupported("VB2908", "':' directly after 'Then' is not supported yet", start)
-        p.skip_line()
-        return .None
+    let saw_colon = false
+    while p.eat(.Colon) {
+        saw_colon = true
     }
     if !p.at_line_end() {
         let body = p.parse_inline_block()
         let else_body: Vec<u32> = if p.eat_word("else") { p.parse_inline_block() } else { [] }
         let arms: Vec<IfArm> = [IfArm { cond, body: move body }]
         return p.add_stmt(.If { arms: move arms, else_body: move else_body }, start)
+    }
+    if saw_colon {
+        // `If cond Then:` with nothing after the colon is a valid empty single-line If.
+        let arms: Vec<IfArm> = [IfArm { cond, body: [] }]
+        return p.add_stmt(.If { arms: move arms, else_body: [] }, start)
     }
 
     let first_body = p.parse_block()
@@ -2102,11 +2131,27 @@ fn Parser.parse_option(mut p: Parser) {
         p.advance()
         return
     }
-    if p.is_word("compare") || p.is_word("private") {
+    if p.eat_word("compare") {
+        if p.has_procedures() {
+            p.invalid("VB2006", "'Option Compare' must come before the first procedure", start)
+        }
+        if p.eat_word("text") {
+            p.module.option_compare_text = true
+            return
+        }
+        if p.eat_word("binary") {
+            p.module.option_compare_text = false
+            return
+        }
+        p.expected("'Binary' or 'Text'")
+        p.skip_stmt()
+        return
+    }
+    if p.is_word("private") {
         let shown = p.toks[p.pos].lexeme.clone()
         p.unsupported("VB2913", "'Option $shown' is not supported yet", start)
     } else {
-        p.expected("'Explicit' or 'Base'")
+        p.expected("'Explicit', 'Base' or 'Compare'")
     }
     p.skip_stmt()
 }
@@ -2321,9 +2366,12 @@ fn Parser.parse_module_item(mut p: Parser) {
         return
     }
     let word = p.word_lower()
-    if word == "type" || word == "enum" {
-        p.unsupported("VB2915", "'${p.toks[p.pos].lexeme}' declarations are not supported yet", start)
-        p.skip_to_end_of(word)
+    if word == "enum" {
+        p.parse_enum(is_public, start)
+        return
+    }
+    if word == "type" {
+        p.parse_type_decl(is_public, start)
         return
     }
     if word == "event" {
@@ -2441,6 +2489,73 @@ fn Parser.parse_declare(mut p: Parser, is_public: bool, start: Span) {
     })
 }
 
+fn Parser.parse_enum(mut p: Parser, is_public: bool, start: Span) {
+    if p.has_procedures() {
+        p.invalid("VB2006", "a module-level declaration must come before the first procedure", start)
+    }
+    p.advance()
+    let .Some(name) = p.parse_name("an enum name") else {
+        p.skip_to_end_of("enum")
+        return
+    }
+    p.finish_stmt()
+    let members: Vec<EnumMember> = []
+    loop {
+        p.skip_separators()
+        if p.kind() == .Eof {
+            p.invalid("VB2003", "'Enum' has no 'End Enum'", start)
+            break
+        }
+        if p.is_word("end") && p.is_word_at(1, "enum") {
+            p.advance()
+            p.advance()
+            break
+        }
+        let mspan = p.span()
+        let .Some(mname) = p.parse_name("an enum member name") else {
+            p.skip_stmt()
+            continue
+        }
+        let val: Option<u32> = if p.eat(.Eq) { p.parse_expr() } else { .None }
+        members.push(EnumMember { name: move mname, value: val, span: mspan })
+        p.finish_stmt()
+    }
+    p.module.enums.push(EnumDecl { name: move name, is_public, members: move members, span: start })
+}
+
+fn Parser.parse_type_decl(mut p: Parser, is_public: bool, start: Span) {
+    if p.has_procedures() {
+        p.invalid("VB2006", "a module-level declaration must come before the first procedure", start)
+    }
+    p.advance()
+    let .Some(name) = p.parse_name("a type name") else {
+        p.skip_to_end_of("type")
+        return
+    }
+    p.finish_stmt()
+    let fields: Vec<UdtField> = []
+    loop {
+        p.skip_separators()
+        if p.kind() == .Eof {
+            p.invalid("VB2003", "'Type' has no 'End Type'", start)
+            break
+        }
+        if p.is_word("end") && p.is_word_at(1, "type") {
+            p.advance()
+            p.advance()
+            break
+        }
+        let fspan = p.span()
+        let .Some(decl) = p.parse_var_decl() else {
+            p.skip_stmt()
+            continue
+        }
+        fields.push(UdtField { name: move decl.name, ty: move decl.ty, shape: move decl.shape, span: fspan })
+        p.finish_stmt()
+    }
+    p.module.udts.push(UdtDecl { name: move name, is_public, fields: move fields, span: start })
+}
+
 fn Parser.parse_module_vars(mut p: Parser, is_public: bool) {
     loop {
         let start = p.span()
@@ -2507,7 +2622,10 @@ fn empty_module(uses_objects: bool) -> Module {
         vb_name: "",
         option_explicit: false,
         option_base: 0i32,
+        option_compare_text: false,
         uses_objects,
+        enums: [],
+        udts: [],
         consts: [],
         vars: [],
         events: [],

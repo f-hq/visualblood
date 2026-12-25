@@ -164,8 +164,12 @@ struct Compiler {
     module_name: str,
     option_explicit: bool,
     option_base: i32,
+    option_compare_text: bool,
     sigs: Vec<ProcSig>,
     scopes: Vec<ModuleScope>,
+    enums: Vec<EnumTable>,
+    udts: Vec<UdtInfo>,
+    udt_public: Vec<bool>,
     module_ids: Map<str, u32>,
     symbols: Vec<Symbol>,
     publics: Map<str, u32>,
@@ -187,6 +191,10 @@ struct Compiler {
     global_objects: Vec<u16>,
     global_long_longs: Vec<u16>,
     global_singles: Vec<u16>,
+    global_bytes: Vec<u16>,
+    global_currencies: Vec<u16>,
+    global_dates: Vec<u16>,
+    global_udts: Vec<(u16, u16)>,
     /// Whether the project uses objects. Without them no code for their lifetime is
     /// emitted.
     has_objects: bool,
@@ -211,6 +219,7 @@ struct Compiler {
     /// Parameters and locals in the order of their declarations.
     locals: Vec<Variable>,
     withs: Vec<Value>,
+    with_vars: Vec<Option<Variable>>,
     /// Calls of the current expression that have already run, see `compile_order.blood`.
     early: Vec<EarlyValue>,
     /// Expressions around the one that is being bound.
@@ -222,6 +231,10 @@ struct Compiler {
     nothing_regs: Vec<u16>,
     long_long_regs: Vec<u16>,
     single_regs: Vec<u16>,
+    byte_regs: Vec<u16>,
+    currency_regs: Vec<u16>,
+    date_regs: Vec<u16>,
+    udt_regs: Vec<(u16, u16)>,
     /// End of the Var temporaries used since they were last dropped.
     var_high: u32,
     unknown: Set<str>,
@@ -458,7 +471,7 @@ fn Compiler.emit_move(mut c: Compiler, dst: Value, src: Value) {
         .Bool => c.emit(.MoveBool { dst: d, src: s }),
         .Str => c.emit(.MoveStr { dst: d, src: s }),
         .Double => c.emit(.MoveDouble { dst: d, src: s }),
-        .Variant | .Object | .LongLong | .Single => c.emit(.MoveVar { dst: d, src: s }),
+        .Variant | .Object | .LongLong | .Single | .Byte | .Currency | .Date | .Udt => c.emit(.MoveVar { dst: d, src: s }),
     }
 }
 
@@ -764,8 +777,8 @@ fn Compiler.bind_expr(mut c: Compiler, m: Module, id: u32, want: Option<Value>) 
 priv fn Compiler.bind_now(mut c: Compiler, m: Module, id: u32, want: Option<Value>) -> Option<Value> {
     if !c.is_script {
         let .Some(v) = c.bind_typed(m, id, want) else { return .None }
-        // The operators find the rules for a Single in the value.
-        return .Some(if v.ty == .Single { Value { ty: .Variant, reg: v.reg } } else { v })
+        // The operators find the rules for Single, Byte, Currency and Date in the value.
+        return .Some(if v.ty == .Single || v.ty == .Byte || v.ty == .Currency || v.ty == .Date { Value { ty: .Variant, reg: v.reg } } else { v })
     }
     // In a script only literals have a type of their own.
     let .Some(v) = c.bind_typed(m, id, .None) else { return .None }
@@ -778,6 +791,8 @@ priv fn Compiler.bind_typed(mut c: Compiler, m: Module, id: u32, want: Option<Va
         .IntLit { val, is_integer } => .Some(c.emit_whole(val, is_integer, want)),
         .BigLit { val } => .Some(c.emit_long_long(val)),
         .SglLit { val } => c.emit_const(.Single(val), want),
+        .CurLit { raw } => c.emit_const(.Currency(raw), want),
+        .DateLit { serial } => c.emit_const(.Date(serial), want),
         .DblLit { val } => {
             let dst = c.dest(.Double, want)
             c.emit(.ConstDouble { dst, val })
@@ -910,6 +925,21 @@ fn Compiler.emit_const(mut c: Compiler, v: VbaValue, want: Option<Value>) -> Opt
             let dst = c.dest(.Var, want)
             c.emit(.ConstSingle { dst, val })
             .Some(Value { ty: .Variant, reg: dst })
+        },
+        .Byte(val) => {
+            let dst = c.dest(.Var, want)
+            c.emit(.ConstByte { dst, val })
+            .Some(Value { ty: .Byte, reg: dst })
+        },
+        .Currency(raw) => {
+            let dst = c.dest(.Var, want)
+            c.emit(.ConstCurrency { dst, raw })
+            .Some(Value { ty: .Currency, reg: dst })
+        },
+        .Date(serial) => {
+            let dst = c.dest(.Var, want)
+            c.emit(.ConstDate { dst, serial })
+            .Some(Value { ty: .Date, reg: dst })
         },
         _ => .None,
     }
@@ -1294,19 +1324,19 @@ fn Compiler.compare(mut c: Compiler, op: BinaryOp, left: Value, right: Value, wa
         let lhs = c.convert(a, .Variant, .None).reg
         let rhs = c.convert(b, .Variant, .None).reg
         let dst = c.dest(.Var, want)
-        c.emit(.CompareVar { op, mode, dst, lhs, rhs })
+        c.emit(.CompareVar { op, mode, dst, lhs, rhs, text_compare: c.option_compare_text })
         return Value { ty: .Variant, reg: dst }
     }
     if a.ty == .LongLong || b.ty == .LongLong {
         let lhs = c.convert(a, .Variant, .None).reg
         let rhs = c.convert(b, .Variant, .None).reg
         let order = c.temp(.Var)
-        c.emit(.CompareVar { op, mode: .Strict, dst: order, lhs, rhs })
+        c.emit(.CompareVar { op, mode: .Strict, dst: order, lhs, rhs, text_compare: c.option_compare_text })
         return c.convert(Value { ty: .Variant, reg: order }, .Bool, want)
     }
     if a.ty == .Str && b.ty == .Str {
         let dst = c.dest(.Bool, want)
-        c.emit(.CmpStr { op, dst, lhs: a.reg, rhs: b.reg })
+        c.emit(.CmpStr { op, dst, lhs: a.reg, rhs: b.reg, text_compare: c.option_compare_text })
         return Value { ty: .Bool, reg: dst }
     }
     if a.ty == .Double || b.ty == .Double || a.ty == .Str || b.ty == .Str {
@@ -1635,10 +1665,9 @@ fn Compiler.declare(mut c: Compiler, name: str, v: Variable, what: str, span: Sp
 /// A `Static` variable is a module-level variable that only its procedure can name. In a
 /// class each object has its own.
 fn Compiler.declare_local(mut c: Compiler, m: Module, d: VarDecl, is_static: bool) {
-    let .Some(class) = c.class_named(d.ty.class_name, d.span) else { return }
-    let ty = d.ty.kind
+    let .Some((ty, class)) = c.resolve_type(d.ty, d.span) else { return }
     if is_static {
-        let .Some(kept) = c.module_variable(m, d, class) else { return }
+        let .Some(kept) = c.module_variable(m, d, ty, class) else { return }
         c.declare(d.name, kept, "variable", d.span)
         return
     }
@@ -1651,6 +1680,14 @@ fn Compiler.declare_local(mut c: Compiler, m: Module, d: VarDecl, is_static: boo
                 c.long_long_regs.push(reg)
             } else if ty == .Single {
                 c.single_regs.push(reg)
+            } else if ty == .Byte {
+                c.byte_regs.push(reg)
+            } else if ty == .Currency {
+                c.currency_regs.push(reg)
+            } else if ty == .Date {
+                c.date_regs.push(reg)
+            } else if ty == .Udt {
+                c.udt_regs.push((reg, class))
             }
             Variable { ty, place: .Reg { reg }, class, is_new: d.ty.is_new }
         },
@@ -1853,7 +1890,7 @@ fn Compiler.emit_return(mut c: Compiler) {
         .Bool => c.emit(.ReturnBool { src }),
         .Str => c.emit(.ReturnStr { src }),
         .Double => c.emit(.ReturnDouble { src }),
-        .Variant | .Object | .LongLong | .Single => c.emit(.ReturnVar { src }),
+        .Variant | .Object | .LongLong | .Single | .Byte | .Currency | .Date | .Udt => c.emit(.ReturnVar { src }),
     }
 }
 
@@ -2448,9 +2485,14 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
     c.local_consts = Map.new()
     c.locals.clear()
     c.withs.clear()
+    c.with_vars.clear()
     c.nothing_regs.clear()
     c.long_long_regs.clear()
     c.single_regs.clear()
+    c.byte_regs.clear()
+    c.currency_regs.clear()
+    c.date_regs.clear()
+    c.udt_regs.clear()
     c.var_high = 0u32
     c.unknown = Set.new()
     c.labels = Map.new()
@@ -2494,6 +2536,14 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
             c.long_long_regs.push(reg)
         } else if sig_result == .Single {
             c.single_regs.push(reg)
+        } else if sig_result == .Byte {
+            c.byte_regs.push(reg)
+        } else if sig_result == .Currency {
+            c.currency_regs.push(reg)
+        } else if sig_result == .Date {
+            c.date_regs.push(reg)
+        } else if sig_result == .Udt {
+            c.udt_regs.push((reg, sig_class))
         }
         if proc.return_type is .Some(ty) && ty.is_array {
             c.arrays.push(ArrayDecl { ty: ty.kind, reg, dims: [], is_loose: true })
@@ -2545,6 +2595,10 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
         single_regs: std.mem.take(mut c.single_regs),
         nothing_regs: std.mem.take(mut c.nothing_regs),
         long_long_regs: std.mem.take(mut c.long_long_regs),
+        byte_regs: std.mem.take(mut c.byte_regs),
+        currency_regs: std.mem.take(mut c.currency_regs),
+        date_regs: std.mem.take(mut c.date_regs),
+        udt_regs: std.mem.take(mut c.udt_regs),
     }
 }
 
@@ -2585,8 +2639,12 @@ priv fn new_compiler() -> Compiler {
         module_name: "",
         option_explicit: false,
         option_base: 0i32,
+        option_compare_text: false,
         sigs: [],
         scopes: [],
+        enums: [],
+        udts: [],
+        udt_public: [],
         module_ids: Map.new(),
         symbols: [],
         publics: Map.new(),
@@ -2604,6 +2662,10 @@ priv fn new_compiler() -> Compiler {
         global_objects: [],
         global_long_longs: [],
         global_singles: [],
+        global_bytes: [],
+        global_currencies: [],
+        global_dates: [],
+        global_udts: [],
         has_objects: false,
         string_consts: [],
         string_ids: Map.new(),
@@ -2621,6 +2683,7 @@ priv fn new_compiler() -> Compiler {
         local_consts: Map.new(),
         locals: [],
         withs: [],
+        with_vars: [],
         early: [],
         expr_depth: 0u32,
         keeps_order: 0u32,
@@ -2628,6 +2691,10 @@ priv fn new_compiler() -> Compiler {
         nothing_regs: [],
         long_long_regs: [],
         single_regs: [],
+        byte_regs: [],
+        currency_regs: [],
+        date_regs: [],
+        udt_regs: [],
         var_high: 0u32,
         unknown: Set.new(),
         loops: [],
@@ -2676,10 +2743,13 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
             label: info.label.clone(),
             option_explicit: modules[i].option_explicit,
             option_base: modules[i].option_base,
+            option_compare_text: modules[i].option_compare_text,
             class,
             names: Map.new(),
             events: [],
             default_member: modules[i].default_member.clone(),
+            enum_ids: Map.new(),
+            udt_ids: Map.new(),
         })
         c.has_objects = c.has_objects || modules[i].uses_objects
         c.select_module(i.to_u32())
@@ -2737,8 +2807,12 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
         nothing_regs: std.mem.take(mut c.global_objects),
         long_long_regs: std.mem.take(mut c.global_long_longs),
         single_regs: std.mem.take(mut c.global_singles),
+        byte_regs: std.mem.take(mut c.global_bytes),
+        currency_regs: std.mem.take(mut c.global_currencies),
+        date_regs: std.mem.take(mut c.global_dates),
+        udt_regs: std.mem.take(mut c.global_udts),
     }
-    let Compiler { diags, string_consts, classes, member_names, used_roots, .. } = move c
+    let Compiler { diags, string_consts, classes, udts, member_names, used_roots, .. } = move c
     if diags.len() > 0 {
         return .Err(move diags)
     }
@@ -2749,6 +2823,7 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
         entry_proc,
         modules: move module_infos,
         classes: move classes,
+        udts: move udts,
         member_names: move member_names,
         globals: .Some(move globals),
         host_roots: move used_roots,

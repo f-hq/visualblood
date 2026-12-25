@@ -354,6 +354,143 @@ fn Compiler.bind_type_of(mut c: Compiler, m: Module, operand: u32, class_name: s
 
 // ---- Reading members ----------------------------------------------------
 
+/// Resolves a UDT member chain (`u1.Pt.Y`, `u1.Nums(1)`, or `.Pt.Y` inside `With u1`).
+/// Returns `(root_var, field_path, leaf_ty, leaf_udt_id, trailing_indices)`.
+priv fn Compiler.udt_chain(c: Compiler, m: Module, id: u32) -> Option<(Variable, Vec<u16>, VbaArrayElemKind, u16, Vec<u32>)> {
+    let .Member { object, name, args } = m.exprs[id.to_u64()].kind else { return .None }
+    let segments: Vec<str> = [name.clone()]
+    let cur = object
+    loop {
+        match m.exprs[cur.to_u64()].kind {
+            .Member { object: inner, name: seg, args: seg_args } if seg_args.is_empty() => {
+                segments.push(seg.clone())
+                cur = inner
+            },
+            .Name { name: root_name } => {
+                let .Some(root_var) = c.find_variable(root_name) else { return .None }
+                if root_var.ty != .Udt || root_var.class == NO_CLASS {
+                    return .None
+                }
+                segments.reverse()
+                let path: Vec<u16> = []
+                let cur_udt = root_var.class
+                let leaf_ty: VbaArrayElemKind = .Udt
+                for s_idx in 0..segments.len() {
+                    let info = c.udts[cur_udt.to_u64()]
+                    let found_idx: Option<u64> = .None
+                    for fi in 0..info.fields.len() {
+                        if ascii_eq_ignore_case(info.fields[fi].name, segments[s_idx]) {
+                            found_idx = .Some(fi)
+                            break
+                        }
+                    }
+                    let .Some(fi) = found_idx else { return .None }
+                    path.push(fi.to_u16())
+                    let field = info.fields[fi]
+                    leaf_ty = field.ty
+                    cur_udt = field.udt_id
+                    if s_idx + 1 < segments.len() && (leaf_ty != .Udt || cur_udt == NO_CLASS) {
+                        return .None
+                    }
+                }
+                return .Some((root_var, move path, leaf_ty, cur_udt, args.clone()))
+            },
+            .WithTarget => {
+                if c.with_vars.is_empty() {
+                    return .None
+                }
+                let .Some(root_var) = c.with_vars[c.with_vars.len() - 1] else { return .None }
+                if root_var.ty != .Udt || root_var.class == NO_CLASS {
+                    return .None
+                }
+                segments.reverse()
+                let path: Vec<u16> = []
+                let cur_udt = root_var.class
+                let leaf_ty: VbaArrayElemKind = .Udt
+                for s_idx in 0..segments.len() {
+                    let info = c.udts[cur_udt.to_u64()]
+                    let found_idx: Option<u64> = .None
+                    for fi in 0..info.fields.len() {
+                        if ascii_eq_ignore_case(info.fields[fi].name, segments[s_idx]) {
+                            found_idx = .Some(fi)
+                            break
+                        }
+                    }
+                    let .Some(fi) = found_idx else { return .None }
+                    path.push(fi.to_u16())
+                    let field = info.fields[fi]
+                    leaf_ty = field.ty
+                    cur_udt = field.udt_id
+                    if s_idx + 1 < segments.len() && (leaf_ty != .Udt || cur_udt == NO_CLASS) {
+                        return .None
+                    }
+                }
+                return .Some((root_var, move path, leaf_ty, cur_udt, args.clone()))
+            },
+            _ => return .None,
+        }
+    }
+}
+
+priv fn udt_root_id(v: Variable) -> ArrayId {
+    match v.place {
+        .Reg { reg } => ArrayId { scope: .Local, index: reg },
+        .Ref { reg } => ArrayId { scope: .Reference, index: reg },
+        .Global { slot } => ArrayId { scope: .Global, index: slot },
+        .Field { field } => ArrayId { scope: .Field, index: field },
+        .Shadow { reg, .. } => ArrayId { scope: .Local, index: reg },
+    }
+}
+
+priv fn Compiler.emit_udt_path_args(mut c: Compiler, path: [u16]) -> u32 {
+    let start = c.call_arg_regs.len().to_u32()
+    for p in path {
+        c.call_arg_regs.push(p)
+    }
+    start
+}
+
+fn Compiler.bind_udt_get(mut c: Compiler, m: Module, move chain: (Variable, Vec<u16>, VbaArrayElemKind, u16, Vec<u32>), want: Option<Value>) -> Option<Value> {
+    let (root_var, path, leaf_ty, leaf_udt, args) = move chain
+    let root = udt_root_id(root_var)
+    let arg_start = c.emit_udt_path_args(path.view_of())
+    let depth = path.len().to_u8()
+    if !args.is_empty() {
+        let first_idx = c.banks.longs.next.to_u16()
+        for aid in args {
+            let .Some(iv) = c.bind_as(m, aid, .Long) else { return .None }
+            let slot = c.temp(.Long)
+            c.emit_move(Value { ty: .Long, reg: slot }, iv)
+        }
+        let dst = c.dest(bank_of(leaf_ty), want)
+        c.emit(.LoadUdtElem { dst, root, arg_start, depth, index: first_idx, rank: args.len().to_u8(), ty: leaf_ty })
+        return .Some(Value { ty: leaf_ty, reg: dst, class: leaf_udt })
+    }
+    let dst = c.dest(bank_of(leaf_ty), want)
+    c.emit(.LoadUdtPath { dst, root, arg_start, depth, ty: leaf_ty })
+    .Some(Value { ty: leaf_ty, reg: dst, class: leaf_udt })
+}
+
+fn Compiler.bind_udt_put(mut c: Compiler, m: Module, move chain: (Variable, Vec<u16>, VbaArrayElemKind, u16, Vec<u32>), value: u32) {
+    let (root_var, path, leaf_ty, _leaf_udt, args) = move chain
+    let root = udt_root_id(root_var)
+    let arg_start = c.emit_udt_path_args(path.view_of())
+    let depth = path.len().to_u8()
+    if !args.is_empty() {
+        let first_idx = c.banks.longs.next.to_u16()
+        for aid in args {
+            let .Some(iv) = c.bind_as(m, aid, .Long) else { return }
+            let slot = c.temp(.Long)
+            c.emit_move(Value { ty: .Long, reg: slot }, iv)
+        }
+        let .Some(rhs) = c.bind_as(m, value, leaf_ty) else { return }
+        c.emit(.StoreUdtElem { root, arg_start, depth, index: first_idx, rank: args.len().to_u8(), src: rhs.reg, ty: leaf_ty })
+        return
+    }
+    let .Some(rhs) = c.bind_as(m, value, leaf_ty) else { return }
+    c.emit(.StoreUdtPath { root, arg_start, depth, src: rhs.reg, ty: leaf_ty })
+}
+
 /// Binds `object.name(args)`. Without `needs_value` it is a call statement.
 fn Compiler.bind_member(
     mut c: Compiler,
@@ -364,6 +501,18 @@ fn Compiler.bind_member(
 ) -> Option<Value> {
     let span = m.exprs[id.to_u64()].span
     let .Member { object, name, args } = m.exprs[id.to_u64()].kind else { return .None }
+    if needs_value && args.is_empty() && m.exprs[object.to_u64()].kind is .Name { name: owner } {
+        if c.find_variable(owner).is_none() {
+            if c.find_enum(owner) is .Some(eid) {
+                if c.enums[eid.to_u64()].members.lookup(ascii_lower(name)) is .Some(val) {
+                    return c.emit_const(.Long(val), want)
+                }
+            }
+        }
+    }
+    if needs_value && c.udt_chain(m, id) is .Some(uchain) {
+        return c.bind_udt_get(m, move uchain, want)
+    }
     if needs_value && c.item_chain(m, id) is .Some(chain) {
         return c.bind_item_get(m, chain, want, span)
     }
@@ -762,6 +911,10 @@ fn Compiler.bind_assign_to(mut c: Compiler, m: Module, target: u32, value: u32, 
             }
         },
         .Member { object, name, args } => {
+            if c.udt_chain(m, target) is .Some(uchain) {
+                c.bind_udt_put(m, move uchain, value)
+                return
+            }
             if c.item_chain(m, target) is .Some(chain) {
                 c.bind_item_put(m, chain, value, is_set, span)
                 return
@@ -1056,9 +1209,18 @@ fn Compiler.bind_property_put(
 
 /// The object is evaluated once and stays alive until `End With`.
 fn Compiler.bind_with(mut c: Compiler, m: Module, object: u32, body: [u32], end_line: u32) {
+    let with_var: Option<Variable> = match m.exprs[object.to_u64()].kind {
+        .Name { name } => match c.find_variable(name) {
+            .Some(v) if v.ty == .Udt => .Some(v),
+            _ => .None,
+        },
+        _ => .None,
+    }
     c.use_fresh_registers()
     let reg = c.temp(.Var)
-    c.nothing_regs.push(reg)
+    if with_var.is_none() {
+        c.nothing_regs.push(reg)
+    }
     let target = Value { ty: .Variant, reg }
     if c.bind_expr(m, object, .None) is .Some(v) {
         let boxed = c.convert(v, .Variant, .Some(target))
@@ -1071,9 +1233,11 @@ fn Compiler.bind_with(mut c: Compiler, m: Module, object: u32, body: [u32], end_
     c.release_temps()
 
     c.withs.push(target)
+    c.with_vars.push(with_var)
     c.bind_block(m, body)
     let last = c.withs.len() - 1
     c.withs.truncate(last)
+    c.with_vars.truncate(last)
     c.line = end_line
     c.mark_stmt()
     c.emit(.DropVars { first: reg, count: 1u16 })

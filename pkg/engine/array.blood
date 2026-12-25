@@ -16,6 +16,10 @@ pub enum VbaArrayElemKind {
     Object,
     LongLong,
     Single,
+    Byte,
+    Currency,
+    Date,
+    Udt,
 }
 
 /// Returns the default initial element value for an array element type.
@@ -30,6 +34,10 @@ pub fn default_elem_value(kind: VbaArrayElemKind) -> VbaValue {
         .Object => .Obj(NOTHING),
         .LongLong => .LongLong(0),
         .Single => .Single(0.0f32),
+        .Byte => .Byte(0u8),
+        .Currency => .Currency(0),
+        .Date => .Date(0.0),
+        .Udt => .Empty,
     }
 }
 
@@ -45,12 +53,32 @@ fn VbaArrayElemKind.describe(kind: VbaArrayElemKind) -> (str, i32) {
         .Bool => ("Boolean", 11i32),
         .Object => ("Object", 9i32),
         .Single => ("Single", 4i32),
+        .Byte => ("Byte", 17i32),
+        .Currency => ("Currency", 6i32),
+        .Date => ("Date", 7i32),
+        .Udt => ("UserDefinedType", 36i32),
     }
 }
 
 fn convert_elem_value(kind: VbaArrayElemKind, val: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
     match kind {
         .Variant => .Ok(val.clone()),
+        .Byte => match vba_cbyte(val) {
+            .Ok(x) => .Ok(.Byte(x)),
+            .Err(e) => .Err(e),
+        },
+        .Currency => match vba_ccur(val) {
+            .Ok(x) => .Ok(.Currency(x)),
+            .Err(e) => .Err(e),
+        },
+        .Date => match vba_cdate(val) {
+            .Ok(x) => .Ok(.Date(x)),
+            .Err(e) => .Err(e),
+        },
+        .Udt => match val {
+            .Udt(u) => .Ok(.Udt(u.clone())),
+            _ => .Err(VbaRuntimeErr.type_mismatch()),
+        },
         .Integer => match vba_cint(val) {
             .Ok(x) => .Ok(.Integer(x)),
             .Err(e) => .Err(e),
@@ -91,6 +119,10 @@ fn into_elem_value(kind: VbaArrayElemKind, move val: VbaValue) -> Result<VbaValu
     let fits = match val {
         .Str(_) => kind == .Str || kind == .Variant,
         .Long(_) => kind == .Long || kind == .Variant,
+        .Byte(_) => kind == .Byte || kind == .Variant,
+        .Currency(_) => kind == .Currency || kind == .Variant,
+        .Date(_) => kind == .Date || kind == .Variant,
+        .Udt(_) => kind == .Udt || kind == .Variant,
         _ => kind == .Variant,
     }
     if fits { .Ok(move val) } else { convert_elem_value(kind, val) }
@@ -145,17 +177,55 @@ pub struct ArrayInfo {
     pub declared: Declared = .No,
     /// `For Each` loops that run over it. Nothing may resize it before they end.
     pub lock_count: u32 = 0u32,
+    /// Compact packed storage used when `elem_kind == .Byte` (1 byte per element).
+    pub bytes: Vec<u8> = [],
 }
 
 /// The rest stands behind a pointer, because every value is as large as the largest one.
 pub struct VbaArray {
-    /// The first dimension varies fastest, as in Office.
+    /// The first dimension varies fastest, as in Office. Empty for packed `Byte()` arrays.
     pub elements: Vec<VbaValue>,
     pub info: Box<ArrayInfo>,
 }
 
 priv fn new_array(elem_kind: VbaArrayElemKind, move dims: Vec<Bounds>, move elements: Vec<VbaValue>) -> VbaArray {
     VbaArray { elements: move elements, info: Box.new(ArrayInfo { dims: move dims, elem_kind }) }
+}
+
+priv fn new_byte_array(move dims: Vec<Bounds>, move bytes: Vec<u8>) -> VbaArray {
+    VbaArray { elements: [], info: Box.new(ArrayInfo { dims: move dims, elem_kind: .Byte, bytes: move bytes }) }
+}
+
+pub fn VbaArray.is_bytes(arr: VbaArray) -> bool {
+    arr.info.view().elem_kind == .Byte
+}
+
+pub fn VbaArray.item_len(arr: VbaArray) -> u64 {
+    if arr.info.view().elem_kind == .Byte {
+        arr.info.view().bytes.len()
+    } else {
+        arr.elements.len()
+    }
+}
+
+pub fn VbaArray.get_item(arr: VbaArray, at: u64) -> VbaValue {
+    if arr.info.view().elem_kind == .Byte {
+        .Byte(arr.info.view().bytes[at])
+    } else {
+        arr.elements[at].clone()
+    }
+}
+
+pub fn VbaArray.set_item(mut arr: VbaArray, at: u64, move val: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    if arr.info.view().elem_kind == .Byte {
+        let b = vba_cbyte(val)?
+        let info = arr.info.take()
+        let old = info.bytes[at]
+        info.bytes[at] = b
+        arr.info.set(move info)
+        return .Ok(.Byte(old))
+    }
+    .Ok(std.mem.replace(mut arr.elements[at], move val))
 }
 
 fn VbaArray.set_declared(mut arr: VbaArray, declared: Declared) {
@@ -179,6 +249,13 @@ priv fn VbaArray.set_dims(mut arr: VbaArray, move dims: Vec<Bounds>) {
 /// An array with default elements. A dimension without elements raises Error 9.
 pub fn VbaArray.from_bounds(elem_kind: VbaArrayElemKind, dims: [Bounds]) -> Result<VbaArray, VbaRuntimeErr> {
     let count = count_elements(dims)?
+    if elem_kind == .Byte {
+        let bytes: Vec<u8> = Vec.with_capacity(count)
+        for _ in 0..count {
+            bytes.push(0u8)
+        }
+        return .Ok(new_byte_array(dims.to_vec(), move bytes))
+    }
     let elements: Vec<VbaValue> = Vec.with_capacity(count)
     for _ in 0..count {
         elements.push(default_elem_value(elem_kind))
@@ -240,6 +317,19 @@ pub fn VbaArray.redim(mut arr: VbaArray, dims: [Bounds], preserve: bool) -> Resu
     } else {
         arr.elements.clear()
     }
+    if elem_kind == .Byte {
+        let info = arr.info.take()
+        if !preserve || old.is_empty() {
+            info.bytes.clear()
+        }
+        info.dims = dims.to_vec()
+        info.bytes.truncate(count)
+        for _ in info.bytes.len()..count {
+            info.bytes.push(0u8)
+        }
+        arr.info.set(move info)
+        return .Ok(())
+    }
     // The last dimension varies slowest, so its elements are added or dropped at the end.
     arr.set_dims(dims.to_vec())
     arr.elements.truncate(count)
@@ -253,6 +343,19 @@ pub fn VbaArray.redim(mut arr: VbaArray, dims: [Bounds], preserve: bool) -> Resu
 pub fn VbaArray.erase(mut arr: VbaArray) -> Result<(), VbaRuntimeErr> {
     if arr.info.view().lock_count > 0u32 {
         return .Err(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked"))
+    }
+    if arr.info.view().elem_kind == .Byte {
+        let info = arr.info.take()
+        if info.declared == .Fixed {
+            for b in mut info.bytes {
+                b = 0u8
+            }
+        } else {
+            info.bytes = []
+            info.dims = []
+        }
+        arr.info.set(move info)
+        return .Ok(())
     }
     if arr.info.view().declared == .Fixed {
         let kind = arr.info.view().elem_kind

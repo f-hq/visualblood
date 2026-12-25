@@ -406,7 +406,7 @@ priv fn check_instr(
                 diags.push(verify_diag(mod_name, line, "VB3006", "procedure '$name': Mod with the constant $imm"))
             }
         },
-        .CmpStrConst { op, dst, lhs, const_id } => {
+        .CmpStrConst { op, dst, lhs, const_id, .. } => {
             check_op(mod_name, proc, line, op, is_comparison(op), mut diags)
             check_in_bank(mod_name, proc, line, .Bool, dst, mut diags)
             check_in_bank(mod_name, proc, line, .Str, lhs, mut diags)
@@ -418,7 +418,7 @@ priv fn check_instr(
             check_in_bank(mod_name, proc, line, .Long, dst, mut diags)
             check_in_bank(mod_name, proc, line, .Str, src, mut diags)
         },
-        .CmpStr { op, dst, lhs, rhs } => {
+        .CmpStr { op, dst, lhs, rhs, .. } => {
             check_op(mod_name, proc, line, op, is_comparison(op), mut diags)
             check_reg(mod_name, name, line, "Bool", dst, nb, mut diags)
             check_reg(mod_name, name, line, "Str", lhs, ns, mut diags)
@@ -522,7 +522,43 @@ priv fn check_instr(
             check_in_bank(mod_name, proc, line, .Double, lhs, mut diags)
             check_in_bank(mod_name, proc, line, .Double, rhs, mut diags)
         },
-        .ConstEmpty { dst } | .ConstNull { dst } | .ConstMissing { dst } | .ConstLongLong { dst, .. } | .ConstSingle { dst, .. } => check_in_bank(mod_name, proc, line, .Var, dst, mut diags),
+        .ConstEmpty { dst } | .ConstNull { dst } | .ConstMissing { dst } | .ConstLongLong { dst, .. } | .ConstSingle { dst, .. } | .ConstByte { dst, .. } | .ConstCurrency { dst, .. } | .ConstDate { dst, .. } => check_in_bank(mod_name, proc, line, .Var, dst, mut diags),
+        .NewUdt { dst, udt } => {
+            check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
+            if udt.to_u64() >= prog.udts.len() {
+                diags.push(verify_diag(mod_name, line, "VB3009", "procedure '$name': UDT id $udt out of bounds"))
+            }
+        },
+        .LoadUdtPath { dst, root, arg_start, depth, ty } => {
+            check_in_bank(mod_name, proc, line, bank_of(ty), dst, mut diags)
+            check_array(prog, proc, line, root, mut diags)
+            if arg_start.to_u64() + depth.to_u64() > proc.call_arg_regs.len() {
+                diags.push(verify_diag(mod_name, line, "VB3008", "procedure '$name': UDT path exceeds call_arg_regs length ${proc.call_arg_regs.len()}"))
+            }
+        },
+        .StoreUdtPath { root, arg_start, depth, src, ty } => {
+            check_array(prog, proc, line, root, mut diags)
+            check_in_bank(mod_name, proc, line, bank_of(ty), src, mut diags)
+            if arg_start.to_u64() + depth.to_u64() > proc.call_arg_regs.len() {
+                diags.push(verify_diag(mod_name, line, "VB3008", "procedure '$name': UDT path exceeds call_arg_regs length ${proc.call_arg_regs.len()}"))
+            }
+        },
+        .LoadUdtElem { dst, root, arg_start, depth, index, rank, ty } => {
+            check_in_bank(mod_name, proc, line, bank_of(ty), dst, mut diags)
+            check_array(prog, proc, line, root, mut diags)
+            check_longs(prog, proc, line, index, rank.to_u64(), mut diags)
+            if arg_start.to_u64() + depth.to_u64() > proc.call_arg_regs.len() {
+                diags.push(verify_diag(mod_name, line, "VB3008", "procedure '$name': UDT path exceeds call_arg_regs length ${proc.call_arg_regs.len()}"))
+            }
+        },
+        .StoreUdtElem { root, arg_start, depth, index, rank, src, ty } => {
+            check_array(prog, proc, line, root, mut diags)
+            check_longs(prog, proc, line, index, rank.to_u64(), mut diags)
+            check_in_bank(mod_name, proc, line, bank_of(ty), src, mut diags)
+            if arg_start.to_u64() + depth.to_u64() > proc.call_arg_regs.len() {
+                diags.push(verify_diag(mod_name, line, "VB3008", "procedure '$name': UDT path exceeds call_arg_regs length ${proc.call_arg_regs.len()}"))
+            }
+        },
         .MoveVar { dst, src } | .NotVar { dst, src } | .PlainValue { dst, src, .. } | .ForEachStart { dst, src } => {
             check_in_bank(mod_name, proc, line, .Var, dst, mut diags)
             check_in_bank(mod_name, proc, line, .Var, src, mut diags)
@@ -884,8 +920,11 @@ priv fn check_proc_tables(prog: Program, proc: ProcCode, mut diags: Vec<Diagnost
             if proc.param_kinds[i] != .Ref && proc.param_kinds[i] != bank_of(p.ty) {
                 ok = false
             }
-            if p.class != NO_CLASS && p.class.to_u64() >= prog.classes.len() {
-                ok = false
+            if p.class != NO_CLASS {
+                let limit = if p.ty == .Udt { prog.udts.len() } else { prog.classes.len() }
+                if p.class.to_u64() >= limit {
+                    ok = false
+                }
             }
         }
     }

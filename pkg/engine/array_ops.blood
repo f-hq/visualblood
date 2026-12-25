@@ -43,6 +43,9 @@ fn value_text_bytes(v: VbaValue) -> u64 {
 
 priv fn array_bytes(v: VbaValue) -> u64 {
     let .Arr(a) = v else { return 0 }
+    if a.info.view().elem_kind == .Byte {
+        return a.info.view().bytes.len()
+    }
     let total = a.elements.len() * VALUE_BYTES
     if a.info.view().elem_kind == .Str || a.info.view().elem_kind == .Variant {
         for item in a.elements {
@@ -64,10 +67,10 @@ priv fn put_value(mut v: VbaValue, path: [u32], move value: VbaValue) -> Result<
     }
     let .Arr(arr) = std.mem.replace(mut v, .Empty) else { return .Err(not_an_array()) }
     let at = path[0].to_u64()
-    let result: Result<VbaValue, VbaRuntimeErr> = if at >= arr.elements.len() {
+    let result: Result<VbaValue, VbaRuntimeErr> = if at >= arr.item_len() {
         .Err(VbaRuntimeErr.subscript_out_of_range())
     } else if path.len == 1 {
-        .Ok(std.mem.replace(mut arr.elements[at], move value))
+        arr.set_item(at, move value)
     } else {
         put_value(mut arr.elements[at], path[1..path.len], move value)
     }
@@ -123,8 +126,11 @@ priv fn check_path(v: VbaValue, path: [u32]) -> Result<(), VbaRuntimeErr> {
         return .Ok(())
     }
     let .Arr(a) = v else { return .Err(not_an_array()) }
-    if path[0].to_u64() >= a.elements.len() {
+    if path[0].to_u64() >= a.item_len() {
         return .Err(VbaRuntimeErr.subscript_out_of_range())
+    }
+    if a.info.view().elem_kind == .Byte {
+        return if path.len == 1 { .Ok(()) } else { .Err(not_an_array()) }
     }
     check_path(a.elements[path[0].to_u64()], path[1..path.len])
 }
@@ -192,7 +198,7 @@ priv fn Vm.indices(vm: Vm, first: u16, rank: u8) -> [i32] {
 }
 
 /// Puts a value in a place, and gives what was there before.
-priv fn Vm.put_in(mut vm: Vm, place: ValuePlace, move value: VbaValue) -> Result<VbaValue, Fault> {
+fn Vm.put_in(mut vm: Vm, place: ValuePlace, move value: VbaValue) -> Result<VbaValue, Fault> {
     let path = place.path
     let depth = place.depth.to_u64()
     let old = match place.home {
@@ -357,7 +363,13 @@ fn Vm.store_in_slot(mut vm: Vm, slot: u64, at: u64, move v: VbaValue) -> Result<
     }
     vm.retain(kept)
     let .Arr(arr) = std.mem.replace(mut vm.vars[slot], .Empty) else { return .Err(vba_fault(not_an_array())) }
-    let old = std.mem.replace(mut arr.elements[at], move kept)
+    let old = match arr.set_item(at, move kept) {
+        .Ok(x) => move x,
+        .Err(e) => {
+            vm.vars[slot] = .Arr(move arr)
+            return .Err(vba_fault(e))
+        },
+    }
     vm.vars[slot] = .Arr(move arr)
     vm.live_bytes = vm.live_bytes + size - value_text_bytes(old)
     vm.release(old)
@@ -370,7 +382,7 @@ fn Vm.element_of(vm: Vm, array: ArrayId, indices: [i32]) -> Result<VbaValue, Fau
     let whole: view VbaValue = if slot is .Some(at) { vm.vars[at] } else { vm.value_in(vm.place_at(array)?) }
     let .Arr(a) = whole else { return .Err(vba_fault(not_an_array())) }
     match a.offset(indices) {
-        .Ok(at) => .Ok(a.elements[at].clone()),
+        .Ok(at) => .Ok(a.get_item(at)),
         .Err(e) => .Err(vba_fault(e)),
     }
 }
@@ -441,8 +453,9 @@ fn Vm.redim(mut vm: Vm, place: ValuePlace, dims: [Bounds], preserve: bool, ty: V
         .Ok(n) => n,
         .Err(e) => return vm.refuse_bounds(place, preserve, e),
     }
-    vm.reserve(count * VALUE_BYTES)?
-    vm.charge_bytes(count * VALUE_BYTES)
+    let elem_bytes: u64 = if ty == .Byte { 1 } else { VALUE_BYTES }
+    vm.reserve(count * elem_bytes)?
+    vm.charge_bytes(count * elem_bytes)
     if !(vm.value_in(place) is .Arr(_)) {
         let old = vm.put_in(place, .Arr(VbaArray.new_unallocated(ty)))?
         vm.live_bytes = vm.live_bytes - value_text_bytes(old)

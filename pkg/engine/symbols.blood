@@ -26,6 +26,7 @@ struct ModuleScope {
     label: str,
     option_explicit: bool,
     option_base: i32,
+    option_compare_text: bool,
     /// `NO_CLASS` for a standard module.
     class: u16,
     /// Lowercased name to index into `Compiler.symbols`.
@@ -33,6 +34,17 @@ struct ModuleScope {
     events: Vec<EventSig>,
     /// Name of the default member, or empty.
     default_member: str,
+    /// Enums declared in this module (lowercased name -> index in `Compiler.enums`).
+    enum_ids: Map<str, u32>,
+    /// User-defined types declared in this module (lowercased name -> index in `Compiler.udts`).
+    udt_ids: Map<str, u16>,
+}
+
+struct EnumTable {
+    name: str,
+    module: u32,
+    is_public: bool,
+    members: Map<str, i32>,
 }
 
 @derive(Copy, Eq, Show)
@@ -59,8 +71,11 @@ enum ConstFault {
 
 fn kind_of_value(v: VbaValue) -> VbaArrayElemKind {
     match v {
+        .Byte(_) => .Byte,
         .Integer(_) => .Integer,
         .Long(_) => .Long,
+        .Currency(_) => .Currency,
+        .Date(_) => .Date,
         .Double(_) => .Double,
         .LongLong(_) => .LongLong,
         .Single(_) => .Single,
@@ -78,12 +93,57 @@ fn Compiler.select_module(mut c: Compiler, module: u32) {
     let label = scope.label.clone()
     let explicit = scope.option_explicit
     let base = scope.option_base
+    let cmp_text = scope.option_compare_text
     let class = scope.class
     c.module = module
     c.module_name = move label
     c.option_explicit = explicit
     c.option_base = base
+    c.option_compare_text = cmp_text
     c.class = class
+}
+
+fn Compiler.find_enum(c: Compiler, name: str) -> Option<u32> {
+    let key = ascii_lower(name)
+    if c.scopes[c.module.to_u64()].enum_ids.lookup(key) is .Some(id) {
+        return .Some(id)
+    }
+    for i in 0..c.enums.len() {
+        if c.enums[i].is_public && ascii_eq_ignore_case(c.enums[i].name, name) {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+fn Compiler.find_udt(c: Compiler, name: str) -> Option<u16> {
+    let key = ascii_lower(name)
+    if c.scopes[c.module.to_u64()].udt_ids.lookup(key) is .Some(id) {
+        return .Some(id)
+    }
+    for i in 0..c.udts.len() {
+        if c.udt_public[i] && ascii_eq_ignore_case(c.udts[i].name, name) {
+            return .Some(i.to_u16())
+        }
+    }
+    .None
+}
+
+/// Resolves a `TypeRef` across primitives, `Enum`s (as Long), `Type` UDTs, and classes.
+fn Compiler.resolve_type(mut c: Compiler, ty: TypeRef, span: Span) -> Option<(VbaArrayElemKind, u16)> {
+    if ty.class_name.is_empty() {
+        return .Some((ty.kind, NO_CLASS))
+    }
+    if !ty.is_new {
+        if c.find_enum(ty.class_name).is_some() {
+            return .Some((.Long, NO_CLASS))
+        }
+        if c.find_udt(ty.class_name) is .Some(udt_id) {
+            return .Some((.Udt, udt_id))
+        }
+    }
+    let .Some(class) = c.class_named(ty.class_name, span) else { return .None }
+    .Some((ty.kind, class))
 }
 
 /// Member of the current module, or a public one of another standard module.
@@ -190,6 +250,8 @@ fn Compiler.const_value(c: Compiler, m: Module, id: u32) -> Result<VbaValue, Con
         .IntLit { val, is_integer } => .Ok(if is_integer { .Integer(val.to_i16()) } else { .Long(val) }),
         .DblLit { val } => .Ok(.Double(val)),
         .SglLit { val } => .Ok(.Single(val)),
+        .CurLit { raw } => .Ok(.Currency(raw)),
+        .DateLit { serial } => .Ok(.Date(serial)),
         .BigLit { val } => .Ok(.LongLong(val)),
         .StrLit { val } => .Ok(.Str(val.clone())),
         .BoolLit { val } => .Ok(.Bool(val)),
@@ -197,6 +259,11 @@ fn Compiler.const_value(c: Compiler, m: Module, id: u32) -> Result<VbaValue, Con
         .Name { name } => c.named_const(ascii_lower(name)) ?? .Err(.NotConstant),
         .Member { object, name, args } => {
             if m.exprs[object.to_u64()].kind is .Name { name: owner } && args.is_empty() {
+                if c.find_enum(owner) is .Some(eid) {
+                    if c.enums[eid.to_u64()].members.lookup(ascii_lower(name)) is .Some(val) {
+                        return .Ok(.Long(val))
+                    }
+                }
                 if c.find_module(owner) is .Some(module) {
                     if c.module_symbol(module, name) is .Some(Symbol { kind: .Const { index }, .. }) {
                         return .Ok(c.consts[index.to_u64()].value.clone())
@@ -471,16 +538,25 @@ fn Compiler.module_slot(mut c: Compiler, ty: VbaArrayElemKind) -> Place {
         c.global_singles.push(bank.next.to_u16())
     } else if ty == .LongLong {
         c.global_long_longs.push(bank.next.to_u16())
+    } else if ty == .Byte {
+        c.global_bytes.push(bank.next.to_u16())
+    } else if ty == .Currency {
+        c.global_currencies.push(bank.next.to_u16())
+    } else if ty == .Date {
+        c.global_dates.push(bank.next.to_u16())
     }
     .Global { slot: bank.next.to_u16() }
 }
 
 /// A module-level or `Static` variable with its storage, or `.None` after a report.
-fn Compiler.module_variable(mut c: Compiler, m: Module, d: VarDecl, class: u16) -> Option<Variable> {
-    let ty = d.ty.kind
+fn Compiler.module_variable(mut c: Compiler, m: Module, d: VarDecl, ty: VbaArrayElemKind, class: u16) -> Option<Variable> {
     let dims: Vec<Bounds> = []
     if d.shape is .Scalar {
-        return .Some(Variable { ty, place: c.module_slot(ty), class, is_new: d.ty.is_new })
+        let place = c.module_slot(ty)
+        if ty == .Udt && place is .Global { slot } {
+            c.global_udts.push((slot, class))
+        }
+        return .Some(Variable { ty, place, class, is_new: d.ty.is_new })
     }
     if d.shape is .FixedArray { dims: wanted } {
         let .Some(bounds) = c.array_bounds(m, d, wanted.view_of()) else { return .None }
@@ -511,12 +587,12 @@ fn Compiler.module_variable(mut c: Compiler, m: Module, d: VarDecl, class: u16) 
 
 priv fn Compiler.add_module_var(mut c: Compiler, m: Module, v: ModuleVar) {
     let d = v.decl
-    let .Some(class) = c.class_named(d.ty.class_name, d.span) else { return }
+    let .Some((ty, class)) = c.resolve_type(d.ty, d.span) else { return }
     if !(d.shape is .Scalar) && c.class != NO_CLASS && v.is_public {
         c.invalid("VB2131", "array '${d.name}' cannot be a public member of a class", d.span)
         return
     }
-    let .Some(variable) = c.module_variable(m, d, class) else { return }
+    let .Some(variable) = c.module_variable(m, d, ty, class) else { return }
     if v.with_events && variable.place is .Field { field } {
         if class.to_u64() >= c.class_modules.len() || class == c.class || modules_events(c, class) == 0 {
             c.invalid("VB2136", "'${d.name}' needs another class with events", d.span)
@@ -536,9 +612,9 @@ priv fn modules_events(c: Compiler, class: u16) -> u64 {
 priv fn Compiler.param_sigs(mut c: Compiler, decls: [ParamDecl]) -> Vec<ParamSig> {
     let params: Vec<ParamSig> = []
     for param in decls {
-        let class = c.class_named(param.ty.class_name, param.span) ?? NO_CLASS
+        let (ty, class) = c.resolve_type(param.ty, param.span) ?? (param.ty.kind, NO_CLASS)
         params.push(ParamSig {
-            ty: param.ty.kind,
+            ty,
             by_ref: param.by_ref,
             class,
             is_array: param.is_array,
@@ -618,8 +694,9 @@ priv fn Compiler.add_procedure(mut c: Compiler, m: Module, proc: ProcDecl) {
     let result: VbaArrayElemKind = .Variant
     let result_class = NO_CLASS
     if proc.return_type is .Some(ty) {
-        result = if ty.is_array { .Variant } else { ty.kind }
-        result_class = c.class_named(ty.class_name, proc.span) ?? NO_CLASS
+        let (rt, rc) = c.resolve_type(ty, proc.span) ?? (ty.kind, NO_CLASS)
+        result = if ty.is_array { .Variant } else { rt }
+        result_class = rc
     }
     let infos: Vec<ParamInfo> = []
     for param in proc.params {
@@ -660,6 +737,92 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
     c.publish()
     for index in 0..c.consts.len() {
         c.resolve_const(modules, index.to_u32(), 0u32)
+    }
+    // Register Enum declarations and their members as Long constants.
+    for i in 0..modules.len {
+        c.select_module(i.to_u32())
+        for en in modules[i].enums {
+            let eid = c.enums.len().to_u32()
+            c.scopes[i].enum_ids.insert(ascii_lower(en.name), eid)
+            let table = EnumTable { name: en.name.clone(), module: i.to_u32(), is_public: en.is_public, members: Map.new() }
+            let next_val: i64 = 0
+            c.enums.push(move table)
+            for mem in en.members {
+                let val: i32 = match mem.value {
+                    .Some(expr_id) => match c.const_value(modules[i], expr_id) {
+                        .Ok(cv) => match vba_clng(cv) {
+                            .Ok(n) => n,
+                            .Err(e) => {
+                                c.invalid("VB2121", "'${mem.name}' has no value: ${e.message}", mem.span)
+                                0i32
+                            },
+                        },
+                        .Err(_) => {
+                            c.invalid("VB2121", "'${mem.name}' needs a constant expression", mem.span)
+                            0i32
+                        },
+                    },
+                    .None => match i64_to_i32_checked(next_val) {
+                        .Ok(n) => n,
+                        .Err(_) => {
+                            c.invalid("VB2121", "'${mem.name}' overflows Long", mem.span)
+                            0i32
+                        },
+                    },
+                }
+                next_val = val.to_i64() + 1
+                c.enums[eid.to_u64()].members.insert(ascii_lower(mem.name), val)
+                let cidx = c.consts.len().to_u32()
+                c.consts.push(ConstSlot { module: i.to_u32(), decl: 0, state: .Done, value: .Long(val) })
+                c.add_symbol(mem.name, en.is_public, .Const { index: cidx }, "VB2104", "declaration of enum member", mem.span)
+            }
+        }
+    }
+    c.publish()
+    // Register UDT names first so nested UDT fields resolve regardless of declaration order.
+    for i in 0..modules.len {
+        c.select_module(i.to_u32())
+        for udt in modules[i].udts {
+            let uid = c.udts.len().to_u16()
+            c.scopes[i].udt_ids.insert(ascii_lower(udt.name), uid)
+            c.udts.push(UdtInfo { name: udt.name.clone(), fields: [] })
+            c.udt_public.push(udt.is_public)
+        }
+    }
+    let udt_cursor: u64 = 0
+    for i in 0..modules.len {
+        c.select_module(i.to_u32())
+        for udt in modules[i].udts {
+            let fields: Vec<UdtFieldInfo> = []
+            for f in udt.fields {
+                let (fty, fclass) = c.resolve_type(f.ty, f.span) ?? (f.ty.kind, NO_CLASS)
+                let dims: Vec<Bounds> = []
+                let is_dyn = false
+                match f.shape {
+                    .Scalar => {},
+                    .DynamicArray => is_dyn = true,
+                    .FixedArray { dims: raw_dims } => {
+                        for bd in raw_dims {
+                            let lo = match bd.lower {
+                                .Some(lid) => c.constant_whole(modules[i], lid) ?? c.option_base,
+                                .None => c.option_base,
+                            }
+                            let hi = c.constant_whole(modules[i], bd.upper) ?? lo
+                            dims.push(Bounds { lower: lo, upper: hi })
+                        }
+                    },
+                }
+                fields.push(UdtFieldInfo {
+                    name: f.name.clone(),
+                    ty: fty,
+                    udt_id: if fty == .Udt { fclass } else { NO_CLASS },
+                    dims: move dims,
+                    is_dynamic_array: is_dyn,
+                })
+            }
+            c.udts[udt_cursor].fields = move fields
+            udt_cursor = udt_cursor + 1
+        }
     }
     for i in 0..modules.len {
         c.select_module(i.to_u32())

@@ -40,9 +40,12 @@ priv enum ArithOp {
 
 @derive(Copy, Eq, Show)
 priv enum NumVal {
+    Byt(u8),
     Int(i16),
     Lng(i32),
     Big(i64),
+    Cur(i64),
+    Dat(f64),
     Sgl(f32),
     Dbl(f64),
 }
@@ -95,9 +98,12 @@ priv fn promote_i64_to_i32_or_f64(n: i64) -> VbaValue {
 priv fn to_num_val(v: VbaValue) -> Result<NumVal, VbaRuntimeErr> {
     match v {
         .Empty => .Ok(.Int(0i16)),
+        .Byte(b) => .Ok(.Byt(b)),
         .Integer(n) => .Ok(.Int(n)),
         .Long(n) => .Ok(.Lng(n)),
         .LongLong(n) => .Ok(.Big(n)),
+        .Currency(raw) => .Ok(.Cur(raw)),
+        .Date(d) => .Ok(.Dat(d)),
         .Double(x) => .Ok(.Dbl(x)),
         .Single(x) => .Ok(.Sgl(x)),
         .Bool(true) => .Ok(.Int(-1i16)),
@@ -107,7 +113,7 @@ priv fn to_num_val(v: VbaValue) -> Result<NumVal, VbaRuntimeErr> {
             .Err(e) => .Err(e),
         },
         .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
-        .ErrVal(_) | .Arr(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .ErrVal(_) | .Arr(_) | .Udt(_) => .Err(VbaRuntimeErr.type_mismatch()),
         .Obj(r) => .Err(object_value_error(r)),
     }
 }
@@ -128,18 +134,22 @@ priv fn whole_i64(op: ArithOp, a: i64, b: i64) -> Option<i64> {
 /// The number as a whole one, or `.None` for a Double.
 priv fn NumVal.whole(n: NumVal) -> Option<i64> {
     match n {
+        .Byt(x) => .Some(x.to_i64()),
         .Int(x) => .Some(x.to_i64()),
         .Lng(x) => .Some(x.to_i64()),
         .Big(x) => .Some(x),
-        .Dbl(_) | .Sgl(_) => .None,
+        .Cur(_) | .Dat(_) | .Dbl(_) | .Sgl(_) => .None,
     }
 }
 
 priv fn NumVal.float(n: NumVal) -> f64 {
     match n {
+        .Byt(x) => x.to_f64(),
         .Int(x) => x.to_f64(),
         .Lng(x) => x.to_f64(),
         .Big(x) => x.to_f64(),
+        .Cur(raw) => currency_to_f64(raw),
+        .Dat(d) => d,
         .Sgl(x) => x.to_f64(),
         .Dbl(x) => x,
     }
@@ -148,7 +158,22 @@ priv fn NumVal.float(n: NumVal) -> f64 {
 /// Whether an operation of a Single with this operand gives a Single. A Long makes a
 /// Double, because a Single cannot hold all of its digits.
 priv fn NumVal.fits_single(n: NumVal) -> bool {
-    n is .Int(_) || n is .Sgl(_)
+    n is .Byt(_) || n is .Int(_) || n is .Sgl(_)
+}
+
+priv fn NumVal.to_currency_raw(n: NumVal) -> Result<i64, VbaRuntimeErr> {
+    match n {
+        .Cur(raw) => .Ok(raw),
+        .Byt(b) => .Ok(b.to_i64() * CURRENCY_SCALE),
+        .Int(x) => .Ok(x.to_i64() * CURRENCY_SCALE),
+        .Lng(x) => .Ok(x.to_i64() * CURRENCY_SCALE),
+        .Big(x) => try {
+            .Ok(x.checked_mul(CURRENCY_SCALE)?)
+        } catch {
+            std.Overflow { .. } => .Err(VbaRuntimeErr.overflow()),
+        },
+        _ => vba_ccur(.Double(n.float())),
+    }
 }
 
 /// Single of an exact result. As in Excel, one that is too large becomes an infinite Double.
@@ -166,6 +191,38 @@ priv fn eval_numeric_variant(op: ArithOp, a: VbaValue, b: VbaValue) -> Result<Vb
         .Ok(x) => x,
         .Err(e) => return .Err(e),
     }
+    // Byte op Byte stays Byte (Error 6 on overflow or negative, matching Excel VBA 7.1).
+    if na is .Byt(x) && nb is .Byt(y) {
+        let r = eval_i64_op(op, x.to_i64(), y.to_i64())
+        return match i64_to_u8_checked(r) {
+            .Ok(byte_val) => .Ok(.Byte(byte_val)),
+            .Err(e) => .Err(e),
+        }
+    }
+    // Date arithmetic: Date - Date -> Double; Date +/- number -> Date.
+    if (na is .Dat(_) || nb is .Dat(_)) && op != .Mul {
+        let r = match op {
+            .Add => na.float() + nb.float(),
+            .Sub => na.float() - nb.float(),
+            .Mul => na.float() * nb.float(),
+        }
+        let finite = checked_f64(r)?
+        if na is .Dat(_) && nb is .Dat(_) && op == .Sub {
+            return .Ok(.Double(finite))
+        }
+        return .Ok(.Date(finite))
+    }
+    // Currency arithmetic stays exact fixed-point unless paired with Double/Single.
+    if (na is .Cur(_) || nb is .Cur(_)) && !(na is .Dbl(_) || nb is .Dbl(_) || na is .Sgl(_) || nb is .Sgl(_)) {
+        let x = na.to_currency_raw()?
+        let y = nb.to_currency_raw()?
+        let r = match op {
+            .Add => vba_currency_add(x, y)?,
+            .Sub => vba_currency_sub(x, y)?,
+            .Mul => vba_currency_mul(x, y)?,
+        }
+        return .Ok(.Currency(r))
+    }
     if (na is .Sgl(_) && nb.fits_single()) || (nb is .Sgl(_) && na.fits_single()) {
         return .Ok(single_result(match op {
             .Add => na.float() + nb.float(),
@@ -181,8 +238,10 @@ priv fn eval_numeric_variant(op: ArithOp, a: VbaValue, b: VbaValue) -> Result<Vb
         return eval_f64_op(op, na.float(), nb.float())
     }
     match (na, nb) {
+        (.Byt(x), .Int(y)) => .Ok(promote_i64_to_i16_or_i32(eval_i64_op(op, x.to_i64(), y.to_i64()))),
+        (.Int(x), .Byt(y)) => .Ok(promote_i64_to_i16_or_i32(eval_i64_op(op, x.to_i64(), y.to_i64()))),
         (.Int(x), .Int(y)) => .Ok(promote_i64_to_i16_or_i32(eval_i64_op(op, x.to_i64(), y.to_i64()))),
-        (.Dbl(_), _) | (_, .Dbl(_)) | (.Sgl(_), _) | (_, .Sgl(_)) => eval_f64_op(op, na.float(), nb.float()),
+        (.Dbl(_), _) | (_, .Dbl(_)) | (.Sgl(_), _) | (_, .Sgl(_)) | (.Dat(_), _) | (_, .Dat(_)) | (.Cur(_), _) | (_, .Cur(_)) => eval_f64_op(op, na.float(), nb.float()),
         _ => .Ok(promote_i64_to_i32_or_f64(eval_i64_op(op, na.whole() ?? 0, nb.whole() ?? 0))),
     }
 }
@@ -266,14 +325,15 @@ pub fn vba_bitwise_not(v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
         .Empty => .Ok(.Integer(-1i16)),
         .Null => .Ok(.Null),
         .Bool(b) => .Ok(.Bool(!b)),
+        .Byte(b) => .Ok(.Byte(255u8 - b)),
         .Integer(n) => .Ok(.Integer((-1i64 - n.to_i64()).to_i16())),
         .Long(n) => .Ok(.Long((-1i64 - n.to_i64()).to_i32())),
         .LongLong(n) => .Ok(.LongLong(-1 - n)),
-        .Double(_) | .Single(_) | .Str(_) => match vba_clng(v) {
+        .Currency(_) | .Date(_) | .Double(_) | .Single(_) | .Str(_) => match vba_clng(v) {
             .Ok(n) => .Ok(.Long((-1i64 - n.to_i64()).to_i32())),
             .Err(e) => .Err(e),
         },
-        .ErrVal(_) | .Arr(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .ErrVal(_) | .Arr(_) | .Udt(_) => .Err(VbaRuntimeErr.type_mismatch()),
         .Obj(r) => .Err(object_value_error(r)),
     }
 }
@@ -321,7 +381,7 @@ pub fn vba_mod_i32(a: i32, b: i32) -> Result<i32, VbaRuntimeErr> {
 /// Whether a value takes part in whole-number operators as a 16-bit Integer.
 priv fn is_integer_class(v: VbaValue) -> bool {
     match v {
-        .Empty | .Integer(_) | .Bool(_) => true,
+        .Empty | .Byte(_) | .Integer(_) | .Bool(_) => true,
         _ => false,
     }
 }
@@ -384,6 +444,9 @@ priv fn eval_whole(op: BinaryOp, a: VbaValue, b: VbaValue) -> Result<VbaValue, V
     }
     if op != .IntDiv && op != .Mod && a is .Bool(_) && b is .Bool(_) {
         return .Ok(.Bool(n != 0i32))
+    }
+    if a is .Byte(_) && b is .Byte(_) {
+        return .Ok(.Byte((n & 0xFFi32).to_u8()))
     }
     if !is_integer_class(a) || !is_integer_class(b) {
         return .Ok(.Long(n))
@@ -528,6 +591,11 @@ pub fn order_satisfies(op: BinaryOp, order: i32) -> bool {
 
 /// Compares two values of which at least one is a Variant. Null gives Null.
 pub fn vba_variant_compare(op: BinaryOp, mode: CompareMode, a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    vba_variant_compare_in(op, mode, false, a, b)
+}
+
+/// Compares two values with explicit `Option Compare Text` mode.
+pub fn vba_variant_compare_in(op: BinaryOp, mode: CompareMode, text_compare: bool, a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
     if operand_error(a, b) is .Some(e) {
         return .Err(e.clone())
     }
@@ -550,7 +618,7 @@ pub fn vba_variant_compare(op: BinaryOp, mode: CompareMode, a: VbaValue, b: VbaV
             .Ok(s) => s,
             .Err(e) => return .Err(e),
         }
-        return .Ok(.Bool(order_satisfies(op, vba_compare_text(x, y))))
+        return .Ok(.Bool(order_satisfies(op, vba_compare_text_mode(x, y, text_compare))))
     }
     if mode == .Dynamic && a_text != b_text {
         return .Ok(.Bool(order_satisfies(op, if a_text { 1i32 } else { -1i32 })))
@@ -561,6 +629,9 @@ pub fn vba_variant_compare(op: BinaryOp, mode: CompareMode, a: VbaValue, b: VbaV
     }
     if a is .LongLong(x) && b is .LongLong(y) {
         // A Double cannot tell all of them apart.
+        return .Ok(.Bool(order_satisfies(op, if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 })))
+    }
+    if a is .Currency(x) && b is .Currency(y) {
         return .Ok(.Bool(order_satisfies(op, if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 })))
     }
     let x = match vba_cdbl(a) {

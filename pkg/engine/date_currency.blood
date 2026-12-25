@@ -1,0 +1,907 @@
+/// Exact Byte, Currency, Date, and core MS-VBAL conversion/inspection helpers.
+///
+/// Matches 64-bit Microsoft Excel VBA 7.1 behavior:
+/// - `Byte` is unsigned 0..255 with checked overflow (Error 6); `CByte(True)` is 255.
+/// - `Currency` is a signed 64-bit integer scaled by 10,000 with exact fixed-point
+///   addition, subtraction, and 128-bit intermediate multiplication.
+/// - `Date` is an IEEE-754 OLE Automation serial Double with epoch 1899-12-30; negative
+///   serials add time magnitude away from zero (e.g. -1.25 is 1899-12-29 06:00:00).
+namespace engine
+
+pub const CURRENCY_SCALE: i64 = 10_000
+priv const DATE_EPOCH_OFFSET: i64 = 25_569
+priv const DATE_MIN_SERIAL: f64 = -657_434.0
+priv const DATE_MAX_SERIAL: f64 = 2_958_465.99999999
+
+// ---- Byte ---------------------------------------------------------------
+
+/// Bounds-checks an i64 against VBA Byte [0, 255].
+pub fn i64_to_u8_checked(n: i64) -> Result<u8, VbaRuntimeErr> {
+    if n < 0 || n > 255 {
+        .Err(VbaRuntimeErr.overflow())
+    } else {
+        .Ok(n.to_u8())
+    }
+}
+
+/// Converts a VBA value to Byte (u8) using Banker's rounding and checked bounds.
+/// In Excel VBA 7.1, `CByte(True)` evaluates to 255 while `CByte(-1)` overflows.
+pub fn vba_cbyte(v: VbaValue) -> Result<u8, VbaRuntimeErr> {
+    match v {
+        .Empty => .Ok(0u8),
+        .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .Byte(b) => .Ok(b),
+        .Bool(true) => .Ok(255u8),
+        .Bool(false) => .Ok(0u8),
+        .Integer(n) => i64_to_u8_checked(n.to_i64()),
+        .Long(n) => i64_to_u8_checked(n.to_i64()),
+        .LongLong(n) => i64_to_u8_checked(n),
+        .Currency(raw) => i64_to_u8_checked(round_currency_to_i64(raw)),
+        .Double(x) => match bankers_round_f64(x) {
+            .Ok(r) => i64_to_u8_checked(r),
+            .Err(e) => .Err(e),
+        },
+        .Single(x) => match bankers_round_f64(x.to_f64()) {
+            .Ok(r) => i64_to_u8_checked(r),
+            .Err(e) => .Err(e),
+        },
+        .Date(d) => match bankers_round_f64(d) {
+            .Ok(r) => i64_to_u8_checked(r),
+            .Err(e) => .Err(e),
+        },
+        .Str(s) => match parse_vba_number_str(s) {
+            .Ok(x) => match bankers_round_f64(x) {
+                .Ok(r) => i64_to_u8_checked(r),
+                .Err(e) => .Err(e),
+            },
+            .Err(e) => .Err(e),
+        },
+        .ErrVal(_) | .Arr(_) | .Udt(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .Obj(r) => .Err(object_value_error(r)),
+    }
+}
+
+// ---- Currency (scaled i64 * 10,000) -------------------------------------
+
+priv fn abs_u64(n: i64) -> u64 {
+    if n >= 0 {
+        n.to_u64()
+    } else {
+        (0u64).wrapping_sub(n.to_u64())
+    }
+}
+
+/// Applies the sign of `neg` to an unsigned magnitude, checking signed i64 bounds.
+priv fn signed_from_u64(mag: u64, neg: bool) -> Result<i64, VbaRuntimeErr> {
+    if neg {
+        if mag > 0x8000_0000_0000_0000u64 {
+            return .Err(VbaRuntimeErr.overflow())
+        }
+        .Ok((0u64).wrapping_sub(mag).to_i64())
+    } else {
+        if mag > 0x7FFF_FFFF_FFFF_FFFFu64 {
+            return .Err(VbaRuntimeErr.overflow())
+        }
+        .Ok(mag.to_i64())
+    }
+}
+
+/// Exact 64x64 -> 128-bit unsigned multiplication returning `(hi, lo)`.
+priv fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let a0 = a & 0xFFFF_FFFFu64
+    let a1 = a >> 32
+    let b0 = b & 0xFFFF_FFFFu64
+    let b1 = b >> 32
+    let p0 = a0 * b0
+    let p1 = a0 * b1
+    let p2 = a1 * b0
+    let p3 = a1 * b1
+    let mid = (p0 >> 32) + (p1 & 0xFFFF_FFFFu64) + (p2 & 0xFFFF_FFFFu64)
+    let lo = (p0 & 0xFFFF_FFFFu64) | (mid << 32)
+    let hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    (hi, lo)
+}
+
+/// Divides a 128-bit unsigned integer `(hi, lo)` by 10,000 with Banker's rounding.
+priv fn div_u128_by_scale_rounded(hi: u64, lo: u64) -> Option<u64> {
+    if hi >= 10_000u64 {
+        return .None
+    }
+    let top = (hi << 32) | (lo >> 32)
+    let q_hi = top / 10_000u64
+    let r_hi = top % 10_000u64
+    let bot = (r_hi << 32) | (lo & 0xFFFF_FFFFu64)
+    let q_lo = bot / 10_000u64
+    let rem = bot % 10_000u64
+    let q = (q_hi << 32) | q_lo
+    let round_up = rem > 5_000u64 || (rem == 5_000u64 && (q & 1u64) == 1u64)
+    if round_up {
+        if q == 0xFFFF_FFFF_FFFF_FFFFu64 {
+            return .None
+        }
+        .Some(q + 1u64)
+    } else {
+        .Some(q)
+    }
+}
+
+/// Rounds a scaled Currency value to the nearest whole i64 using Banker's rounding.
+pub fn round_currency_to_i64(raw: i64) -> i64 {
+    let neg = raw < 0
+    let mag = abs_u64(raw)
+    let q = mag / 10_000u64
+    let rem = mag % 10_000u64
+    let rounded = if rem > 5_000u64 || (rem == 5_000u64 && (q & 1u64) == 1u64) { q + 1u64 } else { q }
+    if neg { (0u64).wrapping_sub(rounded).to_i64() } else { rounded.to_i64() }
+}
+
+pub fn currency_to_f64(raw: i64) -> f64 {
+    raw.to_f64() / 10_000.0
+}
+
+pub fn vba_currency_neg(raw: i64) -> Result<i64, VbaRuntimeErr> {
+    if raw == -9_223_372_036_854_775_808 {
+        .Err(VbaRuntimeErr.overflow())
+    } else {
+        .Ok(0 - raw)
+    }
+}
+
+pub fn vba_currency_add(a: i64, b: i64) -> Result<i64, VbaRuntimeErr> {
+    try {
+        .Ok(a.checked_add(b)?)
+    } catch {
+        std.Overflow { .. } => .Err(VbaRuntimeErr.overflow()),
+    }
+}
+
+pub fn vba_currency_sub(a: i64, b: i64) -> Result<i64, VbaRuntimeErr> {
+    try {
+        .Ok(a.checked_sub(b)?)
+    } catch {
+        std.Overflow { .. } => .Err(VbaRuntimeErr.overflow()),
+    }
+}
+
+/// Exact fixed-point Currency multiplication: `(a * b) / 10,000` with Banker's rounding.
+pub fn vba_currency_mul(a: i64, b: i64) -> Result<i64, VbaRuntimeErr> {
+    let neg = (a < 0) != (b < 0)
+    let (hi, lo) = mul_u64_wide(abs_u64(a), abs_u64(b))
+    let .Some(mag) = div_u128_by_scale_rounded(hi, lo) else {
+        return .Err(VbaRuntimeErr.overflow())
+    }
+    signed_from_u64(mag, neg)
+}
+
+/// Parses a plain decimal string directly into scaled Currency (10,000 units per 1.0).
+/// Falls back to Double parsing for scientific notation or hex/octal prefixes.
+pub fn parse_vba_currency_str(s: str) -> Result<i64, VbaRuntimeErr> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    // Hex/octal or scientific notation falls through to Double conversion.
+    if t.contains("&") || t.contains("e") || t.contains("E") {
+        let x = parse_vba_number_str(t)?
+        return f64_to_currency(x)
+    }
+    let idx: u64 = 0
+    let neg = false
+    if t.byte(0) == 0x2Du8 {
+        neg = true
+        idx = 1
+    } else if t.byte(0) == 0x2Bu8 {
+        idx = 1
+    }
+    if idx >= t.len() {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    let saw_digit = false
+    let whole: u64 = 0
+    while idx < t.len() && is_ascii_digit(t.byte(idx)) {
+        saw_digit = true
+        let d = (t.byte(idx) - 0x30u8).to_u64()
+        if whole > (0x8000_0000_0000_0000u64 - d) / 10u64 {
+            return .Err(VbaRuntimeErr.overflow())
+        }
+        whole = whole * 10u64 + d
+        idx = idx + 1
+    }
+    let frac: u64 = 0
+    let frac_digits: u64 = 0
+    let round_digit: u64 = 0
+    let has_tail_nonzero = false
+    if idx < t.len() && t.byte(idx) == 0x2Eu8 {
+        idx = idx + 1
+        while idx < t.len() && is_ascii_digit(t.byte(idx)) {
+            saw_digit = true
+            let d = (t.byte(idx) - 0x30u8).to_u64()
+            if frac_digits < 4 {
+                frac = frac * 10u64 + d
+                frac_digits = frac_digits + 1
+            } else if frac_digits == 4 {
+                round_digit = d
+                frac_digits = frac_digits + 1
+            } else if d != 0u64 {
+                has_tail_nonzero = true
+            }
+            idx = idx + 1
+        }
+    }
+    if !saw_digit || idx != t.len() {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    while frac_digits < 4 {
+        frac = frac * 10u64
+        frac_digits = frac_digits + 1
+    }
+    if whole > 922_337_203_685_477u64 {
+        return .Err(VbaRuntimeErr.overflow())
+    }
+    let mag = whole * 10_000u64 + frac
+    let round_up = round_digit > 5u64 || (round_digit == 5u64 && (has_tail_nonzero || (mag & 1u64) == 1u64))
+    if round_up {
+        mag = mag + 1u64
+    }
+    signed_from_u64(mag, neg)
+}
+
+/// Converts a Double to scaled Currency matching COM `VarCyFromR8` (exact binary64 comparison
+/// against half-way points via `fma`, with ties-to-even).
+priv fn f64_to_currency(x: f64) -> Result<i64, VbaRuntimeErr> {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) {
+        return .Err(VbaRuntimeErr.overflow())
+    }
+    let scaled = x * 10_000.0
+    if scaled < -9_223_372_036_854_775_808.0 || scaled >= 9_223_372_036_854_775_808.0 {
+        return .Err(VbaRuntimeErr.overflow())
+    }
+    let base = std.f64.trunc(scaled)
+    let rem = std.f64.fma(x, 10_000.0, 0.0 - base)
+    let abs_rem = std.f64.abs(rem)
+    let step: f64 = if abs_rem > 0.5 || (abs_rem == 0.5 && std.f64.rem_euclid(std.f64.abs(base), 2.0) == 1.0) {
+        if x < 0.0 { -1.0 } else { 1.0 }
+    } else {
+        0.0
+    }
+    let rounded = base + step
+    if rounded < -9_223_372_036_854_775_808.0 || rounded >= 9_223_372_036_854_775_808.0 {
+        return .Err(VbaRuntimeErr.overflow())
+    }
+    .Ok(rounded.to_i64())
+}
+
+/// Converts a VBA value to scaled Currency (i64 * 10,000).
+pub fn vba_ccur(v: VbaValue) -> Result<i64, VbaRuntimeErr> {
+    match v {
+        .Empty => .Ok(0),
+        .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .Currency(raw) => .Ok(raw),
+        .Byte(b) => .Ok(b.to_i64() * CURRENCY_SCALE),
+        .Integer(n) => .Ok(n.to_i64() * CURRENCY_SCALE),
+        .Long(n) => .Ok(n.to_i64() * CURRENCY_SCALE),
+        .LongLong(n) => try {
+            .Ok(n.checked_mul(CURRENCY_SCALE)?)
+        } catch {
+            std.Overflow { .. } => .Err(VbaRuntimeErr.overflow()),
+        },
+        .Bool(true) => .Ok(0 - CURRENCY_SCALE),
+        .Bool(false) => .Ok(0),
+        .Double(x) => f64_to_currency(x),
+        .Single(x) => f64_to_currency(x.to_f64()),
+        .Date(d) => f64_to_currency(d),
+        .Str(s) => parse_vba_currency_str(s),
+        .ErrVal(_) | .Arr(_) | .Udt(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .Obj(r) => .Err(object_value_error(r)),
+    }
+}
+
+/// Formats a scaled Currency value without trailing fractional zeros (e.g. `1.2`, `0`, `100`).
+pub fn format_vba_currency(raw: i64) -> str {
+    if raw == 0 {
+        return "0"
+    }
+    let neg = raw < 0
+    let mag = abs_u64(raw)
+    let whole = mag / 10_000u64
+    let frac = mag % 10_000u64
+    let out = if neg { "-$whole" } else { "$whole" }
+    if frac == 0u64 {
+        return out
+    }
+    let digits = "$frac"
+    let padded = std.text.repeat("0", 4 - digits.len())
+    padded.push(digits)
+    let end = padded.len()
+    while end > 0 && padded.byte(end - 1) == 0x30u8 {
+        end = end - 1
+    }
+    out.push(".")
+    out.push(padded[0..end])
+    out
+}
+
+// ---- Date (OLE Automation serial Double) --------------------------------
+
+priv fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(y) { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+/// Days since 1970-01-01 (proleptic Gregorian calendar, Hinnant's algorithm).
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = (if yy >= 0 { yy } else { yy - 399 }) / 400
+    let yoe = yy - era * 400
+    let mm = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mm + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+/// `(year, month, day)` for days since 1970-01-01.
+priv fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if m <= 2 { y + 1 } else { y }
+    (yr, m, d)
+}
+
+priv fn make_ole_serial(y: i64, m: i64, d: i64, hour: i64, min: i64, sec: i64) -> Result<f64, VbaRuntimeErr> {
+    if y < 100 || y > 9999 || m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    if hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    let ole_day = days_from_civil(y, m, d) + DATE_EPOCH_OFFSET
+    let frac = (hour * 3600 + min * 60 + sec).to_f64() / 86_400.0
+    .Ok(if ole_day < 0 { ole_day.to_f64() - frac } else { ole_day.to_f64() + frac })
+}
+
+priv fn checked_date_serial(x: f64) -> Result<f64, VbaRuntimeErr> {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) || x < DATE_MIN_SERIAL || x > DATE_MAX_SERIAL {
+        .Err(VbaRuntimeErr.overflow())
+    } else {
+        .Ok(x)
+    }
+}
+
+priv fn parse_month_name(word: str) -> Option<i64> {
+    match ascii_lower(word) {
+        "jan" | "january" => .Some(1),
+        "feb" | "february" => .Some(2),
+        "mar" | "march" => .Some(3),
+        "apr" | "april" => .Some(4),
+        "may" => .Some(5),
+        "jun" | "june" => .Some(6),
+        "jul" | "july" => .Some(7),
+        "aug" | "august" => .Some(8),
+        "sep" | "sept" | "september" => .Some(9),
+        "oct" | "october" => .Some(10),
+        "nov" | "november" => .Some(11),
+        "dec" | "december" => .Some(12),
+        _ => .None,
+    }
+}
+
+priv fn read_uint(s: str, mut at: u64) -> Option<i64> {
+    let start = at
+    let n: i64 = 0
+    while at < s.len() && is_ascii_digit(s.byte(at)) {
+        if at - start >= 6 {
+            return .None
+        }
+        n = n * 10 + (s.byte(at) - 0x30u8).to_i64()
+        at = at + 1
+    }
+    if at == start { .None } else { .Some(n) }
+}
+
+priv fn parse_time_part(s: str, mut at: u64) -> Option<(i64, i64, i64)> {
+    let .Some(h) = read_uint(s, mut at) else { return .None }
+    if at >= s.len() || s.byte(at) != 0x3Au8 {
+        return .None
+    }
+    at = at + 1
+    let .Some(m) = read_uint(s, mut at) else { return .None }
+    let sec: i64 = 0
+    if at < s.len() && s.byte(at) == 0x3Au8 {
+        at = at + 1
+        let .Some(sv) = read_uint(s, mut at) else { return .None }
+        sec = sv
+    }
+    while at < s.len() && s.byte(at) == 0x20u8 {
+        at = at + 1
+    }
+    if at < s.len() {
+        let rest = ascii_lower(s[at..s.len()].clone())
+        if rest == "am" {
+            if h < 1 || h > 12 {
+                return .None
+            }
+            h = if h == 12 { 0 } else { h }
+        } else if rest == "pm" {
+            if h < 1 || h > 12 {
+                return .None
+            }
+            h = if h == 12 { 12 } else { h + 12 }
+        } else {
+            return .None
+        }
+    }
+    if h < 0 || h > 23 || m < 0 || m > 59 || sec < 0 || sec > 59 {
+        return .None
+    }
+    .Some((h, m, sec))
+}
+
+priv fn normalize_two_digit_year(y: i64, digits: u64) -> i64 {
+    if digits <= 2 && y >= 0 && y <= 99 {
+        if y < 30 { 2000 + y } else { 1900 + y }
+    } else {
+        y
+    }
+}
+
+/// Parses a VBA date literal (`#...#` with optional outer `#`) or date string.
+/// VBA `#...#` literals are always US month-first (`M/D/YYYY`) or ISO (`YYYY-MM-DD`).
+pub fn parse_vba_date_str(raw: str) -> Result<f64, VbaRuntimeErr> {
+    let trimmed = raw.trim()
+    let inner = if trimmed.len() >= 2 && trimmed.byte(0) == 0x23u8 && trimmed.byte(trimmed.len() - 1) == 0x23u8 {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+    if inner.is_empty() {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    // Check time-only first (contains ':' and no date separator).
+    if inner.contains(":") && !inner.contains("-") && !inner.contains("/") {
+        let start_at: u64 = 0
+        let .Some((h, m, sec)) = parse_time_part(inner, mut start_at) else {
+            return .Err(VbaRuntimeErr.type_mismatch())
+        }
+        return .Ok((h * 3600 + m * 60 + sec).to_f64() / 86_400.0)
+    }
+    // Split optional trailing time after first space when second token contains ':'.
+    let date_part: str = inner.clone()
+    let time_part: str = ""
+    let space_idx: Option<u64> = try {
+        .Some(std.text.find_from(inner, " ", 0)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if space_idx is .Some(sp) {
+        let tail = inner[sp + 1..inner.len()].trim()
+        if tail.contains(":") && !tail.contains("/") && !tail.contains("-") {
+            date_part = inner[0..sp].trim()
+            time_part = tail
+        }
+    }
+    let hour: i64 = 0
+    let min: i64 = 0
+    let sec: i64 = 0
+    if !time_part.is_empty() {
+        let t_at: u64 = 0
+        let .Some((h, m, sv)) = parse_time_part(time_part, mut t_at) else {
+            return .Err(VbaRuntimeErr.type_mismatch())
+        }
+        hour = h
+        min = m
+        sec = sv
+    }
+    // Case 1: numeric separated date (YYYY-MM-DD or M/D/YYYY or M-D-YYYY)
+    let at: u64 = 0
+    if is_ascii_digit(date_part.byte(0)) {
+        let s1 = at
+        let .Some(p1) = read_uint(date_part, mut at) else { return .Err(VbaRuntimeErr.type_mismatch()) }
+        let d1 = at - s1
+        if at >= date_part.len() {
+            return .Err(VbaRuntimeErr.type_mismatch())
+        }
+        let sep = date_part.byte(at)
+        if sep == 0x2Du8 || sep == 0x2Fu8 {
+            at = at + 1
+            let .Some(p2) = read_uint(date_part, mut at) else { return .Err(VbaRuntimeErr.type_mismatch()) }
+            if at >= date_part.len() || date_part.byte(at) != sep {
+                return .Err(VbaRuntimeErr.type_mismatch())
+            }
+            at = at + 1
+            let s3 = at
+            let .Some(p3) = read_uint(date_part, mut at) else { return .Err(VbaRuntimeErr.type_mismatch()) }
+            let d3 = at - s3
+            if at != date_part.len() {
+                return .Err(VbaRuntimeErr.type_mismatch())
+            }
+            if d1 == 4 {
+                return make_ole_serial(p1, p2, p3, hour, min, sec)
+            }
+            return make_ole_serial(normalize_two_digit_year(p3, d3), p1, p2, hour, min, sec)
+        }
+    }
+    // Case 2: Month name ("Jan 2, 2026" or "25 Dec 2026")
+    let cleaned = std.text.replace(date_part, ",", " ")
+    let parts: Vec<str> = []
+    for tok in cleaned.split(" ") {
+        let w = tok.trim()
+        if !w.is_empty() {
+            parts.push(move w)
+        }
+    }
+    if parts.len() == 3 {
+        if parse_month_name(parts[0]) is .Some(mo) {
+            let p1_at: u64 = 0
+            let p2_at: u64 = 0
+            let .Some(dy) = read_uint(parts[1], mut p1_at) else { return .Err(VbaRuntimeErr.type_mismatch()) }
+            let .Some(yr) = read_uint(parts[2], mut p2_at) else { return .Err(VbaRuntimeErr.type_mismatch()) }
+            return make_ole_serial(normalize_two_digit_year(yr, parts[2].len()), mo, dy, hour, min, sec)
+        }
+        if parse_month_name(parts[1]) is .Some(mo) {
+            let p0_at: u64 = 0
+            let p2_at: u64 = 0
+            let .Some(dy) = read_uint(parts[0], mut p0_at) else { return .Err(VbaRuntimeErr.type_mismatch()) }
+            let .Some(yr) = read_uint(parts[2], mut p2_at) else { return .Err(VbaRuntimeErr.type_mismatch()) }
+            return make_ole_serial(normalize_two_digit_year(yr, parts[2].len()), mo, dy, hour, min, sec)
+        }
+    }
+    .Err(VbaRuntimeErr.type_mismatch())
+}
+
+/// Converts a VBA value to an OLE Automation Date serial Double.
+pub fn vba_cdate(v: VbaValue) -> Result<f64, VbaRuntimeErr> {
+    match v {
+        .Empty => .Ok(0.0),
+        .Null => .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .Date(d) => .Ok(d),
+        .Byte(b) => .Ok(b.to_f64()),
+        .Integer(n) => checked_date_serial(n.to_f64()),
+        .Long(n) => checked_date_serial(n.to_f64()),
+        .LongLong(n) => checked_date_serial(n.to_f64()),
+        .Currency(raw) => checked_date_serial(currency_to_f64(raw)),
+        .Double(x) => checked_date_serial(x),
+        .Single(x) => checked_date_serial(x.to_f64()),
+        .Bool(true) => .Ok(-1.0),
+        .Bool(false) => .Ok(0.0),
+        .Str(s) => parse_vba_date_str(s),
+        .ErrVal(_) | .Arr(_) | .Udt(_) => .Err(VbaRuntimeErr.type_mismatch()),
+        .Obj(r) => .Err(object_value_error(r)),
+    }
+}
+
+/// `IsDate`: true only for `Date` values or strings that parse as valid dates.
+/// Numbers, `Empty`, `Null`, and `Boolean` return `False` (matching Excel VBA 7.1).
+pub fn vba_is_date(v: VbaValue) -> bool {
+    match v {
+        .Date(_) => true,
+        .Str(s) => parse_vba_date_str(s).is_ok(),
+        _ => false,
+    }
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// Formats an OLE Automation Date serial matching Excel's en-US / en-SG `CStr` output.
+pub fn format_vba_date(serial: f64, locale: Locale) -> str {
+    let whole_days = std.f64.trunc(serial).to_i64()
+    let frac = std.f64.abs(serial - std.f64.trunc(serial))
+    let total_secs = std.f64.round_ties_even(frac * 86_400.0).to_i64()
+    if total_secs == 86_400 {
+        total_secs = 0
+        whole_days = whole_days + (if serial < 0.0 { -1 } else { 1 })
+    }
+    let hour = total_secs / 3600
+    let min = (total_secs % 3600) / 60
+    let sec = total_secs % 60
+    let is_pm = hour >= 12
+    let h12 = if hour == 0 { 12 } else if hour > 12 { hour - 12 } else { hour }
+    let suffix = match locale {
+        .EnSg => if is_pm { "pm" } else { "am" },
+        .EnUs => if is_pm { "PM" } else { "AM" },
+    }
+    let time_s = "$h12:${pad2(min)}:${pad2(sec)} $suffix"
+    if whole_days == 0 {
+        return time_s
+    }
+    let (yr, mo, dy) = civil_from_days(whole_days - DATE_EPOCH_OFFSET)
+    let date_s = match locale {
+        .EnSg => "$dy/$mo/$yr",
+        .EnUs => "$mo/$dy/$yr",
+    }
+    if total_secs == 0 {
+        date_s
+    } else {
+        "$date_s $time_s"
+    }
+}
+
+// ---- Core stdlib helpers: IsNumeric, Hex, Val, StrComp ------------------
+
+/// `IsNumeric`: matches Excel VBA 7.1 (`Empty` and `Bool` are True; `Date`, `Null`, `""` are False).
+pub fn vba_is_numeric(v: VbaValue) -> bool {
+    match v {
+        .Empty | .Byte(_) | .Integer(_) | .Long(_) | .LongLong(_) | .Currency(_) | .Single(_) | .Double(_) | .Bool(_) => true,
+        .Str(s) => parse_vba_number_str(s).is_ok(),
+        .Date(_) | .Null | .ErrVal(_) | .Obj(_) | .Arr(_) | .Udt(_) => false,
+    }
+}
+
+priv fn fmt_hex_u64_upper_min(val: u64) -> str {
+    if val == 0u64 {
+        return "0"
+    }
+    let digits = "0123456789ABCDEF"
+    let rev: Vec<u8> = []
+    let x = val
+    while x > 0u64 {
+        let d = x & 0xFu64
+        rev.push(digits.byte(d))
+        x = x >> 4
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i = i - 1
+        out.push_byte(rev[i])
+    }
+    out.into_str_lossy()
+}
+
+/// `Hex` / `Hex$`: 16-bit for Integer/Byte, 32-bit for Long, 64-bit for LongLong.
+pub fn vba_hex(v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    match v {
+        .Null => .Ok(.Null),
+        .Empty => .Ok(.Str("0")),
+        .Byte(b) => .Ok(.Str(fmt_hex_u64_upper_min(b.to_u64()))),
+        .Integer(n) => .Ok(.Str(fmt_hex_u64_upper_min(n.to_u64() & 0xFFFFu64))),
+        .Bool(true) => .Ok(.Str("FFFF")),
+        .Bool(false) => .Ok(.Str("0")),
+        .Long(n) => .Ok(.Str(fmt_hex_u64_upper_min(n.to_u64() & 0xFFFF_FFFFu64))),
+        .LongLong(n) => .Ok(.Str(fmt_hex_u64_upper_min(n.to_u64()))),
+        _ => match vba_clnglng(v) {
+            .Ok(n) => {
+                if n >= -32768 && n <= 32767 {
+                    .Ok(.Str(fmt_hex_u64_upper_min(n.to_u64() & 0xFFFFu64)))
+                } else if n >= -2_147_483_648 && n <= 2_147_483_647 {
+                    .Ok(.Str(fmt_hex_u64_upper_min(n.to_u64() & 0xFFFF_FFFFu64)))
+                } else {
+                    .Ok(.Str(fmt_hex_u64_upper_min(n.to_u64())))
+                }
+            },
+            .Err(e) => .Err(e),
+        },
+    }
+}
+
+/// `Val`: strips all ASCII whitespace before parsing, handles `&H`/`&O`, and returns 0 on non-numbers.
+pub fn vba_val(s: str) -> f64 {
+    let stripped = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 0x20u8 && b != 0x09u8 && b != 0x0Du8 && b != 0x0Au8 {
+            stripped.push_byte(b)
+        }
+    }
+    let clean = stripped.into_str_lossy()
+    if clean.is_empty() {
+        return 0.0
+    }
+    // Check &H / &O prefixes (Val("&HFFFF") = -1 as 16-bit signed when <= 4 hex digits).
+    if clean.len() >= 2 && clean.byte(0) == 0x26u8 {
+        let p = ascii_lower_byte(clean.byte(1))
+        if p == 0x68u8 {
+            let at: u64 = 2
+            let acc: u64 = 0
+            while at < clean.len() && is_hex_digit(clean.byte(at)) && at - 2 < 16 {
+                let b = clean.byte(at)
+                let d: u64 = if is_ascii_digit(b) {
+                    (b - 0x30u8).to_u64()
+                } else {
+                    (ascii_lower_byte(b) - 0x61u8 + 10u8).to_u64()
+                }
+                acc = (acc << 4) | d
+                at = at + 1
+            }
+            let count = at - 2
+            if count == 0 {
+                return 0.0
+            }
+            if count <= 4 {
+                return acc.to_i16().to_f64()
+            }
+            if count <= 8 {
+                return acc.to_i32().to_f64()
+            }
+            return acc.to_i64().to_f64()
+        }
+        if p == 0x6Fu8 {
+            let at: u64 = 2
+            let acc: u64 = 0
+            while at < clean.len() && is_octal_digit(clean.byte(at)) {
+                acc = (acc << 3) | (clean.byte(at) - 0x30u8).to_u64()
+                at = at + 1
+            }
+            if at == 2 {
+                return 0.0
+            }
+            return if acc <= 0xFFFFu64 { acc.to_i16().to_f64() } else { acc.to_i32().to_f64() }
+        }
+    }
+    // Scan longest decimal prefix: [+-]? digits ('.' digits)? ([eEdD] [+-]? digits)?
+    let n = clean.len()
+    let at: u64 = if clean.byte(0) == 0x2Bu8 || clean.byte(0) == 0x2Du8 { 1 } else { 0 }
+    let saw_digit = false
+    while at < n && is_ascii_digit(clean.byte(at)) {
+        saw_digit = true
+        at = at + 1
+    }
+    if at < n && clean.byte(at) == 0x2Eu8 {
+        at = at + 1
+        while at < n && is_ascii_digit(clean.byte(at)) {
+            saw_digit = true
+            at = at + 1
+        }
+    }
+    if !saw_digit {
+        return 0.0
+    }
+    let exp_end = at
+    if at < n && (clean.byte(at) == 0x65u8 || clean.byte(at) == 0x45u8 || clean.byte(at) == 0x64u8 || clean.byte(at) == 0x44u8) {
+        let ep = at + 1
+        if ep < n && (clean.byte(ep) == 0x2Bu8 || clean.byte(ep) == 0x2Du8) {
+            ep = ep + 1
+        }
+        let ed = ep
+        while ep < n && is_ascii_digit(clean.byte(ep)) {
+            ep = ep + 1
+        }
+        if ep > ed {
+            exp_end = ep
+        }
+    }
+    let num_slice = clean[0..exp_end].clone()
+    let prefix = std.text.replace(std.text.replace(num_slice, "D", "E"), "d", "e")
+    try {
+        std.num.parse_f64(prefix)?
+    } catch {
+        std.Malformed { .. } => 0.0,
+    }
+}
+
+/// Text comparison supporting `Option Compare Binary` and `Option Compare Text`.
+/// In `Text` mode, folds the 973 Excel letter pairs and matches `ß` (U+00DF) to `ss`.
+pub fn vba_compare_text_mode(a: [u8], b: [u8], text_compare: bool) -> i32 {
+    if !text_compare {
+        return vba_compare_text(a, b)
+    }
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let pend_a: u32 = 0u32
+    let pend_b: u32 = 0u32
+    loop {
+        let ca: u32 = 0u32
+        let has_a = false
+        if pend_a != 0u32 {
+            ca = pend_a
+            pend_a = 0u32
+            has_a = true
+        } else if ia < a.len {
+            let sz = utf8_scalar_bytes(a, ia, a.len)
+            let raw = scalar_at(a, ia)
+            ia = ia + sz
+            if raw == 0xDFu32 || raw == 0x1E9Eu32 {
+                ca = 0x73u32
+                pend_a = 0x73u32
+            } else {
+                ca = small_letter(raw)
+            }
+            has_a = true
+        }
+        let cb: u32 = 0u32
+        let has_b = false
+        if pend_b != 0u32 {
+            cb = pend_b
+            pend_b = 0u32
+            has_b = true
+        } else if ib < b.len {
+            let sz = utf8_scalar_bytes(b, ib, b.len)
+            let raw = scalar_at(b, ib)
+            ib = ib + sz
+            if raw == 0xDFu32 || raw == 0x1E9Eu32 {
+                cb = 0x73u32
+                pend_b = 0x73u32
+            } else {
+                cb = small_letter(raw)
+            }
+            has_b = true
+        }
+        if !has_a && !has_b {
+            return 0i32
+        }
+        if !has_a {
+            return -1i32
+        }
+        if !has_b {
+            return 1i32
+        }
+        if ca != cb {
+            return if ca < cb { -1i32 } else { 1i32 }
+        }
+    }
+}
+
+/// `StrComp`: returns Integer -1, 0, or 1; Null propagates.
+pub fn vba_strcomp(a: VbaValue, b: VbaValue, compare: TextCompare) -> Result<VbaValue, VbaRuntimeErr> {
+    if a is .Null || b is .Null {
+        return .Ok(.Null)
+    }
+    let sa = vba_cstr(a)?
+    let sb = vba_cstr(b)?
+    let ord = vba_compare_text_mode(sa, sb, compare == .IgnoreCase)
+    .Ok(.Integer(ord.to_i16()))
+}
+
+// ---- User-Defined Types (UDTs) ------------------------------------------
+
+/// Runtime storage for a VBA `Type ... End Type` record.
+/// Value semantics: assignment clones the boxed record so mutating a copy never
+/// alters the original.
+pub struct VbaUdt {
+    pub type_id: u16,
+    pub fields: Vec<VbaValue>,
+}
+
+/// Returns a deep-copied field reference or value from a nested UDT path.
+pub fn udt_get_path(v: VbaValue, path: [u16]) -> Result<VbaValue, VbaRuntimeErr> {
+    if path.len == 0 {
+        return .Ok(v.clone())
+    }
+    match v {
+        .Udt(box) => {
+            let idx = path[0].to_u64()
+            if idx >= box.view().fields.len() {
+                return .Err(VbaRuntimeErr.type_mismatch())
+            }
+            udt_get_path(box.view().fields[idx], path[1..path.len])
+        },
+        _ => .Err(VbaRuntimeErr.type_mismatch()),
+    }
+}
+
+/// Sets a field at `path` inside a UDT value (by value mutation).
+pub fn udt_set_path(mut v: VbaValue, path: [u16], move val: VbaValue) -> Result<(), VbaRuntimeErr> {
+    if path.len == 0 {
+        v = move val
+        return .Ok(())
+    }
+    let .Udt(box) = std.mem.replace(mut v, .Empty) else {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    let rec = box.take()
+    let idx = path[0].to_u64()
+    let res: Result<(), VbaRuntimeErr> = if idx >= rec.fields.len() {
+        .Err(VbaRuntimeErr.type_mismatch())
+    } else {
+        udt_set_path(mut rec.fields[idx], path[1..path.len], move val)
+    }
+    box.set(move rec)
+    v = .Udt(move box)
+    res
+}
