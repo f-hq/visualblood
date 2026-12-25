@@ -466,7 +466,7 @@ test "a protected project is refused and an unprotected one is read" {
 test "code pages decode or fail in a visible way" {
     let raw: Vec<u8> = [0x80u8, 0x41u8, 0xE9u8, 0x81u8]
     assert decode_text(raw, 1252) == .Some("\u{20AC}A\u{E9}\u{81}")
-    assert decode_text(raw, 932) == .None
+    assert decode_text(raw, 949) == .None
     assert decode_text(raw, 65001) == .None
     assert decode_text(text_bytes("plain"), 932) == .Some("plain")
     assert decode_text(text_bytes("plain"), 10000) == .Some("plain")
@@ -476,10 +476,53 @@ test "code pages decode or fail in a visible way" {
     assert error_of(build_modules(1200, "Module=A\r\n", [module("A")])) == .Some(.UnsupportedCodePage { code_page: 1200 })
 
     let modules = [TestModule { source: "' \u{E9}", ..module("A") }]
-    let p = extract_vba_project(build_modules(932, "Module=A\r\n", modules), Limits {})?
+    let p = extract_vba_project(build_modules(949, "Module=A\r\n", modules), Limits {})?
     assert p.modules[0].source == text_bytes("' \u{E9}")
     assert p.modules[0].text == .None
-    assert p.diagnostics.contains(.SourceNotDecoded { module: "A", code_page: 932 })
+    assert p.diagnostics.contains(.SourceNotDecoded { module: "A", code_page: 949 })
+}
+
+test "DBCS code pages 932, 936, and 950 decode accurately and reject invalid sequences" {
+    let sjis: Vec<u8> = [0x93u8, 0xFAu8, 0x96u8, 0x7Bu8, 0x8Cu8, 0xEAu8, 0xB1u8]
+    assert decode_text(sjis, 932) == .Some("\u{65E5}\u{672C}\u{8A9E}\u{FF71}")
+    let gbk: Vec<u8> = [0xD6u8, 0xD0u8, 0xCEu8, 0xC4u8, 0x80u8]
+    assert decode_text(gbk, 936) == .Some("\u{4E2D}\u{6587}\u{20AC}")
+    let big5: Vec<u8> = [0xC1u8, 0x63u8, 0xC5u8, 0xE9u8]
+    assert decode_text(big5, 950) == .Some("\u{7E41}\u{9AD4}")
+    // Truncated trailing lead byte and invalid trail byte return None.
+    assert decode_text([0x93u8], 932) == .None
+    assert decode_text([0xD6u8], 936) == .None
+    assert decode_text([0xC1u8, 0x30u8], 950) == .None
+    assert decode_text([0xC1u8, 0x7Fu8], 950) == .None
+    assert decode_text([0xFFu8], 936) == .None
+    assert decode_text([0x80u8], 950) == .None
+}
+
+test "REFERENCEEXTENDED 0x0030 with short declared size uses MS-OVBA fixed layout" {
+    // Build a minimal dir stream containing a 0x0030 record whose declared SizeExtended is
+    // 1 byte short of 30 + SizeOfLibidExtended (matching a real Word DBCS byte-count bug).
+    let dir: Vec<u8> = []
+    let page: Vec<u8> = []
+    page.push_u16_le(936u16)
+    record(mut dir, 0x0003, page)
+    record(mut dir, 0x0004, text_bytes("Proj"))
+    let libid: Vec<u8> = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+    let body: Vec<u8> = []
+    body.push_u32_le(libid.len().to_u32())
+    body.push_bytes(libid)
+    // Reserved1(4) + Reserved2(2) + OriginalTypeLib(16) + Cookie(4) = 26 bytes
+    body.push_bytes(Vec.filled<u8>(26, 0u8))
+    // Declare 1 byte short (33 instead of 34).
+    dir.push_u16_le(0x0030u16)
+    dir.push_u32_le((body.len() - 1).to_u32())
+    dir.push_bytes(body)
+    let count: Vec<u8> = []
+    count.push_u16_le(0u16)
+    record(mut dir, 0x000F, count)
+    record(mut dir, 0x0010, [])
+    let decl = parse_dir(dir.view_of())?
+    assert decl.code_page == 936u16
+    assert decl.name == "Proj"
 }
 
 // ---- Limits ----

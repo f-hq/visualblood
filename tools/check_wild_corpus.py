@@ -67,20 +67,32 @@ def run_vb(vb: Path, command: str, path: Path, timeout: int) -> tuple[int, str]:
         return 124, f"timeout after {timeout}s"
 
 
-def pull_visible_splits(target_dir: Path, cli_path: Path) -> None:
+def pull_visible_splits(target_dir: Path, cli_path: Path, datasets: tuple[str, ...] = DATASETS) -> None:
     if not os.environ.get("F_DATASET_URL") or not os.environ.get("F_DATASET_TOKEN"):
         raise RuntimeError("Set F_DATASET_URL and F_DATASET_TOKEN in the environment")
     if not cli_path.is_file():
         raise FileNotFoundError(f"f-dataset CLI not found: {cli_path}")
-    for ds in DATASETS:
+    for ds in datasets:
         dest = target_dir / ds
-        subprocess.run(
-            ["node", str(cli_path), "pull", "--tag", "split:visible", ds, str(dest)],
-            check=True,
-        )
+        last_err: subprocess.CalledProcessError | None = None
+        for attempt in range(3):
+            concurrency = "3" if attempt == 0 else "2"
+            try:
+                subprocess.run(
+                    ["node", str(cli_path), "pull", "--concurrency", concurrency, "--tag", "split:visible", ds, str(dest)],
+                    check=True,
+                )
+                last_err = None
+                break
+            except subprocess.CalledProcessError as exc:
+                last_err = exc
+                if attempt < 2:
+                    print(f"warning: pull failed for {ds} (attempt {attempt + 1}/3); retrying...", file=sys.stderr)
+        if last_err is not None:
+            raise last_err
 
 
-def run_census(root: Path, vb: Path, jobs: int, timeout: int, top_n: int) -> int:
+def run_census(root: Path, vb: Path, jobs: int, timeout: int, top_n: int, datasets: tuple[str, ...] = DATASETS) -> int:
     print("| Dataset | Files | Inspect (all) | Protected | Inspect (unlocked) | Check pass |")
     print("|---|---:|---:|---:|---:|---:|")
 
@@ -89,8 +101,11 @@ def run_census(root: Path, vb: Path, jobs: int, timeout: int, top_n: int) -> int
     check_blockers: Counter[str] = Counter()
     inspect_blockers: Counter[str] = Counter()
 
-    for ds in DATASETS:
-        files = collect_files(root / ds)
+    for ds in datasets:
+        ds_dir = root / ds
+        if not (ds_dir / "visible").is_dir():
+            continue
+        files = collect_files(ds_dir)
         total_files += len(files)
 
         inspect_cell = "—"

@@ -143,6 +143,9 @@ priv fn decode_text(bytes: [u8], code_page: u16) -> Option<str> {
     // Windows code pages 1250..=1258 have exact tables in `codepages.blood`. Code page 0
     // (CP_ACP), Thai (874), DBCS CJK (932/936/949/950), and Mac Roman (10000) are ASCII
     // supersets below 0x80; non-ASCII bytes outside 1250..=1258 return `.None`.
+    if code_page == 932 || code_page == 936 || code_page == 950 {
+        return decode_dbcs(bytes, code_page)
+    }
     let ascii_superset = code_page == 0 || code_page == 874 || is_dbcs_code_page(code_page) ||
         (code_page >= 1250 && code_page <= 1258) || code_page == 10000
     if !ascii_superset {
@@ -187,7 +190,22 @@ priv fn next_record(dir: [u8], at: u64) -> Record fails { OvbaError } {
     if id == 0x0009 && declared != 4 {
         fail OvbaError.BadRecordSize { id, at }
     }
-    let len: u64 = if id == 0x0009 { 6 } else { declared }
+    let len: u64 = if id == 0x0009 {
+        6
+    } else if id == 0x0030 && declared >= 4 && dir.len - at - 6 >= 30 {
+        // Real-world Word files can miscount REFERENCEEXTENDED SizeExtended by the DBCS
+        // bytes in LibidExtended. MS-OVBA 2.3.4.2.2.5 fixed layout is:
+        // SizeOfLibidExtended(4) + LibidExtended + Reserved1(4) + Reserved2(2) +
+        // OriginalTypeLib(16) + Cookie(4) = 30 + SizeOfLibidExtended.
+        let lib_len = le32(dir, at + 6).to_u64()
+        if lib_len <= dir.len - at - 36 && declared < 30 + lib_len {
+            30 + lib_len
+        } else {
+            declared
+        }
+    } else {
+        declared
+    }
     if len > dir.len - at - 6 {
         fail OvbaError.TruncatedRecord { at }
     }
