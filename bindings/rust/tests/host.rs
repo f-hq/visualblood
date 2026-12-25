@@ -560,3 +560,109 @@ End Sub\n";
         ]
     );
 }
+
+struct CreateObjectHost {
+    session_id: u64,
+    next_id: u32,
+    dicts: HashMap<u32, HashMap<String, String>>,
+    released: Vec<HostHandle>,
+}
+
+impl Host for CreateObjectHost {
+    fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    fn roots(&self) -> &[&str] {
+        &["Scripting.Dictionary"]
+    }
+
+    fn get_root(&mut self, name: &str) -> Result<HostHandle, HostError> {
+        if name.eq_ignore_ascii_case("Scripting.Dictionary") {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.dicts.insert(id, HashMap::new());
+            return Ok(HostHandle {
+                session_id: self.session_id,
+                object_id: id,
+                generation: 1,
+            });
+        }
+        Err(HostError::Denied(format!("ProgID denied: {name}")))
+    }
+
+    fn invoke(
+        &mut self,
+        receiver: HostHandle,
+        member: &str,
+        kind: InvokeKind,
+        args: &[HostValue],
+    ) -> Result<HostValue, HostError> {
+        let Some(dict) = self.dicts.get_mut(&receiver.object_id) else {
+            return Err(HostError::StaleHandle);
+        };
+        if member.eq_ignore_ascii_case("Add") && kind == InvokeKind::Method && args.len() == 2 {
+            if let (HostValue::String(k), HostValue::String(v)) = (&args[0], &args[1]) {
+                dict.insert(k.clone(), v.clone());
+                return Ok(HostValue::Empty);
+            }
+        }
+        if member.is_empty() && kind == InvokeKind::PropertyGet && args.len() == 1 {
+            if let HostValue::String(k) = &args[0] {
+                return Ok(dict
+                    .get(k)
+                    .cloned()
+                    .map_or(HostValue::Empty, HostValue::String));
+            }
+        }
+        Err(HostError::UnknownMember(member.to_owned()))
+    }
+
+    fn release_handle(&mut self, handle: HostHandle) {
+        self.dicts.remove(&handle.object_id);
+        self.released.push(handle);
+    }
+}
+
+#[test]
+fn create_object_routes_through_rust_host_and_denies_shell() {
+    let ok_src = b"Public Sub Main()\n\
+Dim d\n\
+Set d = CreateObject(\"Scripting.Dictionary\")\n\
+d.Add \"lang\", \"Visual Blood\"\n\
+Debug.Print d(\"lang\")\n\
+End Sub\n";
+    let mut host = CreateObjectHost {
+        session_id: 99,
+        next_id: 1,
+        dicts: HashMap::new(),
+        released: Vec::new(),
+    };
+    let out = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", ok_src)],
+            "Main",
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(out.printed, "Visual Blood\n");
+    assert_eq!(host.released.len(), 1);
+    assert!(host.dicts.is_empty());
+
+    let deny_src = b"Public Sub Main()\n\
+On Error Resume Next\n\
+Dim x\n\
+Set x = CreateObject(\"WScript.Shell\")\n\
+Debug.Print \"escaped\"\n\
+End Sub\n";
+    let err = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", deny_src)],
+            "Main",
+            &mut host,
+        )
+        .unwrap_err();
+    assert_eq!(err.status, Status::Limit);
+    assert!(err.to_string().contains("VB4001"), "{err}");
+    assert!(err.to_string().contains("WScript.Shell"), "{err}");
+}

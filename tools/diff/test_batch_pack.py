@@ -191,6 +191,8 @@ EXPECTED_CASES = {
     "classes.predeclared-default-instance",
     "modules.option-private-module",
     "modules.type-suffixes-and-brackets",
+    "modules.unicode-identifiers",
+    "modules.unicode-identifiers-collision",
     "strings.filter-function",
     "strings.format-dates",
     "strings.format-numbers",

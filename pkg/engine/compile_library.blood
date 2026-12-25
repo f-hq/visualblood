@@ -86,7 +86,34 @@ fn Compiler.bind_library_call(
             c.bind_library_function_ordered(m, id, result, ordered.view_of(), want)
         },
         .MakeArray => c.bind_make_array(m, args, want),
+        .CreateObject => c.bind_create_object(m, name, args, want, span),
     }
+}
+
+/// Binds `CreateObject(progId[, server])` and emits `Instr.CreateObject`.
+priv fn Compiler.bind_create_object(
+    mut c: Compiler,
+    m: Module,
+    name: str,
+    args: [u32],
+    want: Option<Value>,
+    span: Span,
+) -> Option<Value> {
+    if !c.check_arg_count(name, args.len, 1, 2, span) {
+        return .None
+    }
+    let .Some(prog_val) = c.bind_expr(m, args[0], .None) else { return .None }
+    let prog_held = c.hold(prog_val, m, args[1..args.len])
+    let prog_str = c.convert(c.plain(m, args[0], prog_held, .Operand), .Str, .None)
+    let has_server = args.len == 2
+    let server_reg = 0u16
+    if has_server {
+        let .Some(srv_val) = c.bind_expr(m, args[1], .None) else { return .None }
+        server_reg = c.convert(c.plain(m, args[1], srv_val, .Operand), .Str, .None).reg
+    }
+    let dst = c.dest(.Var, want)
+    c.emit(.CreateObject { dst, prog_id: prog_str.reg, has_server, server: server_reg })
+    .Some(Value { ty: .Variant, reg: dst })
 }
 
 /// Resolves named arguments on a VBA library call using official `VBE7.DLL` parameter names.

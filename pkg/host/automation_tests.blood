@@ -173,3 +173,74 @@ test "AutomationHost routes Dictionary and RegExp, denies OS objects, and releas
     a.close()
     assert a.invoke(d2, "Count", .PropertyGet, []) is .Err(.StaleHandle)
 }
+
+test "VBA and VBScript CreateObject route through AutomationHost and deny WScript.Shell" {
+    let vba_src = "Option Explicit\nSub Main()\nDim d, re\nSet d = CreateObject(\"Scripting.Dictionary\")\nd.CompareMode = 1\nd.Add \"Key1\", \"hello\"\nSet re = CreateObject(\"VBScript.RegExp\")\nre.Pattern = \"([a-z]+)(\\d+)\"\nre.Global = True\nDebug.Print d(\"key1\") & \"|\" & d.Count & \"|\" & re.Replace(\"x ab12 y\", \"$1:$2\")\nEnd Sub\n"
+    let mod_vba = engine.ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(vba_src) }
+    let .Ok(vp_vba) = engine.compile_project_for_host([move mod_vba], [], engine.Profile.default(), engine.Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(hs_vba) = engine.Session.open_with_host(vp_vba, engine.Limits.default(), AutomationHost.new(7u64)) else {
+        assert false
+        return
+    }
+    let out_vba = hs_vba.call_entry("Main", [])
+    assert out_vba is .Completed { output: "hello|1|x ab:12 y\n", .. }
+    let (rep_vba, h_vba) = hs_vba.close()
+    assert rep_vba.released_handles == 0u64
+    assert h_vba.live_handles() == 0u64
+
+    // VBScript profile calls CreateObject too.
+    let vbs_src = "Set d = CreateObject(\"Scripting.Dictionary\")\nd.Add \"k\", 42\nSet re = CreateObject(\"VBScript.RegExp\")\nre.Pattern = \"\\d+\"\nWScript.Echo d(\"k\") & \"|\" & re.Test(\"abc9\")\n"
+    let vbs_profile = engine.Profile { dialect: .VbScript, target: .Win64, locale: .EnSg }
+    let mod_vbs = engine.ModuleSource { label: "s.vbs", kind: .Standard, bytes: std.bytes.of_str(vbs_src) }
+    let .Ok(vp_vbs) = engine.compile_project_for_host([move mod_vbs], [], vbs_profile, engine.Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(hs_vbs) = engine.Session.open_with_host(vp_vbs, engine.Limits.default(), AutomationHost.new(8u64)) else {
+        assert false
+        return
+    }
+    let out_vbs = hs_vbs.call_entry("(script)", [])
+    assert out_vbs is .Completed { output: "42|True\n", .. }
+    let (_, h_vbs) = hs_vbs.close()
+    assert h_vbs.live_handles() == 0u64
+
+    // Denied ProgID stops the macro with VB4001 even inside On Error Resume Next.
+    let deny_src = "Sub Main()\nOn Error Resume Next\nDim x\nSet x = CreateObject(\"WScript.Shell\")\nDebug.Print \"escaped\"\nEnd Sub\n"
+    let mod_deny = engine.ModuleSource { label: "Deny.bas", kind: .Standard, bytes: std.bytes.of_str(deny_src) }
+    let .Ok(vp_deny) = engine.compile_project_for_host([move mod_deny], [], engine.Profile.default(), engine.Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(hs_deny) = engine.Session.open_with_host(vp_deny, engine.Limits.default(), AutomationHost.new(9u64)) else {
+        assert false
+        return
+    }
+    match hs_deny.call_entry("Main", []) {
+        .Failed { diagnostics } => {
+            assert diagnostics[0].kind == .PolicyStop
+            assert diagnostics[0].code == "VB4001"
+        },
+        _ => assert false,
+    }
+    let (_, h_deny) = hs_deny.close()
+    assert h_deny.live_handles() == 0u64
+
+    // Non-empty server argument raises VBA Error 429 cleanly.
+    let srv_src = "Sub Main()\nOn Error Resume Next\nDim x\nSet x = CreateObject(\"Scripting.Dictionary\", \"remote\")\nDebug.Print Err.Number\nEnd Sub\n"
+    let mod_srv = engine.ModuleSource { label: "Srv.bas", kind: .Standard, bytes: std.bytes.of_str(srv_src) }
+    let .Ok(vp_srv) = engine.compile_project_for_host([move mod_srv], [], engine.Profile.default(), engine.Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(hs_srv) = engine.Session.open_with_host(vp_srv, engine.Limits.default(), AutomationHost.new(10u64)) else {
+        assert false
+        return
+    }
+    assert hs_srv.call_entry("Main", []) is .Completed { output: "429\n", .. }
+    let (_, h_srv) = hs_srv.close()
+    assert h_srv.live_handles() == 0u64
+}

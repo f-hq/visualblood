@@ -325,3 +325,39 @@ test "property: lex_source terminates without trapping on random byte strings" (
     }
     let _ = seed
 }
+
+test "Unicode identifiers and U+00A0 NBSP whitespace lex cleanly" {
+    let nbsp = "\u{00A0}"
+    let src = "Dim${nbsp}Größe${nbsp}As${nbsp}Long\nDim café, Δ, сумма, 合計, ユーザー, 합계, סכום, مجموع\nGröße = 10${nbsp}_${nbsp}\n  + 20\nRem${nbsp}comment after nbsp\n"
+    let out = lex_source(0u32, "unicode.bas", src)
+    assert out.diagnostics.len() == 0
+    assert out.tokens[0].kind == .Ident && out.tokens[0].lexeme == "Dim"
+    assert out.tokens[1].kind == .Ident && out.tokens[1].lexeme == "Größe"
+    assert out.tokens[1].has_leading_space
+    let idents: Vec<str> = []
+    for tok in out.tokens {
+        if tok.kind == .Ident {
+            idents.push(tok.lexeme.clone())
+        }
+    }
+    for name in ["Größe", "café", "Δ", "сумма", "合計", "ユーザー", "합계", "סכום", "مجموع"] {
+        let found = false
+        for id in idents {
+            found = found || id == name
+        }
+        assert found
+    }
+    // Verify U+00A0-separated Rem comment is skipped.
+    for id in idents {
+        assert id != "Rem" && id != "comment"
+    }
+}
+
+test "Unicode identifiers compile and run identically" {
+    let src = "Option Explicit\nFunction 合計(ByVal Größe As Long, ByVal сумма As Long) As Long\n    合計 = Größe + сумма\nEnd Function\nSub Main()\n    Debug.Print 合計(12, 30)\nEnd Sub\n"
+    let raw = std.bytes.of_str(src)
+    match run_buffer("uni.bas", raw.view_of(), .None, Profile.default(), Limits.default()) {
+        .Completed { output, .. } => assert output == "42\n",
+        .Failed { .. } => assert false,
+    }
+}

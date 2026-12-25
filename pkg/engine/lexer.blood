@@ -62,6 +62,82 @@ priv fn is_ident_continue(b: u8) -> bool {
     is_ascii_alpha(b) || is_ascii_digit(b) || b == 0x5Fu8
 }
 
+priv fn is_unicode_ident_start(cp: u32) -> bool {
+    (cp >= 0x00C0u32 && cp <= 0x00D6u32)
+        || (cp >= 0x00D8u32 && cp <= 0x00F6u32)
+        || (cp >= 0x00F8u32 && cp <= 0x024Fu32)
+        || (cp >= 0x0370u32 && cp <= 0x03FFu32 && cp != 0x037Eu32)
+        || (cp >= 0x0400u32 && cp <= 0x052Fu32)
+        || (cp >= 0x05D0u32 && cp <= 0x05EAu32)
+        || (cp >= 0x0621u32 && cp <= 0x064Au32)
+        || (cp >= 0x066Eu32 && cp <= 0x06D3u32)
+        || (cp >= 0x06FAu32 && cp <= 0x06FCu32)
+        || (cp >= 0x1100u32 && cp <= 0x11FFu32)
+        || (cp >= 0x1E00u32 && cp <= 0x1EFFu32)
+        || (cp >= 0x3040u32 && cp <= 0x30FFu32)
+        || (cp >= 0x3130u32 && cp <= 0x318Fu32)
+        || (cp >= 0x31F0u32 && cp <= 0x31FFu32)
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7AFu32)
+        || (cp >= 0xFF21u32 && cp <= 0xFF3Au32)
+        || (cp >= 0xFF41u32 && cp <= 0xFF5Au32)
+}
+
+priv fn is_unicode_ident_continue(cp: u32) -> bool {
+    is_unicode_ident_start(cp)
+        || (cp >= 0x0660u32 && cp <= 0x0669u32)
+        || (cp >= 0x06F0u32 && cp <= 0x06F9u32)
+        || (cp >= 0xFF10u32 && cp <= 0xFF19u32)
+}
+
+/// Byte length of the identifier-start character at `pos`, or 0 when there is none.
+priv fn ident_start_len(s: str, pos: u64, n: u64) -> u64 {
+    if pos >= n {
+        return 0
+    }
+    let b = s.byte(pos)
+    if b < 0x80u8 {
+        return if is_ascii_alpha(b) { 1 } else { 0 }
+    }
+    let step = std.text.scalar_len(b)
+    if step == 0 || pos + step > n {
+        return 0
+    }
+    if is_unicode_ident_start(scalar_at(s, pos)) { step } else { 0 }
+}
+
+/// Byte length of the identifier-continue character at `pos`, or 0 when there is none.
+priv fn ident_continue_len(s: str, pos: u64, n: u64) -> u64 {
+    if pos >= n {
+        return 0
+    }
+    let b = s.byte(pos)
+    if b < 0x80u8 {
+        return if is_ident_continue(b) { 1 } else { 0 }
+    }
+    let step = std.text.scalar_len(b)
+    if step == 0 || pos + step > n {
+        return 0
+    }
+    if is_unicode_ident_continue(scalar_at(s, pos)) { step } else { 0 }
+}
+
+/// Byte length of horizontal whitespace (` `, `\t`, or UTF-8 U+00A0 NBSP) at `pos`, or 0.
+priv fn horiz_space_len(s: str, pos: u64, n: u64) -> u64 {
+    if pos >= n {
+        return 0
+    }
+    let b = s.byte(pos)
+    if is_horiz_space(b) {
+        return 1
+    }
+    if b == 0xC2u8 && pos + 1 < n && s.byte(pos + 1) == 0xA0u8 {
+        return 2
+    }
+    0
+}
+
 priv fn is_horiz_space(b: u8) -> bool {
     b == 0x20u8 || b == 0x09u8
 }
@@ -83,14 +159,19 @@ priv fn bracketed_name_end(text: str, pos: u64, n: u64) -> u64 {
     let end = pos + 1
     let saw_non_space = false
     while end < n {
-        let cb = text.byte(end)
-        if is_ident_continue(cb) {
+        let step = ident_continue_len(text, end, n)
+        if step > 0 {
             saw_non_space = true
-            end = end + 1
-        } else if cb == 0x20u8 {
+            end = end + step
+        } else if text.byte(end) == 0x20u8 {
             end = end + 1
         } else {
-            break
+            let ws = horiz_space_len(text, end, n)
+            if ws > 0 {
+                end = end + ws
+            } else {
+                break
+            }
         }
     }
     if saw_non_space && end < n && text.byte(end) == 0x5Du8 { end + 1 } else { pos }
@@ -161,8 +242,12 @@ priv fn next_char_end(s: str, pos: u64, n: u64) -> u64 {
 /// Returns `.Some(next_pos)` after consuming `_`, trailing spaces, and any newline.
 priv fn match_line_continuation(s: str, pos: u64, n: u64) -> Option<u64> {
     let p = pos + 1
-    while p < n && is_horiz_space(s.byte(p)) {
-        p = p + 1
+    while p < n {
+        let ws = horiz_space_len(s, p, n)
+        if ws == 0 {
+            break
+        }
+        p = p + ws
     }
     if p >= n {
         return .Some(p)
@@ -224,10 +309,11 @@ pub fn lex_module(module_id: u32, module_name: str, text: str, profile: Profile)
     while pos < n {
         let b = sf.text.byte(pos)
 
-        // Horizontal whitespace
-        if is_horiz_space(b) {
+        // Horizontal whitespace (space, tab, and U+00A0 non-breaking space)
+        let ws = horiz_space_len(sf.text, pos, n)
+        if ws > 0 {
             saw_space = true
-            pos = pos + 1
+            pos = pos + ws
             continue
         }
 
@@ -313,19 +399,24 @@ pub fn lex_module(module_id: u32, module_name: str, text: str, profile: Profile)
             continue
         }
 
-        // Identifiers, statement-start Rem comments, and optional trailing type suffix
-        if is_ascii_alpha(b) {
+        // Identifiers (ASCII + Unicode letters), statement-start Rem comments, and optional trailing type suffix
+        let id_start = ident_start_len(sf.text, pos, n)
+        if id_start > 0 {
             let start = pos
             let lead = saw_space
-            pos = pos + 1
-            while pos < n && is_ident_continue(sf.text.byte(pos)) {
-                pos = pos + 1
+            pos = pos + id_start
+            while pos < n {
+                let id_step = ident_continue_len(sf.text, pos, n)
+                if id_step == 0 {
+                    break
+                }
+                pos = pos + id_step
             }
 
             // Check Rem comment ONLY at statement start, with no suffix, followed by ws/EOL/EOF
             let is_rem_comment = false
             if at_stmt_start && pos - start == 3 && ascii_eq_ignore_case(sf.text[start..pos], "rem") {
-                if pos >= n || is_horiz_space(sf.text.byte(pos)) || is_line_break(sf.text.byte(pos)) {
+                if pos >= n || horiz_space_len(sf.text, pos, n) > 0 || is_line_break(sf.text.byte(pos)) {
                     is_rem_comment = true
                 }
             }
@@ -342,10 +433,10 @@ pub fn lex_module(module_id: u32, module_name: str, text: str, profile: Profile)
                 let sb = sf.text.byte(pos)
                 let attach = if sb == 0x26u8 {
                     let after = pos + 1
-                    after >= n || !(is_ident_continue(sf.text.byte(after)) || sf.text.byte(after) == 0x22u8)
+                    after >= n || !(ident_continue_len(sf.text, after, n) > 0 || sf.text.byte(after) == 0x22u8)
                 } else {
                     // `items!key` is a member access.
-                    sb != 0x21u8 || pos + 1 >= n || !is_ident_continue(sf.text.byte(pos + 1))
+                    sb != 0x21u8 || pos + 1 >= n || ident_continue_len(sf.text, pos + 1, n) == 0
                 }
                 if attach {
                     pos = pos + 1
@@ -357,7 +448,7 @@ pub fn lex_module(module_id: u32, module_name: str, text: str, profile: Profile)
                     pos = pos + 1
                 } else {
                     let ab = sf.text.byte(after)
-                    if is_horiz_space(ab) || is_line_break(ab) || ab == 0x2Cu8 || ab == 0x29u8 || ab == 0x3Au8 || ab == 0x3Du8 {
+                    if horiz_space_len(sf.text, after, n) > 0 || is_line_break(ab) || ab == 0x2Cu8 || ab == 0x29u8 || ab == 0x3Au8 || ab == 0x3Du8 {
                         pos = pos + 1
                     }
                 }
