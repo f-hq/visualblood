@@ -370,3 +370,49 @@ test "a program has the name of its first file" {
     assert program_name("a.b.bas") == "a.b"
     assert program_name("C:\\x\\Tool.bas") == "Tool"
 }
+
+test "source files decode Windows-1252 and UTF-16 LE/BE BOM" {
+    // Windows-1252: Sub Main()\nDebug.Print "café"\nEnd Sub\n (0xE9 = é)
+    let cp1252: Vec<u8> = std.bytes.of_str("Sub Main()\nDebug.Print \"caf")
+    cp1252.push(0xE9u8)
+    cp1252.push_bytes(std.bytes.of_str("\"\nEnd Sub\n"))
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.Fs.write("win1252.bas", cp1252)?
+        assert exec_args(["run", "win1252.bas"]) == 0u8
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "café\n"
+    }
+
+    // UTF-16 LE with BOM.
+    let src = "Sub Main()\nDebug.Print \"hi\"\nEnd Sub\n"
+    let utf16_le: Vec<u8> = [0xFFu8, 0xFEu8]
+    for b in std.bytes.of_str(src) {
+        utf16_le.push(b)
+        utf16_le.push(0u8)
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.Fs.write("le.bas", utf16_le)?
+        assert exec_args(["run", "le.bas"]) == 0u8
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "hi\n"
+    }
+
+    // UTF-16 BE with BOM.
+    let utf16_be: Vec<u8> = [0xFEu8, 0xFFu8]
+    for b in std.bytes.of_str(src) {
+        utf16_be.push(0u8)
+        utf16_be.push(b)
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.Fs.write("be.bas", utf16_be)?
+        assert exec_args(["run", "be.bas"]) == 0u8
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "hi\n"
+    }
+
+    // Odd-length UTF-16 LE BOM stays malformed (VB0003).
+    let odd_le: Vec<u8> = [0xFFu8, 0xFEu8, 0x41u8]
+    assert engine.decode_source_bytes(odd_le.view_of()) == .None
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.Fs.write("odd.bas", odd_le)?
+        assert exec_args(["check", "odd.bas"]) == 3u8
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("VB0003")
+    }
+}

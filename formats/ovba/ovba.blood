@@ -131,25 +131,31 @@ priv const CP1252_HIGH: [u32; 32] = [
     0x2DCu32, 0x2122u32, 0x161u32, 0x203Au32, 0x153u32, 0x9Du32, 0x17Eu32, 0x178u32,
 ]
 
+priv fn is_dbcs_code_page(code_page: u16) -> bool {
+    code_page == 932 || code_page == 936 || code_page == 949 || code_page == 950
+}
+
 /// Decodes `bytes`, or returns `.None` when this reader has no table for a byte it meets.
 priv fn decode_text(bytes: [u8], code_page: u16) -> Option<str> {
     if code_page == 65001 {
         return try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
     }
-    // These Windows pages and Mac Roman (10000) agree with ASCII below 0x80. Only 1252 has a
-    // table here for the other half.
-    let ascii_superset = code_page == 874 || code_page == 932 || code_page == 936 ||
-        code_page == 949 || code_page == 950 || (code_page >= 1250 && code_page <= 1258) ||
-        code_page == 10000
+    // Windows code pages 1250..=1258 have exact tables in `codepages.blood`. Code page 0
+    // (CP_ACP), Thai (874), DBCS CJK (932/936/949/950), and Mac Roman (10000) are ASCII
+    // supersets below 0x80; non-ASCII bytes outside 1250..=1258 return `.None`.
+    let ascii_superset = code_page == 0 || code_page == 874 || is_dbcs_code_page(code_page) ||
+        (code_page >= 1250 && code_page <= 1258) || code_page == 10000
     if !ascii_superset {
         return .None
     }
     let out = std.bytes.Bytes.with_capacity(bytes.len)
     for b in bytes {
-        if b >= 0x80 && code_page != 1252 {
-            return .None
+        let c = if b < 0x80u8 {
+            b.to_u32()
+        } else {
+            let .Some(mapped) = cp125x_high_scalar(code_page, b) else { return .None }
+            mapped
         }
-        let c = if b >= 0x80 && b < 0xA0 { CP1252_HIGH[b.to_u64() - 0x80] } else { b.to_u32() }
         let _ = out.push_scalar(c)
     }
     .Some(out.into_str_lossy())
@@ -215,7 +221,9 @@ priv fn Record.wide_name(r: Record, dir: [u8]) -> str fails { OvbaError } {
 /// A module as the `dir` stream declares it.
 priv struct ModuleDecl {
     name: str,
+    name_pending: bool = false,
     stream_name: Option<str> = .None,
+    stream_pending: bool = false,
     text_offset: Option<u64> = .None,
     procedural: Option<bool> = .None,
     closed: bool = false,
@@ -262,7 +270,11 @@ priv fn parse_dir(dir: [u8]) -> ProjectDecl fails { OvbaError } {
                     fail OvbaError.UnexpectedRecord { id, at: r.at }
                 }
                 let .Some(cp) = page else { fail OvbaError.MissingRecord { id: 0x0003 } }
-                modules.push(ModuleDecl { name: decode_name(r.bytes(dir), cp)? })
+                match decode_text(r.bytes(dir), cp) {
+                    .Some(n) => modules.push(ModuleDecl { name: move n }),
+                    .None if is_dbcs_code_page(cp) => modules.push(ModuleDecl { name: "", name_pending: true }),
+                    .None => fail OvbaError.UnsupportedCodePage { code_page: cp },
+                }
                 continue
             }
             if !open {
@@ -270,11 +282,22 @@ priv fn parse_dir(dir: [u8]) -> ProjectDecl fails { OvbaError } {
             }
             if id == 0x0047 {
                 modules[m].name = r.wide_name(dir)?
+                modules[m].name_pending = false
             } else if id == 0x001A {
                 let .Some(cp) = page else { fail OvbaError.MissingRecord { id: 0x0003 } }
-                modules[m].stream_name = .Some(decode_name(r.bytes(dir), cp)?)
+                match decode_text(r.bytes(dir), cp) {
+                    .Some(s) => {
+                        modules[m].stream_name = .Some(move s)
+                        modules[m].stream_pending = false
+                    },
+                    .None if is_dbcs_code_page(cp) => {
+                        modules[m].stream_pending = true
+                    },
+                    .None => fail OvbaError.UnsupportedCodePage { code_page: cp },
+                }
             } else if id == 0x0032 {
                 modules[m].stream_name = .Some(r.wide_name(dir)?)
+                modules[m].stream_pending = false
             } else if id == 0x0031 {
                 r.expect_len(4)?
                 modules[m].text_offset = .Some(le32(dir, r.body).to_u64())
@@ -283,6 +306,10 @@ priv fn parse_dir(dir: [u8]) -> ProjectDecl fails { OvbaError } {
                 modules[m].procedural = .Some(id == 0x0021)
             } else if id == 0x002B {
                 r.expect_len(0)?
+                if modules[m].name_pending || modules[m].stream_pending {
+                    let .Some(cp) = page else { fail OvbaError.MissingRecord { id: 0x0003 } }
+                    fail OvbaError.UnsupportedCodePage { code_page: cp }
+                }
                 modules[m].closed = true
             }
             continue
@@ -296,7 +323,11 @@ priv fn parse_dir(dir: [u8]) -> ProjectDecl fails { OvbaError } {
             declared = .Some(le16(dir, r.body).to_u64())
         } else if id == 0x0016 {
             let .Some(cp) = page else { fail OvbaError.MissingRecord { id: 0x0003 } }
-            reference_name = decode_name(r.bytes(dir), cp)?
+            match decode_text(r.bytes(dir), cp) {
+                .Some(n) => reference_name = move n,
+                .None if is_dbcs_code_page(cp) => reference_name = "",
+                .None => fail OvbaError.UnsupportedCodePage { code_page: cp },
+            }
         } else if id == 0x003E {
             reference_name = r.wide_name(dir)?
         } else if id == 0x000D || id == 0x000E || id == 0x002F {
@@ -372,29 +403,128 @@ priv struct ListedModule {
     kind: ModuleKind,
 }
 
-/// Reads the module list of the `PROJECT` stream and refuses a protected project.
-priv fn parse_project_stream(text: str) -> Vec<ListedModule> fails { OvbaError } {
-    let out: Vec<ListedModule> = []
-    for raw_line in text.lines() {
-        let line = raw_line.trim()
-        // The sections after the properties hold editor window state only.
-        if line.starts_with("[") {
+/// Entry of the MS-OVBA 2.3.3 `PROJECTwm` stream mapping MBCS module names to UTF-16LE.
+priv struct NameMapEntry {
+    mbcs: Vec<u8>,
+    wide: str,
+}
+
+priv fn parse_projectwm(data: [u8]) -> Vec<NameMapEntry> {
+    let out: Vec<NameMapEntry> = []
+    let pos: u64 = 0
+    while pos < data.len {
+        let mbcs_start = pos
+        while pos < data.len && data[pos] != 0u8 {
+            pos = pos + 1
+        }
+        if pos >= data.len || pos == mbcs_start {
             break
         }
-        let eq = try { line.find("=")? } catch { std.NotFound { .. } => continue }
-        let key: view str = line[0..eq]
-        let value: view str = line[eq + 1..line.len()]
+        let mbcs_end = pos
+        pos = pos + 1
+        let units: Vec<u16> = []
+        let found_end = false
+        while pos + 1 < data.len {
+            let u = le16(data, pos)
+            pos = pos + 2
+            if u == 0u16 {
+                found_end = true
+                break
+            }
+            units.push(u)
+        }
+        if !found_end {
+            break
+        }
+        let wide: Option<str> = try { .Some(std.utf16.utf16_to_utf8_strict(units)?) } catch { std.Malformed { .. } => .None }
+        if wide is .Some(name) {
+            out.push(NameMapEntry { mbcs: data[mbcs_start..mbcs_end].to_vec(), wide: move name })
+        }
+    }
+    out
+}
+
+priv fn lookup_projectwm(wm: [NameMapEntry], mbcs: [u8]) -> Option<str> {
+    for entry in wm {
+        if entry.mbcs.view_of() == mbcs {
+            return .Some(entry.wide.clone())
+        }
+    }
+    .None
+}
+
+priv fn trim_ascii_bytes(bytes: [u8]) -> [u8] {
+    let s: u64 = 0
+    let e: u64 = bytes.len
+    while s < e && (bytes[s] == 0x20u8 || bytes[s] == 0x09u8) {
+        s = s + 1
+    }
+    while e > s && (bytes[e - 1] == 0x20u8 || bytes[e - 1] == 0x09u8) {
+        e = e - 1
+    }
+    bytes[s..e]
+}
+
+priv fn find_byte(bytes: [u8], needle: u8) -> Option<u64> {
+    for i in 0..bytes.len {
+        if bytes[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn decode_module_name_bytes(bytes: [u8], code_page: u16, wm: [NameMapEntry]) -> str fails { OvbaError } {
+    if decode_text(bytes, code_page) is .Some(n) {
+        return n
+    }
+    if is_dbcs_code_page(code_page) {
+        if lookup_projectwm(wm, bytes) is .Some(n) {
+            return n
+        }
+    }
+    fail OvbaError.UnsupportedCodePage { code_page }
+}
+
+/// Reads the module list of the `PROJECT` stream from raw bytes and refuses a protected project.
+priv fn parse_project_stream_bytes(raw: [u8], code_page: u16, wm: [NameMapEntry]) -> Vec<ListedModule> fails { OvbaError } {
+    let out: Vec<ListedModule> = []
+    let pos: u64 = 0
+    let n = raw.len
+    while pos < n {
+        let line_start = pos
+        while pos < n && raw[pos] != 0x0Au8 && raw[pos] != 0x0Du8 {
+            pos = pos + 1
+        }
+        let line_end = pos
+        if pos < n && raw[pos] == 0x0Du8 && pos + 1 < n && raw[pos + 1] == 0x0Au8 {
+            pos = pos + 2
+        } else if pos < n {
+            pos = pos + 1
+        }
+        let line = trim_ascii_bytes(raw[line_start..line_end])
+        // The sections after the properties hold editor window state only.
+        if line.len > 0 && line[0] == 0x5Bu8 {
+            break
+        }
+        let .Some(eq) = find_byte(line, 0x3Du8) else { continue }
+        let key_bytes = line[0..eq]
+        let key = try { std.text.from_utf8_slice(key_bytes)? } catch { std.Malformed { .. } => continue }
+        let val = line[eq + 1..line.len]
         if key == "Module" {
-            out.push(ListedModule { name: value.to_owned(), kind: .Standard })
+            out.push(ListedModule { name: decode_module_name_bytes(val, code_page, wm)?, kind: .Standard })
         } else if key == "Class" {
-            out.push(ListedModule { name: value.to_owned(), kind: .Class })
+            out.push(ListedModule { name: decode_module_name_bytes(val, code_page, wm)?, kind: .Class })
         } else if key == "BaseClass" {
-            out.push(ListedModule { name: value.to_owned(), kind: .Form })
+            out.push(ListedModule { name: decode_module_name_bytes(val, code_page, wm)?, kind: .Form })
         } else if key == "Document" {
-            let end = try { value.find("/")? } catch { std.NotFound { .. } => value.len() }
-            out.push(ListedModule { name: value[0..end].clone(), kind: .Document })
+            let end = find_byte(val, 0x2Fu8) ?? val.len
+            out.push(ListedModule { name: decode_module_name_bytes(val[0..end], code_page, wm)?, kind: .Document })
         } else if key == "CMG" || key == "DPB" {
-            let state = decode_state(value.to_owned().replace("\"", ""))?
+            let hex = try { std.text.from_utf8_slice(val)? } catch {
+                std.Malformed { .. } => fail OvbaError.MalformedProjectStream,
+            }
+            let state = decode_state(hex.replace("\"", ""))?
             // CMG holds protection flags and DPB a password. All zero means neither is set.
             for b in state {
                 if b != 0 {
@@ -427,7 +557,16 @@ priv fn extract_with_budget(data: [u8], mut budget: Budget) -> ExtractedProject 
     let dir = budget.expand(read_stream(cf, "VBA/dir")?, false)?
     let decl = parse_dir(dir.view_of())?
     let code_page = decl.code_page
-    let listed = parse_project_stream(decode_name(read_stream(cf, "PROJECT")?, code_page)?)?
+    let wm: Vec<NameMapEntry> = if is_dbcs_code_page(code_page) {
+        let wm_bytes: Vec<u8> = try { cf.read_stream("PROJECTwm")? } catch {
+            CfbError.MissingStream => [],
+            e => fail OvbaError.Cfb { error: e },
+        }
+        parse_projectwm(wm_bytes.view_of())
+    } else {
+        []
+    }
+    let listed = parse_project_stream_bytes(read_stream(cf, "PROJECT")?, code_page, wm.view_of())?
 
     let kinds = Map.new<str, ModuleKind>()
     for entry in listed {

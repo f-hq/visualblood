@@ -138,7 +138,45 @@ priv fn attribute(token: xml.Token, buf: [u8], name: str) -> str {
     if token.attr_qualified(buf, name) is .Some(a) { a.value(buf) } else { "" }
 }
 
-/// Extracts the VBA project of a macro-enabled Office file, such as an `.xlsm` workbook.
+/// Finds a structurally valid End-of-Central-Directory record followed only by bounded
+/// benign trailing padding (e.g. `\r\n\r\n` added by web gateways to real Office files).
+priv fn trim_trailing_zip_padding(data: [u8]) -> Option<[u8]> {
+    if data.len < 22 {
+        return .None
+    }
+    let max_scan: u64 = 65_535 + 22 + 64
+    let min_p: u64 = if data.len > max_scan { data.len - max_scan } else { 0 }
+    let p: u64 = data.len - 22
+    while p > min_p {
+        p = p - 1
+        if data[p] == 0x50u8 && le32(data, p) == 0x0605_4B50u32 {
+            let comment_len = le16(data, p + 20).to_u64()
+            let end = p + 22 + comment_len
+            if end < data.len && data.len - end <= 64 {
+                let benign = for i in end..data.len {
+                    let b = data[i]
+                    if b != 0x00u8 && b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8 && b != 0x20u8 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if !benign {
+                    continue
+                }
+                let cd_size = le32(data, p + 12).to_u64()
+                let cd_off = le32(data, p + 16).to_u64()
+                let zip64 = cd_size == 0xFFFF_FFFFu64 || cd_off == 0xFFFF_FFFFu64
+                if zip64 || (cd_off <= p && cd_size == p - cd_off) {
+                    return .Some(data[0..end])
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Extracts the VBA project of a macro-enabled Office file (`.xlsm`, `.xlam`, `.docm`, `.dotm`).
 pub fn extract_office_file(data: [u8], limits: Limits) -> ExtractedProject fails { OvbaError } {
     if data.len > limits.max_input_bytes {
         fail OvbaError.InputTooLarge { size: data.len, limit: limits.max_input_bytes }
@@ -146,7 +184,14 @@ pub fn extract_office_file(data: [u8], limits: Limits) -> ExtractedProject fails
     if data.len >= 4 && le32(data, 0) == 0xE011CFD0u32 {
         fail package_failure(.EncryptedOrLegacyFile)
     }
-    let archive = try { zip.Archive.from_bytes_with(data, zip_options(limits))? } catch {
+    let opts = zip_options(limits)
+    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
+        zip.Error.Malformed => match trim_trailing_zip_padding(data) {
+            .Some(trimmed) => try { zip.Archive.from_bytes_with(trimmed, opts)? } catch {
+                e => fail package_failure(.Zip { error: e }),
+            },
+            .None => fail package_failure(.Zip { error: .Malformed }),
+        },
         e => fail package_failure(.Zip { error: e }),
     }
     let names = Set.new<str>()

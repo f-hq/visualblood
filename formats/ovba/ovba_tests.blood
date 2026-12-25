@@ -560,6 +560,90 @@ test "inputs that are not a readable package are refused" {
     assert package_error(text_bytes("plain text")) is .Some(.Package { error: .Zip { .. } })
 }
 
+test "trailing benign padding after EOCD is tolerated while garbage is rejected" {
+    let xlsm = fixture_xlsm()?
+    let padded = xlsm.clone()
+    padded.push_bytes([0x0Du8, 0x0Au8, 0x0Du8, 0x0Au8])
+    let p = extract_office_file(padded, Limits {})?
+    assert p.name == "VBAProject"
+    assert p.modules.len() == 5
+
+    let junk = xlsm.clone()
+    junk.push_bytes(text_bytes("JUNK"))
+    assert package_error(junk) == .Some(.Package { error: .Zip { error: .Malformed } })
+}
+
+test "windows code pages 1250-1258 and code page 0 decode properly" {
+    // 1251 Cyrillic: 0xC0 = А (U+0410)
+    assert decode_text([0xC0u8, 0x41u8], 1251) == .Some("\u{0410}A")
+    // 1253 Greek: 0xC1 = Α (U+0391)
+    assert decode_text([0xC1u8], 1253) == .Some("\u{0391}")
+    // 1254 Turkish: 0xDD = İ (U+0130), 0xFE = ş (U+015F)
+    assert decode_text([0xDDu8, 0xFEu8], 1254) == .Some("\u{0130}\u{015F}")
+    // 1255 Hebrew: 0xE0 = א (U+05D0), 0xFA = ת (U+05EA)
+    assert decode_text([0xE0u8, 0xFAu8], 1255) == .Some("\u{05D0}\u{05EA}")
+    // 1256 Arabic: 0xC7 = ا (U+0627)
+    assert decode_text([0xC7u8], 1256) == .Some("\u{0627}")
+    // 1257 Baltic: 0xC0 = Ą (U+0104)
+    assert decode_text([0xC0u8], 1257) == .Some("\u{0104}")
+    // 1258 Vietnamese: 0xFE = ₫ (U+20AB)
+    assert decode_text([0xFEu8], 1258) == .Some("\u{20AB}")
+    // 1250 Central European: 0x8C = Ś (U+015A)
+    assert decode_text([0x8Cu8], 1250) == .Some("\u{015A}")
+    // Code page 0: ASCII allowed, high bytes rejected.
+    assert decode_text(text_bytes("VBA"), 0) == .Some("VBA")
+    assert decode_text([0x80u8], 0) == .None
+}
+
+test "PROJECTwm and deferred unicode dir records handle DBCS module names" {
+    let mbcs: Vec<u8> = [0xB1u8, 0xEDu8, 0x31u8] // GBK bytes for 表1
+    let wide_name: str = "\u{8868}1"
+    let wide_bytes: Vec<u8> = []
+    wide_bytes.push_u16_le(0x8868u16)
+    wide_bytes.push_u16_le(0x0031u16)
+
+    let wm: Vec<u8> = []
+    wm.push_bytes(mbcs)
+    wm.push(0u8)
+    wm.push_bytes(wide_bytes)
+    wm.push_u16_le(0u16)
+    wm.push_u16_le(0u16)
+    let parsed_wm = parse_projectwm(wm.view_of())
+    assert lookup_projectwm(parsed_wm.view_of(), mbcs.view_of()) == .Some(wide_name.clone())
+
+    let dir: Vec<u8> = []
+    let page: Vec<u8> = []
+    page.push_u16_le(936u16)
+    record(mut dir, 0x0003, page)
+    record(mut dir, 0x0004, text_bytes("Demo"))
+    let count: Vec<u8> = []
+    count.push_u16_le(1u16)
+    record(mut dir, 0x000F, count)
+    record(mut dir, 0x0019, mbcs)
+    record(mut dir, 0x0047, wide_bytes)
+    record(mut dir, 0x001A, mbcs)
+    record(mut dir, 0x0032, wide_bytes)
+    let off: Vec<u8> = []
+    off.push_u32_le(0u32)
+    record(mut dir, 0x0031, off)
+    record(mut dir, 0x0021, [])
+    record(mut dir, 0x002B, [])
+    record(mut dir, 0x0010, [])
+    let decl = parse_dir(dir.view_of())?
+    assert decl.modules.len() == 1
+    assert decl.modules[0].name == wide_name
+    assert decl.modules[0].stream_name == .Some(wide_name.clone())
+
+    let proj: Vec<u8> = []
+    proj.push_bytes(text_bytes("Module="))
+    proj.push_bytes(mbcs)
+    proj.push_bytes(text_bytes("\r\n"))
+    let listed = parse_project_stream_bytes(proj.view_of(), 936u16, parsed_wm.view_of())?
+    assert listed.len() == 1
+    assert listed[0].name == wide_name
+    assert listed[0].kind == .Standard
+}
+
 // ---- Random damage ----
 
 test "property: random damage to a project never traps" (seed: u64, mut t: std.Tape) {

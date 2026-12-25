@@ -44,6 +44,47 @@ priv fn has_utf8_bom(raw: str) -> bool {
     raw.len() >= 3 && raw.byte(0) == 0xEFu8 && raw.byte(1) == 0xBBu8 && raw.byte(2) == 0xBFu8
 }
 
+/// Code points for Windows-1252 bytes `0x80..=0x9F`.
+priv const SOURCE_CP1252_HIGH: [u32; 32] = [
+    0x20ACu32, 0x81u32, 0x201Au32, 0x192u32, 0x201Eu32, 0x2026u32, 0x2020u32, 0x2021u32,
+    0x2C6u32, 0x2030u32, 0x160u32, 0x2039u32, 0x152u32, 0x8Du32, 0x17Du32, 0x8Fu32,
+    0x90u32, 0x2018u32, 0x2019u32, 0x201Cu32, 0x201Du32, 0x2022u32, 0x2013u32, 0x2014u32,
+    0x2DCu32, 0x2122u32, 0x161u32, 0x203Au32, 0x153u32, 0x9Du32, 0x17Eu32, 0x178u32,
+]
+
+/// Decodes raw source bytes from UTF-8 (with optional BOM), UTF-16 LE/BE (with BOM),
+/// or falls back to Windows-1252 for single-byte exported VBA modules.
+/// Returns `.None` when a BOM marks malformed UTF-8 or UTF-16 bytes.
+pub fn decode_source_bytes(raw: [u8]) -> Option<str> {
+    if raw.len >= 3 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+        return try { .Some(std.text.from_utf8_slice(raw[3..raw.len])?) } catch { std.Malformed { .. } => .None }
+    }
+    if raw.len >= 2 && ((raw[0] == 0xFFu8 && raw[1] == 0xFEu8) || (raw[0] == 0xFEu8 && raw[1] == 0xFFu8)) {
+        let is_be = raw[0] == 0xFEu8
+        let payload_len = raw.len - 2
+        if payload_len % 2 != 0 {
+            return .None
+        }
+        let units: Vec<u16> = Vec.with_capacity(payload_len / 2)
+        for i: u64 in 0u64..(payload_len / 2) {
+            let b0 = raw[2 + i * 2].to_u16()
+            let b1 = raw[2 + i * 2 + 1].to_u16()
+            units.push(if is_be { (b0 << 8) | b1 } else { b0 | (b1 << 8) })
+        }
+        return try { .Some(std.utf16.utf16_to_utf8_strict(units)?) } catch { std.Malformed { .. } => .None }
+    }
+    let utf8_ok: Option<str> = try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+    if utf8_ok.is_some() {
+        return utf8_ok
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    for b in raw {
+        let c = if b >= 0x80u8 && b < 0xA0u8 { SOURCE_CP1252_HIGH[b.to_u64() - 0x80] } else { b.to_u32() }
+        let _ = out.push_scalar(c)
+    }
+    .Some(out.into_str_lossy())
+}
+
 /// Constructs a `SourceFile`, stripping an optional leading UTF-8 BOM and
 /// indexing all LF, CRLF, and bare CR physical line starts.
 pub fn SourceFile.new(module_id: u32, module_name: str, raw_text: str) -> SourceFile {
