@@ -1,0 +1,152 @@
+/// Tests for Lane B20: dynamic array Variant/Byte assignment, form control ByRef,
+/// CurDir/Dir/GetAttr forms, Set to host globals, With blocks, host-root calls,
+/// and iterative boolean And/Or chains.
+namespace engine
+
+priv fn b20_run(src: str) -> str {
+    let .Ok(vp) = compile_buffer("b20.bas", std.bytes.of_str(src), Profile.default(), Limits.default()) else {
+        return "compile_err"
+    }
+    match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => output,
+        .Failed { diagnostics, .. } => if diagnostics.is_empty() { "fail" } else { diagnostics[0].code.clone() },
+    }
+}
+
+test "b20: Byte() from String/Variant, Variant() from typed array, and ParamArray copy" {
+    let src = "Sub Collect(ParamArray args() As Variant)\n  Dim copy() As Variant\n  copy = args\n  Debug.Print UBound(copy) & \"|\" & copy(1)\nEnd Sub\nSub Main()\n  Dim raw() As Byte, s As String, v As Variant\n  s = \"ab\"\n  raw = s\n  Debug.Print UBound(raw) & \"|\" & raw(0) & \"|\" & raw(1) & \"|\" & raw(2) & \"|\" & raw(3)\n  v = \"Z\"\n  raw = v\n  Debug.Print UBound(raw) & \"|\" & raw(0)\n  Collect 10, 20, 30\nEnd Sub\n"
+    assert b20_run(src) == "3|97|0|98|0\n1|90\n2|20\n"
+    assert b20_run("Sub Main()\n  Dim nums() As Long\n  On Error Resume Next\n  nums = Array(1, 2)\n  Debug.Print Err.Number\nEnd Sub\n") == "13\n"
+}
+
+@derive(Copy)
+priv struct B20Host {
+    session_id: u64,
+    doc_h: HostHandle,
+    app_h: HostHandle,
+    cust_set: bool,
+    app_called: bool,
+    live: i32,
+}
+
+impl Host for B20Host {
+    fn host_session_id(b: Self) -> u64 {
+        b.session_id
+    }
+    fn host_roots(b: Self) -> Vec<str> {
+        ["ActiveDocument", "Application", "CustomizationContext", "UserForm1"]
+    }
+    fn resolve_root(mut b: Self, name: str) -> Result<HostHandle, HostError> {
+        b.live = b.live + 1
+        let k = ascii_lower(name)
+        if k == "application" {
+            return .Ok(b.app_h)
+        }
+        .Ok(b.doc_h)
+    }
+    fn invoke(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, args: [HostValue]) -> Result<HostValue, HostError> {
+        let m = ascii_lower(member)
+        if handles_same_object(receiver, b.doc_h) && m == "" && call_kind == .PropertySet {
+            b.cust_set = true
+            return .Ok(.Empty)
+        }
+        if handles_same_object(receiver, b.app_h) && m == "" {
+            b.app_called = true
+            return .Ok(.Str("app-default"))
+        }
+        if m == "textboxfullname" {
+            return .Ok(.Obj(b.doc_h))
+        }
+        if m == "values" {
+            return .Ok(.Array([.Long(3i32), .Long(4i32)]))
+        }
+        .Err(.UnknownMember { name: member.clone() })
+    }
+    fn invoke_named(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, positional: [HostValue], named: [HostNamedArg]) -> Result<HostValue, HostError> {
+        .Err(.InvalidArgs { message: "unused" })
+    }
+    fn release(mut b: Self, handle: HostHandle) {
+        b.live = b.live - 1
+    }
+}
+
+test "b20: form controls ByRef (bare, Me., Form.), Set host global, host-root call, and host Variant array" {
+    let lib = TypeLibrary.from_compact(TypeLibSpec {
+        name: "Word",
+        types: "Document,Application,Control,TextBox",
+        globals: "ActiveDocument:Document,Application:Application,CustomizationContext:Object",
+    })
+    let profile = Profile { type_libraries: [lib], ..Profile.default() }
+    let form_src = "Attribute VB_Name = \"UserForm1\"\nAttribute VB_PredeclaredId = True\nPrivate Sub Touch(ByRef tb As TextBox)\nEnd Sub\nPublic Sub Go()\n  Dim v As Variant\n  Set v = Me.TextBoxFullname\n  Touch TextBoxFullname\n  Touch Me.TextBoxFullname\n  Touch v\nEnd Sub\n"
+    let main_src = "Option Explicit\nSub Main()\n  Dim arr() As Variant\n  Set CustomizationContext = ActiveDocument\n  Application \"ping\"\n  arr = ActiveDocument.Values\n  Debug.Print UBound(arr) & \"|\" & arr(1)\n  UserForm1.Go\nEnd Sub\n"
+    let mods = [
+        ModuleSource {
+            label: "UserForm1.frm",
+            kind: .Class,
+            bytes: std.bytes.of_str(form_src),
+            is_form: true,
+            controls: ["TextBoxFullname"],
+        },
+        ModuleSource {
+            label: "Main.bas",
+            kind: .Standard,
+            bytes: std.bytes.of_str(main_src),
+        },
+    ]
+    let .Ok(vp) = compile_project_for_host(mods, ["ActiveDocument", "Application", "CustomizationContext", "UserForm1"], profile, Limits.default()) else {
+        assert false
+        return
+    }
+    let host = B20Host {
+        session_id: 20,
+        doc_h: HostHandle { session_id: 20, object_id: 1u32, generation: 1u32 },
+        app_h: HostHandle { session_id: 20, object_id: 2u32, generation: 1u32 },
+        cust_set: false,
+        app_called: false,
+        live: 0,
+    }
+    let .Ok(hs) = Session.open_with_host(move vp, Limits.default(), move host) else {
+        assert false
+        return
+    }
+    match hs.call_entry("Main", []) {
+        .Completed { output, .. } => assert output == "1|4\n",
+        .Failed { .. } => assert false,
+    }
+    assert hs.host.cust_set
+    assert hs.host.app_called
+    let _ = hs.close()
+}
+
+test "b20: zero-paren CurDir/CurDir$ and Dir/Dir$/GetAttr statement and Call forms" {
+    let cases: [str] = [
+        "x = CurDir",
+        "x = CurDir$",
+        "Dir \"a\"",
+        "Dir$(\"a\")",
+        "Call Dir(\"a\")",
+        "Call Dir$(\"a\")",
+        "GetAttr \"a\"",
+        "Call GetAttr(\"a\")",
+    ]
+    for stmt in cases {
+        let src = "Sub Main()\n  Dim x\n  On Error Resume Next\n  $stmt\nEnd Sub\n"
+        assert b20_run(src) == "VB4001"
+    }
+}
+
+test "b20: nested and single-line With blocks preserve context" {
+    let src = "Type Box\n  Tag As String\n  Items() As Long\nEnd Type\nSub Main()\n  Dim b As Box, r As String\n  With b: .Tag = \"one\": ReDim .Items(0 To 1): .Items(1) = 42: End With\n  With b\n    With .Tag\n      r = b.Tag\n    End With\n    r = r & \"|\" & .Items(1)\n  End With\n  Debug.Print r\nEnd Sub\n"
+    assert b20_run(src) == "one|42\n"
+}
+
+test "b20: 140-item boolean Or and And chains compile without VB0004" {
+    let or_expr = "False"
+    let and_expr = "True"
+    for _ in 1..140 {
+        or_expr.push(" Or False")
+        and_expr.push(" And True")
+    }
+    let src = "Sub Main()\n  Debug.Print CStr($or_expr Or True) & \"|\" & CStr($and_expr And False)\nEnd Sub\n"
+    assert b20_run(src) == "True|False\n"
+}

@@ -284,10 +284,60 @@ fn Vm.refuse_value(vm: Vm, old: VbaValue) -> Option<Result<(), Fault>> {
 
 /// The value as a variable keeps it that held `old`. A copy of an array is not declared,
 /// not fixed and not in use. A declared array only takes an array of its own type.
+/// Encodes a UTF-8 string into little-endian UTF-16 code units (matching VBA `b() = s`).
+priv fn vba_str_to_utf16le_bytes(text: str) -> Vec<u8> {
+    let n = text.len()
+    let out: Vec<u8> = Vec.with_capacity(n * 2)
+    let i: u64 = 0
+    while i < n {
+        let b0 = text.byte(i)
+        let cp: u32 = 0u32
+        if b0 < 0x80u8 {
+            cp = b0.to_u32()
+            i = i + 1
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1 < n {
+            cp = ((b0 & 0x1Fu8).to_u32() << 6) | (text.byte(i + 1) & 0x3Fu8).to_u32()
+            i = i + 2
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2 < n {
+            cp = ((b0 & 0x0Fu8).to_u32() << 12) | ((text.byte(i + 1) & 0x3Fu8).to_u32() << 6) | (text.byte(i + 2) & 0x3Fu8).to_u32()
+            i = i + 3
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3 < n {
+            cp = ((b0 & 0x07u8).to_u32() << 18) | ((text.byte(i + 1) & 0x3Fu8).to_u32() << 12) | ((text.byte(i + 2) & 0x3Fu8).to_u32() << 6) | (text.byte(i + 3) & 0x3Fu8).to_u32()
+            i = i + 4
+        } else {
+            cp = 0x3Fu32
+            i = i + 1
+        }
+        if cp <= 0xFFFFu32 {
+            out.push((cp & 0xFFu32).to_u8())
+            out.push(((cp >> 8) & 0xFFu32).to_u8())
+        } else {
+            let v = cp - 0x10000u32
+            let hi = 0xD800u32 + (v >> 10)
+            let lo = 0xDC00u32 + (v & 0x3FFu32)
+            out.push((hi & 0xFFu32).to_u8())
+            out.push(((hi >> 8) & 0xFFu32).to_u8())
+            out.push((lo & 0xFFu32).to_u8())
+            out.push(((lo >> 8) & 0xFFu32).to_u8())
+        }
+    }
+    out
+}
+
 fn accept_value(old: VbaValue, move v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
     let declared: Declared = if old is .Arr(a) { a.info.view().declared } else { .No }
     if declared == .No && !(v is .Arr(_)) {
         return .Ok(move v)
+    }
+    if old is .Arr(a) && declared != .No && a.info.view().elem_kind == .Byte && v is .Str(text) {
+        if declared == .Fixed || a.info.view().lock_count > 0u32 {
+            return .Err(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked"))
+        }
+        let units = vba_str_to_utf16le_bytes(text)
+        let out = new_byte_array([Bounds { lower: 0i32, upper: units.len().to_i32() - 1i32 }], move units)
+        out.set_declared(declared)
+        out.set_locks(0u32)
+        return .Ok(.Arr(move out))
     }
     let .Arr(arr) = move v else { return .Err(not_an_array()) }
     if old is .Arr(a) && declared != .No {

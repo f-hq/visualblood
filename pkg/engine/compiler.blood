@@ -1667,6 +1667,29 @@ fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, param: ParamSig) -
             }
         },
         .Member { object, name, args } if args.is_empty() => {
+            if param.ty == .Object || param.ty == .Variant {
+                let is_me_ctrl = m.exprs[object.to_u64()].kind is .Me && c.is_form_control(name)
+                let form_mod: Option<u32> = if m.exprs[object.to_u64()].kind is .Name { name: obj_name } {
+                    match c.find_module(obj_name) {
+                        .Some(mid) if c.scopes[mid.to_u64()].is_form && has_name(c.scopes[mid.to_u64()].controls.view_of(), name) => .Some(mid),
+                        _ => .None,
+                    }
+                } else {
+                    .None
+                }
+                if is_me_ctrl || form_mod.is_some() {
+                    let root_name = if form_mod is .Some(mid) { c.scopes[mid.to_u64()].name } else { c.scopes[c.module.to_u64()].name }
+                    let .Some(ctrl) = c.bind_late(m, .Value { v: c.bind_host_root(root_name) }, name, [], .Get, .None) else { return .None }
+                    let typed = if param.ty == .Object {
+                        let tmp = c.temp(.Var)
+                        c.emit(.MoveVar { dst: tmp, src: ctrl.reg })
+                        Value { ty: .Object, reg: tmp }
+                    } else {
+                        if c.is_kept(ctrl) { c.copy_to_temp(ctrl) } else { ctrl }
+                    }
+                    return .Some(c.ref_to(typed))
+                }
+            }
             if c.owner_of(m, whole(object)) is .Module { module } {
                 if c.module_symbol(module, name) is .Some(Symbol { kind: .Var { var }, .. }) {
                     if var.is_array() || param.is_array {
@@ -1725,7 +1748,7 @@ fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, param: ParamSig) -
 
 /// An object variable of another declared type passes a checked copy.
 fn Compiler.needs_object_copy(c: Compiler, v: Variable, param: ParamSig) -> bool {
-    param.ty == .Object && param.class != NO_CLASS && v.class == NO_CLASS && (v.ty == .Object || v.ty == .Variant)
+    param.ty == .Object && v.class == NO_CLASS && (v.ty == .Variant || (param.class != NO_CLASS && v.ty == .Object))
 }
 
 fn Compiler.ref_object_copy(mut c: Compiler, m: Module, id: u32, param: ParamSig) -> Option<u16> {

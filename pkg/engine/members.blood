@@ -707,7 +707,10 @@ fn Compiler.bind_member_of(
         },
         .TypeLib => {
             if owner is .Expr { id, .. } && m.exprs[id.to_u64()].kind is .Name { name: lib_name } {
-                if c.profile.find_typelib_lib_global(lib_name, name).is_some() {
+                if c.profile.find_typelib_lib_global(lib_name, name).is_some()
+                    || c.profile.find_typelib_global(name).is_some()
+                    || ascii_eq_ignore_case(name, "application")
+                {
                     let root = c.bind_host_root(name)
                     if args.len > 0 {
                         return c.bind_default_get(m, root, args, needs_value, want, span)
@@ -1328,9 +1331,19 @@ priv fn Compiler.bind_set_name(mut c: Compiler, m: Module, name: str, value: u32
         }
         return
     }
+    let key = ascii_lower(name)
     c.check_ambiguous(name, span)
-    if c.find_variable(name).is_none() && c.is_procedure(ascii_lower(name)) {
-        c.bind_property_put(m, c.find_symbol(ascii_lower(name)), name, .Own, [], NewValue { id: value }, true, span)
+    if c.find_variable(name).is_none() && c.is_procedure(key) {
+        c.bind_property_put(m, c.find_symbol(key), name, .Own, [], NewValue { id: value }, true, span)
+        return
+    }
+    if c.find_variable(name).is_none() && c.is_form_control(name) {
+        let form_name = c.scopes[c.module.to_u64()].name
+        let _ = c.bind_late(m, .Value { v: c.bind_host_root(form_name) }, name, [], .Set, .Some(NewValue { id: value }))
+        return
+    }
+    if c.find_variable(name).is_none() && c.is_host_root(key) {
+        c.bind_default_put(m, .Value { v: c.bind_host_root(name) }, [], NewValue { id: value }, true, span)
         return
     }
     let .Some(v) = c.find_or_declare(name) else {
