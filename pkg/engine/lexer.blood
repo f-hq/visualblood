@@ -42,6 +42,7 @@ pub enum TokenKind {
     TypeSuffix,
     Hash,
     DateLit,
+    Bracket,
     Eof,
 }
 
@@ -179,6 +180,41 @@ priv fn bracketed_name_end(text: str, pos: u64, n: u64) -> u64 {
         end = end + 1
     }
     if saw_non_space && end < n && text.byte(end) == 0x5Du8 { end + 1 } else { pos }
+}
+
+/// Scans a bracketed Excel Evaluate shorthand (`[Now()]`, `[A1:B2]`, `[NamedRange]`).
+/// Stops at the closing `]` on the same physical line (skipping `]` inside doubled-quote strings).
+priv fn bracketed_expr_end(text: str, pos: u64, n: u64) -> u64 {
+    if pos >= n || text.byte(pos) != 0x5Bu8 {
+        return pos
+    }
+    let end = pos + 1
+    let saw_non_space = false
+    let in_str = false
+    while end < n {
+        let ch = text.byte(end)
+        if is_line_break(ch) {
+            return pos
+        }
+        if ch == 0x22u8 {
+            if in_str && end + 1 < n && text.byte(end + 1) == 0x22u8 {
+                end = end + 2
+                continue
+            }
+            in_str = !in_str
+            saw_non_space = true
+            end = end + 1
+            continue
+        }
+        if !in_str && ch == 0x5Du8 {
+            return if saw_non_space { end + 1 } else { pos }
+        }
+        if !is_horiz_space(ch) {
+            saw_non_space = true
+        }
+        end = end + 1
+    }
+    pos
 }
 
 /// Skips a `'` or `Rem` comment starting at `pos`. Per MS-VBAL 3.2.2, a comment line
@@ -849,8 +885,19 @@ pub fn lex_module(module_id: u32, module_name: str, text: str, profile: Profile)
             continue
         }
 
-        // Standalone bracketed identifier ([My Name], [_foo], [A1])
+        // Standalone bracketed identifier ([My Name], [_foo]) or Excel Evaluate shorthand ([Now()], [NamedRange])
         if b == 0x5Bu8 {
+            if !profile.type_libraries.is_empty() {
+                let close = bracketed_expr_end(sf.text, pos, n)
+                if close > pos {
+                    let inner = sf.text[pos + 1..close - 1].clone()
+                    push_token(mut tokens, mut cursor, sf, .Bracket, move inner, pos, close, lead)
+                    pos = close
+                    saw_space = false
+                    at_stmt_start = false
+                    continue
+                }
+            }
             let close = bracketed_name_end(sf.text, pos, n)
             if close > pos {
                 let inner = sf.text[pos + 1..close - 1].clone()

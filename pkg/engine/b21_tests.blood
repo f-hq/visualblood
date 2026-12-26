@@ -1,0 +1,225 @@
+/// Tests for Lane B21: Byte() -> String & CStr, form control scalar ByRef coercion,
+/// line continuation before chained `.Member`, Implements TypeLib interface,
+/// bracketed Excel Evaluate shorthand, deep Else/If chains, qualified enums &
+/// FileSystem/VBA file calls, Err property assignment, inline If-With, document
+/// bare host calls, typed array return ByRef, UDT Object field indexing, and
+/// type-suffix array reads.
+namespace engine
+
+priv fn b21_run(src: str) -> str {
+    let .Ok(vp) = compile_buffer("b21.bas", std.bytes.of_str(src), Profile.default(), Limits.default()) else {
+        return "compile_err"
+    }
+    match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => output,
+        .Failed { diagnostics, .. } => if diagnostics.is_empty() { "fail" } else { diagnostics[0].code.clone() },
+    }
+}
+
+test "b21: Byte() to String assignment, CStr(byteArr), surrogate pairs, odd length, and Long() error" {
+    let src = "Sub Main()\n  Dim b() As Byte, s As String, s2 As String\n  b = \"Hi\"\n  s = b\n  Debug.Print s & \"|\" & CStr(b) & \"|\" & Len(s)\n  Dim odd(0 To 2) As Byte\n  odd(0) = 65: odd(1) = 0: odd(2) = 66\n  s2 = odd\n  Debug.Print s2 & \"|\" & Len(s2)\n  Dim emptyB() As Byte\n  s2 = emptyB\n  Debug.Print \"[\" & s2 & \"]\"\n  Dim emoji As String, eb() As Byte, er As String\n  emoji = ChrW$(&HD83D) & ChrW$(&HDE00)\n  eb = emoji\n  er = CStr(eb)\n  Debug.Print CStr(er = emoji) & \"|\" & Len(er)\nEnd Sub\n"
+    assert b21_run(src) == "Hi|Hi|2\nA|1\n[]\nTrue|2\n"
+    let bad = "Sub Main()\n  Dim n(0 To 1) As Long\n  On Error Resume Next\n  Debug.Print CStr(n)\n  Debug.Print Err.Number\nEnd Sub\n"
+    assert b21_run(bad) == "13\n"
+    let bad_assign = "Sub Main()\n  Dim n(0 To 1) As Long, s As String\n  s = n\nEnd Sub\n"
+    assert b21_run(bad_assign) == "compile_err"
+}
+
+priv struct B21Host {
+    session_id: u64,
+    app_h: HostHandle,
+    ws_h: HostHandle,
+    range_h: HostHandle,
+    eval_hits: i32,
+    clear_hits: i32,
+    width_set: i32,
+    list_obj_hits: i32,
+    live: i32,
+}
+
+impl Host for B21Host {
+    fn host_session_id(b: Self) -> u64 {
+        b.session_id
+    }
+    fn host_roots(b: Self) -> Vec<str> {
+        ["Application", "Sheet1", "UserForm1"]
+    }
+    fn resolve_root(mut b: Self, name: str) -> Result<HostHandle, HostError> {
+        b.live = b.live + 1
+        let k = ascii_lower(name)
+        if k == "application" {
+            return .Ok(b.app_h)
+        }
+        if k == "sheet1" {
+            return .Ok(b.ws_h)
+        }
+        .Ok(b.ws_h)
+    }
+    fn invoke(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, args: [HostValue]) -> Result<HostValue, HostError> {
+        let m = ascii_lower(member)
+        if m == "textboxfullname" {
+            return .Ok(.Str("Ada"))
+        }
+        if m == "cells" || m == "resize" || m == "columns" {
+            return .Ok(.Obj(b.range_h))
+        }
+        if m == "clearcontents" {
+            b.clear_hits = b.clear_hits + 1
+            return .Ok(.Empty)
+        }
+        if m == "columnwidth" && call_kind == .PropertyLet {
+            b.width_set = b.width_set + 1
+            return .Ok(.Empty)
+        }
+        if m == "evaluate" {
+            b.eval_hits = b.eval_hits + 1
+            if args.len == 1 {
+                if args[0] is .Str(formula) {
+                    if formula == "Now()" {
+                        return .Ok(.Double(1.0))
+                    }
+                    return .Ok(.Obj(b.range_h))
+                }
+            }
+            return .Ok(.Obj(b.range_h))
+        }
+        if m == "wait" {
+            return .Ok(.Empty)
+        }
+        if m == "listobjects" {
+            b.list_obj_hits = b.list_obj_hits + 1
+            return .Ok(.Obj(b.range_h))
+        }
+        if m == "name" {
+            return .Ok(.Str("ok"))
+        }
+        if m == "value" {
+            return .Ok(.Str("val"))
+        }
+        .Err(.UnknownMember { name: member.clone() })
+    }
+    fn invoke_named(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, positional: [HostValue], named: [HostNamedArg]) -> Result<HostValue, HostError> {
+        .Err(.InvalidArgs { message: "unused" })
+    }
+    fn release(mut b: Self, handle: HostHandle) {
+        b.live = b.live - 1
+    }
+}
+
+test "b21: form control ByRef String, line continuation chain, Evaluate shorthand, inline If-With, doc bare call, Implements" {
+    let excel = TypeLibrary.from_compact(TypeLibSpec {
+        name: "Excel",
+        types: "Application,Worksheet,Range,IRibbonExtensibility,IVBSAXContentHandler",
+        globals: "Application:Application",
+        enums: "XlDirection:xlUp=-4162",
+    })
+    let word = TypeLibrary.from_compact(TypeLibSpec {
+        name: "Word",
+        types: "Document,Application",
+        globals: "ActiveDocument:Document",
+        enums: "WdWrapType:wdWrapNone=3",
+    })
+    let profile = Profile { type_libraries: [excel, word], ..Profile.default() }
+    let form_src = "Attribute VB_Name = \"UserForm1\"\nAttribute VB_PredeclaredId = True\nPrivate Sub InsertCert(FullName As String)\n  Debug.Print \"cert:\" & FullName\nEnd Sub\nPublic Sub Go()\n  InsertCert FullName:=TextBoxFullname\n  InsertCert Me.TextBoxFullname\n  InsertCert UserForm1.TextBoxFullname\nEnd Sub\n"
+    let sheet_src = "Attribute VB_Name = \"Sheet1\"\nAttribute VB_PredeclaredId = True\nOption Explicit\nPublic Sub RunSheet()\n  Dim c As Long, r As Long, rng As Range\n  r = 1: c = 2\n  Sheet1.Cells(r, c) _\n    .Resize(2, 3).ClearContents\n  If c > 0 Then With Sheet1.Columns(c): .ColumnWidth = 42: End With\n  Application.Wait [Now()] + 1 / 86400000\n  Set rng = [NamedRange]\n  Debug.Print rng.Value\n  With ListObjects(\"T1\")\n    Debug.Print .Name\n  End With\n  With Excel.Application\n    Debug.Print Excel.xlUp & \"|\" & Word.wdWrapNone & \"|\" & VBA.VbMsgBoxStyle.vbInformation\n  End With\nEnd Sub\n"
+    let cls_src = "Option Explicit\nImplements IRibbonExtensibility\nImplements Excel.IVBSAXContentHandler\nPrivate Function IRibbonExtensibility_GetCustomUI(ByVal id As String) As String\n  IRibbonExtensibility_GetCustomUI = id\nEnd Function\nPrivate Sub IVBSAXContentHandler_startDocument()\nEnd Sub\n"
+    let main_src = "Option Explicit\nSub Main()\n  UserForm1.Go\n  Sheet1.RunSheet\nEnd Sub\n"
+    let mods = [
+        ModuleSource {
+            label: "UserForm1.frm",
+            kind: .Class,
+            bytes: std.bytes.of_str(form_src),
+            is_form: true,
+            controls: ["TextBoxFullname"],
+        },
+        ModuleSource {
+            label: "Sheet1.cls",
+            kind: .Class,
+            bytes: std.bytes.of_str(sheet_src),
+            is_document: true,
+        },
+        ModuleSource {
+            label: "Ribbon.cls",
+            kind: .Class,
+            bytes: std.bytes.of_str(cls_src),
+        },
+        ModuleSource {
+            label: "Main.bas",
+            kind: .Standard,
+            bytes: std.bytes.of_str(main_src),
+        },
+    ]
+    let .Ok(vp) = compile_project_for_host(mods, ["Application", "Sheet1", "UserForm1"], profile, Limits.default()) else {
+        assert false
+        return
+    }
+    let host = B21Host {
+        session_id: 21,
+        app_h: HostHandle { session_id: 21, object_id: 1u32, generation: 1u32 },
+        ws_h: HostHandle { session_id: 21, object_id: 2u32, generation: 1u32 },
+        range_h: HostHandle { session_id: 21, object_id: 3u32, generation: 1u32 },
+        eval_hits: 0,
+        clear_hits: 0,
+        width_set: 0,
+        list_obj_hits: 0,
+        live: 0,
+    }
+    let .Ok(hs) = Session.open_with_host(move vp, Limits.default(), move host) else {
+        assert false
+        return
+    }
+    match hs.call_entry("Main", []) {
+        .Completed { output, .. } => assert output == "cert:Ada\ncert:Ada\ncert:Ada\nval\nok\n-4162|3|64\n",
+        .Failed { .. } => assert false,
+    }
+    assert hs.host.clear_hits == 1
+    assert hs.host.width_set == 1
+    assert hs.host.eval_hits == 2
+    assert hs.host.list_obj_hits == 1
+    let _ = hs.close()
+}
+
+test "b21: deep Else/If chain > 128 levels compiles and executes accurately" {
+    let src = "Sub Main()\n  Dim n As Long, r As Long\n  n = 135\n"
+    for i in 1..136 {
+        src.push("If n = $i Then\n  r = $i\nElse\n")
+    }
+    src.push("  r = -1\n")
+    for _ in 1..136 {
+        src.push("End If\n")
+    }
+    src.push("  Debug.Print r\nEnd Sub\n")
+    assert b21_run(src) == "135\n"
+}
+
+test "b21: qualified FileSystem.GetAttr and VBA.Dir stop with VB4001" {
+    assert b21_run("Sub Main()\n  Dim x\n  On Error Resume Next\n  x = FileSystem.GetAttr(\"a\")\nEnd Sub\n") == "VB4001"
+    assert b21_run("Sub Main()\n  Dim x\n  On Error Resume Next\n  x = VBA.Dir(\"a\")\nEnd Sub\n") == "VB4001"
+}
+
+test "b21: Err.Number/Source/Description assignment, array return ByRef, UDT Object field, and suffix array" {
+    let src = "Type ListState\n  KeyRows As Object\n  NameKeys() As String\nEnd Type\nFunction SplitParts(s As String) As String()\n  SplitParts = Split(s, \";\")\nEnd Function\nFunction JoinParts(ByRef parts() As String, sep As String) As String\n  JoinParts = Join(parts, sep)\nEnd Function\nSub Main()\n  On Error Resume Next\n  Err.Raise 13, \"S\", \"D\"\n  Err.Number = 0\n  Debug.Print Err.Number & \"|[\" & Err.Source & \"]|[\" & Err.Description & \"]\"\n  Err.Number = 5\n  Err.Source = \"MyS\"\n  Err.Description = \"MyD\"\n  Debug.Print Err.Number & \"|\" & Err.Source & \"|\" & Err.Description\n  Debug.Print JoinParts(SplitParts(\"a;b;c\"), \"-\")\n  Dim st As ListState\n  Set st.KeyRows = New Collection\n  ReDim st.NameKeys(0 To 1)\n  st.NameKeys(0) = \"k0\"\n  st.KeyRows.Add 77, st.NameKeys(0)\n  Debug.Print st.KeyRows(st.NameKeys(0))\n  Dim f$(4), a$\n  f$(2) = \"suf\"\n  a$ = f$(2)\n  Debug.Print a$\nEnd Sub\n"
+    assert b21_run(src) == "0|[]|[]\n5|MyS|MyD\na-b-c\n77\nsuf\n"
+}
+
+test "b21: UDT Object field default-member indexed write routes to Let" {
+    let cls_src = "Private mVal As Long\nPublic Property Get Item(k As Variant) As Long\n  Attribute Item.VB_UserMemId = 0\n  Item = mVal + CLng(k)\nEnd Property\nPublic Property Let Item(k As Variant, v As Long)\n  mVal = v + CLng(k)\nEnd Property\n"
+    let main_src = "Type Box\n  Store As Bag\nEnd Type\nSub Main()\n  Dim b As Box\n  Set b.Store = New Bag\n  b.Store(10) = 5\n  Debug.Print b.Store(2)\nEnd Sub\n"
+    let mods = [
+        ModuleSource { label: "Bag.cls", kind: .Class, bytes: std.bytes.of_str(cls_src) },
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main_src) },
+    ]
+    let .Ok(vp) = compile_project(mods, Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => assert output == "17\n",
+        .Failed { .. } => assert false,
+    }
+}
+
+test "b21: Err = 0 clears Err under Option Explicit and duplicate hidden enum sentinels do not collide" {
+    let src = "Option Explicit\nEnum E1\n  [_First] = 0\n  A = 0\n  [_Last] = 0\nEnd Enum\nEnum E2\n  [_First] = 0\n  B = 1\n  [_Last] = 1\nEnd Enum\nSub Main()\n  On Error Resume Next\n  Dim x As Long\n  x = 1 \\ 0\n  Dim beforeNum As Long\n  beforeNum = Err.Number\n  Err = 0\n  Debug.Print beforeNum & \",\" & Err.Number & \",\" & E1.[_First] & \",\" & E2.[_Last]\nEnd Sub\n"
+    assert b21_run(src) == "11,0,0,1\n"
+}

@@ -699,6 +699,15 @@ fn Parser.parse_operand(mut p: Parser) -> Option<u32> {
                 },
             }
         },
+        .Bracket => {
+            let raw = p.toks[p.pos].lexeme.clone()
+            p.advance()
+            p.module.uses_objects = true
+            let .Some(app) = p.add_expr(.Name { name: "Application" }, start, 0u32) else { return .None }
+            let .Some(arg) = p.add_expr(.StrLit { val: move raw }, start, 0u32) else { return .None }
+            let .Some(call) = p.add_expr(.Member { object: app, name: "Evaluate", args: [arg] }, start, 1u32) else { return .None }
+            p.parse_members(call, start, false)
+        },
         .Dot => {
             p.module.uses_objects = true
             let .Some(target) = p.add_expr(.WithTarget, start, 0u32) else { return .None }
@@ -830,13 +839,16 @@ fn Parser.is_target_index(p: Parser, at: u64) -> bool {
 /// they follow.
 fn Parser.parse_members(mut p: Parser, base: u32, start: Span, in_statement: bool) -> Option<u32> {
     let object = base
+    let prev_had_args = false
     loop {
         let kind = p.kind()
         let name = ""
         let args: Vec<u32> = []
+        let step_had_args = false
         if kind == .Dot {
-            // In `.Add .Size` the second dot starts an argument.
-            if in_statement && object != base && p.toks[p.pos].has_leading_space {
+            // In `.Add .Size` the second dot starts an argument; after `(args)` (including
+            // across a line continuation `ws.Cells(r, c) _\n .Resize(n, m)`) it chains.
+            if in_statement && object != base && p.toks[p.pos].has_leading_space && !prev_had_args {
                 break
             }
             if p.kind_at(1) != .Ident {
@@ -857,6 +869,7 @@ fn Parser.parse_members(mut p: Parser, base: u32, start: Span, in_statement: boo
             if has_args && !p.parse_paren_args(mut args) {
                 return .None
             }
+            step_had_args = has_args
         } else if p.at_bang() && (!p.toks[p.pos].has_leading_space || p.module.exprs[object.to_u64()].kind is .WithTarget) {
             p.advance()
             let key = p.toks[p.pos].lexeme.clone()
@@ -868,9 +881,11 @@ fn Parser.parse_members(mut p: Parser, base: u32, start: Span, in_statement: boo
             if !p.parse_paren_args(mut args) {
                 return .None
             }
+            step_had_args = true
         } else {
             break
         }
+        prev_had_args = step_had_args
         p.module.uses_objects = true
         let height = std.num.max(p.height_of(object), p.tallest(args.view_of()))
         let span = p.span_from(start)
@@ -1237,6 +1252,9 @@ fn Parser.parse_stmt_inner(mut p: Parser, inline: bool) -> Option<u32> {
     }
     if word == "for" || word == "select" || word == "do" || word == "while" || word == "with" {
         if inline {
+            if word == "with" {
+                return p.parse_inline_with()
+            }
             p.unsupported("VB2908", "a block statement inside a single-line If is not supported yet", start)
             p.skip_line()
             return .None
@@ -1411,6 +1429,30 @@ fn Parser.parse_err_stmt(mut p: Parser, in_call: bool) -> Option<u32> {
             return .None
         }
         return p.add_stmt(.ErrClear, start)
+    }
+    if !in_call && p.kind_at(1) == .Eq {
+        let field_word = p.word_lower()
+        let field_opt: Option<ErrField> = if field_word == "number" {
+            .Some(.Number)
+        } else if field_word == "description" {
+            .Some(.Description)
+        } else if field_word == "source" {
+            .Some(.Source)
+        } else if field_word == "helpfile" {
+            .Some(.HelpFile)
+        } else if field_word == "helpcontext" {
+            .Some(.HelpContext)
+        } else {
+            .None
+        }
+        if field_opt is .Some(field) {
+            let fspan = p.span()
+            p.advance()
+            p.advance()
+            let .Some(value) = p.parse_expr() else { return .None }
+            let .Some(target) = p.add_expr(.ErrField { field }, fspan, 0u32) else { return .None }
+            return p.add_stmt(.AssignTo { target, value, is_set: false }, start)
+        }
     }
     if !p.eat_word("raise") {
         p.unsupported("VB2905", "this use of Err is not supported yet", start)
@@ -2222,6 +2264,40 @@ fn Parser.parse_with(mut p: Parser) -> Option<u32> {
     p.add_stmt(.With { object, body: move body, end_line }, start)
 }
 
+/// Parses `With obj: ...: End With` inside a single-line `If`.
+fn Parser.parse_inline_with(mut p: Parser) -> Option<u32> {
+    let start = p.span()
+    p.advance()
+    p.module.uses_objects = true
+    let object = p.header_expr()
+    let body: Vec<u32> = []
+    while p.kind() == .Colon {
+        p.advance()
+    }
+    loop {
+        while p.kind() == .Colon {
+            p.advance()
+        }
+        if p.block_end() is .Some(.EndWith) {
+            break
+        }
+        if p.at_line_end() || p.is_word("else") || p.block_end().is_some() {
+            break
+        }
+        if p.parse_stmt(true) is .Some(id) {
+            body.push(id)
+        }
+        if !p.is_word("else") && p.block_end().is_none() {
+            p.finish_stmt()
+        }
+    }
+    let end_line = p.span().line
+    if !p.close_block(.EndWith, "'With' has no 'End With'", start) {
+        return .None
+    }
+    p.add_stmt(.With { object, body: move body, end_line }, start)
+}
+
 /// Parses `name [As type] = value`, as often as commas follow.
 fn Parser.parse_const_list(mut p: Parser, mut decls: Vec<ConstDecl>) -> bool {
     loop {
@@ -2398,21 +2474,133 @@ fn Parser.parse_if(mut p: Parser) -> Option<u32> {
     }
 
     let first_body = p.parse_block()
-    let arms: Vec<IfArm> = [IfArm { cond, body: move first_body }]
-    while p.eat_word("elseif") {
-        let next_cond = p.header_expr()
-        if !p.eat_word("then") {
-            p.expected("'Then'")
-            p.skip_line()
+    // Iterative stack for tail-`Else\nIf` chains so 130+ nested `Else\nIf` blocks
+    // do not trip MAX_DEPTH = 128 while keeping expression/paren depth strict.
+    let cur_start = start
+    let cur_arms: Vec<IfArm> = [IfArm { cond, body: move first_body }]
+    let cur_else: Vec<u32> = []
+    let frames: Vec<(Span, Vec<IfArm>)> = []
+    loop {
+        while p.eat_word("elseif") {
+            let next_cond = p.header_expr()
+            if !p.eat_word("then") {
+                p.expected("'Then'")
+                p.skip_line()
+            }
+            let body = p.parse_block()
+            cur_arms.push(IfArm { cond: next_cond, body: move body })
         }
-        let body = p.parse_block()
-        arms.push(IfArm { cond: next_cond, body: move body })
+        if p.eat_word("else") {
+            p.skip_separators()
+            if p.is_word("if") {
+                let inner_start = p.span()
+                p.advance()
+                let inner_cond = p.header_expr()
+                if !p.eat_word("then") {
+                    p.expected("'Then'")
+                    p.skip_line()
+                }
+                let inner_saw_colon = false
+                while p.eat(.Colon) {
+                    inner_saw_colon = true
+                }
+                if p.at_line_end() && !inner_saw_colon {
+                    let inner_body = p.parse_block()
+                    frames.push((cur_start, move cur_arms))
+                    cur_start = inner_start
+                    cur_arms = [IfArm { cond: inner_cond, body: move inner_body }]
+                    cur_else = []
+                    continue
+                }
+                // Single-line `If` inside `Else`: parse it inline, then any remaining statements.
+                let inner_stmt = if !p.at_line_end() {
+                    let iarms: Vec<IfArm> = []
+                    let ic = inner_cond
+                    let ielse: Vec<u32> = []
+                    loop {
+                        let ibody = p.parse_inline_block()
+                        iarms.push(IfArm { cond: ic, body: move ibody })
+                        if !p.eat_word("else") {
+                            break
+                        }
+                        if p.eat_word("if") {
+                            ic = p.header_expr()
+                            if !p.eat_word("then") {
+                                p.expected("'Then'")
+                                p.skip_line()
+                            }
+                            while p.eat(.Colon) {}
+                            if p.at_line_end() {
+                                break
+                            }
+                            continue
+                        }
+                        ielse = p.parse_inline_block()
+                        break
+                    }
+                    p.add_stmt(.If { arms: move iarms, else_body: move ielse }, inner_start)
+                } else {
+                    let iarms: Vec<IfArm> = [IfArm { cond: inner_cond, body: [] }]
+                    p.add_stmt(.If { arms: move iarms, else_body: [] }, inner_start)
+                }
+                cur_else = []
+                if inner_stmt is .Some(sid) {
+                    cur_else.push(sid)
+                }
+                p.finish_block_item()
+                let rest = p.parse_block()
+                for rid in rest {
+                    cur_else.push(rid)
+                }
+            } else {
+                cur_else = p.parse_block()
+            }
+        }
+        if !p.close_block(.EndIf, "'If' block has no 'End If'", cur_start) {
+            return .None
+        }
+        let finished = p.add_stmt(.If { arms: move cur_arms, else_body: move cur_else }, cur_start)
+        if frames.is_empty() {
+            return finished
+        }
+        let (parent_start, parent_arms) = frames.pop() catch { std.NotFound { .. } => return finished }
+        let pelse: Vec<u32> = []
+        if finished is .Some(fid) {
+            pelse.push(fid)
+        }
+        p.finish_block_item()
+        let trailing = p.parse_block()
+        for tid in trailing {
+            pelse.push(tid)
+        }
+        cur_start = parent_start
+        cur_arms = move parent_arms
+        cur_else = move pelse
+        // Parent's `Else` body just ended; close it without re-checking `ElseIf`/`Else`.
+        while !frames.is_empty() {
+            if !p.close_block(.EndIf, "'If' block has no 'End If'", cur_start) {
+                return .None
+            }
+            let pfin = p.add_stmt(.If { arms: move cur_arms, else_body: move cur_else }, cur_start)
+            let (gp_start, gp_arms) = frames.pop() catch { std.NotFound { .. } => return pfin }
+            let gpelse: Vec<u32> = []
+            if pfin is .Some(gfid) {
+                gpelse.push(gfid)
+            }
+            p.finish_block_item()
+            let gtrailing = p.parse_block()
+            for gtid in gtrailing {
+                gpelse.push(gtid)
+            }
+            cur_start = gp_start
+            cur_arms = move gp_arms
+            cur_else = move gpelse
+        }
+        if !p.close_block(.EndIf, "'If' block has no 'End If'", cur_start) {
+            return .None
+        }
+        return p.add_stmt(.If { arms: move cur_arms, else_body: move cur_else }, cur_start)
     }
-    let else_body: Vec<u32> = if p.eat_word("else") { p.parse_block() } else { [] }
-    if !p.close_block(.EndIf, "'If' block has no 'End If'", start) {
-        return .None
-    }
-    p.add_stmt(.If { arms: move arms, else_body: move else_body }, start)
 }
 
 /// Consumes a two-word terminator, or reports the unclosed block at its opening
@@ -3024,6 +3212,13 @@ fn Parser.parse_module_item(mut p: Parser) {
         let .Some(iface_name) = p.parse_name("an interface class name") else {
             p.skip_line()
             return
+        }
+        if p.eat(.Dot) {
+            let .Some(member_iface) = p.parse_name("an interface class name") else {
+                p.skip_line()
+                return
+            }
+            iface_name = "$iface_name.$member_iface"
         }
         p.module.implements.push(move iface_name)
         p.finish_stmt()

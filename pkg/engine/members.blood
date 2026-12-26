@@ -569,6 +569,12 @@ fn Compiler.bind_udt_get(mut c: Compiler, m: Module, move chain: UdtChain, want:
     let arg_start = c.emit_udt_path_args(path.view_of())
     let depth = path.len().to_u8()
     if !trailing.is_empty() {
+        if !leaf_is_array && (leaf_ty == .Object || leaf_ty == .Variant) {
+            let load_dst = c.temp(.Var)
+            c.emit(.LoadUdtPath { dst: load_dst, root, arg_start, depth, ty: .Variant })
+            let owner = Value { ty: leaf_ty, reg: load_dst, class: leaf_udt_id }
+            return c.bind_default_get(m, owner, trailing.view_of(), true, want, Span { line: c.line, ..Span {} })
+        }
         let first_idx = c.banks.longs.next.to_u16()
         for aid in trailing {
             let .Some(iv) = c.bind_as(m, aid, .Long) else { return .None }
@@ -641,6 +647,9 @@ fn Compiler.bind_member(
             if c.find_module(owner).is_none() && c.profile.find_typelib_enum_const(owner, name) is .Some(val) {
                 return c.emit_const(.Long(val), want)
             }
+            if c.find_module(owner).is_none() && c.profile.find_typelib_lib_const(owner, name) is .Some(val) {
+                return c.emit_const(.Long(val), want)
+            }
             if c.find_module(owner).is_none() && find_vba_enum_const(ascii_lower(owner), ascii_lower(name), c.profile) is .Some(val) {
                 return c.emit_const(.Long(val), want)
             }
@@ -654,6 +663,11 @@ fn Compiler.bind_member(
                 return c.bind_member_of(m, .Expr { id: inner, is_bare: false }, name, args.view_of(), needs_value, want, span)
             }
             if needs_value && args.is_empty() && c.find_variable(lib_name).is_none() && c.find_module(lib_name).is_none() {
+                if !c.is_script && ascii_eq_ignore_case(lib_name, "vba") {
+                    if find_vba_enum_const(ascii_lower(enum_name), ascii_lower(name), c.profile) is .Some(val) {
+                        return c.emit_const(.Long(val), want)
+                    }
+                }
                 if c.profile.find_typelib_lib_enum_const(lib_name, enum_name, name) is .Some(val) {
                     return c.emit_const(.Long(val), want)
                 }
@@ -691,6 +705,9 @@ fn Compiler.bind_member_of(
                 let dst = c.dest(.Var, want)
                 c.emit(.ErrObject { dst })
                 return .Some(Value { ty: .Object, reg: dst })
+            }
+            if !c.is_script && find_file_function(member_key) is .Some(op) {
+                return .Some(c.bind_file_op(m, op, args, want, span))
             }
             let .Some(target) = c.library_name(member_key) else {
                 if find_library_constant(member_key, c.profile) is .Some(v) {
@@ -1144,6 +1161,19 @@ fn Compiler.late_temp(mut c: Compiler, v: Value) -> u16 {
 fn Compiler.bind_assign_to(mut c: Compiler, m: Module, target: u32, value: u32, is_set: bool, span: Span) {
     match m.exprs[target.to_u64()].kind {
         .Name { name } => c.bind_set_name(m, name, value, span),
+        .ErrField { field } => {
+            let member = match field {
+                .Number => "Number",
+                .Description => "Description",
+                .Source => "Source",
+                .HelpFile => "HelpFile",
+                .HelpContext => "HelpContext",
+                .LastDllError => "LastDllError",
+            }
+            let err_reg = c.temp(.Var)
+            c.emit(.ErrObject { dst: err_reg })
+            let _ = c.bind_late(m, .Value { v: Value { ty: .Object, reg: err_reg } }, member, [], .Let, .Some(NewValue { id: value }))
+        },
         .Call { name, args } => {
             let key = ascii_lower(name)
             if c.indexed_variable(name) is .Some(v) {
@@ -1156,6 +1186,18 @@ fn Compiler.bind_assign_to(mut c: Compiler, m: Module, target: u32, value: u32, 
         },
         .Member { object, name, args } => {
             if c.udt_chain(m, target) is .Some(uchain) {
+                if !uchain.trailing.is_empty() && !uchain.leaf_is_array && (uchain.leaf_ty == .Object || uchain.leaf_ty == .Variant) {
+                    let UdtChain { root_var, root_name, root_elem_args, path, leaf_ty, leaf_udt_id, trailing, leaf_fixed, .. } = move uchain
+                    let root_info = UdtChain { root_var, root_name, root_elem_args, path: [], leaf_ty, leaf_udt_id, leaf_is_array: false, trailing: [], leaf_fixed }
+                    let .Some(root) = c.udt_chain_root(m, root_info, span) else { return }
+                    let arg_start = c.emit_udt_path_args(path.view_of())
+                    let depth = path.len().to_u8()
+                    let load_dst = c.temp(.Var)
+                    c.emit(.LoadUdtPath { dst: load_dst, root, arg_start, depth, ty: .Variant })
+                    let owner = Value { ty: leaf_ty, reg: load_dst, class: leaf_udt_id }
+                    c.bind_default_put(m, .Value { v: owner }, trailing.view_of(), NewValue { id: value }, is_set, span)
+                    return
+                }
                 c.bind_udt_put(m, move uchain, value)
                 return
             }

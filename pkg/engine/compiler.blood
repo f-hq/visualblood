@@ -147,6 +147,8 @@ struct ProcSig {
     result_class: u16,
     /// Class of a method, or `NO_CLASS`.
     class: u16,
+    result_is_array: bool = false,
+    result_elem_ty: VbaArrayElemKind = .Variant,
 }
 
 struct LoopScope {
@@ -664,7 +666,19 @@ fn Compiler.indexed_variable(c: Compiler, name: str) -> Option<Variable> {
     if c.find_symbol(key) is .Some(Symbol { kind: .Var { var }, .. }) {
         return .Some(var)
     }
-    c.predeclared.lookup(key)
+    if c.predeclared.lookup(key) is .Some(v) {
+        return .Some(v)
+    }
+    if name.len() > 1 && is_ident_type_suffix_end(name) {
+        let stripped = ascii_lower(name[0..name.len() - 1].clone())
+        if c.vars.lookup(stripped) is .Some(v) && v.is_array() {
+            return .Some(v)
+        }
+        if c.find_symbol(stripped) is .Some(Symbol { kind: .Var { var }, .. }) && var.is_array() {
+            return .Some(var)
+        }
+    }
+    .None
 }
 
 /// Like `find_variable`, but declares an unknown name as a Variant when the
@@ -1102,6 +1116,15 @@ fn Compiler.is_form_control(c: Compiler, name: str) -> bool {
     scope.is_form && has_name(scope.controls.view_of(), name)
 }
 
+priv fn Compiler.doc_host_name(c: Compiler) -> Option<str> {
+    let scope = c.scopes[c.module.to_u64()]
+    if scope.is_document && !c.profile.type_libraries.is_empty() {
+        .Some(scope.name)
+    } else {
+        .None
+    }
+}
+
 /// Binds `name(args)`: an array element, a function call or a library call.
 fn Compiler.bind_call_expr(
     mut c: Compiler,
@@ -1136,6 +1159,9 @@ fn Compiler.bind_call_expr(
     if c.is_form_control(name) {
         let form_name = c.scopes[c.module.to_u64()].name
         return c.bind_late(m, .Value { v: c.bind_host_root(form_name) }, name, args, .Get, .None)
+    }
+    if c.find_symbol(key).is_none() && c.doc_host_name() is .Some(doc_name) {
+        return c.bind_late(m, .Value { v: c.bind_host_root(doc_name) }, name, args, .Get, .None)
     }
     c.bind_function_call(m, name, args, want, span)
 }
@@ -1622,7 +1648,7 @@ fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, param: ParamSig) -
     let expr = m.exprs[id.to_u64()]
     match expr.kind {
         .Name { name } => {
-            if c.use_variable(name).is_none() && c.is_form_control(name) {
+            if !param.is_array && c.use_variable(name).is_none() && c.is_form_control(name) {
                 let form_name = c.scopes[c.module.to_u64()].name
                 let .Some(ctrl) = c.bind_late(m, .Value { v: c.bind_host_root(form_name) }, name, [], .Get, .None) else { return .None }
                 if param.ty == .Object || param.ty == .Variant {
@@ -1635,6 +1661,8 @@ fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, param: ParamSig) -
                     }
                     return .Some(c.ref_to(typed))
                 }
+                let coerced = c.convert(c.plain(m, id, ctrl, .Operand), param.ty, .None)
+                return .Some(c.ref_to(if c.is_kept(coerced) { c.copy_to_temp(coerced) } else { coerced }))
             }
             let key = ascii_lower(name)
             let is_other = c.named_const(key).is_some() || ascii_eq_ignore_case(name, "err")
@@ -1667,7 +1695,7 @@ fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, param: ParamSig) -
             }
         },
         .Member { object, name, args } if args.is_empty() => {
-            if param.ty == .Object || param.ty == .Variant {
+            if !param.is_array {
                 let is_me_ctrl = m.exprs[object.to_u64()].kind is .Me && c.is_form_control(name)
                 let form_mod: Option<u32> = if m.exprs[object.to_u64()].kind is .Name { name: obj_name } {
                     match c.find_module(obj_name) {
@@ -1680,14 +1708,18 @@ fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, param: ParamSig) -
                 if is_me_ctrl || form_mod.is_some() {
                     let root_name = if form_mod is .Some(mid) { c.scopes[mid.to_u64()].name } else { c.scopes[c.module.to_u64()].name }
                     let .Some(ctrl) = c.bind_late(m, .Value { v: c.bind_host_root(root_name) }, name, [], .Get, .None) else { return .None }
-                    let typed = if param.ty == .Object {
-                        let tmp = c.temp(.Var)
-                        c.emit(.MoveVar { dst: tmp, src: ctrl.reg })
-                        Value { ty: .Object, reg: tmp }
-                    } else {
-                        if c.is_kept(ctrl) { c.copy_to_temp(ctrl) } else { ctrl }
+                    if param.ty == .Object || param.ty == .Variant {
+                        let typed = if param.ty == .Object {
+                            let tmp = c.temp(.Var)
+                            c.emit(.MoveVar { dst: tmp, src: ctrl.reg })
+                            Value { ty: .Object, reg: tmp }
+                        } else {
+                            if c.is_kept(ctrl) { c.copy_to_temp(ctrl) } else { ctrl }
+                        }
+                        return .Some(c.ref_to(typed))
                     }
-                    return .Some(c.ref_to(typed))
+                    let coerced = c.convert(c.plain(m, id, ctrl, .Operand), param.ty, .None)
+                    return .Some(c.ref_to(if c.is_kept(coerced) { c.copy_to_temp(coerced) } else { coerced }))
                 }
             }
             if c.owner_of(m, whole(object)) is .Module { module } {
@@ -1729,6 +1761,22 @@ fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, param: ParamSig) -
         _ => {},
     }
     if param.is_array {
+        if c.symbol_of(m, id) is .Some(sym) {
+            let pid: Option<u32> = match sym.kind {
+                .Proc { proc_id } => .Some(proc_id),
+                .Property { get_proc, .. } => get_proc,
+                _ => .None,
+            }
+            if pid is .Some(proc_id) {
+                let sig = c.sigs[proc_id.to_u64()]
+                if (sig.result_is_array && sig.result_elem_ty == param.ty) || sig.result == .Variant {
+                    let .Some(v) = c.bind_expr(m, id, .None) else { return .None }
+                    let held = if c.is_kept(v) { c.copy_to_temp(v) } else { v }
+                    let boxed = if held.ty == .Variant { held } else { c.convert(held, .Variant, .None) }
+                    return .Some(c.ref_to(boxed))
+                }
+            }
+        }
         c.invalid("VB2116", "an array of the type of the parameter is needed here", expr.span)
         return .None
     }
@@ -1964,6 +2012,12 @@ fn Compiler.bind_assign(mut c: Compiler, m: Module, name: str, value: u32, span:
         c.bind_property_put(m, .Some(symbol), name, .Own, [], NewValue { id: value }, false, span)
         return
     }
+    if key == "err" && c.find_variable(name).is_none() && c.find_symbol(key).is_none() {
+        let err_reg = c.temp(.Var)
+        c.emit(.ErrObject { dst: err_reg })
+        let _ = c.bind_late(m, .Value { v: Value { ty: .Object, reg: err_reg } }, "Number", [], .Let, .Some(NewValue { id: value }))
+        return
+    }
     if c.find_variable(name).is_none() && c.is_form_control(name) {
         let form_name = c.scopes[c.module.to_u64()].name
         let _ = c.bind_late(m, .Value { v: c.bind_host_root(form_name) }, name, [], .Let, .Some(NewValue { id: value }))
@@ -1992,9 +2046,11 @@ fn Compiler.bind_let_variable(mut c: Compiler, m: Module, dst: Variable, value: 
         c.bind_let_array(m, dst, value, span)
         return
     }
-    if dst.ty != .Variant && dst.ty != .Object && c.named_array(m, value).is_some() {
-        c.invalid("VB2109", "a whole array does not fit a variable of this type", span)
-        return
+    if dst.ty != .Variant && dst.ty != .Object && c.named_array(m, value) is .Some(arr) {
+        if !(dst.ty == .Str && arr.ty == .Byte) {
+            c.invalid("VB2109", "a whole array does not fit a variable of this type", span)
+            return
+        }
     }
     if dst.place is .Reg { reg } && dst.ty != .Object && dst.fixed_len == 0u32 && !(c.has_objects && dst.ty == .Variant) {
         c.bind_into(m, value, Value { ty: dst.ty, reg })
@@ -2286,6 +2342,10 @@ fn Compiler.bind_call_stmt(mut c: Compiler, m: Module, name: str, args: [u32], s
     if !c.is_procedure(key) && c.library_name(key) is .Some(target) {
         // The result is discarded, but the call can still raise an error.
         let _ = c.bind_library_call(m, target, name, args, .None, span)
+        return
+    }
+    if c.find_symbol(key).is_none() && c.doc_host_name() is .Some(doc_name) {
+        let _ = c.bind_late(m, .Value { v: c.bind_host_root(doc_name) }, name, args, .Call, .None)
         return
     }
     let .Some(callee) = c.bind_callee(m, name, args, span) else { return }

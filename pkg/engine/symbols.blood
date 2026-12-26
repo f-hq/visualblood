@@ -317,13 +317,22 @@ fn Compiler.const_value(c: Compiler, m: Module, id: u32) -> Result<VbaValue, Con
                         }
                     } else if c.profile.find_typelib_enum_const(owner, name) is .Some(val) {
                         return .Ok(.Long(val))
+                    } else if c.profile.find_typelib_lib_const(owner, name) is .Some(val) {
+                        return .Ok(.Long(val))
                     } else if find_vba_enum_const(ascii_lower(owner), ascii_lower(name), c.profile) is .Some(val) {
                         return .Ok(.Long(val))
                     }
                 } else if m.exprs[object.to_u64()].kind is .Member { object: inner, name: enum_name, args: inner_args } {
                     if inner_args.is_empty() && m.exprs[inner.to_u64()].kind is .Name { name: lib_name } {
-                        if c.find_module(lib_name).is_none() && c.profile.find_typelib_lib_enum_const(lib_name, enum_name, name) is .Some(val) {
-                            return .Ok(.Long(val))
+                        if c.find_module(lib_name).is_none() {
+                            if ascii_eq_ignore_case(lib_name, "vba") && !c.is_script {
+                                if find_vba_enum_const(ascii_lower(enum_name), ascii_lower(name), c.profile) is .Some(val) {
+                                    return .Ok(.Long(val))
+                                }
+                            }
+                            if c.profile.find_typelib_lib_enum_const(lib_name, enum_name, name) is .Some(val) {
+                                return .Ok(.Long(val))
+                            }
                         }
                     }
                 }
@@ -873,9 +882,13 @@ priv fn Compiler.add_procedure(mut c: Compiler, m: Module, proc: ProcDecl) {
     let params = c.param_sigs(proc.params.view_of())
     let result: VbaArrayElemKind = .Variant
     let result_class = NO_CLASS
+    let result_is_array = false
+    let result_elem_ty: VbaArrayElemKind = .Variant
     if proc.return_type is .Some(ty) {
         let (rt, rc) = c.resolve_type(ty, proc.span) ?? (ty.kind, NO_CLASS)
         result = if ty.is_array { .Variant } else { rt }
+        result_is_array = ty.is_array
+        result_elem_ty = rt
         result_class = rc
     }
     let infos: Vec<ParamInfo> = []
@@ -893,6 +906,8 @@ priv fn Compiler.add_procedure(mut c: Compiler, m: Module, proc: ProcDecl) {
         result,
         result_class,
         class: c.class,
+        result_is_array,
+        result_elem_ty,
     })
     let kind: SymbolKind = match proc.property {
         .None => .Proc { proc_id: id },
@@ -953,9 +968,12 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
                 }
                 next_val = val.to_i64() + 1
                 c.enums[eid.to_u64()].members.insert(ascii_lower(mem.name), val)
-                let cidx = c.consts.len().to_u32()
-                c.consts.push(ConstSlot { module: i.to_u32(), decl: 0, state: .Done, value: .Long(val) })
-                c.add_symbol(mem.name, en.is_public, .Const { index: cidx }, "VB2104", "declaration of enum member", mem.span)
+                let is_hidden = !mem.name.is_empty() && mem.name.byte(0) == 0x5Fu8
+                if !is_hidden {
+                    let cidx = c.consts.len().to_u32()
+                    c.consts.push(ConstSlot { module: i.to_u32(), decl: 0, state: .Done, value: .Long(val) })
+                    c.add_symbol(mem.name, en.is_public, .Const { index: cidx }, "VB2104", "declaration of enum member", mem.span)
+                }
             }
         }
     }
@@ -1056,6 +1074,9 @@ priv fn Compiler.finish_implements(mut c: Compiler, m: Module) {
     let class = c.class.to_u64()
     let module = c.module.to_u64()
     for iface_name in m.implements {
+        if c.find_module(iface_name).is_none() && c.profile.resolve_typelib_type(iface_name) is .Some(.Object) {
+            continue
+        }
         let .Some(iface) = c.class_named(iface_name, Span {}) else { continue }
         if iface == NO_CLASS || iface == c.class {
             c.invalid("VB2124", "cannot implement '$iface_name'", Span {})

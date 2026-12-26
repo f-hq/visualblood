@@ -324,6 +324,59 @@ priv fn vba_str_to_utf16le_bytes(text: str) -> Vec<u8> {
     out
 }
 
+priv fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push((0xC0u32 | (cp >> 6)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push((0xE0u32 | (cp >> 12)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18)).to_u8())
+        out.push((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Decodes little-endian UTF-16 code units from a `Byte()` array into a UTF-8 string.
+/// An odd trailing byte is dropped (matching VBA `Len(s) = LenB(s) \ 2`), and lone
+/// surrogates map to U+FFFD so the output is always valid UTF-8.
+fn vba_utf16le_bytes_to_str(bytes: [u8]) -> str {
+    let pairs = bytes.len / 2
+    if pairs == 0 {
+        return ""
+    }
+    let out: Vec<u8> = Vec.with_capacity(pairs * 3)
+    let i: u64 = 0
+    while i < pairs {
+        let lo = bytes[i * 2].to_u32() | (bytes[i * 2 + 1].to_u32() << 8)
+        if lo >= 0xD800u32 && lo <= 0xDBFFu32 && i + 1 < pairs {
+            let hi = bytes[(i + 1) * 2].to_u32() | (bytes[(i + 1) * 2 + 1].to_u32() << 8)
+            if hi >= 0xDC00u32 && hi <= 0xDFFFu32 {
+                let cp = 0x10000u32 + ((lo - 0xD800u32) << 10) + (hi - 0xDC00u32)
+                push_utf8_cp(mut out, cp)
+                i = i + 2
+                continue
+            }
+            push_utf8_cp(mut out, 0xFFFDu32)
+            i = i + 1
+            continue
+        }
+        if lo >= 0xD800u32 && lo <= 0xDFFFu32 {
+            push_utf8_cp(mut out, 0xFFFDu32)
+        } else {
+            push_utf8_cp(mut out, lo)
+        }
+        i = i + 1
+    }
+    let fallback = "?"
+    std.text.from_utf8(out) catch { std.Malformed { .. } => fallback }
+}
+
 fn accept_value(old: VbaValue, move v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
     let declared: Declared = if old is .Arr(a) { a.info.view().declared } else { .No }
     if declared == .No && !(v is .Arr(_)) {
@@ -500,7 +553,7 @@ fn Vm.element_of(vm: Vm, array: ArrayId, indices: [i32]) -> Result<VbaValue, Fau
 /// Stores an element in a register of declared type `ty`.
 fn Vm.keep_element(mut vm: Vm, dst: u16, move v: VbaValue, ty: VbaArrayElemKind) -> Result<(), Fault> {
     let to = vm.frames[vm.top].bases.slot(ty, dst)
-    if ty == .Variant {
+    if ty == .Variant || ty == .Object || ty == .Udt {
         return vm.store_var(to, move v)
     }
     if ty == .Str && v is .Str(_) {
