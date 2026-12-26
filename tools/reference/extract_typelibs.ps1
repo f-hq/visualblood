@@ -45,6 +45,7 @@ public sealed class TypeLibDump {
     public int MinorVersion;
     public string ProductVersion;
     public List<string> Types = new List<string>();
+    public SortedDictionary<string, string> Aliases = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     public List<TypeLibGlobal> Globals = new List<TypeLibGlobal>();
     public List<TypeLibEnum> Enums = new List<TypeLibEnum>();
 }
@@ -247,6 +248,13 @@ public static class TypeLibExtractor {
                                     ti.ReleaseVarDesc(pVd);
                                 }
                             }
+                        } else if (attr.typekind == ComTypes.TYPEKIND.TKIND_ALIAS) {
+                            bool restricted = (attr.wTypeFlags & ComTypes.TYPEFLAGS.TYPEFLAG_FRESTRICTED) != 0;
+                            if (!name.StartsWith("_") && !restricted) {
+                                string target = FormatVarType(ti, attr.tdescAlias);
+                                dump.Aliases[name] = target;
+                                typeNames.Add(name);
+                            }
                         } else if (attr.typekind == ComTypes.TYPEKIND.TKIND_COCLASS ||
                                    attr.typekind == ComTypes.TYPEKIND.TKIND_INTERFACE ||
                                    attr.typekind == ComTypes.TYPEKIND.TKIND_DISPATCH) {
@@ -329,6 +337,10 @@ function Export-Dump([string]$LoadPath, [string]$VersionFilePath, [string]$OutFi
       return_type = $g.ReturnType
     })
   }
+  $aliasesObj = [ordered]@{}
+  foreach ($kv in $dump.Aliases.GetEnumerator()) {
+    $aliasesObj[$kv.Key] = $kv.Value
+  }
   $payload = [ordered]@{
     schema = 1
     library = $dump.Library
@@ -338,26 +350,43 @@ function Export-Dump([string]$LoadPath, [string]$VersionFilePath, [string]$OutFi
       product_version = $dump.ProductVersion
     }
     types = @($dump.Types)
+    aliases = $aliasesObj
     globals = $globalsList
     enums = $enumsObj
   }
   $outPath = Join-Path $OutDir $OutFileName
   $json = $payload | ConvertTo-Json -Depth 6
   [IO.File]::WriteAllText($outPath, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
-  Write-Output ("OK|{0}|lib={1}|ver={2}.{3} ({4})|types={5}|globals={6}|enums={7}|constants={8}" -f `
+  Write-Output ("OK|{0}|lib={1}|ver={2}.{3} ({4})|types={5}|aliases={6}|globals={7}|enums={8}|constants={9}" -f `
     $OutFileName, $dump.Library, $dump.MajorVersion, $dump.MinorVersion, $dump.ProductVersion, `
-    $dump.Types.Count, $globalsList.Count, $dump.Enums.Count, $memberCount)
+    $dump.Types.Count, $aliasesObj.Count, $globalsList.Count, $dump.Enums.Count, $memberCount)
 }
 
 $officeWord = Join-Path $env:ProgramFiles 'Microsoft Office\root\Office16\MSWORD.OLB'
+$officeExcel = Join-Path $env:ProgramFiles 'Microsoft Office\root\Office16\EXCEL.EXE'
 $officeMso = Join-Path $env:ProgramFiles 'Microsoft Office\root\vfs\ProgramFilesCommonX64\Microsoft Shared\OFFICE16\MSO.DLL'
 if (-not (Test-Path -LiteralPath $officeMso)) {
   $officeMso = Join-Path $env:CommonProgramFiles 'Microsoft Shared\OFFICE16\MSO.DLL'
 }
+$vbide = Join-Path $env:ProgramFiles 'Microsoft Office\root\vfs\ProgramFilesCommonX86\Microsoft Shared\VBA\VBA6\VBE6EXT.OLB'
+if (-not (Test-Path -LiteralPath $vbide)) {
+  $vbide = Join-Path $env:CommonProgramFiles 'Microsoft Shared\VBA\VBA6\VBE6EXT.OLB'
+}
+$msforms = Join-Path $env:ProgramFiles 'Microsoft Office\root\vfs\System\FM20.DLL'
+if (-not (Test-Path -LiteralPath $msforms)) {
+  $msforms = Join-Path $env:SystemRoot 'System32\FM20.DLL'
+}
 $scrrun = Join-Path $env:SystemRoot 'System32\scrrun.dll'
 $vbscript = Join-Path $env:SystemRoot 'System32\vbscript.dll'
+$msxml6 = Join-Path $env:SystemRoot 'System32\msxml6.dll'
+$winhttp = Join-Path $env:SystemRoot 'System32\winhttpcom.dll'
 
 Export-Dump $officeWord $officeWord 'word16.json'
 Export-Dump $officeMso $officeMso 'office16.json'
+Export-Dump $vbide $vbide 'vbide.json'
+Export-Dump $msforms $msforms 'msforms.json'
+Export-Dump $officeExcel $officeExcel 'excel16.json'
 Export-Dump $scrrun $scrrun 'scripting.json'
 Export-Dump "$vbscript\3" $vbscript 'vbscript_regexp55.json'
+Export-Dump $msxml6 $msxml6 'msxml2.json'
+Export-Dump $winhttp $winhttp 'winhttp.json'

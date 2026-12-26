@@ -10,9 +10,14 @@ import unittest
 TYPELIBS_DIR = Path(__file__).resolve().parent / "typelibs"
 REQUIRED_FILES = {
     "word16.json": "Word",
+    "excel16.json": "Excel",
     "office16.json": "Office",
+    "vbide.json": "VBIDE",
+    "msforms.json": "MSForms",
     "scripting.json": "Scripting",
     "vbscript_regexp55.json": "VBScript_RegExp_55",
+    "msxml2.json": "MSXML2",
+    "winhttp.json": "WinHttp",
 }
 FORBIDDEN_TOKENS = ("c:\\", "/home/", "/users/", "appdata\\local")
 
@@ -56,6 +61,16 @@ class TypeLibSnapshotTests(unittest.TestCase):
             self.assertEqual(len(types), len({t.lower() for t in types}))
             for tname in types:
                 self.assertTrue(tname and not tname.startswith("_"), f"{filename}: unexpected type {tname!r}")
+
+            aliases = data.get("aliases", {})
+            self.assertIsInstance(aliases, dict)
+            anames = list(aliases.keys())
+            self.assertEqual(anames, sorted(anames, key=str.lower))
+            self.assertEqual(len(anames), len({a.lower() for a in anames}))
+            for aname, target in aliases.items():
+                self.assertTrue(aname and not aname.startswith("_"), f"{filename}: unexpected alias {aname!r}")
+                self.assertIsInstance(target, str)
+                self.assertTrue(target, f"{filename}: empty alias target for {aname!r}")
 
             globals_list = data["globals"]
             self.assertIsInstance(globals_list, list)
@@ -122,6 +137,8 @@ class TypeLibSnapshotTests(unittest.TestCase):
     def test_office16_scripting_and_regexp_snapshots(self) -> None:
         o = _load_no_duplicate_keys(TYPELIBS_DIR / "office16.json")
         self.assertIn("IRibbonControl", o["types"])
+        self.assertIn("MsoRGBType", o["types"])
+        self.assertEqual(o["aliases"]["MsoRGBType"], "Long")
         self.assertEqual(o["enums"]["MsoTriState"]["msoTrue"], -1)
         self.assertEqual(o["enums"]["MsoTriState"]["msoFalse"], 0)
 
@@ -134,6 +151,31 @@ class TypeLibSnapshotTests(unittest.TestCase):
         r = _load_no_duplicate_keys(TYPELIBS_DIR / "vbscript_regexp55.json")
         for name in ("RegExp", "Match", "MatchCollection"):
             self.assertIn(name, r["types"])
+
+    def test_expanded_office_and_com_snapshots(self) -> None:
+        vbide = _load_no_duplicate_keys(TYPELIBS_DIR / "vbide.json")
+        for name in ("VBProject", "VBComponent"):
+            self.assertIn(name, vbide["types"])
+
+        msforms = _load_no_duplicate_keys(TYPELIBS_DIR / "msforms.json")
+        for name in ("UserForm", "ReturnInteger", "ListBox"):
+            self.assertIn(name, msforms["types"])
+
+        excel = _load_no_duplicate_keys(TYPELIBS_DIR / "excel16.json")
+        for name in ("Application", "Workbook"):
+            self.assertIn(name, excel["types"])
+        excel_globals = {g["name"]: g["return_type"] for g in excel["globals"]}
+        self.assertEqual(excel_globals["Workbooks"], "Workbooks")
+        self.assertEqual(excel_globals["ActiveWorkbook"], "Workbook")
+        self.assertEqual(excel_globals["ActiveSheet"], "Object")
+        self.assertEqual(excel["enums"]["XlDirection"]["xlUp"], -4162)
+
+        msxml = _load_no_duplicate_keys(TYPELIBS_DIR / "msxml2.json")
+        for name in ("DOMDocument60", "ServerXMLHTTP60"):
+            self.assertIn(name, msxml["types"])
+
+        winhttp = _load_no_duplicate_keys(TYPELIBS_DIR / "winhttp.json")
+        self.assertIn("WinHttpRequest", winhttp["types"])
 
 
 if __name__ == "__main__":
