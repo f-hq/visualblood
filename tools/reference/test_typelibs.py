@@ -19,6 +19,7 @@ REQUIRED_FILES = {
     "msxml2.json": "MSXML2",
     "msxml3.json": "MSXML2",
     "adodb.json": "ADODB",
+    "cdo.json": "CDO",
     "winhttp.json": "WinHttp",
 }
 FORBIDDEN_TOKENS = ("c:\\", "/home/", "/users/", "appdata\\local")
@@ -191,6 +192,10 @@ class TypeLibSnapshotTests(unittest.TestCase):
             self.assertIn(name, adodb["types"])
         self.assertEqual(adodb["enums"]["StreamTypeEnum"]["adTypeBinary"], 1)
         self.assertEqual(adodb["enums"]["StreamTypeEnum"]["adTypeText"], 2)
+
+        cdo = _load_no_duplicate_keys(TYPELIBS_DIR / "cdo.json")
+        for name in ("Configuration", "Message"):
+            self.assertIn(name, cdo["types"])
 
         winhttp = _load_no_duplicate_keys(TYPELIBS_DIR / "winhttp.json")
         self.assertIn("WinHttpRequest", winhttp["types"])

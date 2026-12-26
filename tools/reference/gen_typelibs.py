@@ -27,6 +27,7 @@ SOURCES = (
     ("vbscript_regexp55.json", "REGEXP"),
     ("msxml2.json", "MSXML2"),
     ("adodb.json", "ADODB"),
+    ("cdo.json", "CDO"),
     ("winhttp.json", "WINHTTP"),
 )
 
@@ -46,6 +47,7 @@ SHARED_ORDER = (
     "REGEXP",
     "MSXML2",
     "ADODB",
+    "CDO",
     "WINHTTP",
 )
 
