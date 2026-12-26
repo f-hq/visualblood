@@ -2,8 +2,9 @@
 //! result and of a session.
 
 use crate::{
-    Failure, Host, HostError, HostHandle, HostValue, InvokeKind, Limits, ModuleKind, ModuleSource,
-    NamedArg, Output, Status, Value, ValueKind,
+    CapabilityUse, EventHandlerInfo, EventOutput, Failure, Host, HostError, HostHandle, HostValue,
+    InvokeKind, Limits, MacroInfo, ModuleKind, ModuleSource, NamedArg, Output, ProgramInfo, Status,
+    Value, ValueKind,
 };
 use std::{
     ffi::c_void,
@@ -775,6 +776,14 @@ unsafe extern "C" {
         limits: *const RawLimits,
         typelibs: u32,
     ) -> *mut RawResult;
+    fn vb_program_info_utf8(
+        name: *const u8,
+        name_len: usize,
+        source: *const u8,
+        source_len: usize,
+        limits: *const RawLimits,
+        typelibs: u32,
+    ) -> *mut RawResult;
     fn vb_run_utf8(
         name: *const u8,
         name_len: usize,
@@ -842,6 +851,21 @@ unsafe extern "C" {
         args: *const RawText,
         arg_count: usize,
     ) -> *mut RawResult;
+    fn vb_session_program_info(session: *mut RawSession) -> *mut RawResult;
+    fn vb_session_has_listener(
+        session: *mut RawSession,
+        source: RawHostHandle,
+        event_name: *const u8,
+        event_name_len: usize,
+    ) -> i32;
+    fn vb_session_raise_event(
+        session: *mut RawSession,
+        source: RawHostHandle,
+        event_name: *const u8,
+        event_name_len: usize,
+        args: *const RawHostValue,
+        arg_count: usize,
+    ) -> *mut RawResult;
     fn vb_session_cancel(session: *mut RawSession);
     fn vb_session_close(session: *mut *mut RawSession);
     fn vb_inspect_office_bytes(data: *const u8, len: usize) -> *mut RawResult;
@@ -854,6 +878,8 @@ unsafe extern "C" {
     fn vb_result_error_code_len(result: *const RawResult) -> usize;
     fn vb_result_error_line(result: *const RawResult) -> u32;
     fn vb_result_vba_error_number(result: *const RawResult) -> i32;
+    fn vb_result_arg_count(result: *const RawResult) -> usize;
+    fn vb_result_arg(result: *const RawResult, index: usize, out_value: *mut RawHostValue) -> i32;
     fn vb_result_value_type(result: *const RawResult) -> i32;
     fn vb_result_value_ptr(result: *const RawResult) -> *const u8;
     fn vb_result_value_len(result: *const RawResult) -> usize;
@@ -902,6 +928,65 @@ impl Handle {
             )
         })
         .into_success()
+    }
+
+    pub(crate) fn program_info(
+        name: &str,
+        source: &[u8],
+        limits: &Limits,
+        typelibs: u32,
+    ) -> Result<ProgramInfo, Failure> {
+        require_abi()?;
+        let raw = RawLimits::from(limits);
+        // SAFETY: pointers and lengths come from live borrows read synchronously.
+        let handle = Self(unsafe {
+            vb_program_info_utf8(
+                name.as_ptr(),
+                name.len(),
+                source.as_ptr(),
+                source.len(),
+                &raw const raw,
+                typelibs,
+            )
+        })
+        .into_success()?;
+        parse_program_info_json(&handle.output())
+    }
+
+    pub(crate) fn event_output(&self) -> EventOutput {
+        // SAFETY: `vb_result_arg_count` accepts any live result.
+        let count = unsafe { vb_result_arg_count(self.0) };
+        let mut args = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut raw = RawHostValue {
+                kind: HOST_VAL_EMPTY,
+                reserved: 0,
+                int_val: 0,
+                float_val: 0.0,
+                str_data: ptr::null(),
+                str_len: 0,
+                obj: RawHostHandle {
+                    session_id: 0,
+                    object_id: 0,
+                    generation: 0,
+                },
+                arr_data: ptr::null(),
+                arr_len: 0,
+            };
+            // SAFETY: `self.0` is live and `raw` is writable for the duration of this call.
+            let ok = unsafe { vb_result_arg(self.0, i, &raw mut raw) };
+            if ok == 1
+                && let Ok(val) = decode_host_value(&raw, 0)
+            {
+                args.push(val);
+            } else {
+                args.push(HostValue::Empty);
+            }
+        }
+        EventOutput {
+            output: self.output(),
+            args,
+        }
     }
 
     pub(crate) fn run(name: &str, source: &[u8], limits: &Limits) -> Result<Self, Failure> {
@@ -1326,6 +1411,65 @@ impl SessionHandle {
         })
     }
 
+    pub(crate) fn program_info(&mut self) -> Result<ProgramInfo, Failure> {
+        // SAFETY: the session is live and borrowed exclusively.
+        let handle = Handle(unsafe { vb_session_program_info(self.raw) }).into_success()?;
+        parse_program_info_json(&handle.output())
+    }
+
+    pub(crate) fn has_listener(&mut self, source: HostHandle, event: &str) -> bool {
+        // SAFETY: the session is live and borrowed exclusively; `event` is a live UTF-8 slice.
+        unsafe {
+            vb_session_has_listener(
+                self.raw,
+                RawHostHandle::from(source),
+                event.as_ptr(),
+                event.len(),
+            ) == 1
+        }
+    }
+
+    pub(crate) fn raise_event(
+        &mut self,
+        source: HostHandle,
+        event: &str,
+        args: &[HostValue],
+    ) -> Result<EventOutput, Failure> {
+        let mut scratch = ValueScratch::default();
+        let mut raw_args = Vec::with_capacity(args.len());
+        for arg in args {
+            let encoded =
+                encode_host_value(arg.clone(), &mut scratch, 0).map_err(|err| Failure {
+                    status: Status::Invalid,
+                    diagnostics: format!("{err:?}\n"),
+                    output: String::new(),
+                    error_code: None,
+                    error_line: None,
+                    vba_error_number: None,
+                })?;
+            raw_args.push(encoded);
+        }
+        let ptr = if raw_args.is_empty() {
+            ptr::null()
+        } else {
+            raw_args.as_ptr()
+        };
+        // SAFETY: `self.raw` is live and borrowed exclusively; `event`, `raw_args`, and `scratch`
+        // stay live for the synchronous call.
+        let handle = Handle(unsafe {
+            vb_session_raise_event(
+                self.raw,
+                RawHostHandle::from(source),
+                event.as_ptr(),
+                event.len(),
+                ptr,
+                raw_args.len(),
+            )
+        })
+        .into_success()?;
+        Ok(handle.event_output())
+    }
+
     pub(crate) fn cancel(&self) {
         // SAFETY: `self.raw` is a live session handle for the lifetime of `&self`.
         unsafe { vb_session_cancel(self.raw) };
@@ -1351,6 +1495,246 @@ impl SessionHandle {
             )
         })
         .into_success()
+    }
+}
+
+struct JsonReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonReader<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self
+            .bytes
+            .get(self.pos)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn eat(&mut self, expected: u8) -> bool {
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn read_hex4(&mut self) -> Option<u32> {
+        let slice = self.bytes.get(self.pos..self.pos + 4)?;
+        let s = std::str::from_utf8(slice).ok()?;
+        self.pos += 4;
+        u32::from_str_radix(s, 16).ok()
+    }
+
+    fn read_string(&mut self) -> Option<String> {
+        if !self.eat(b'"') {
+            return None;
+        }
+        let mut out = String::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            match b {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.read_hex4()?;
+                            let ch = if (0xD800..=0xDBFF).contains(&code)
+                                && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
+                            {
+                                self.pos += 2;
+                                let low = self.read_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                let scalar = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                char::from_u32(scalar)?
+                            } else {
+                                char::from_u32(code)?
+                            };
+                            out.push(ch);
+                        }
+                        _ => return None,
+                    }
+                }
+                _ if b < 0x80 => out.push(char::from(b)),
+                _ => {
+                    let start = self.pos - 1;
+                    let width = if b & 0xE0 == 0xC0 {
+                        2
+                    } else if b & 0xF0 == 0xE0 {
+                        3
+                    } else if b & 0xF8 == 0xF0 {
+                        4
+                    } else {
+                        return None;
+                    };
+                    let end = start + width;
+                    let s = std::str::from_utf8(self.bytes.get(start..end)?).ok()?;
+                    self.pos = end;
+                    out.push_str(s);
+                }
+            }
+        }
+        None
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+            self.pos += 1;
+        }
+        let s = std::str::from_utf8(self.bytes.get(start..self.pos)?).ok()?;
+        s.parse::<u32>().ok()
+    }
+
+    fn read_object(
+        &mut self,
+        mut on_field: impl FnMut(&mut Self, &str) -> Option<()>,
+    ) -> Option<()> {
+        if !self.eat(b'{') {
+            return None;
+        }
+        if self.eat(b'}') {
+            return Some(());
+        }
+        loop {
+            let key = self.read_string()?;
+            if !self.eat(b':') {
+                return None;
+            }
+            on_field(self, &key)?;
+            if self.eat(b',') {
+                continue;
+            }
+            return self.eat(b'}').then_some(());
+        }
+    }
+
+    fn read_array<T>(&mut self, mut item: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        if !self.eat(b'[') {
+            return None;
+        }
+        let mut out = Vec::new();
+        if self.eat(b']') {
+            return Some(out);
+        }
+        loop {
+            out.push(item(self)?);
+            if self.eat(b',') {
+                continue;
+            }
+            return self.eat(b']').then_some(out);
+        }
+    }
+}
+
+fn parse_program_info_json(input: &str) -> Result<ProgramInfo, Failure> {
+    let mut info = ProgramInfo::default();
+    let mut reader = JsonReader::new(input);
+    let parsed = reader.read_object(|r, key| match key {
+        "capabilities" => {
+            info.capabilities = r.read_array(|ir| {
+                let mut kind = String::new();
+                let mut module = String::new();
+                let mut line = 0u32;
+                let mut detail = String::new();
+                ir.read_object(|fr, fk| {
+                    match fk {
+                        "kind" => kind = fr.read_string()?,
+                        "module" => module = fr.read_string()?,
+                        "line" => line = fr.read_u32()?,
+                        "detail" => detail = fr.read_string()?,
+                        _ => return None,
+                    }
+                    Some(())
+                })?;
+                Some(CapabilityUse {
+                    kind,
+                    module,
+                    line,
+                    detail,
+                })
+            })?;
+            Some(())
+        }
+        "handlers" => {
+            info.handlers = r.read_array(|ir| {
+                let mut module = String::new();
+                let mut source = String::new();
+                let mut event = String::new();
+                let mut proc_name = String::new();
+                ir.read_object(|fr, fk| {
+                    match fk {
+                        "module" => module = fr.read_string()?,
+                        "source" => source = fr.read_string()?,
+                        "event" => event = fr.read_string()?,
+                        "proc" => proc_name = fr.read_string()?,
+                        _ => return None,
+                    }
+                    Some(())
+                })?;
+                Some(EventHandlerInfo {
+                    module,
+                    source,
+                    event,
+                    proc_name,
+                })
+            })?;
+            Some(())
+        }
+        "macros" => {
+            info.macros = r.read_array(|ir| {
+                let mut module = String::new();
+                let mut name = String::new();
+                ir.read_object(|fr, fk| {
+                    match fk {
+                        "module" => module = fr.read_string()?,
+                        "name" => name = fr.read_string()?,
+                        _ => return None,
+                    }
+                    Some(())
+                })?;
+                Some(MacroInfo { module, name })
+            })?;
+            Some(())
+        }
+        _ => None,
+    });
+    if parsed.is_some() {
+        Ok(info)
+    } else {
+        Err(Failure {
+            status: Status::Internal,
+            diagnostics: "invalid ProgramInfo JSON returned by library\n".to_owned(),
+            output: String::new(),
+            error_code: None,
+            error_line: None,
+            vba_error_number: None,
+        })
     }
 }
 

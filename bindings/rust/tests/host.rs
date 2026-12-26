@@ -1273,3 +1273,192 @@ fn alpha_abi_missing_limits_structured_errors_and_cancel() {
     assert_eq!(cancel_err.status, Status::Limit);
     assert_eq!(cancel_err.error_code.as_deref(), Some("VB5004"));
 }
+
+const WORD_EVENT_DOCM_B64: &str = "\
+UEsDBBQAAAAIAEWGml1+rwYHAAEAAO4BAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbIWRQVPDIBSE7/0VDFcnED04jpOkB61H
+7aH+gBd4SdDwYIDG9t9L2ujBmdYjs/vtLlCtD3ZkE4ZoHNX8VpScISmnDfU1f9+9FA+cxQSkYXSENT9i5OtmVe2OHiPLMMWa
+Dyn5RymjGtBCFM4jZaVzwULKx9BLD+oTepR3ZXkvlaOElIo0Z/BmxVj1jB3sx8Q2h6yctwQcI2dPZ+9cV3PwfjQKUtblRPpP
+UbGUiEyePHEwPt5kA5eXSmbxcsdVtDX0zzwbC9d1RqGYWtgG94EqLXlv+cmD0ci2ENIr2EzLLxe01E7tbU4U15ct8TMifhEL
+KrgNQTtiVsHQz90refqu5htQSwMEFAAAAAgARYaaXSAbhuqyAAAALgEAAAsAAABfcmVscy8ucmVsc43Puw6CMBQG4J2naM4u
+BQdjDIXFmLAafICmPZRGeklbL7y9HRzEODie23fyN93TzOSOIWpnGdRlBQStcFJbxeAynDZ7IDFxK/nsLDJYMELXFs0ZZ57y
+TZy0jyQjNjKYUvIHSqOY0PBYOo82T0YXDE+5DIp6Lq5cId1W1Y6GTwPagpAVS3rJIPSyBjIsHv/h3ThqgUcnbgZt+vHlayPL
+PChMDB4uSCrf7TKzQHNKuorZvgBQSwMEFAAAAAgARYaaXd5vwPaNAAAArwAAABEAAAB3b3JkL2RvY3VtZW50LnhtbEWNQQ7C
+IBBF956CzN5OdWFMU+jOE+gBELBtUmYIg9beXlwYVz8vP3mvH95xUa+QZWbScGhaUIEc+5lGDbfrZX8GJcWStwtT0LAFgcHs
++rXz7J4xUFHVQNKtGqZSUocobgrRSsMpUP0enKMtFfOIK2efMrsgUgNxwWPbnjDamcBU5Z399t2Epscf4j9lPlBLAwQUAAAA
+CABFhppdOjNAVbcAAAAaAQAAHAAAAHdvcmQvX3JlbHMvZG9jdW1lbnQueG1sLnJlbHNtz8FuwjAMBuA7TxH5Tl12mBAi7W0S
+twnBA5jUbcOaOIojNN6e3Bgax9+//En/vv8Ni7lxVi/RwqZpwXB0Mvg4WTifvtZbMFooDrRIZAt3Vui71f7IC5X6o7NPaioS
+1cJcStohqps5kDaSONZmlByo1JgnTOR+aGL8aNtPzH8N6FbGvLDmMFjIh2ED5nRP/I8P3mVRGUvjJKCMo3fvYLxd6DvLlV2p
+EOWJi4Xnrbn4CFgX4cuk7gFQSwMEFAAAAAgARYaaXb/ISddBAwAAAA4AABMAAAB3b3JkL3ZiYVByb2plY3QuYmlu7ZbPbxJB
+FMffDrDAFoRq1do0ZrKairalrWm8KKb8SsGDkEKpN1yWUbaFXbIsrfgr0BRNTA/GmHjw5EmjxujNszGeTPRP0MR/Q3EWdw3W
+agvxoKaf5MHsZN+892befnffv+v/8ODF0EfYwGmwwJeWE9iOOYaaxbzwAiBj7kur1dKnbNRaO/xTxCMB/sqkwfgmPybXeDcX
+UcRqichaIF2QKubFxEjMvMfNnRVKJMAnVWWRiBr12NhWP9G5EqShABJUIAIKiFCFEhCQQfud/1tB7z2ndctAv4B5+LzOgLXd
+2ZOZM+g2AwjFnIAHbGzMQjOCT1arFeww3C7qkajZ0MsZxLGIexxAnJ2962B3uxB37BTi3OwxD3rKAL8H2VutA+hImpZjVIdl
+bRYGmX5a4fcSzRpn2kUO7Zo4Pj80MYyqMWSbYpsH529Yx9bC/Co7uoq8zCraPP/LLyCoaaqUq2pAcCaUpUdABwHM060Fc2+9
++mFw6yGhwqD1qbOKWhKKyH8gk1RJnoiHiwK44nkopFWoEjeXKGsSKDKOXioXJRAlzc0lVcm6LMDUgqQVomgZZis4WC5jCFbw
+gqLm/fehD3wCMw2j1Ry4AKeqORxTFFjyHXVzGKemiYamAozNPhqV2Tzj46bDBSIuRWjUvKTVLIGIVyrhfONEIrd4lYj1WYsP
+nXPIaC9J5qoX/fUFue7xB9G9Ecxf5esoDClN9QVFTXq9TJqDOF65hesnPPb4Wq0Rb3qyiTIZkdfijmlegT6S3w/P7hyEWraJ
+Q+QCKCpJCcvEdz5UywhFZvxmcewGtnANT7AyH2+46iFFKRJBbrAwRy7gsCCLY6ToYBOHcq8Gxysnob9+GDdd0ZU3vl677u/B
+1G/TdA1njTkH/XdS05/iPmouY36H/4c5qkMKVR8M0bYKqVDrqn/2gY0x12K68JsxPiSSMAcJOEOjh3Wx7RovIEZfSldHPYft
++mVhs/grVI67Y4DG79zP7fjouR4xxhkIQbDLmJ04gPken9369p/IGhlkezyJoR7qt7Tz/kaevg3VHvI2cfQQX3/bPzHGPXxy
+/IBev81Yc7vx7dSud/OwbEG39XfSqf9WY/z5D2nLDn8/XwFQSwECFAMUAAAACABFhppdfq8GBwABAADuAQAAEwAAAAAAAAAA
+AAAAgAEAAAAAW0NvbnRlbnRfVHlwZXNdLnhtbFBLAQIUAxQAAAAIAEWGml0gG4bqsgAAAC4BAAALAAAAAAAAAAAAAACAATEB
+AABfcmVscy8ucmVsc1BLAQIUAxQAAAAIAEWGml3eb8D2jQAAAK8AAAARAAAAAAAAAAAAAACAAQwCAAB3b3JkL2RvY3VtZW50
+LnhtbFBLAQIUAxQAAAAIAEWGml06M0BVtwAAABoBAAAcAAAAAAAAAAAAAACAAcgCAAB3b3JkL19yZWxzL2RvY3VtZW50Lnht
+bC5yZWxzUEsBAhQDFAAAAAgARYaaXb/ISddBAwAAAA4AABMAAAAAAAAAAAAAAIABuQMAAHdvcmQvdmJhUHJvamVjdC5iaW5Q
+SwUGAAAAAAUABQBEAQAAKwcAAAAA";
+
+fn decode_b64(input: &str) -> Vec<u8> {
+    let mut table = [255u8; 256];
+    for (i, b) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        .iter()
+        .enumerate()
+    {
+        table[*b as usize] = u8::try_from(i).expect("index fits u8");
+    }
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let v = table[b as usize];
+        assert_ne!(v, 255, "bad base64 byte");
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+struct WordEventHost {
+    session_id: u64,
+    live: Arc<Mutex<HashSet<u32>>>,
+}
+
+impl Host for WordEventHost {
+    fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    fn roots(&self) -> &[&str] {
+        &["ThisDocument", "ActiveDocument", "Application"]
+    }
+
+    fn get_root(&mut self, name: &str) -> Result<HostHandle, HostError> {
+        let oid = if name.eq_ignore_ascii_case("ThisDocument")
+            || name.eq_ignore_ascii_case("ActiveDocument")
+        {
+            1
+        } else if name.eq_ignore_ascii_case("Application") {
+            2
+        } else {
+            return Err(HostError::UnknownRoot(name.to_owned()));
+        };
+        self.live.lock().unwrap().insert(oid);
+        Ok(HostHandle {
+            session_id: self.session_id,
+            object_id: oid,
+            generation: 1,
+        })
+    }
+
+    fn invoke(
+        &mut self,
+        receiver: HostHandle,
+        member: &str,
+        _kind: InvokeKind,
+        _args: &[HostValue],
+    ) -> Result<HostValue, HostError> {
+        if receiver.object_id == 1 && member.eq_ignore_ascii_case("Name") {
+            return Ok(HostValue::String("Spec.docm".to_owned()));
+        }
+        Err(HostError::Denied(member.to_owned()))
+    }
+
+    fn release_handle(&mut self, handle: HostHandle) {
+        self.live.lock().unwrap().remove(&handle.object_id);
+    }
+}
+
+#[test]
+fn docm_host_type_events_byref_cancel_and_program_info() {
+    let info = Engine::default()
+        .program_info(
+            "cap.bas",
+            b"Public Sub Greet()\n  Debug.Print Now\nEnd Sub\nPublic Sub DoFile()\n  Open \"a.txt\" For Input As #1\nEnd Sub\n",
+        )
+        .unwrap();
+    assert!(info.capabilities.iter().any(|c| c.kind == "Clock"));
+    assert!(info.capabilities.iter().any(|c| c.kind == "FileSystem"));
+    assert_eq!(info.macros.len(), 2);
+
+    let docm = decode_b64(WORD_EVENT_DOCM_B64);
+    let live = Arc::new(Mutex::new(HashSet::new()));
+    let host = WordEventHost {
+        session_id: 777,
+        live: Arc::clone(&live),
+    };
+    let mut sess = Engine::default()
+        .with_type_library(TypeLibrary::Word)
+        .open_office_with_host(&docm, host)
+        .unwrap();
+
+    let sinfo = sess.program_info().unwrap();
+    assert_eq!(sinfo.handlers.len(), 2);
+    assert!(
+        sinfo
+            .handlers
+            .iter()
+            .any(|h| h.source == "Word.Document" && h.event == "Open")
+    );
+    assert!(
+        sinfo
+            .handlers
+            .iter()
+            .any(|h| h.event == "DocumentBeforeSave")
+    );
+
+    let doc_h = HostHandle {
+        session_id: 777,
+        object_id: 1,
+        generation: 1,
+    };
+    let app_h = HostHandle {
+        session_id: 777,
+        object_id: 2,
+        generation: 1,
+    };
+
+    assert!(sess.has_listener(doc_h, "Open"));
+    assert!(!sess.has_listener(doc_h, "UnknownEvent"));
+
+    let id_out = sess.call("ThisDocument.CheckIdentity", &[]).unwrap();
+    assert_eq!(id_out.printed, "Spec.docm|True\n");
+
+    let open_ev = sess.raise_event(doc_h, "Open", &[]).unwrap();
+    assert_eq!(open_ev.output, "opened\n");
+
+    sess.call("ThisDocument.Hook", &[]).unwrap();
+    assert!(sess.has_listener(app_h, "DocumentBeforeSave"));
+    let save_ev = sess
+        .raise_event(
+            app_h,
+            "DocumentBeforeSave",
+            &[
+                HostValue::Object(doc_h),
+                HostValue::Bool(false),
+                HostValue::Bool(false),
+            ],
+        )
+        .unwrap();
+    assert_eq!(save_ev.output, "before-save\n");
+    assert_eq!(save_ev.args.len(), 3);
+    assert_eq!(save_ev.args[2], HostValue::Bool(true));
+
+    drop(sess);
+    assert!(live.lock().unwrap().is_empty());
+}

@@ -365,6 +365,62 @@ pub struct Value {
     pub text: String,
 }
 
+/// Derived metadata describing a compiled program's capabilities, event handlers, and macros.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityUse {
+    /// Capability category (`"Clock"`, `"Dialogs"`, `"FileSystem"`, `"Process"`, `"Environment"`,
+    /// `"Settings"`, `"ComActivation"`, or `"NativeCode"`).
+    pub kind: String,
+    /// Module name where the first use occurred.
+    pub module: String,
+    /// 1-based source line of the first use.
+    pub line: u32,
+    /// Specific operation or detail (for example, `"VBA.Now"` or `"Open"`).
+    pub detail: String,
+}
+
+/// An event handler declared on a class, document, sheet, or form module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventHandlerInfo {
+    /// Module name declaring the handler.
+    pub module: String,
+    /// Event source type or `"WithEvents"`.
+    pub source: String,
+    /// Event name (for example, `"BeforeSave"`).
+    pub event: String,
+    /// Procedure name implementing the handler.
+    pub proc_name: String,
+}
+
+/// A public parameterless entry `Sub` exposed by a standard or document module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroInfo {
+    /// Module name declaring the macro.
+    pub module: String,
+    /// Macro procedure name.
+    pub name: String,
+}
+
+/// Derived summary computed from a compiled program without running it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProgramInfo {
+    /// Capabilities referenced by the program.
+    pub capabilities: Vec<CapabilityUse>,
+    /// Event handlers declared by the program.
+    pub handlers: Vec<EventHandlerInfo>,
+    /// Public parameterless entry macros.
+    pub macros: Vec<MacroInfo>,
+}
+
+/// Result of dispatching a host event with [`Session::raise_event`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EventOutput {
+    /// Everything that `Debug.Print` wrote across matching handlers.
+    pub output: String,
+    /// Updated argument values after handlers return (preserving `ByRef` mutations).
+    pub args: Vec<HostValue>,
+}
+
 /// What a procedure left behind.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Output {
@@ -433,6 +489,15 @@ impl Engine {
     /// Fails when the source is not valid UTF-8 or VBA, or is above a limit.
     pub fn check(&self, name: &str, source: &[u8]) -> Result<(), Failure> {
         Handle::check_with_options(name, source, &self.limits, self.typelibs).map(drop)
+    }
+
+    /// Checks one VBA module and returns derived [`ProgramInfo`] (capabilities, event handlers,
+    /// and entry macros).
+    ///
+    /// # Errors
+    /// Fails as [`Engine::check`] does.
+    pub fn program_info(&self, name: &str, source: &[u8]) -> Result<ProgramInfo, Failure> {
+        Handle::program_info(name, source, &self.limits, self.typelibs)
     }
 
     /// Checks one VBA module, runs its public `Sub Main`, and returns what it printed.
@@ -605,6 +670,34 @@ impl fmt::Debug for Session {
 }
 
 impl Session {
+    /// Returns derived [`ProgramInfo`] (capabilities, event handlers, and entry macros) for this
+    /// open session.
+    ///
+    /// # Errors
+    /// Fails when the session is closed or poisoned.
+    pub fn program_info(&mut self) -> Result<ProgramInfo, Failure> {
+        self.handle.program_info()
+    }
+
+    /// Reports whether any alive listener on this session handles `event` on `source`.
+    #[must_use]
+    pub fn has_listener(&mut self, source: HostHandle, event: &str) -> bool {
+        self.handle.has_listener(source, event)
+    }
+
+    /// Dispatches `event` on `source` across matching listeners using shared `ByRef` cells.
+    ///
+    /// # Errors
+    /// Fails when a handler raises an uncaught VBA error, hits a limit, or the session is ended.
+    pub fn raise_event(
+        &mut self,
+        source: HostHandle,
+        event: &str,
+        args: &[HostValue],
+    ) -> Result<EventOutput, Failure> {
+        self.handle.raise_event(source, event, args)
+    }
+
     /// Requests cooperative cancellation of the current or next call on this session.
     pub fn cancel(&self) {
         self.handle.cancel();

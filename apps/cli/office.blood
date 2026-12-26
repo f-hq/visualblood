@@ -151,6 +151,47 @@ priv fn has_code(text: str) -> bool {
     false
 }
 
+/// Derives the COM `host_type` for a document, sheet, or form module from `Attribute VB_Base`,
+/// falling back to the module name and package extension when absent or unrecognized.
+priv fn host_type_for_module(text: str, name: str, path: str, is_form: bool, is_document: bool) -> str {
+    if is_form {
+        return "MSForms.UserForm"
+    }
+    if !is_document {
+        return ""
+    }
+    for line in text.lines() {
+        let lower = engine.ascii_lower(line.trim())
+        if lower.starts_with("attribute vb_base") {
+            let rest = lower[17..lower.len()].trim()
+            if rest.starts_with("=") {
+                if rest.contains("00020906") || rest.contains("1normal") || rest.contains("word.document") {
+                    return "Word.Document"
+                }
+                if rest.contains("00020819") || rest.contains("excel.workbook") {
+                    return "Excel.Workbook"
+                }
+                if rest.contains("00020820") || rest.contains("excel.worksheet") {
+                    return "Excel.Worksheet"
+                }
+                if rest.contains("00020821") || rest.contains("excel.chart") {
+                    return "Excel.Chart"
+                }
+                if rest.contains("00020812") || rest.contains("msforms") {
+                    return "MSForms.UserForm"
+                }
+            }
+        }
+    }
+    if engine.ascii_eq_ignore_case(name, "ThisDocument") || has_extension(path, ".docm") || has_extension(path, ".dotm") {
+        return "Word.Document"
+    }
+    if engine.ascii_eq_ignore_case(name, "ThisWorkbook") {
+        return "Excel.Workbook"
+    }
+    "Excel.Worksheet"
+}
+
 /// Ensures a UserForm or document module declares `VB_Name` and `VB_PredeclaredId = True`
 /// so default-instance calls, `WithEvents`, and `Me` resolve cleanly while preserving any
 /// existing `Attribute VB_Name` / `VB_PredeclaredId` lines.
@@ -243,6 +284,7 @@ priv fn load_project(path: str, data: [u8], only: Option<str>) -> Result<LoadedP
                 controls.push(fc.name.clone())
             }
         }
+        let host_type = host_type_for_module(raw_text, m.name, path, is_form, is_document)
         let text = if is_form || is_document { ensure_predeclared_attributes(m.name, raw_text) } else { raw_text.clone() }
         has_runnable = has_runnable || is_standard || (is_document && !is_empty_document) || is_form
         let src = engine.ModuleSource {
@@ -253,6 +295,7 @@ priv fn load_project(path: str, data: [u8], only: Option<str>) -> Result<LoadedP
             is_document,
             controls: move controls,
             is_empty_document,
+            host_type: move host_type,
         }
         if is_empty_document {
             empty_docs.push(move src)

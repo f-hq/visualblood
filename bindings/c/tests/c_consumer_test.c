@@ -64,6 +64,16 @@ static int text_is(const uint8_t *data, size_t len, const char *want) {
     return data != NULL && len == strlen(want) && memcmp(data, want, len) == 0;
 }
 
+static int text_has(const uint8_t *data, size_t len, const char *want) {
+    size_t n = strlen(want);
+    for (size_t i = 0; data != NULL && i + n <= len; i++) {
+        if (memcmp(data + i, want, n) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int output_is(const vb_result *r, const char *want) {
     return text_is(vb_result_output_ptr(r), vb_result_output_len(r), want);
 }
@@ -1489,6 +1499,38 @@ static void test_alpha_abi_features(void) {
     vb_result_free(&r);
     vb_session_close(&s);
     CHECK(s == NULL && state.live_mask == 0u);
+
+    /* Derived ProgramInfo JSON from standalone check and live session. */
+    const char *info_src =
+        "Public Sub Greet()\n"
+        "  Debug.Print Now\n"
+        "End Sub\n";
+    r = vb_program_info_utf8(bytes("info.bas"), 8u, bytes(info_src), strlen(info_src), NULL, VB_TYPELIB_NONE);
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    CHECK(text_has(vb_result_output_ptr(r), vb_result_output_len(r), "\"kind\":\"Clock\""));
+    CHECK(text_has(vb_result_output_ptr(r), vb_result_output_len(r), "\"name\":\"Greet\""));
+    vb_result_free(&r);
+
+    r = vb_session_open(bytes(info_src), strlen(info_src), NULL, &s);
+    CHECK(vb_result_status(r) == VB_STATUS_OK && s != NULL);
+    vb_result_free(&r);
+    r = vb_session_program_info(s);
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    CHECK(text_has(vb_result_output_ptr(r), vb_result_output_len(r), "\"kind\":\"Clock\""));
+    vb_result_free(&r);
+
+    /* NULL/out-of-range safety for event query/output accessors. */
+    vb_host_handle dummy_h = {0u, 0u, 0u};
+    vb_host_value out_arg = {0};
+    CHECK(vb_session_has_listener(NULL, dummy_h, bytes("Open"), 4u) == 0);
+    CHECK(vb_session_has_listener(s, dummy_h, bytes("Open"), 4u) == 0);
+    CHECK(vb_result_arg_count(NULL) == 0u);
+    CHECK(vb_result_arg(NULL, 0u, &out_arg) == 0);
+    r = vb_session_raise_event(s, dummy_h, bytes("Open"), 4u, NULL, 0u);
+    CHECK(vb_result_status(r) == VB_STATUS_OK && vb_result_arg_count(r) == 0u);
+    CHECK(vb_result_arg(r, 0u, &out_arg) == 0);
+    vb_result_free(&r);
+    vb_session_close(&s);
 }
 
 int main(int argc, char **argv) {

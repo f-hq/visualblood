@@ -8,6 +8,8 @@
 #define vb_cabi_SourceModule vb_module_source
 #define vb_cabi_TextArg vb_text
 #define vb_cabi_SessionTag vb_session
+#define vb_cabi_CHostHandle vb_host_handle
+#define vb_cabi_CHostValue vb_host_value
 /* vb_host uses typed C function pointers, whereas Blood emits uint64_t slots for @indirect. */
 #define vb_session_open_with_host vb_generated_session_open_with_host
 #define vb_run_with_host vb_generated_run_with_host

@@ -259,6 +259,15 @@ vb_result *vb_check_with_options(const uint8_t *name, size_t name_len,
                                  uint32_t typelibs);
 
 /*
+ * Compiles one VBA module and returns derived ProgramInfo (capabilities, handlers, macros) as
+ * UTF-8 JSON inside vb_result_output_ptr/len on VB_STATUS_OK.
+ */
+vb_result *vb_program_info_utf8(const uint8_t *name, size_t name_len,
+                                const uint8_t *source, size_t source_len,
+                                const vb_limits *limits,
+                                uint32_t typelibs);
+
+/*
  * Checks one VBA module and runs its public, parameterless `Sub Main` in fresh state.
  * Arguments and return value are the same as for vb_check_utf8. Any output printed before a
  * failure is retained when supplied by the engine.
@@ -372,6 +381,30 @@ vb_result *vb_session_call(vb_session *session,
                            const vb_text *args, size_t arg_count);
 
 /*
+ * Reports whether any live listener on `session` handles `event_name` on `source`.
+ * Returns 1 when a listener exists, 0 otherwise (including NULL/closed session).
+ */
+int32_t vb_session_has_listener(vb_session *session,
+                                vb_host_handle source,
+                                const uint8_t *event_name, size_t event_name_len);
+
+/*
+ * Dispatches `event_name` on `source` with `args` across matching listeners on `session`.
+ * Updated ByRef argument values are attached to the returned vb_result and read with
+ * vb_result_arg_count / vb_result_arg until vb_result_free.
+ */
+vb_result *vb_session_raise_event(vb_session *session,
+                                  vb_host_handle source,
+                                  const uint8_t *event_name, size_t event_name_len,
+                                  const vb_host_value *args, size_t arg_count);
+
+/*
+ * Returns derived ProgramInfo (capabilities, handlers, macros) for an open session as UTF-8 JSON
+ * inside vb_result_output_ptr/len on VB_STATUS_OK.
+ */
+vb_result *vb_session_program_info(vb_session *session);
+
+/*
  * Requests cooperative cancellation of the current or next call on `session`.
  * Safe to call from another thread while vb_session_call is active. Passing NULL or a closed
  * session handle does nothing.
@@ -431,6 +464,15 @@ size_t vb_result_value_len(const vb_result *result);
 size_t vb_result_module_count(const vb_result *result);
 const uint8_t *vb_result_module_name_ptr(const vb_result *result, size_t index);
 size_t vb_result_module_name_len(const vb_result *result, size_t index);
+
+/*
+ * Event output arguments (including updated ByRef values) attached to a result returned by
+ * vb_session_raise_event. Pointers inside `out_value` stay valid until vb_result_free.
+ * vb_result_arg returns 1 on success, 0 when `result` is NULL, `out_value` is NULL, or `index`
+ * is out of range.
+ */
+size_t vb_result_arg_count(const vb_result *result);
+int32_t vb_result_arg(const vb_result *result, size_t index, vb_host_value *out_value);
 
 /*
  * Releases `*result` and sets it to NULL, so a repeated call on the same variable does nothing.

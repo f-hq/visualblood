@@ -4,7 +4,7 @@ namespace cli
 
 pub const VERSION: str = "visualblood 0.2.0"
 
-priv const USAGE: str = r#"usage: vb check [PROFILE] [--module NAME] <file.bas|file.cls>... | <file.xlsm|file.xlam|file.docm|file.dotm|app.vbp|script.vbs>
+priv const USAGE: str = r#"usage: vb check [PROFILE] [--module NAME] [--info] <file.bas|file.cls>... | <file.xlsm|file.xlam|file.docm|file.dotm|app.vbp|script.vbs>
        vb run [PROFILE] [--module NAME] [--entry NAME] [--max-instructions N] [--max-storage-bytes N]
               [--arg TEXT | --arg-file FILE]... <file.bas|file.cls>... | <file.xlsm|file.xlam|file.docm|file.dotm|app.vbp|script.vbs>
        vb build [PROFILE] [--module NAME] [--entry NAME] [-o FILE] [--opt 0|2|3] [--emit-blood [DIR]]
@@ -31,6 +31,8 @@ priv struct FileArgs {
     output: Option<str>,
     /// How much `vb build` optimizes.
     opt: Option<str>,
+    /// Print derived ProgramInfo (`vb check --info`).
+    show_info: bool,
     profile: engine.Profile,
 }
 
@@ -50,6 +52,7 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
     let paths: Vec<str> = []
     let values = Map.new<str, str>()
     let entry_args: Vec<launch.EntryArg> = []
+    let show_info = false
     let i: u64 = 0
     while i < args.len {
         let arg = args[i]
@@ -67,6 +70,14 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
         }
         if !known {
             return .Err("unknown option '$arg'")
+        }
+        if arg == "--info" {
+            if show_info {
+                return .Err("--info given more than once")
+            }
+            show_info = true
+            i = i + 1
+            continue
         }
         if values.contains(arg) {
             return .Err("$arg given more than once")
@@ -129,6 +140,7 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
         entry_args: move entry_args,
         output: values.lookup(if values.contains("-o") { "-o" } else { "--output" }),
         opt: values.lookup("--opt"),
+        show_info,
         profile: move profile,
     })
 }
@@ -148,7 +160,7 @@ priv fn parse_args(args: [str]) -> Command {
         return .Version
     }
     if first == "check" {
-        return match parse_file_args(first, rest, ["--module"]) {
+        return match parse_file_args(first, rest, ["--module", "--info"]) {
             .Ok(parsed) => .Check { args: move parsed },
             .Err(message) => .BadArgs { message: move message },
         }
@@ -284,6 +296,47 @@ priv fn inspect_file(args: FileArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
+priv fn capability_name(kind: engine.CapabilityKind) -> str {
+    match kind {
+        .Clock => "Clock",
+        .Dialogs => "Dialogs",
+        .FileSystem => "FileSystem",
+        .Process => "Process",
+        .Environment => "Environment",
+        .Settings => "Settings",
+        .ComActivation => "ComActivation",
+        .NativeCode => "NativeCode",
+    }
+}
+
+priv fn format_program_info(info: engine.ProgramInfo) -> str {
+    let out = "capabilities:\n"
+    if info.capabilities.is_empty() {
+        out.push("  none\n")
+    } else {
+        for cap in info.capabilities {
+            out.push("  ${capability_name(cap.kind)} ${printable(cap.module)}:${cap.line} ${printable(cap.detail)}\n")
+        }
+    }
+    out.push("handlers:\n")
+    if info.handlers.is_empty() {
+        out.push("  none\n")
+    } else {
+        for h in info.handlers {
+            out.push("  ${printable(h.module)} (${printable(h.source)}) ${printable(h.event)} -> ${printable(h.proc_name)}\n")
+        }
+    }
+    out.push("macros:\n")
+    if info.macros.is_empty() {
+        out.push("  none\n")
+    } else {
+        for m in info.macros {
+            out.push("  ${printable(m.module)}.${printable(m.name)}\n")
+        }
+    }
+    out
+}
+
 pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     match parse_args(args) {
         .Help => launch.write_stdout(USAGE),
@@ -295,9 +348,18 @@ pub fn exec_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         },
         .Inspect { args: file } => inspect_file(file),
         .Build { args: wanted } => build_program(wanted),
-        .Check { args: file } => match load_program(file, engine.Limits.default(), false) {
-            .Ok(_) => 0u8,
-            .Err(code) => code,
+        .Check { args: file } => {
+            let show_info = file.show_info
+            match load_program(file, engine.Limits.default(), false) {
+                .Ok(program) => {
+                    if show_info {
+                        launch.write_stdout(format_program_info(engine.program_info(program)))
+                    } else {
+                        0u8
+                    }
+                },
+                .Err(code) => code,
+            }
         },
         .Run { args: file } => {
             let defaults = engine.Limits.default()

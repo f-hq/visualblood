@@ -126,7 +126,7 @@ priv extern service CHostCalls {
 }
 
 /// Start of every result block. The name table, the output, the diagnostics, the value, the
-/// error code, and the names follow.
+/// error code, the names, and optional encoded event arguments follow in one allocation.
 @repr(C)
 @derive(Copy)
 pub struct ResultHeader {
@@ -136,10 +136,11 @@ pub struct ResultHeader {
     diag_len: u64,
     value_len: u64,
     error_code_len: u64,
+    args_offset: u64,
     value_type: i32,
     error_line: u32,
     vba_error_number: i32,
-    reserved: u32,
+    arg_count: u32,
 }
 
 /// `vb_module_source` in the header.
@@ -404,6 +405,11 @@ struct LiveSession {
     host: Option<CHostState>,
     /// Longest argument, so that a caller cannot copy more than the program may hold.
     max_text: u64,
+    /// Derived `ProgramInfo` JSON captured at compile time.
+    info_json: str,
+    /// Document/sheet/form module root names to attach on first event query/dispatch.
+    doc_roots: Vec<str>,
+    doc_hosts_attached: bool,
 }
 
 /// Where one module name is, counted from the start of the block.
@@ -440,6 +446,7 @@ struct Report {
     error_line: u32 = 0u32,
     vba_error_number: i32 = 0i32,
     modules: Vec<str> = [],
+    event_args: Vec<engine.HostValue> = [],
 }
 
 fn refuse(status: u32, message: str) -> Report {
@@ -697,13 +704,272 @@ fn open_live(modules: [engine.ModuleSource], limits: engine.Limits) -> Result<Li
         .Ok(p) => move p,
         .Err(diagnostics) => return .Err(failed(diagnostics)),
     }
+    let info_json = program_info_json(engine.program_info(program))
     match engine.Session.open(move program, limits) {
         .Ok(session) => .Ok(LiveSession {
             session: move session,
             host: .None,
             max_text: limits.max_storage_bytes,
+            info_json: move info_json,
+            doc_roots: [],
+            doc_hosts_attached: true,
         }),
         .Err(diagnostic) => .Err(failed([move diagnostic])),
+    }
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    for c in s.chars() {
+        match c {
+            0x22u32 => out.push("\\\""),
+            0x5Cu32 => out.push("\\\\"),
+            0x08u32 => out.push("\\b"),
+            0x0Cu32 => out.push("\\f"),
+            0x0Au32 => out.push("\\n"),
+            0x0Du32 => out.push("\\r"),
+            0x09u32 => out.push("\\t"),
+            _ if c < 0x20u32 => {
+                out.push("\\u00")
+                let hi = ((c >> 4u32) & 0xFu32).to_u8()
+                let lo = (c & 0xFu32).to_u8()
+                let buf = std.bytes.Bytes.with_capacity(2)
+                buf.push_byte(if hi < 10u8 { 0x30u8 + hi } else { 0x57u8 + hi })
+                buf.push_byte(if lo < 10u8 { 0x30u8 + lo } else { 0x57u8 + lo })
+                out.push(buf.into_str_lossy())
+            },
+            _ => {
+                let buf = std.bytes.Bytes.with_capacity(4)
+                let _ = buf.push_scalar(c)
+                out.push(buf.into_str_lossy())
+            },
+        }
+    }
+    out.push("\"")
+}
+
+priv fn cap_kind_name(kind: engine.CapabilityKind) -> str {
+    match kind {
+        .Clock => "Clock",
+        .Dialogs => "Dialogs",
+        .FileSystem => "FileSystem",
+        .Process => "Process",
+        .Environment => "Environment",
+        .Settings => "Settings",
+        .ComActivation => "ComActivation",
+        .NativeCode => "NativeCode",
+    }
+}
+
+priv fn program_info_json(info: engine.ProgramInfo) -> str {
+    let out = "{\"capabilities\":["
+    for i: u64 in 0u64..info.capabilities.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let cap = info.capabilities[i]
+        out.push("{\"kind\":")
+        push_json_str(mut out, cap_kind_name(cap.kind))
+        out.push(",\"module\":")
+        push_json_str(mut out, cap.module)
+        out.push(",\"line\":${cap.line},\"detail\":")
+        push_json_str(mut out, cap.detail)
+        out.push("}")
+    }
+    out.push("],\"handlers\":[")
+    for i: u64 in 0u64..info.handlers.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let h = info.handlers[i]
+        out.push("{\"module\":")
+        push_json_str(mut out, h.module)
+        out.push(",\"source\":")
+        push_json_str(mut out, h.source)
+        out.push(",\"event\":")
+        push_json_str(mut out, h.event)
+        out.push(",\"proc\":")
+        push_json_str(mut out, h.proc_name)
+        out.push("}")
+    }
+    out.push("],\"macros\":[")
+    for i: u64 in 0u64..info.macros.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let m = info.macros[i]
+        out.push("{\"module\":")
+        push_json_str(mut out, m.module)
+        out.push(",\"name\":")
+        push_json_str(mut out, m.name)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn host_type_for_office_module(text: str, name: str, is_form: bool, is_document: bool) -> str {
+    if is_form {
+        return "MSForms.UserForm"
+    }
+    if !is_document {
+        return ""
+    }
+    for line in text.lines() {
+        let lower = engine.ascii_lower(line.trim())
+        if lower.starts_with("attribute vb_base") {
+            let rest = lower[17..lower.len()].trim()
+            if rest.starts_with("=") {
+                if rest.contains("00020906") || rest.contains("1normal") || rest.contains("word.document") {
+                    return "Word.Document"
+                }
+                if rest.contains("00020819") || rest.contains("excel.workbook") {
+                    return "Excel.Workbook"
+                }
+                if rest.contains("00020820") || rest.contains("excel.worksheet") {
+                    return "Excel.Worksheet"
+                }
+                if rest.contains("00020821") || rest.contains("excel.chart") {
+                    return "Excel.Chart"
+                }
+                if rest.contains("00020812") || rest.contains("msforms") {
+                    return "MSForms.UserForm"
+                }
+            }
+        }
+    }
+    if engine.ascii_eq_ignore_case(name, "ThisDocument") {
+        return "Word.Document"
+    }
+    if engine.ascii_eq_ignore_case(name, "ThisWorkbook") {
+        return "Excel.Workbook"
+    }
+    "Excel.Worksheet"
+}
+
+priv fn align8(n: u64) -> u64 {
+    let rem = n % 8u64
+    if rem == 0u64 { n } else { n + (8u64 - rem) }
+}
+
+priv fn event_value_extra_bytes(v: engine.HostValue, depth: u64) -> u64 {
+    if depth > MAX_HOST_ARRAY_DEPTH {
+        return 0u64
+    }
+    match v {
+        .Str(s) => s.len(),
+        .Array(items) => {
+            let total = 7u64 + items.len() * HOST_VALUE_SIZE
+            for item in items {
+                total = total + event_value_extra_bytes(item, depth + 1u64)
+            }
+            total
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn write_event_value_into_block(
+    block: std.ffi.MutPtr<u8>,
+    addr: u64,
+    cursor_in: u64,
+    v: engine.HostValue,
+    depth: u64,
+) -> u64 needs { CMemory, std.Unsafe } {
+    let cursor = cursor_in
+    write_zero_c_value(addr)
+    match v {
+        .Empty => cursor,
+        .Null => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_NULL)
+            cursor
+        },
+        .Bool(b) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_BOOL)
+            std.ffi.MutPtr.from_raw<i64>(addr + 8).write(if b { 1 } else { 0 })
+            cursor
+        },
+        .Byte(b) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_BYTE)
+            std.ffi.MutPtr.from_raw<i64>(addr + 8).write(b.to_i64())
+            cursor
+        },
+        .Integer(n) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_INT)
+            std.ffi.MutPtr.from_raw<i64>(addr + 8).write(n.to_i64())
+            cursor
+        },
+        .Long(n) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_LONG)
+            std.ffi.MutPtr.from_raw<i64>(addr + 8).write(n.to_i64())
+            cursor
+        },
+        .Currency(raw) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_CURRENCY)
+            std.ffi.MutPtr.from_raw<i64>(addr + 8).write(raw)
+            cursor
+        },
+        .Date(d) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_DATE)
+            std.ffi.MutPtr.from_raw<f64>(addr + 16).write(d)
+            cursor
+        },
+        .Double(x) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_DOUBLE)
+            std.ffi.MutPtr.from_raw<f64>(addr + 16).write(x)
+            cursor
+        },
+        .Str(s) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_STRING)
+            if s.len() > 0 {
+                let start = cursor
+                cursor = put_text(block, cursor, s)
+                std.ffi.MutPtr.from_raw<u64>(addr + 24).write(block.raw() + start)
+                std.ffi.MutPtr.from_raw<u64>(addr + 32).write(s.len())
+            }
+            cursor
+        },
+        .Obj(h) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_OBJECT)
+            std.ffi.MutPtr.from_raw<u64>(addr + 40).write(h.session_id)
+            std.ffi.MutPtr.from_raw<u32>(addr + 48).write(h.object_id)
+            std.ffi.MutPtr.from_raw<u32>(addr + 52).write(h.generation)
+            cursor
+        },
+        .Nothing => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_NOTHING)
+            cursor
+        },
+        .Missing => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_MISSING)
+            cursor
+        },
+        .Array(items) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_ARRAY)
+            if depth < MAX_HOST_ARRAY_DEPTH && items.len() > 0 {
+                let arr_off = align8(cursor)
+                let arr_base = block.raw() + arr_off
+                cursor = arr_off + items.len() * HOST_VALUE_SIZE
+                for i: u64 in 0u64..items.len() {
+                    cursor = write_event_value_into_block(block, arr_base + i * HOST_VALUE_SIZE, cursor, items[i], depth + 1u64)
+                }
+                std.ffi.MutPtr.from_raw<u64>(addr + 56).write(arr_base)
+                std.ffi.MutPtr.from_raw<u64>(addr + 64).write(items.len())
+            }
+            cursor
+        },
+    }
+}
+
+priv fn ensure_c_doc_hosts(mut live: LiveSession, hs: CHostState) needs { CMemory, CHostCalls, std.Unsafe } {
+    if live.doc_hosts_attached {
+        return
+    }
+    live.doc_hosts_attached = true
+    for root in live.doc_roots {
+        if answer_c_request(hs, .Root { name: root.clone() }) is .Ok(.Obj(handle)) {
+            let _ = live.session.attach_host_object(root, handle, true)
+        }
     }
 }
 
@@ -1412,6 +1678,7 @@ priv fn extract_office_modules(data: [u8]) -> Result<(Vec<engine.ModuleSource>, 
                 controls.push(fc.name.clone())
             }
         }
+        let host_type = host_type_for_office_module(raw_text, m.name, is_form, is_document)
         let text = if is_form || is_document { ensure_form_attributes(m.name, raw_text) } else { raw_text.clone() }
         has_runnable = has_runnable || is_standard || (is_document && !is_empty_document) || is_form
         modules.push(engine.ModuleSource {
@@ -1422,6 +1689,7 @@ priv fn extract_office_modules(data: [u8]) -> Result<(Vec<engine.ModuleSource>, 
             is_document,
             controls: move controls,
             is_empty_document,
+            host_type: move host_type,
         })
     }
     if !has_runnable {
@@ -1515,11 +1783,18 @@ priv fn open_hosted_live_with_constants(
     typelibs: u32,
     track_handles: bool,
 ) -> Result<LiveSession, Report> needs { CMemory, std.Unsafe } {
+    let doc_roots: Vec<str> = []
+    for m in modules {
+        if (m.is_document || m.is_form) && !m.is_empty_document {
+            doc_roots.push(m.label.clone())
+        }
+    }
     let profile = engine.Profile { type_libraries: load_type_libraries(typelibs), constants: move constants, ..engine.Profile.default() }
     let program = match engine.compile_project_for_host(modules, roots, profile, limits) {
         .Ok(p) => move p,
         .Err(diagnostics) => return .Err(failed(diagnostics)),
     }
+    let info_json = program_info_json(engine.program_info(program))
     match engine.Session.open_hosted(move program, limits, roots) {
         .Ok(session) => {
             let tracker_ptr = if track_handles {
@@ -1532,6 +1807,9 @@ priv fn open_hosted_live_with_constants(
                 session: move session,
                 host: .Some(tracked),
                 max_text: limits.max_storage_bytes,
+                info_json: move info_json,
+                doc_roots: move doc_roots,
+                doc_hosts_attached: false,
             })
         },
         .Err(diagnostic) => .Err(failed([move diagnostic])),
@@ -1581,6 +1859,15 @@ priv fn publish(r: Report) -> Option<std.ffi.MutPtr<ResultHeader>> needs { CMemo
     for name in r.modules {
         total = total + name.len()
     }
+    let args_offset = 0u64
+    if !r.event_args.is_empty() {
+        args_offset = align8(total)
+        let extra = 0u64
+        for ev in r.event_args {
+            extra = extra + event_value_extra_bytes(ev, 0u64)
+        }
+        total = args_offset + r.event_args.len() * HOST_VALUE_SIZE + extra
+    }
     let .Some(block) = CMemory.alloc(total) else { return .None }
     let header = std.ffi.MutPtr.from_raw<ResultHeader>(block.raw())
     header.write(ResultHeader {
@@ -1590,10 +1877,11 @@ priv fn publish(r: Report) -> Option<std.ffi.MutPtr<ResultHeader>> needs { CMemo
         diag_len: r.diagnostics.len(),
         value_len: r.value.len(),
         error_code_len: r.error_code.len(),
+        args_offset,
         value_type: r.value_type,
         error_line: r.error_line,
         vba_error_number: r.vba_error_number,
-        reserved: 0,
+        arg_count: r.event_args.len().to_u32(),
     })
     let at = put_text(block, text_at, r.output)
     at = put_text(block, at, r.diagnostics)
@@ -1603,6 +1891,13 @@ priv fn publish(r: Report) -> Option<std.ffi.MutPtr<ResultHeader>> needs { CMemo
     for i: u64 in 0u64..r.modules.len() {
         table.write_at(i, NameSpan { offset: at, len: r.modules[i].len() })
         at = put_text(block, at, r.modules[i])
+    }
+    if !r.event_args.is_empty() {
+        let cursor = args_offset + r.event_args.len() * HOST_VALUE_SIZE
+        let base = block.raw() + args_offset
+        for i: u64 in 0u64..r.event_args.len() {
+            cursor = write_event_value_into_block(block, base + i * HOST_VALUE_SIZE, cursor, r.event_args[i], 0u64)
+        }
     }
     .Some(header)
 }
@@ -1659,6 +1954,37 @@ pub fn vb_check_with_options(
                         .Ok(_) => Report { status: STATUS_OK },
                         .Err(diags) => failed(diags),
                     }
+                }
+            },
+            .Err(r) => move r,
+        })
+    }
+}
+
+@export("vb_program_info_utf8")
+pub fn vb_program_info_utf8(
+    name: Option<std.ffi.Ptr<u8>>,
+    name_len: u64,
+    source: Option<std.ffi.Ptr<u8>>,
+    source_len: u64,
+    limits: Option<std.ffi.Ptr<RunLimits>>,
+    typelibs: u32,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    provide { CMemory, std.Unsafe } {
+        if (typelibs & TYPELIB_ALL_MASK) != typelibs {
+            return publish(refuse(STATUS_INVALID, "unknown host typelib flag"))
+        }
+        let bounds = match read_limits(limits) {
+            .Ok(b) => b,
+            .Err(r) => return publish(r),
+        }
+        publish(match read_module(name, name_len, source, source_len, bounds) {
+            .Ok(m) => {
+                let profile = engine.Profile { type_libraries: load_type_libraries(typelibs), ..engine.Profile.default() }
+                let mod_src = engine.ModuleSource { label: m.name, kind: .Standard, bytes: m.source }
+                match engine.compile_project([move mod_src], profile, bounds) {
+                    .Ok(vp) => Report { status: STATUS_OK, output: program_info_json(engine.program_info(vp)) },
+                    .Err(diags) => failed(diags),
                 }
             },
             .Err(r) => move r,
@@ -2078,6 +2404,183 @@ pub fn vb_session_call(
     }
 }
 
+/// Returns derived `ProgramInfo` JSON for an open session.
+@export("vb_session_program_info")
+pub fn vb_session_program_info(session: Option<std.ffi.MutPtr<SessionTag>>) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    provide { CMemory, std.Unsafe } {
+        let .Some(s) = session else {
+            return publish(refuse(STATUS_INVALID, "session is NULL"))
+        }
+        let sref = match std.hot.try_box_claim<SessionRef>(s.raw()) {
+            .Claimed { value } => {
+                if value.state == SESSION_BUSY {
+                    std.hot.box_put<SessionRef>(s.raw(), value)
+                    return publish(refuse(STATUS_INVALID, "session is in use by another call"))
+                }
+                if value.state == SESSION_POISONED {
+                    std.hot.box_put<SessionRef>(s.raw(), value)
+                    return publish(refuse(STATUS_INTERNAL, "session ended after an internal error"))
+                }
+                std.hot.box_put<SessionRef>(s.raw(), SessionRef { state: SESSION_BUSY, ..value })
+                value
+            },
+            .Busy => return publish(refuse(STATUS_INVALID, "session is in use by another call")),
+            .Invalid => return publish(refuse(STATUS_INVALID, "session is closed or was never open")),
+        }
+        match std.hot.try_box_claim<LiveSession>(sref.live_box) {
+            .Claimed { value } => {
+                let live = move value
+                let json = live.info_json.clone()
+                std.hot.box_put<LiveSession>(sref.live_box, move live)
+                set_session_state(s.raw(), SESSION_IDLE)
+                publish(Report { status: STATUS_OK, output: move json })
+            },
+            .Busy | .Invalid => {
+                set_session_state(s.raw(), SESSION_POISONED)
+                publish(refuse(STATUS_INTERNAL, "session ended after an internal error"))
+            },
+        }
+    }
+}
+
+/// Reports whether any live listener on `session` handles `event_name` on `source`.
+@export("vb_session_has_listener")
+pub fn vb_session_has_listener(
+    session: Option<std.ffi.MutPtr<SessionTag>>,
+    move source: CHostHandle,
+    event_name: Option<std.ffi.Ptr<u8>>,
+    event_name_len: u64,
+) -> i32 {
+    provide { CMemory, std.Unsafe } {
+        provide { CHostCalls } {
+            let .Some(s) = session else { return 0i32 }
+            let ev_name = match read_input(event_name, event_name_len, MAX_ENTRY_BYTES, "event name") {
+                .Ok(bytes) => try { std.text.from_utf8(bytes)? } catch {
+                    std.Malformed { .. } => return 0i32,
+                },
+                .Err(_) => return 0i32,
+            }
+            let sref = match std.hot.try_box_claim<SessionRef>(s.raw()) {
+                .Claimed { value } => {
+                    if value.state != SESSION_IDLE {
+                        std.hot.box_put<SessionRef>(s.raw(), value)
+                        return 0i32
+                    }
+                    std.hot.box_put<SessionRef>(s.raw(), SessionRef { state: SESSION_BUSY, ..value })
+                    value
+                },
+                .Busy | .Invalid => return 0i32,
+            }
+            match std.hot.try_box_claim<LiveSession>(sref.live_box) {
+                .Claimed { value } => {
+                    let live = move value
+                    if live.host is .Some(hs) {
+                        ensure_c_doc_hosts(mut live, hs)
+                    }
+                    let has = live.session.has_listener(from_c_handle(source), ev_name)
+                    std.hot.box_put<LiveSession>(sref.live_box, move live)
+                    set_session_state(s.raw(), SESSION_IDLE)
+                    if has { 1i32 } else { 0i32 }
+                },
+                .Busy | .Invalid => {
+                    set_session_state(s.raw(), SESSION_POISONED)
+                    0i32
+                },
+            }
+        }
+    }
+}
+
+/// Dispatches `event_name` on `source` with `args` across matching listeners on `session`.
+@export("vb_session_raise_event")
+pub fn vb_session_raise_event(
+    session: Option<std.ffi.MutPtr<SessionTag>>,
+    move source: CHostHandle,
+    event_name: Option<std.ffi.Ptr<u8>>,
+    event_name_len: u64,
+    args: Option<std.ffi.Ptr<CHostValue>>,
+    arg_count: u64,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    provide { CMemory, std.Unsafe } {
+        provide { CHostCalls } {
+            let .Some(s) = session else {
+                return publish(refuse(STATUS_INVALID, "session is NULL"))
+            }
+            let ev_bytes = match read_input(event_name, event_name_len, MAX_ENTRY_BYTES, "event name") {
+                .Ok(b) => move b,
+                .Err(r) => return publish(r),
+            }
+            let ev_name = try { std.text.from_utf8(ev_bytes)? } catch {
+                std.Malformed { .. } => return publish(refuse(STATUS_INVALID, "event name is not valid UTF-8")),
+            }
+            if arg_count > MAX_ARGS {
+                return publish(refuse(STATUS_POLICY, "event argument count $arg_count exceeds the limit of $MAX_ARGS"))
+            }
+            let sref = match std.hot.try_box_claim<SessionRef>(s.raw()) {
+                .Claimed { value } => {
+                    if value.state == SESSION_BUSY {
+                        std.hot.box_put<SessionRef>(s.raw(), value)
+                        return publish(refuse(STATUS_INVALID, "session is in use by another call"))
+                    }
+                    if value.state == SESSION_POISONED {
+                        std.hot.box_put<SessionRef>(s.raw(), value)
+                        return publish(refuse(STATUS_INTERNAL, "session ended after an internal error"))
+                    }
+                    std.hot.box_put<SessionRef>(s.raw(), SessionRef { state: SESSION_BUSY, ..value })
+                    value
+                },
+                .Busy => return publish(refuse(STATUS_INVALID, "session is in use by another call")),
+                .Invalid => return publish(refuse(STATUS_INVALID, "session is closed or was never open")),
+            }
+            match std.hot.try_box_claim<LiveSession>(sref.live_box) {
+                .Claimed { value } => {
+                    let live = move value
+                    let decoded: Vec<engine.HostValue> = Vec.with_capacity(arg_count)
+                    let decode_err: Option<Report> = .None
+                    if arg_count > 0 {
+                        let .Some(ap) = args else {
+                            std.hot.box_put<LiveSession>(sref.live_box, move live)
+                            set_session_state(s.raw(), SESSION_IDLE)
+                            return publish(refuse(STATUS_INVALID, "event argument table pointer is NULL"))
+                        }
+                        let sid = match live.host {
+                            .Some(hs) => hs.session_id,
+                            .None => source.session_id,
+                        }
+                        for i: u64 in 0u64..arg_count {
+                            match read_c_value_at(ap.raw() + i * HOST_VALUE_SIZE, sid, live.max_text, 0u64, .None) {
+                                .Ok(v) => decoded.push(move v),
+                                .Err(_) => {
+                                    decode_err = .Some(refuse(STATUS_INVALID, "invalid event argument ${i + 1}"))
+                                    break
+                                },
+                            }
+                        }
+                    }
+                    if decode_err is .Some(r) {
+                        std.hot.box_put<LiveSession>(sref.live_box, move live)
+                        set_session_state(s.raw(), SESSION_IDLE)
+                        return publish(r)
+                    }
+                    if live.host is .Some(hs) {
+                        ensure_c_doc_hosts(mut live, hs)
+                    }
+                    let ev = live.session.raise_event(from_c_handle(source), ev_name, move decoded)
+                    let report = report_of(move ev.outcome)
+                    report.event_args = move ev.updated_args
+                    std.hot.box_put<LiveSession>(sref.live_box, move live)
+                    set_session_state(s.raw(), SESSION_IDLE)
+                    publish(report)
+                },
+                .Busy | .Invalid => {
+                    set_session_state(s.raw(), SESSION_POISONED)
+                    publish(refuse(STATUS_INTERNAL, "session ended after an internal error"))
+                },
+            }
+        }
+    }
+}
+
 /// Requests cooperative cancellation of the current or next call on `session`.
 @export("vb_session_cancel")
 pub fn vb_session_cancel(session: Option<std.ffi.MutPtr<SessionTag>>) {
@@ -2168,10 +2671,11 @@ priv fn header_of(result: Option<std.ffi.Ptr<ResultHeader>>) -> ResultHeader nee
             diag_len: 0,
             value_len: 0,
             error_code_len: 0,
+            args_offset: 0u64,
             value_type: NO_VALUE,
             error_line: 0u32,
             vba_error_number: 0i32,
-            reserved: 0,
+            arg_count: 0u32,
         }
     }
 }
@@ -2259,6 +2763,41 @@ pub fn vb_result_error_line(result: Option<std.ffi.Ptr<ResultHeader>>) -> u32 {
 @export("vb_result_vba_error_number")
 pub fn vb_result_vba_error_number(result: Option<std.ffi.Ptr<ResultHeader>>) -> i32 {
     provide { std.Unsafe } { header_of(result).vba_error_number }
+}
+
+@export("vb_result_arg_count")
+pub fn vb_result_arg_count(result: Option<std.ffi.Ptr<ResultHeader>>) -> u64 {
+    provide { std.Unsafe } { header_of(result).arg_count.to_u64() }
+}
+
+@export("vb_result_arg")
+pub fn vb_result_arg(
+    result: Option<std.ffi.Ptr<ResultHeader>>,
+    index: u64,
+    out_value: Option<std.ffi.MutPtr<CHostValue>>,
+) -> i32 {
+    provide { std.Unsafe } {
+        let .Some(r) = result else { return 0i32 }
+        let .Some(out) = out_value else { return 0i32 }
+        let h = r.read()
+        if index >= h.arg_count.to_u64() || h.args_offset == 0u64 {
+            return 0i32
+        }
+        let src = std.ffi.Ptr.from_raw<u8>(r.raw() + h.args_offset + index * HOST_VALUE_SIZE)
+        let dst = out.raw()
+        std.ffi.MutPtr.from_raw<u32>(dst).write(std.ffi.Ptr.from_raw<u32>(src.raw()).read())
+        std.ffi.MutPtr.from_raw<u32>(dst + 4).write(std.ffi.Ptr.from_raw<u32>(src.raw() + 4).read())
+        std.ffi.MutPtr.from_raw<i64>(dst + 8).write(std.ffi.Ptr.from_raw<i64>(src.raw() + 8).read())
+        std.ffi.MutPtr.from_raw<f64>(dst + 16).write(std.ffi.Ptr.from_raw<f64>(src.raw() + 16).read())
+        std.ffi.MutPtr.from_raw<u64>(dst + 24).write(std.ffi.Ptr.from_raw<u64>(src.raw() + 24).read())
+        std.ffi.MutPtr.from_raw<u64>(dst + 32).write(std.ffi.Ptr.from_raw<u64>(src.raw() + 32).read())
+        std.ffi.MutPtr.from_raw<u64>(dst + 40).write(std.ffi.Ptr.from_raw<u64>(src.raw() + 40).read())
+        std.ffi.MutPtr.from_raw<u32>(dst + 48).write(std.ffi.Ptr.from_raw<u32>(src.raw() + 48).read())
+        std.ffi.MutPtr.from_raw<u32>(dst + 52).write(std.ffi.Ptr.from_raw<u32>(src.raw() + 52).read())
+        std.ffi.MutPtr.from_raw<u64>(dst + 56).write(std.ffi.Ptr.from_raw<u64>(src.raw() + 56).read())
+        std.ffi.MutPtr.from_raw<u64>(dst + 64).write(std.ffi.Ptr.from_raw<u64>(src.raw() + 64).read())
+        1i32
+    }
 }
 
 @export("vb_result_module_count")
