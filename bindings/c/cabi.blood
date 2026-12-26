@@ -1690,7 +1690,7 @@ priv fn ensure_form_attributes(name: str, text: str) -> str {
     move prefix
 }
 
-priv fn extract_office_modules(data: [u8]) -> Result<(Vec<engine.ModuleSource>, Vec<engine.CondConst>), Report> {
+priv fn extract_office_modules(data: [u8]) -> Result<(Vec<engine.ModuleSource>, Vec<engine.CondConst>, Vec<str>), Report> {
     let is_compound = data.len >= 4 && data[0] == 0xD0 && data[1] == 0xCF && data[2] == 0x11 && data[3] == 0xE0
     let limits = ovba.Limits {}
     let options = ovba.ExtractOptions { allow_view_locked: true }
@@ -1744,7 +1744,11 @@ priv fn extract_office_modules(data: [u8]) -> Result<(Vec<engine.ModuleSource>, 
     for constant in project.constants {
         constants.push(engine.CondConst { name: constant.name.clone(), value: constant.value })
     }
-    .Ok((move modules, move constants))
+    let references: Vec<str> = []
+    for reference in project.references {
+        references.push(reference.clone())
+    }
+    .Ok((move modules, move constants, move references))
 }
 
 priv fn read_host_options(options_ptr: Option<std.ffi.Ptr<CHostOptions>>) -> Result<(u32, u64), Report> needs { std.Unsafe } {
@@ -1816,12 +1820,13 @@ priv fn open_hosted_live(
     typelibs: u32,
     track_handles: bool,
 ) -> Result<LiveSession, Report> needs { CMemory, std.Unsafe } {
-    open_hosted_live_with_constants(modules, [], limits, host_state, roots, typelibs, track_handles)
+    open_hosted_live_with_constants(modules, [], [], limits, host_state, roots, typelibs, track_handles)
 }
 
 priv fn open_hosted_live_with_constants(
     modules: [engine.ModuleSource],
     move constants: Vec<engine.CondConst>,
+    references: [str],
     limits: engine.Limits,
     host_state: CHostState,
     roots: [str],
@@ -1834,7 +1839,13 @@ priv fn open_hosted_live_with_constants(
             doc_roots.push(m.label.clone())
         }
     }
-    let profile = engine.Profile { type_libraries: load_type_libraries(typelibs), constants: move constants, ..engine.Profile.default() }
+    let loaded_libs = load_type_libraries(typelibs)
+    let merged_libs = if !references.is_empty() && !loaded_libs.is_empty() {
+        host.merge_referenced_globals(loaded_libs.view_of(), references)
+    } else {
+        move loaded_libs
+    }
+    let profile = engine.Profile { type_libraries: move merged_libs, constants: move constants, ..engine.Profile.default() }
     let program = match engine.compile_project_for_host(modules, roots, profile, limits) {
         .Ok(p) => move p,
         .Err(diagnostics) => return .Err(failed(diagnostics)),
@@ -2302,7 +2313,7 @@ pub fn vb_session_open_office_with_host(
             .Err(r) => return publish(r),
         }
         publish_session(slot, match extract_office_modules(raw.view_of()) {
-            .Ok((sources, constants)) => open_hosted_live_with_constants(sources.view_of(), move constants, bounds, host_state, roots.view_of(), typelibs, true),
+            .Ok((sources, constants, references)) => open_hosted_live_with_constants(sources.view_of(), move constants, references.view_of(), bounds, host_state, roots.view_of(), typelibs, true),
             .Err(r) => .Err(move r),
         })
     }
@@ -2337,11 +2348,11 @@ pub fn vb_run_office_with_host(
                 .Ok(b) => move b,
                 .Err(r) => return publish(r),
             }
-            let (sources, constants) = match extract_office_modules(raw.view_of()) {
-                .Ok(pair) => move pair,
+            let (sources, constants, references) = match extract_office_modules(raw.view_of()) {
+                .Ok(triple) => move triple,
                 .Err(r) => return publish(r),
             }
-            let live = match open_hosted_live_with_constants(sources.view_of(), move constants, bounds, host_state, roots.view_of(), typelibs, false) {
+            let live = match open_hosted_live_with_constants(sources.view_of(), move constants, references.view_of(), bounds, host_state, roots.view_of(), typelibs, false) {
                 .Ok(l) => move l,
                 .Err(r) => return publish(r),
             }

@@ -62,12 +62,19 @@ SHARED_ORDER = (
 )
 
 FORBIDDEN_DELIMS = set(",:;=\r\n\"\\$`")
+FORBIDDEN_STR_VALUE_CHARS = set("\r\n\"\\$`")
 
 
 def check_token(kind: str, text: str) -> None:
     bad = [ch for ch in text if ch in FORBIDDEN_DELIMS]
     if bad:
         raise ValueError(f"Unsupported character(s) {bad!r} in {kind}: {text!r}")
+
+
+def check_str_const_value(name: str, text: str) -> None:
+    bad = [ch for ch in text if ch in FORBIDDEN_STR_VALUE_CHARS]
+    if bad:
+        raise ValueError(f"Unsupported character(s) {bad!r} in string constant {name!r}: {text!r}")
 
 
 def wrap_csv(items: list[str], max_width: int = 100) -> str:
@@ -97,7 +104,7 @@ def generate_library_consts(
     prefix: str,
     extra_paths: tuple[Path, ...] = (),
     extra_globals: tuple[tuple[str, str], ...] = (),
-) -> tuple[str, str, int, int, int, int]:
+) -> tuple[str, str, int, int, int, int, int]:
     data = json.loads(json_path.read_text(encoding="utf-8"))
     lib_name = data["library"]
     check_token("library", lib_name)
@@ -112,6 +119,7 @@ def generate_library_consts(
     types_by_lower: dict[str, str] = {}
     globals_by_lower: dict[str, tuple[str, str]] = {}
     enums_by_name: dict[str, dict[str, int]] = {}
+    str_consts_by_lower: dict[str, tuple[str, str]] = {}
 
     for src in sources:
         for t in src["types"]:
@@ -139,6 +147,15 @@ def generate_library_consts(
                         f"{dst_members[member_name]} vs {val}"
                     )
                 dst_members.setdefault(member_name, val)
+        for cname, cval in src.get("string_constants", {}).items():
+            check_token("string constant name", cname)
+            if not isinstance(cval, str):
+                raise ValueError(f"String constant {lib_name}.{cname} is not a string: {cval!r}")
+            check_str_const_value(f"{lib_name}.{cname}", cval)
+            key = cname.lower()
+            if key in str_consts_by_lower and str_consts_by_lower[key][1] != cval:
+                raise ValueError(f"Conflicting string constant value for {lib_name}.{cname}")
+            str_consts_by_lower.setdefault(key, (cname, cval))
 
     for gname, gtype in extra_globals:
         check_token("global name", gname)
@@ -166,22 +183,34 @@ def generate_library_consts(
         if member_pairs:
             enum_lines.append(f"{enum_name}:{','.join(member_pairs)}")
 
+    str_const_lines = [
+        f"{cname}={cval}"
+        for cname, cval in sorted(str_consts_by_lower.values(), key=lambda pair: pair[0].lower())
+    ]
+
     types_text = wrap_csv(types)
     globals_text = wrap_csv(globals_items)
     enums_text = "\n".join(enum_lines)
+    str_consts_text = "\n".join(str_const_lines)
 
     parts = [
         f'priv const {prefix}_TYPES: str = "{types_text}"\n' if "\n" not in types_text else format_blood_raw_str(f"{prefix}_TYPES", types_text),
         f'priv const {prefix}_GLOBALS: str = "{globals_text}"\n' if "\n" not in globals_text else format_blood_raw_str(f"{prefix}_GLOBALS", globals_text),
         f'priv const {prefix}_ENUMS: str = "{enums_text}"\n' if "\n" not in enums_text else format_blood_raw_str(f"{prefix}_ENUMS", enums_text),
     ]
+    if str_const_lines:
+        parts.append(
+            f'priv const {prefix}_STR_CONSTANTS: str = "{str_consts_text}"\n'
+            if "\n" not in str_consts_text
+            else format_blood_raw_str(f"{prefix}_STR_CONSTANTS", str_consts_text)
+        )
     consts_block = "\n".join(part.rstrip("\n") for part in parts)
-    return consts_block, lib_name, len(types), len(globals_items), len(enum_lines), const_count
+    return consts_block, lib_name, len(types), len(globals_items), len(enum_lines), const_count, len(str_const_lines)
 
 
-def _spec_expr(lib_name: str, prefix: str, include_globals: bool = True) -> str:
+def _spec_expr(lib_name: str, prefix: str, include_globals: bool = True, has_str_consts: bool = False) -> str:
     globals_expr = f"{prefix}_GLOBALS" if include_globals else '""'
-    return (
+    base = (
         f"engine.TypeLibrary.from_compact(engine.TypeLibSpec {{\n"
         f'    name: "{lib_name}",\n'
         f"    types: {prefix}_TYPES,\n"
@@ -189,6 +218,9 @@ def _spec_expr(lib_name: str, prefix: str, include_globals: bool = True) -> str:
         f"    enums: {prefix}_ENUMS,\n"
         f"}})"
     )
+    if has_str_consts:
+        return f"{base}.with_str_constants({prefix}_STR_CONSTANTS)"
+    return base
 
 
 def _emit_fn(lines: list[str], doc: str, fn_name: str, specs: list[str]) -> None:
@@ -211,16 +243,18 @@ def _emit_fn(lines: list[str], doc: str, fn_name: str, specs: list[str]) -> None
 def render() -> str:
     sections: list[str] = []
     lib_names: dict[str, str] = {}
+    has_str_consts: dict[str, bool] = {}
     total_types = 0
     total_globals = 0
     total_enums = 0
     total_consts = 0
+    total_str_consts = 0
 
     for filename, prefix in SOURCES:
         path = TYPELIB_DIR / filename
         extra_paths = tuple(TYPELIB_DIR / ef for ef in EXTRA_SOURCES.get(prefix, ()))
         extra_globals = EXTRA_GLOBALS.get(prefix, ())
-        consts_block, lib_name, nt, ng, ne, nc = generate_library_consts(
+        consts_block, lib_name, nt, ng, ne, nc, ns = generate_library_consts(
             path,
             prefix,
             extra_paths=extra_paths,
@@ -228,25 +262,27 @@ def render() -> str:
         )
         sections.append(consts_block)
         lib_names[prefix] = lib_name
+        has_str_consts[prefix] = ns > 0
         total_types += nt
         total_globals += ng
         total_enums += ne
         total_consts += nc
+        total_str_consts += ns
 
-    word_specs = [_spec_expr(lib_names["WORD"], "WORD", include_globals=True)]
+    word_specs = [_spec_expr(lib_names["WORD"], "WORD", include_globals=True, has_str_consts=has_str_consts["WORD"])]
     for prefix in SHARED_ORDER:
-        word_specs.append(_spec_expr(lib_names[prefix], prefix, include_globals=True))
-    word_specs.append(_spec_expr(lib_names["EXCEL"], "EXCEL", include_globals=False))
+        word_specs.append(_spec_expr(lib_names[prefix], prefix, include_globals=True, has_str_consts=has_str_consts[prefix]))
+    word_specs.append(_spec_expr(lib_names["EXCEL"], "EXCEL", include_globals=False, has_str_consts=has_str_consts["EXCEL"]))
 
-    excel_specs = [_spec_expr(lib_names["EXCEL"], "EXCEL", include_globals=True)]
+    excel_specs = [_spec_expr(lib_names["EXCEL"], "EXCEL", include_globals=True, has_str_consts=has_str_consts["EXCEL"])]
     for prefix in SHARED_ORDER:
-        excel_specs.append(_spec_expr(lib_names[prefix], prefix, include_globals=True))
-    excel_specs.append(_spec_expr(lib_names["WORD"], "WORD", include_globals=False))
+        excel_specs.append(_spec_expr(lib_names[prefix], prefix, include_globals=True, has_str_consts=has_str_consts[prefix]))
+    excel_specs.append(_spec_expr(lib_names["WORD"], "WORD", include_globals=False, has_str_consts=has_str_consts["WORD"]))
 
     lines = [
         "/// Generated by tools/reference/gen_typelibs.py from tools/reference/typelibs/*.json.",
         "/// Do not edit by hand; rerun `python3 tools/reference/gen_typelibs.py` to update.",
-        f"/// Totals: {total_types} types, {total_globals} globals, {total_enums} enums, {total_consts} constants.",
+        f"/// Totals: {total_types} types, {total_globals} globals, {total_enums} enums, {total_consts} constants, {total_str_consts} string constants.",
         "namespace host",
         "",
     ]
@@ -262,6 +298,46 @@ def render() -> str:
         "excel_type_libraries",
         excel_specs,
     )
+    lines.extend([
+        "/// Upgrades secondary host libraries (Excel or Word) with their global roots when a VBA",
+        "/// project explicitly lists them in its project references, preserving primary host order.",
+        "pub fn merge_referenced_globals(libs: [engine.TypeLibrary], references: [str]) -> Vec<engine.TypeLibrary> {",
+        "    let out: Vec<engine.TypeLibrary> = []",
+        "    if libs.len == 0 {",
+        "        return out",
+        "    }",
+        "    let want_excel = false",
+        "    let want_word = false",
+        "    for ref_name in references {",
+        '        if engine.ascii_eq_ignore_case(ref_name, "Excel") {',
+        "            want_excel = true",
+        '        } else if engine.ascii_eq_ignore_case(ref_name, "Word") {',
+        "            want_word = true",
+        "        }",
+        "    }",
+        "    for lib in libs {",
+        '        if want_excel && lib.globals.is_empty() && engine.ascii_eq_ignore_case(lib.name, "Excel") {',
+        "            out.push(engine.TypeLibrary.from_compact(engine.TypeLibSpec {",
+        '                name: "Excel",',
+        "                types: EXCEL_TYPES,",
+        "                globals: EXCEL_GLOBALS,",
+        "                enums: EXCEL_ENUMS,",
+        "            }))",
+        '        } else if want_word && lib.globals.is_empty() && engine.ascii_eq_ignore_case(lib.name, "Word") {',
+        "            out.push(engine.TypeLibrary.from_compact(engine.TypeLibSpec {",
+        '                name: "Word",',
+        "                types: WORD_TYPES,",
+        "                globals: WORD_GLOBALS,",
+        "                enums: WORD_ENUMS,",
+        "            }))",
+        "        } else {",
+        "            out.push(lib.clone())",
+        "        }",
+        "    }",
+        "    move out",
+        "}",
+        "",
+    ])
     for section in sections:
         lines.append(section)
         lines.append("")

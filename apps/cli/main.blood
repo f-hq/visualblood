@@ -197,8 +197,11 @@ priv struct Sources {
 priv fn load_sources(args: FileArgs, starts: bool) -> Result<Sources, u8> needs { std.sys.Fs, std.sys.Stdio } {
     let profile = args.profile.clone()
     if !has_extension(args.paths[0], ".vbp") {
-        let (modules, constants) = load_modules(args)?
+        let (modules, constants, references) = load_modules(args)?
         profile.constants = move constants
+        if !references.is_empty() && !profile.type_libraries.is_empty() {
+            profile.type_libraries = host.merge_referenced_globals(profile.type_libraries.view_of(), references.view_of())
+        }
         return .Ok(Sources { modules: move modules, profile })
     }
     let Vb6Program { modules, constants, other_startup } = load_vb6(args.paths[0])?
@@ -229,7 +232,7 @@ priv fn load_program(args: FileArgs, limits: engine.Limits, starts: bool) -> Res
 }
 
 /// Reads the modules of the project, or returns the exit code after an error was printed.
-priv fn load_modules(args: FileArgs) -> Result<(Vec<engine.ModuleSource>, Vec<engine.CondConst>), u8> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn load_modules(args: FileArgs) -> Result<(Vec<engine.ModuleSource>, Vec<engine.CondConst>, Vec<str>), u8> needs { std.sys.Fs, std.sys.Stdio } {
     let first = args.paths[0]
     if is_office_file(first) {
         let raw = match read_file(first, ovba.Limits {}.max_input_bytes) {
@@ -243,11 +246,11 @@ priv fn load_modules(args: FileArgs) -> Result<(Vec<engine.ModuleSource>, Vec<en
                 return .Err(problem.exit_code)
             },
         }
-        let LoadedProject { modules, constants, warnings } = move loaded
+        let LoadedProject { modules, constants, references, warnings } = move loaded
         for warning in warnings {
             std.sys.Stdio.eprintln("vb: $first: warning: $warning")
         }
-        return .Ok((move modules, move constants))
+        return .Ok((move modules, move constants, move references))
     }
     let modules: Vec<engine.ModuleSource> = []
     for path in args.paths {
@@ -262,7 +265,7 @@ priv fn load_modules(args: FileArgs) -> Result<(Vec<engine.ModuleSource>, Vec<en
         let kind: engine.ModuleKind = if has_extension(path, ".cls") { .Class } else { .Standard }
         modules.push(engine.ModuleSource { label: path.clone(), kind, bytes: move decoded_bytes })
     }
-    .Ok((move modules, []))
+    .Ok((move modules, [], []))
 }
 
 priv fn read_file(path: str, limit: u64) -> Result<Vec<u8>, u8> needs { std.sys.Fs, std.sys.Stdio } {
