@@ -1246,7 +1246,7 @@ priv fn ensure_form_attributes(name: str, text: str) -> str {
     move prefix
 }
 
-priv fn extract_office_modules(data: [u8]) -> Result<Vec<engine.ModuleSource>, Report> {
+priv fn extract_office_modules(data: [u8]) -> Result<(Vec<engine.ModuleSource>, Vec<engine.CondConst>), Report> {
     let is_compound = data.len >= 4 && data[0] == 0xD0 && data[1] == 0xCF && data[2] == 0x11 && data[3] == 0xE0
     let limits = ovba.Limits {}
     let project = try {
@@ -1283,7 +1283,11 @@ priv fn extract_office_modules(data: [u8]) -> Result<Vec<engine.ModuleSource>, R
     if !has_runnable {
         return .Err(refuse(STATUS_INVALID, "file has no standard module"))
     }
-    .Ok(move modules)
+    let constants: Vec<engine.CondConst> = []
+    for constant in project.constants {
+        constants.push(engine.CondConst { name: constant.name.clone(), value: constant.value })
+    }
+    .Ok((move modules, move constants))
 }
 
 priv fn read_host_options(options_ptr: Option<std.ffi.Ptr<CHostOptions>>) -> Result<(u32, u64), Report> needs { std.Unsafe } {
@@ -1355,7 +1359,19 @@ priv fn open_hosted_live(
     typelibs: u32,
     track_handles: bool,
 ) -> Result<LiveSession, Report> needs { CMemory, std.Unsafe } {
-    let profile = engine.Profile { type_libraries: load_type_libraries(typelibs), ..engine.Profile.default() }
+    open_hosted_live_with_constants(modules, [], limits, host_state, roots, typelibs, track_handles)
+}
+
+priv fn open_hosted_live_with_constants(
+    modules: [engine.ModuleSource],
+    move constants: Vec<engine.CondConst>,
+    limits: engine.Limits,
+    host_state: CHostState,
+    roots: [str],
+    typelibs: u32,
+    track_handles: bool,
+) -> Result<LiveSession, Report> needs { CMemory, std.Unsafe } {
+    let profile = engine.Profile { type_libraries: load_type_libraries(typelibs), constants: move constants, ..engine.Profile.default() }
     let program = match engine.compile_project_for_host(modules, roots, profile, limits) {
         .Ok(p) => move p,
         .Err(diagnostics) => return .Err(failed(diagnostics)),
@@ -1380,7 +1396,8 @@ priv fn open_hosted_live(
 
 fn status_of(error: ovba.OvbaError) -> u32 {
     match error {
-        .InputTooLarge { .. } | .ExpandedTooLarge { .. } | .SourceTooLarge { .. } => STATUS_POLICY,
+        .InputTooLarge { .. } | .ExpandedTooLarge { .. } | .SourceTooLarge { .. } |
+            .TooManyReferences { .. } | .TooManyModules { .. } => STATUS_POLICY,
         .Cfb { error: .TooManyEntries { .. } } => STATUS_POLICY,
         .Package { error: .Zip { error: .TooManyEntries { .. } | .ArchiveTooLarge { .. } |
             .EntryTooLarge { .. } | .AggregateTooLarge { .. } | .InflatedTooLarge { .. } } } => STATUS_POLICY,
@@ -1742,7 +1759,7 @@ pub fn vb_session_open_office_with_host(
             .Err(r) => return publish(r),
         }
         publish_session(slot, match extract_office_modules(raw.view_of()) {
-            .Ok(sources) => open_hosted_live(sources.view_of(), bounds, host_state, roots.view_of(), typelibs, true),
+            .Ok((sources, constants)) => open_hosted_live_with_constants(sources.view_of(), move constants, bounds, host_state, roots.view_of(), typelibs, true),
             .Err(r) => .Err(move r),
         })
     }
@@ -1774,11 +1791,11 @@ pub fn vb_run_office_with_host(
                 .Ok(b) => move b,
                 .Err(r) => return publish(r),
             }
-            let sources = match extract_office_modules(raw.view_of()) {
-                .Ok(s) => move s,
+            let (sources, constants) = match extract_office_modules(raw.view_of()) {
+                .Ok(pair) => move pair,
                 .Err(r) => return publish(r),
             }
-            let live = match open_hosted_live(sources.view_of(), bounds, host_state, roots.view_of(), typelibs, false) {
+            let live = match open_hosted_live_with_constants(sources.view_of(), move constants, bounds, host_state, roots.view_of(), typelibs, false) {
                 .Ok(l) => move l,
                 .Err(r) => return publish(r),
             }
