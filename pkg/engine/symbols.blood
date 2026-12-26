@@ -19,6 +19,7 @@ struct Symbol {
     module: u32,
     is_public: bool,
     kind: SymbolKind,
+    is_enum_member: bool = false,
 }
 
 struct ModuleScope {
@@ -593,12 +594,11 @@ priv fn Compiler.publish(mut c: Compiler) {
     c.publics = Map.new()
     c.ambiguous = Set.new()
     for scope in c.scopes {
-        if scope.class != NO_CLASS {
-            continue
-        }
+        let is_class = scope.class != NO_CLASS
         for key in scope.names.keys_view() {
             let id = scope.names.lookup(key) ?? 0u32
-            if !c.symbols[id.to_u64()].is_public {
+            let sym = c.symbols[id.to_u64()]
+            if !sym.is_public || (is_class && !sym.is_enum_member) {
                 continue
             }
             if c.publics.contains(key) {
@@ -671,22 +671,47 @@ fn Compiler.module_slot(mut c: Compiler, ty: VbaArrayElemKind) -> Place {
     .Global { slot: bank.next.to_u16() }
 }
 
+/// Resolves `As String * N` or `As String * ConstName` to a validated UTF-16 unit length.
+fn Compiler.resolve_fixed_len(mut c: Compiler, ty: TypeRef, span: Span) -> u32 {
+    if ty.fixed_len > 0u32 {
+        return ty.fixed_len
+    }
+    if ty.fixed_len_name.is_empty() {
+        return 0u32
+    }
+    let key = ascii_lower(ty.fixed_len_name)
+    if c.named_const(key) is .Some(.Ok(cv)) {
+        if vba_clng(cv) is .Ok(n) && n >= 1i32 && n <= 65535i32 {
+            return n.to_u32()
+        }
+        c.invalid("VB2002", "fixed-length string size '${ty.fixed_len_name}' must be between 1 and 65535", span)
+        return 0u32
+    }
+    c.invalid("VB2121", "constant '${ty.fixed_len_name}' is not defined for fixed-length string", span)
+    0u32
+}
+
 /// A module-level or `Static` variable with its storage, or `.None` after a report.
 fn Compiler.module_variable(mut c: Compiler, m: Module, d: VarDecl, ty: VbaArrayElemKind, class: u16) -> Option<Variable> {
     let dims: Vec<Bounds> = []
     if d.shape is .Scalar {
+        let fixed_len = c.resolve_fixed_len(d.ty, d.span)
         let place = c.module_slot(ty)
         let new_prog_id = NO_PROG_ID
         if ty == .Udt && place is .Global { slot } {
             c.global_udts.push((slot, class))
-        } else if ty == .Str && d.ty.fixed_len > 0u32 && place is .Global { slot } {
-            c.global_fixed_strs.push((slot, d.ty.fixed_len))
+        } else if ty == .Udt && place is .Field { field } {
+            c.classes[c.class.to_u64()].udt_fields.push((field, class))
+        } else if ty == .Str && fixed_len > 0u32 && place is .Global { slot } {
+            c.global_fixed_strs.push((slot, fixed_len))
+        } else if ty == .Str && fixed_len > 0u32 && place is .Field { field } {
+            c.classes[c.class.to_u64()].fixed_str_fields.push((field, fixed_len))
         } else if d.ty.is_new && class == NO_CLASS {
             if c.profile.resolve_typelib_creatable(d.ty.class_name) is .Some(qualified) {
                 new_prog_id = c.string_const(qualified)
             }
         }
-        return .Some(Variable { ty, place, class, is_new: d.ty.is_new, fixed_len: d.ty.fixed_len, new_prog_id })
+        return .Some(Variable { ty, place, class, is_new: d.ty.is_new, fixed_len, new_prog_id })
     }
     if d.shape is .FixedArray { dims: wanted } {
         let .Some(bounds) = c.array_bounds(m, d, wanted.view_of()) else { return .None }
@@ -976,7 +1001,11 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
                 if !is_hidden {
                     let cidx = c.consts.len().to_u32()
                     c.consts.push(ConstSlot { module: i.to_u32(), decl: 0, state: .Done, value: .Long(val) })
+                    let before = c.symbols.len()
                     c.add_symbol(mem.name, en.is_public, .Const { index: cidx }, "VB2104", "declaration of enum member", mem.span)
+                    if c.symbols.len() > before {
+                        c.symbols[before].is_enum_member = true
+                    }
                 }
             }
         }
@@ -1015,13 +1044,14 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
                         }
                     },
                 }
+                let fixed_len = c.resolve_fixed_len(f.ty, f.span)
                 fields.push(UdtFieldInfo {
                     name: f.name.clone(),
                     ty: fty,
                     udt_id: if fty == .Udt { fclass } else { NO_CLASS },
                     dims: move dims,
                     is_dynamic_array: is_dyn,
-                    fixed_len: f.ty.fixed_len,
+                    fixed_len,
                 })
             }
             c.udts[udt_cursor].fields = move fields

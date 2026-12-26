@@ -1547,16 +1547,35 @@ fn Compiler.bind_with(mut c: Compiler, m: Module, object: u32, body: [u32], end_
         },
         _ => .None,
     }
-    c.use_fresh_registers()
+    let pinned_udt_elem = false
+    if with_var.is_none() {
+        if m.exprs[object.to_u64()].kind is .Call { name, args } && !args.is_empty() {
+            if c.indexed_variable(name) is .Some(v) && v.is_array() && v.ty == .Udt && v.class != NO_CLASS {
+                c.use_fresh_registers()
+                let item = ItemChain { v: c.shadowed(name, v), name: name.clone(), groups: [args.clone()] }
+                if c.bind_item_ref(m, item, m.exprs[object.to_u64()].span) is .Some(elem_ref) {
+                    let rbank = c.banks.get(.Ref)
+                    c.banks.set(.Ref, Bank { base: elem_ref.to_u32() + 1u32, ..rbank })
+                    with_var = .Some(Variable { ty: .Udt, place: .Ref { reg: elem_ref }, class: v.class })
+                    pinned_udt_elem = true
+                }
+            }
+        }
+    }
+    if !pinned_udt_elem {
+        c.use_fresh_registers()
+    }
     let reg = c.temp(.Var)
     if with_var.is_none() {
         c.nothing_regs.push(reg)
     }
     let target = Value { ty: .Variant, reg }
-    if c.bind_expr(m, object, .None) is .Some(v) {
-        let boxed = c.convert(v, .Variant, .Some(target))
-        c.emit_move(target, boxed)
-        target = Value { ty: if v.ty == .Object { .Object } else { .Variant }, reg, class: v.class }
+    if !pinned_udt_elem {
+        if c.bind_expr(m, object, .None) is .Some(v) {
+            let boxed = c.convert(v, .Variant, .Some(target))
+            c.emit_move(target, boxed)
+            target = Value { ty: if v.ty == .Object { .Object } else { .Variant }, reg, class: v.class }
+        }
     }
     let bank = c.banks.get(.Var)
     c.banks.set(.Var, Bank { base: reg.to_u32() + 1u32, ..bank })

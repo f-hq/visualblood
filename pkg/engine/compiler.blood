@@ -1104,6 +1104,9 @@ fn Compiler.bind_name(mut c: Compiler, m: Module, name: str, want: Option<Value>
         }
         return c.bind_library_value(m, target, name, [], want, span)
     }
+    if c.find_symbol(key).is_none() && c.doc_host_call_name(key) is .Some(doc_name) {
+        return c.bind_late(m, .Value { v: c.bind_host_root(doc_name) }, name, [], .Get, .None)
+    }
     if c.find_or_declare(name) is .Some(v) {
         return c.read_variable(v, name, want, span)
     }
@@ -1745,7 +1748,8 @@ fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, param: ParamSig) -
                 }
             }
             if c.udt_chain(m, id) is .Some(chain) && chain.trailing.is_empty() {
-                if chain.leaf_is_array && (param.is_array && chain.leaf_ty == param.ty || param.ty == .Variant) {
+                let udt_match = if param.ty == .Udt { chain.leaf_udt_id == param.class } else { true }
+                if chain.leaf_is_array && ((param.is_array && chain.leaf_ty == param.ty && udt_match) || param.ty == .Variant) {
                     let .Some(root) = c.udt_chain_root(m, UdtChain {
                         root_var: chain.root_var,
                         root_name: chain.root_name,
@@ -1970,6 +1974,7 @@ fn Compiler.declare_local(mut c: Compiler, m: Module, d: VarDecl, is_static: boo
     }
     let v = match d.shape {
         .Scalar => {
+            let fixed_len = c.resolve_fixed_len(d.ty, d.span)
             let reg = c.new_slot(bank_of(ty))
             if ty == .Object {
                 c.nothing_regs.push(reg)
@@ -1985,8 +1990,8 @@ fn Compiler.declare_local(mut c: Compiler, m: Module, d: VarDecl, is_static: boo
                 c.date_regs.push(reg)
             } else if ty == .Udt {
                 c.udt_regs.push((reg, class))
-            } else if ty == .Str && d.ty.fixed_len > 0u32 {
-                c.fixed_str_regs.push((reg, d.ty.fixed_len))
+            } else if ty == .Str && fixed_len > 0u32 {
+                c.fixed_str_regs.push((reg, fixed_len))
             }
             let new_prog_id = NO_PROG_ID
             if d.ty.is_new && class == NO_CLASS {
@@ -1994,7 +1999,7 @@ fn Compiler.declare_local(mut c: Compiler, m: Module, d: VarDecl, is_static: boo
                     new_prog_id = c.string_const(qualified)
                 }
             }
-            Variable { ty, place: .Reg { reg }, class, is_new: d.ty.is_new, fixed_len: d.ty.fixed_len, new_prog_id }
+            Variable { ty, place: .Reg { reg }, class, is_new: d.ty.is_new, fixed_len, new_prog_id }
         },
         .DynamicArray => Variable { is_new: d.ty.is_new, ..c.add_array(ty, class, []) },
         .FixedArray { dims } => {

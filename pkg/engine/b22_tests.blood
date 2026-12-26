@@ -187,3 +187,20 @@ test "b22: CDec returns exact 96-bit Decimal with VarType 14" {
     let src = "Sub Main()\n  Dim d, big, e, t\n  d = CDec(\"123.45\")\n  Debug.Print CStr(d) & \"|\" & TypeName(d) & \"|\" & VarType(d)\n  Debug.Print CStr(CDec(\"0.1\") + CDec(\"0.2\"))\n  big = CDec(\"12345678901234567890.12345678\")\n  Debug.Print CStr(big)\n  e = CDec(Empty)\n  t = CDec(True)\n  Debug.Print CStr(e) & \"|\" & VarType(e) & \"|\" & CStr(t) & \"|\" & VarType(t)\n  On Error Resume Next\n  Err.Clear\n  d = CDec(Null)\n  Debug.Print Err.Number\n  Err.Clear\n  d = CDec(\"abc\")\n  Debug.Print Err.Number\nEnd Sub\n"
     assert b22_run(src) == "123.45|Decimal|14\n0.3\n12345678901234567890.12345678\n0|14|-1|14\n94\n13\n"
 }
+
+test "b22: class UDT field, class Public Enum, With UDT array ByRef, String * Const, and VBA.Enum type" {
+    let cls = "Attribute VB_Name = \"Holder\"\nOption Explicit\nPublic Enum LogMode\n  ModeLocal = 1\n  ModeExternal = 2\nEnd Enum\nPrivate Type StateRec\n  Count As Long\n  Tag As String * 4\nEnd Type\nPrivate mState As StateRec\nPrivate mMode As LogMode\nPublic Sub Init(ByVal m As LogMode)\n  mState.Count = 42\n  mState.Tag = \"hi\"\n  mMode = m\nEnd Sub\nPublic Function Summary() As String\n  Summary = mState.Count & \"|\" & Len(mState.Tag) & \"|\" & Trim(mState.Tag) & \"|\" & mMode\nEnd Function\n"
+    let main_src = "Option Explicit\nConst MAX_LEN = 5\nType Daily\n  Score As Long\nEnd Type\nType Days\n  Period(1 To 2) As Daily\nEnd Type\nSub Bump(Periods() As Daily, ByVal n As Long)\n  Periods(n).Score = Periods(n).Score + 10\nEnd Sub\nFunction StyleNum(Optional ByVal s As VBA.VbMsgBoxStyle = VBA.VbMsgBoxStyle.vbExclamation) As Long\n  StyleNum = s\nEnd Function\nSub Main()\n  Dim c As New Holder\n  c.Init ModeExternal\n  Dim Day(1 To 2) As Days\n  With Day(2)\n    Dim p() As Daily\n    p = .Period\n    p(1).Score = 7\n    .Period = p\n    Bump .Period, 1\n    p = .Period\n    Dim got As Long\n    got = p(1).Score\n  End With\n  Dim fixed As String * MAX_LEN\n  fixed = \"abc\"\n  Debug.Print c.Summary() & \"|\" & got & \"|\" & Len(fixed) & \"|\" & StyleNum()\nEnd Sub\n"
+    let mods: [ModuleSource; 2] = [
+        ModuleSource { label: "Holder.cls", kind: .Class, bytes: std.bytes.of_str(cls) },
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main_src) },
+    ]
+    let .Ok(vp) = compile_project(mods, Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => assert output == "42|4|hi|2|17|5|48\n",
+        .Failed { .. } => assert false,
+    }
+}

@@ -124,6 +124,28 @@ priv fn check_array(prog: Program, proc: ProcCode, line: u32, array: ArrayId, mu
     }
 }
 
+priv fn check_udt_root(prog: Program, proc: ProcCode, line: u32, root: ArrayId, mut diags: Vec<Diagnostic>) {
+    match root.scope {
+        .Local => check_in_bank(prog.module_name, proc, line, .Var, root.index, mut diags),
+        .Reference => check_in_bank(prog.module_name, proc, line, .Ref, root.index, mut diags),
+        .Global => check_global(prog, proc, line, root.index, .Udt, mut diags),
+        .Field => {
+            let c = proc.class.to_u64()
+            let f = root.index.to_u64()
+            let ok = c < prog.classes.len() && f < prog.classes[c].fields.len() &&
+                (prog.classes[c].fields[f] == .Udt || prog.classes[c].fields[f] == .Variant)
+            if !ok {
+                diags.push(verify_diag(
+                    prog.module_name,
+                    line,
+                    "VB3018",
+                    "procedure '${proc.name}': class ${proc.class} has no UDT field ${root.index}",
+                ))
+            }
+        },
+    }
+}
+
 /// Checks `count` Long registers from `first` on.
 priv fn check_longs(prog: Program, proc: ProcCode, line: u32, first: u16, count: u64, mut diags: Vec<Diagnostic>) {
     if count == 0 || count > 2 * MAX_RANK || first.to_u64() + count > proc.num_long_regs.to_u64() {
@@ -512,13 +534,13 @@ priv fn check_instr(
         },
         .LoadUdtPath { dst, root, arg_start, depth, ty } => {
             check_in_bank(mod_name, proc, line, bank_of(ty), dst, mut diags)
-            check_array(prog, proc, line, root, mut diags)
+            check_udt_root(prog, proc, line, root, mut diags)
             if arg_start.to_u64() + depth.to_u64() > proc.call_arg_regs.len() {
                 diags.push(verify_diag(mod_name, line, "VB3008", "procedure '$name': UDT path exceeds call_arg_regs length ${proc.call_arg_regs.len()}"))
             }
         },
         .StoreUdtPath { root, arg_start, depth, src, ty } => {
-            check_array(prog, proc, line, root, mut diags)
+            check_udt_root(prog, proc, line, root, mut diags)
             check_in_bank(mod_name, proc, line, bank_of(ty), src, mut diags)
             if arg_start.to_u64() + depth.to_u64() > proc.call_arg_regs.len() {
                 diags.push(verify_diag(mod_name, line, "VB3008", "procedure '$name': UDT path exceeds call_arg_regs length ${proc.call_arg_regs.len()}"))
@@ -526,14 +548,14 @@ priv fn check_instr(
         },
         .LoadUdtElem { dst, root, arg_start, depth, index, rank, ty } => {
             check_in_bank(mod_name, proc, line, bank_of(ty), dst, mut diags)
-            check_array(prog, proc, line, root, mut diags)
+            check_udt_root(prog, proc, line, root, mut diags)
             check_longs(prog, proc, line, index, rank.to_u64(), mut diags)
             if arg_start.to_u64() + depth.to_u64() > proc.call_arg_regs.len() {
                 diags.push(verify_diag(mod_name, line, "VB3008", "procedure '$name': UDT path exceeds call_arg_regs length ${proc.call_arg_regs.len()}"))
             }
         },
         .StoreUdtElem { root, arg_start, depth, index, rank, src, ty } => {
-            check_array(prog, proc, line, root, mut diags)
+            check_udt_root(prog, proc, line, root, mut diags)
             check_longs(prog, proc, line, index, rank.to_u64(), mut diags)
             check_in_bank(mod_name, proc, line, bank_of(ty), src, mut diags)
             if arg_start.to_u64() + depth.to_u64() > proc.call_arg_regs.len() {
@@ -984,6 +1006,12 @@ priv fn check_classes(prog: Program, mut diags: Vec<Diagnostic>) {
         }
         for field in class.event_fields {
             ok = ok && field.to_u64() < class.fields.len() && class.fields[field.to_u64()] == .Object
+        }
+        for pair in class.udt_fields {
+            ok = ok && pair.0.to_u64() < class.fields.len() && class.fields[pair.0.to_u64()] == .Udt && pair.1.to_u64() < prog.udts.len()
+        }
+        for pair in class.fixed_str_fields {
+            ok = ok && pair.0.to_u64() < class.fields.len() && class.fields[pair.0.to_u64()] == .Str && pair.1 >= 1u32 && pair.1 <= 65535u32
         }
         if !ok {
             diags.push(verify_diag(prog.module_name, 1u32, "VB3017", "class '${class.name}' has a bad member table"))
