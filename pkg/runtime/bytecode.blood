@@ -145,6 +145,9 @@ fn BuiltinCall.bank(call: BuiltinCall, i: u64) -> TextBank {
 
 /// Compact typed-register instruction.
 /// Call arguments are stored in `ProcCode.call_arg_regs[arg_start .. arg_start + arg_count]`.
+const NO_ARG_NAMES: u32 = 0xFFFF_FFFFu32
+const POSITIONAL_ARG: u16 = 0xFFFFu16
+
 @derive(Copy, Eq, Show)
 pub enum Instr {
     ConstLong { dst: u16, val: i32 },
@@ -297,7 +300,8 @@ pub enum Instr {
     /// Late-bound access to member `name` of the program's member names. Arguments are
     /// Ref registers listed in `call_arg_regs`; the last one is the new value for Let
     /// and Set. `dst` is a Var register, used for Get.
-    CallMember { obj: u16, name: u16, mode: MemberMode, arg_count: u8, dst: u16, arg_start: u32, iface: u16 = NO_CLASS },
+    /// Calls a member found at runtime; `named_start` indexes `Program.arg_names` or is `NO_ARG_NAMES`.
+    CallMember { obj: u16, name: u16, mode: MemberMode, arg_count: u8, dst: u16, arg_start: u32, iface: u16 = NO_CLASS, named_start: u32 = NO_ARG_NAMES },
     /// Puts an enumerator for the object in `src` into `dst`.
     ForEachStart { dst: u16, src: u16 },
     /// Puts an enumerator for an array into `dst`, which locks the array.
@@ -364,6 +368,11 @@ pub enum Instr {
     PrintStr { src: u16 },
     PrintLong { src: u16 },
     PrintVar { src: u16 },
+    PrintRaw { src: u16 },
+    PrintVarRaw { src: u16 },
+    PrintZone,
+    PrintSpc { count: u16 },
+    PrintTab { col: u16 },
     ReturnVoid,
     ReturnLong { src: u16 },
     ReturnBool { src: u16 },
@@ -457,6 +466,8 @@ pub struct ProcCode {
     pub nothing_regs: Vec<u16> = [],
     /// Value of each left-out parameter, for one that is Optional.
     pub param_defaults: Vec<Option<VbaValue>> = [],
+    /// Member-name indices for each parameter (used by late-bound named arguments).
+    pub param_names: Vec<u16> = [],
     /// Var registers of type Single, which start as 0.
     pub single_regs: Vec<u16> = [],
     /// Var registers of type LongLong, which start as 0.
@@ -612,6 +623,8 @@ pub struct Program {
     pub udts: Vec<UdtInfo> = [],
     /// Names that late-bound calls use. No two differ only by case.
     pub member_names: Vec<str> = [],
+    /// Flat table of `member_names` indices for late-bound named arguments (`POSITIONAL_ARG` for positional).
+    pub arg_names: Vec<u16> = [],
     /// Registers and arrays of the module-level variables. It has no code to run.
     pub globals: Option<ProcCode> = .None,
     /// Global names that the program asks its host for.

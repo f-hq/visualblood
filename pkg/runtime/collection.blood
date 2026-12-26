@@ -230,8 +230,41 @@ priv fn Vm.remove_item(mut vm: Vm, object: u64, index: VbaValue) -> Result<(), F
     .Ok(())
 }
 
+/// Reorders late-bound `values` according to `named_start` in `prog.arg_names` and the
+/// target parameter names (`expected_names`). Fills omitted slots with `MISSING`.
+priv fn reorder_named_values(prog: Program, expected_names: [str], values: [VbaValue], named_start: u32) -> Result<Vec<VbaValue>, Fault> {
+    let base = named_start.to_u64()
+    let slots: Vec<Option<VbaValue>> = []
+    for i in 0..values.len {
+        let name_id = prog.arg_names[base + i]
+        if name_id == POSITIONAL_ARG {
+            slots.push(.Some(values[i].clone()))
+        } else {
+            let wanted = prog.member_names[name_id.to_u64()]
+            let at = expected_names.len
+            for j in 0..expected_names.len {
+                if ascii_eq_ignore_case(expected_names[j], wanted) {
+                    at = j
+                }
+            }
+            if at == expected_names.len || (at < slots.len() && slots[at].is_some()) {
+                return .Err(numbered_fault(448i32))
+            }
+            for _ in slots.len()..at + 1 {
+                slots.push(.None)
+            }
+            slots[at] = .Some(values[i].clone())
+        }
+    }
+    let out: Vec<VbaValue> = Vec.with_capacity(slots.len())
+    for s in move slots {
+        out.push(if s is .Some(v) { move v } else { MISSING.clone() })
+    }
+    .Ok(move out)
+}
+
 /// Runs a member of a collection. The arguments are references of the current frame.
-fn Vm.call_collection(mut vm: Vm, prog: Program, object: u64, name: u16, mode: MemberMode, args: [u16], dst: u16) -> Result<(), Fault> {
+fn Vm.call_collection(mut vm: Vm, prog: Program, object: u64, name: u16, mode: MemberMode, args: [u16], dst: u16, named_start: u32) -> Result<(), Fault> {
     let b = vm.frames[vm.top].bases
     let class = prog.classes[vm.objects[object].class.to_u64()]
     let is_put = mode == .Let || mode == .Set
@@ -241,33 +274,43 @@ fn Vm.call_collection(mut vm: Vm, prog: Program, object: u64, name: u16, mode: M
         let has_index = op == .Item && args.len > 1
         return .Err(numbered_fault(if has_index { 451i32 } else { 438i32 }))
     }
-    let values: Vec<VbaValue> = Vec.with_capacity(args.len)
+    let raw_values: Vec<VbaValue> = Vec.with_capacity(args.len)
     for reg in args {
-        values.push(vm.load_ref(vm.refs[b.refs + reg.to_u64()])?)
+        raw_values.push(vm.load_ref(vm.refs[b.refs + reg.to_u64()])?)
+    }
+    let values: Vec<VbaValue> = if named_start != NO_ARG_NAMES {
+        let expected: [str] = match op {
+            .Add => ["item", "key", "before", "after"],
+            .Item | .Remove => ["index"],
+            _ => [],
+        }
+        reorder_named_values(prog, expected, raw_values.view_of(), named_start)?
+    } else {
+        move raw_values
     }
     let result: VbaValue = .Empty
     match op {
         .Add => {
-            if args.len == 0 || args.len > 4 || values[0] == MISSING {
+            if values.len() == 0 || values.len() > 4 || values[0] == MISSING {
                 return .Err(numbered_fault(450i32))
             }
             vm.add_item(object, values.view_of())?
         },
         .Count => {
-            if args.len > 0 {
+            if values.len() > 0 {
                 return .Err(numbered_fault(451i32))
             }
             result = .Long(vm.objects[object].items.items.len().to_i32())
         },
         .Item => {
-            if args.len != 1 {
+            if values.len() != 1 {
                 return .Err(numbered_fault(450i32))
             }
             let at = vm.find_item(object, values[0])?
             result = vm.objects[object].items.items[at].value.clone()
         },
         .Remove => {
-            if args.len != 1 {
+            if values.len() != 1 {
                 return .Err(numbered_fault(450i32))
             }
             vm.remove_item(object, values[0])?

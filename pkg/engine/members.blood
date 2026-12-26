@@ -789,15 +789,29 @@ priv fn Compiler.bind_late_iface(
     let owner: Option<Value> = .None
     let t = c.receiver_type(m, object)
     let slots: Vec<Option<u32>> = []
+    let named_ids: Vec<u16> = []
+    let has_named = false
     if t.ty == .Object && c.is_collection(t.class) {
         let .Some(ordered) = c.order_collection_args(m, name, args) else { return .None }
         slots = move ordered
     } else {
         for arg in args {
-            slots.push(.Some(arg))
+            let expr = m.exprs[arg.to_u64()]
+            if expr.kind is .NamedArg { name: wanted, value: inner } {
+                has_named = true
+                named_ids.push(c.member_name(wanted))
+                slots.push(.Some(inner))
+            } else {
+                if has_named {
+                    c.invalid("VB2105", "an argument without a name cannot follow one with a name", expr.span)
+                    return .None
+                }
+                named_ids.push(POSITIONAL_ARG)
+                slots.push(.Some(arg))
+            }
         }
     }
-    if mode == .Set {
+    if owner.is_none() && mode == .Set {
         owner = c.bind_receiver(m, object)
         if owner.is_none() {
             return .None
@@ -838,9 +852,16 @@ priv fn Compiler.bind_late_iface(
     for reg in regs {
         c.call_arg_regs.push(reg)
     }
+    let named_start: u32 = NO_ARG_NAMES
+    if has_named {
+        named_start = c.arg_names.len().to_u32()
+        for nid in named_ids {
+            c.arg_names.push(nid)
+        }
+    }
     let dst = c.temp(.Var)
     let member = if name.is_empty() { DEFAULT_NAME } else { c.member_name(name) }
-    c.emit(.CallMember { obj: found.reg, name: member, mode, arg_count: regs.len().to_u8(), dst, arg_start: start, iface })
+    c.emit(.CallMember { obj: found.reg, name: member, mode, arg_count: regs.len().to_u8(), dst, arg_start: start, iface, named_start })
     .Some(Value { ty: .Variant, reg: dst })
 }
 

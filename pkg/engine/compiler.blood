@@ -190,6 +190,7 @@ struct Compiler {
     has_host: bool,
     member_names: Vec<str>,
     member_ids: Map<str, u16>,
+    arg_names: Vec<u16>,
     global_banks: Banks,
     global_arrays: Vec<ArrayDecl>,
     global_objects: Vec<u16>,
@@ -1609,7 +1610,12 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
         .Assign { name, value } => c.bind_assign(m, name, value, span),
         .AssignElem { name, index, value } => c.bind_elem_assign(m, name, index, value, span),
         .MidAssign { target, start, length, value } => c.bind_mid_assign(m, target, start, length, value, span),
-        .DebugPrint { value } => c.bind_print(m, value),
+        .DebugPrint { items } => c.bind_print(m, items.view_of()),
+        .DebugAssert { expr } => {
+            if c.bind_expr(m, expr, .None) is .Some(v) {
+                let _ = c.truth(c.plain(m, expr, v, .Operand), .None)
+            }
+        },
         .If { arms, else_body } => c.bind_if(m, arms.view_of(), else_body.view_of()),
         .For { var_name, from, to, step, body, end_line } => {
             c.bind_for(m, var_name, from, to, step, body.view_of(), end_line, span)
@@ -1811,23 +1817,66 @@ fn Compiler.bind_err_raise(mut c: Compiler, m: Module, number: u32, source: Opti
     c.emit(.ErrRaise { number: n.reg, source: texts[0], description: texts[1] })
 }
 
-fn Compiler.bind_print(mut c: Compiler, m: Module, value: Option<u32>) {
-    let .Some(id) = value else {
+fn Compiler.bind_print(mut c: Compiler, m: Module, items: [PrintItem]) {
+    if items.len == 0 {
         let empty = c.emit_str("", .None)
         c.emit(.PrintStr { src: empty.reg })
         return
     }
-    c.keeps_order = c.keeps_order + 1u32
-    let bound = c.bind_expr(m, id, .None)
-    c.keeps_order = c.keeps_order - 1u32
-    let .Some(v) = bound else { return }
-    match v.ty {
-        .Integer | .Long => c.emit(.PrintLong { src: v.reg }),
-        .Variant | .Object => c.emit(.PrintVar { src: c.plain(m, id, v, .Operand).reg }),
-        _ => {
-            let text = c.convert(v, .Str, .None)
-            c.emit(.PrintStr { src: text.reg })
-        },
+    if items.len == 1 && items[0].kind == .Value && items[0].sep == .Newline {
+        let .Some(id) = items[0].expr else {
+            let empty = c.emit_str("", .None)
+            c.emit(.PrintStr { src: empty.reg })
+            return
+        }
+        c.keeps_order = c.keeps_order + 1u32
+        let bound = c.bind_expr(m, id, .None)
+        c.keeps_order = c.keeps_order - 1u32
+        let .Some(v) = bound else { return }
+        match v.ty {
+            .Integer | .Long => c.emit(.PrintLong { src: v.reg }),
+            .Variant | .Object => c.emit(.PrintVar { src: c.plain(m, id, v, .Operand).reg }),
+            _ => {
+                let text = c.convert(v, .Str, .None)
+                c.emit(.PrintStr { src: text.reg })
+            },
+        }
+        return
+    }
+    let last_sep: PrintSep = .Newline
+    for item in items {
+        last_sep = item.sep
+        if item.expr is .Some(id) {
+            c.keeps_order = c.keeps_order + 1u32
+            let bound = c.bind_expr(m, id, .None)
+            c.keeps_order = c.keeps_order - 1u32
+            if bound is .Some(v) {
+                match item.kind {
+                    .Spc => {
+                        let count = c.convert(c.plain(m, id, v, .Operand), .Long, .None)
+                        c.emit(.PrintSpc { count: count.reg })
+                    },
+                    .Tab => {
+                        let col = c.convert(c.plain(m, id, v, .Operand), .Long, .None)
+                        c.emit(.PrintTab { col: col.reg })
+                    },
+                    .Value => match v.ty {
+                        .Variant | .Object => c.emit(.PrintVarRaw { src: c.plain(m, id, v, .Operand).reg }),
+                        _ => {
+                            let text = c.convert(v, .Str, .None)
+                            c.emit(.PrintRaw { src: text.reg })
+                        },
+                    },
+                }
+            }
+        }
+        if item.sep == .Zone {
+            c.emit(.PrintZone)
+        }
+    }
+    if last_sep == .Newline {
+        let empty = c.emit_str("", .None)
+        c.emit(.PrintStr { src: empty.reg })
     }
 }
 
@@ -2586,11 +2635,13 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
     let param_kinds: Vec<RegKind> = []
     let param_types: Vec<ParamType> = []
     let param_defaults: Vec<Option<VbaValue>> = []
+    let param_names: Vec<u16> = []
     if c.class != NO_CLASS {
         let _ = c.new_slot(.Var)
         param_kinds.push(.Var)
         param_types.push(ParamType { ty: .Object, class: c.class })
         param_defaults.push(.None)
+        param_names.push(POSITIONAL_ARG)
     }
     for i in 0..proc.params.len() {
         let param = proc.params[i]
@@ -2602,6 +2653,7 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
         param_kinds.push(kind)
         let default: Option<VbaValue> = if sig.is_optional { .Some(c.left_out_value(proc_id, i)) } else { .None }
         param_defaults.push(move default)
+        param_names.push(if c.class != NO_CLASS { c.member_name(param.name) } else { POSITIONAL_ARG })
         param_types.push(ParamType { ty: if sig.is_array { .Variant } else { sig.ty }, class: if sig.is_array { NO_CLASS } else { sig.class } })
         let reg = c.new_slot(kind)
         let place: Place = if sig.by_ref { .Ref { reg } } else { .Reg { reg } }
@@ -2674,6 +2726,7 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
         class: c.class,
         param_types: move param_types,
         param_defaults: move param_defaults,
+        param_names: move param_names,
         single_regs: std.mem.take(mut c.single_regs),
         nothing_regs: std.mem.take(mut c.nothing_regs),
         long_long_regs: std.mem.take(mut c.long_long_regs),
@@ -2740,6 +2793,7 @@ priv fn new_compiler() -> Compiler {
         has_host: false,
         member_names: [],
         member_ids: Map.new(),
+        arg_names: [],
         global_banks: Banks.new(),
         global_arrays: [],
         global_objects: [],
@@ -2895,7 +2949,7 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
         date_regs: std.mem.take(mut c.global_dates),
         udt_regs: std.mem.take(mut c.global_udts),
     }
-    let Compiler { diags, string_consts, classes, udts, member_names, used_roots, .. } = move c
+    let Compiler { diags, string_consts, classes, udts, member_names, arg_names, used_roots, .. } = move c
     if diags.len() > 0 {
         return .Err(move diags)
     }
@@ -2908,6 +2962,7 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
         classes: move classes,
         udts: move udts,
         member_names: move member_names,
+        arg_names: move arg_names,
         globals: .Some(move globals),
         host_roots: move used_roots,
         is_script: profile.is_script(),

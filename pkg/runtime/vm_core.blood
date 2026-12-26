@@ -343,6 +343,65 @@ fn Vm.print_line(mut vm: Vm, text: str) -> Result<(), Fault> {
     .Ok(())
 }
 
+fn Vm.print_raw(mut vm: Vm, text: str) -> Result<(), Fault> {
+    let max = vm.limits.max_output_bytes
+    let added = text.len()
+    if added > max || vm.output.len() > max - added {
+        return .Err(.Stop {
+            kind: .PolicyStop,
+            code: "VB5003",
+            message: "output exceeds limit of $max bytes",
+        })
+    }
+    vm.output.push(text)
+    .Ok(())
+}
+
+priv fn Vm.output_col(vm: Vm) -> u64 {
+    let n = vm.output.len()
+    let i = n
+    while i > 0 {
+        i = i - 1
+        if vm.output.byte(i) == 0x0Au8 {
+            return n - (i + 1)
+        }
+    }
+    n
+}
+
+fn Vm.print_spaces(mut vm: Vm, count: u64) -> Result<(), Fault> {
+    if count == 0 {
+        return .Ok(())
+    }
+    let max = vm.limits.max_output_bytes
+    if count > max || vm.output.len() > max - count {
+        return .Err(.Stop {
+            kind: .PolicyStop,
+            code: "VB5003",
+            message: "output exceeds limit of $max bytes",
+        })
+    }
+    vm.output.push(std.text.repeat(" ", count))
+    .Ok(())
+}
+
+fn Vm.print_zone(mut vm: Vm) -> Result<(), Fault> {
+    let col = vm.output_col()
+    let spaces = 14 - (col % 14)
+    vm.print_spaces(spaces)
+}
+
+fn Vm.print_tab(mut vm: Vm, target_1based: i32) -> Result<(), Fault> {
+    let target: u64 = if target_1based <= 1i32 { 0 } else { (target_1based - 1i32).to_u64() }
+    let col = vm.output_col()
+    if col > target {
+        vm.print_raw("\n")?
+        vm.print_spaces(target)
+    } else {
+        vm.print_spaces(target - col)
+    }
+}
+
 // ---- Typed slots --------------------------------------------------------
 
 /// Absolute slot of register `reg` of declared type `ty` in a frame.
@@ -1030,6 +1089,14 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             return vm.print_line(text)
         },
         .PrintVar { src } => return vm.print_value(src),
+        .PrintRaw { src } => return vm.print_text_raw(src),
+        .PrintVarRaw { src } => return vm.print_value_raw(src),
+        .PrintZone => return vm.print_zone(),
+        .PrintSpc { count } => {
+            let n = vm.longs[b.longs + count.to_u64()]
+            return vm.print_spaces(if n > 0i32 { n.to_u64() } else { 0 })
+        },
+        .PrintTab { col } => return vm.print_tab(vm.longs[b.longs + col.to_u64()]),
         _ => return vm.exec_object(prog, linked, instr),
     }
     .Ok(())

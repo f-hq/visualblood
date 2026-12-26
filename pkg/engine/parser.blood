@@ -1406,27 +1406,66 @@ fn Parser.parse_while(mut p: Parser) -> Option<u32> {
 
 fn Parser.parse_debug_stmt(mut p: Parser) -> Option<u32> {
     let start = p.span()
+    if p.is_word_at(2, "assert") {
+        p.advance()
+        p.advance()
+        p.advance()
+        let expr = p.parse_expr()?
+        return p.add_stmt(.DebugAssert { expr }, start)
+    }
     if !p.is_word_at(2, "print") {
-        p.unsupported("VB2905", "only Debug.Print is supported on Debug", start)
+        p.unsupported("VB2905", "only Debug.Print and Debug.Assert are supported on Debug", start)
         return .None
     }
     p.advance()
     p.advance()
     p.advance()
+    let items: Vec<PrintItem> = []
     // `Else` ends the statement inside a single-line If.
     if p.at_stmt_end() || p.is_word("else") {
-        return p.add_stmt(.DebugPrint { value: .None }, start)
+        return p.add_stmt(.DebugPrint { items: move items }, start)
     }
-    let value: Option<u32> = if p.kind() == .Semicolon || p.kind() == .Comma { .None } else { p.parse_expr() }
-    if p.kind() == .Semicolon || p.kind() == .Comma {
-        let span = p.span()
-        p.unsupported("VB2912", "Debug.Print lists are not supported yet", span)
-        return .None
+    loop {
+        if p.at_stmt_end() || p.is_word("else") {
+            break
+        }
+        let expr: Option<u32> = .None
+        let kind: PrintItemKind = .Value
+        if p.kind() != .Semicolon && p.kind() != .Comma {
+            if (p.is_word("spc") || p.is_word("tab")) && p.kind_at(1) == .LParen {
+                kind = if p.is_word("spc") { .Spc } else { .Tab }
+                p.advance()
+                p.advance()
+                expr = p.parse_expr()
+                if expr.is_none() {
+                    return .None
+                }
+                if !p.eat(.RParen) {
+                    p.expected("')'")
+                    return .None
+                }
+            } else {
+                expr = p.parse_expr()
+                if expr.is_none() {
+                    return .None
+                }
+            }
+        }
+        let sep: PrintSep = if p.kind() == .Semicolon {
+            p.advance()
+            .Adjacent
+        } else if p.kind() == .Comma {
+            p.advance()
+            .Zone
+        } else {
+            .Newline
+        }
+        items.push(PrintItem { expr, kind, sep })
+        if sep == .Newline {
+            break
+        }
     }
-    if value.is_none() {
-        return .None
-    }
-    p.add_stmt(.DebugPrint { value }, start)
+    p.add_stmt(.DebugPrint { items: move items }, start)
 }
 
 /// Token after the parentheses that follow the name at the cursor. `=`, `.` or

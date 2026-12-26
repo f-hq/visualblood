@@ -161,7 +161,7 @@ fn Vm.call_member(
     args: [u16],
     dst: u16,
 ) -> Result<(), Fault> {
-    vm.call_member_on(prog, linked, obj, name, mode, args, dst, NO_CLASS)
+    vm.call_member_on(prog, linked, obj, name, mode, args, dst, NO_CLASS, NO_ARG_NAMES)
 }
 
 fn Vm.call_member_on(
@@ -174,6 +174,7 @@ fn Vm.call_member_on(
     args: [u16],
     dst: u16,
     iface: u16,
+    named_start: u32,
 ) -> Result<(), Fault> {
     let is_again = std.mem.take(mut vm.frames[vm.top].is_redirected)
     let b = vm.frames[vm.top].bases
@@ -195,8 +196,11 @@ fn Vm.call_member_on(
     let object = vm.object_in(obj_at)?
     let r = ObjRef { index: object.to_u32(), generation: vm.objects[object].generation }
     match vm.objects[object].kind {
-        .Collection => return vm.call_collection(prog, object, wanted_name, mode, args, dst),
+        .Collection => return vm.call_collection(prog, object, wanted_name, mode, args, dst, named_start),
         .Host => {
+            if named_start != NO_ARG_NAMES {
+                return .Err(host_stop(.UnsupportedFeature, "VB4003", "the host does not support named arguments"))
+            }
             let member = if wanted_name == DEFAULT_NAME { "" } else { prog.member_names[name.to_u64()].clone() }
             return vm.call_host(object, member, mode, args, dst)
         },
@@ -268,21 +272,75 @@ fn Vm.call_member_on(
     // The new value of a Let or Set belongs to the last parameter.
     let given = args.len - (if is_put { 1 } else { 0 })
     let takes = wanted - (if is_put && wanted > 0 { 1 } else { 0 })
+    let ordered_args: Vec<Option<u16>> = []
+    if named_start != NO_ARG_NAMES {
+        if callee.param_names.len() < takes + 1 {
+            return .Err(numbered_fault(448i32))
+        }
+        let nbase = named_start.to_u64()
+        for i in 0..given {
+            let name_id = prog.arg_names[nbase + i]
+            if name_id == POSITIONAL_ARG {
+                ordered_args.push(.Some(args[i]))
+            } else {
+                let wanted_str = prog.member_names[name_id.to_u64()]
+                let at = takes
+                for j in 0..takes {
+                    let pname_id = callee.param_names[j + 1]
+                    if pname_id != POSITIONAL_ARG && ascii_eq_ignore_case(prog.member_names[pname_id.to_u64()], wanted_str) {
+                        at = j
+                    }
+                }
+                if at == takes || (at < ordered_args.len() && ordered_args[at].is_some()) {
+                    return .Err(numbered_fault(448i32))
+                }
+                for _ in ordered_args.len()..at + 1 {
+                    ordered_args.push(.None)
+                }
+                ordered_args[at] = .Some(args[i])
+            }
+        }
+        if ordered_args.len() > takes {
+            return .Err(numbered_fault(450i32))
+        }
+        for _ in ordered_args.len()..takes {
+            ordered_args.push(.None)
+        }
+    } else {
+        for i in 0..given {
+            ordered_args.push(.Some(args[i]))
+        }
+    }
     let is_short = false
-    for i in given..takes {
-        is_short = is_short || callee.param_defaults.len() <= i + 1 || callee.param_defaults[i + 1].is_none()
+    for i in 0..takes {
+        if i >= ordered_args.len() || ordered_args[i].is_none() {
+            is_short = is_short || callee.param_defaults.len() <= i + 1 || callee.param_defaults[i + 1].is_none()
+        }
     }
     if given > takes || is_short || (is_put && wanted == 0) {
         return .Err(numbered_fault(if args.len < wanted && !vm.is_script { 449i32 } else if wanted_name == DEFAULT_NAME { 13i32 } else { 450i32 }))
     }
-    for i in 0..args.len {
-        let at = if i < given { i + 1 } else { wanted }
+    for i in 0..takes {
+        if i < ordered_args.len() && ordered_args[i] is .Some(arg_reg) {
+            let at = i + 1
+            let param = callee.param_types[at]
+            if callee.param_kinds[at] != .Ref && param.ty != .Variant && param.ty != .Object {
+                let value = vm.refs[b.refs + arg_reg.to_u64()]
+                let v = vm.load_ref(value)?
+                if v is .Obj(_) {
+                    return vm.plain_argument(prog, linked, arg_reg, v, is_again)
+                }
+            }
+        }
+    }
+    if is_put {
+        let at = wanted
         let param = callee.param_types[at]
         if callee.param_kinds[at] != .Ref && param.ty != .Variant && param.ty != .Object {
-            let value = vm.refs[b.refs + args[i].to_u64()]
+            let value = vm.refs[b.refs + args[given].to_u64()]
             let v = vm.load_ref(value)?
             if v is .Obj(_) {
-                return vm.plain_argument(prog, linked, args[i], v, is_again)
+                return vm.plain_argument(prog, linked, args[given], v, is_again)
             }
         }
     }
@@ -294,12 +352,15 @@ fn Vm.call_member_on(
             continue
         }
         let default: Option<VbaValue> = if i + 1 < callee.param_defaults.len() { callee.param_defaults[i + 1].clone() } else { .None }
-        let is_left_out = i >= given || (default.is_some() && vm.load_ref(vm.refs[b.refs + args[i].to_u64()])? == MISSING)
+        let arg_opt: Option<u16> = if i < ordered_args.len() { ordered_args[i] } else { .None }
+        let is_left_out = arg_opt.is_none() || (default.is_some() && arg_opt is .Some(ar) && vm.load_ref(vm.refs[b.refs + ar.to_u64()])? == MISSING)
         if is_left_out && default is .Some(v) {
             sources.push(vm.add_spare(v.clone())?)
             made = true
+        } else if arg_opt is .Some(ar) {
+            sources.push(vm.refs[b.refs + ar.to_u64()])
         } else {
-            sources.push(vm.refs[b.refs + args[i].to_u64()])
+            return .Err(numbered_fault(449i32))
         }
     }
     vm.frames[vm.top].has_spares = false
