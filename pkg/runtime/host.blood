@@ -39,6 +39,7 @@ pub enum HostValue {
     Double(f64),
     Str(str),
     Obj(HostHandle),
+    Array(Vec<HostValue>),
     Nothing,
 }
 
@@ -143,22 +144,46 @@ fn Vm.ask_host(mut vm: Vm, move request: HostRequest, dst: u16) -> Result<(), Fa
 /// Finishes the instruction that left the request.
 fn Vm.accept_reply(mut vm: Vm, reply: Result<HostValue, HostError>) -> Result<(), Fault> {
     let at = vm.frames[vm.top].bases.vars + vm.host_dst.to_u64()
-    let v: VbaValue = match reply {
+    let v = match reply {
+        .Ok(val) => vm.host_to_vba_value(val, 0u32)?,
         .Err(e) => return .Err(host_fault(e)),
-        .Ok(.Empty) => .Empty,
-        .Ok(.Null) => .Null,
-        .Ok(.Bool(b)) => .Bool(b),
-        .Ok(.Byte(b)) => .Byte(b),
-        .Ok(.Integer(n)) => .Integer(n),
-        .Ok(.Long(n)) => .Long(n),
-        .Ok(.Currency(raw)) => .Currency(raw),
-        .Ok(.Date(d)) => .Date(d),
-        .Ok(.Double(x)) => .Double(x),
-        .Ok(.Str(s)) => .Str(s.clone()),
-        .Ok(.Nothing) => .Obj(NOTHING),
-        .Ok(.Obj(handle)) => .Obj(vm.host_object(handle)?),
     }
     vm.store_var(at, move v)
+}
+
+priv const MAX_HOST_ARRAY_DEPTH: u32 = 16u32
+
+priv fn Vm.host_to_vba_value(mut vm: Vm, hv: HostValue, depth: u32) -> Result<VbaValue, Fault> {
+    if depth > MAX_HOST_ARRAY_DEPTH {
+        return .Err(host_stop(.UnsupportedFeature, "VB4003", "host array nesting exceeds limit"))
+    }
+    match hv {
+        .Empty => .Ok(.Empty),
+        .Null => .Ok(.Null),
+        .Bool(b) => .Ok(.Bool(b)),
+        .Byte(b) => .Ok(.Byte(b)),
+        .Integer(n) => .Ok(.Integer(n)),
+        .Long(n) => .Ok(.Long(n)),
+        .Currency(raw) => .Ok(.Currency(raw)),
+        .Date(d) => .Ok(.Date(d)),
+        .Double(x) => .Ok(.Double(x)),
+        .Str(s) => .Ok(.Str(s.clone())),
+        .Nothing => .Ok(.Obj(NOTHING)),
+        .Obj(handle) => .Ok(.Obj(vm.host_object(handle)?)),
+        .Array(items) => {
+            let count = items.len()
+            let size = count * VALUE_BYTES
+            if size > 0 {
+                vm.reserve(size)?
+                vm.charge_bytes(size)
+            }
+            let elems: Vec<VbaValue> = Vec.with_capacity(count)
+            for item in items {
+                elems.push(vm.host_to_vba_value(item, depth + 1u32)?)
+            }
+            .Ok(.Arr(VbaArray.from_values(.Variant, move elems)))
+        },
+    }
 }
 
 /// The object of a handle. One handle has one object, so `Is` compares objects.
@@ -229,6 +254,13 @@ fn Vm.call_host_named(mut vm: Vm, prog: Program, object: u64, member: str, mode:
 }
 
 fn Vm.host_value(vm: Vm, v: VbaValue) -> Result<HostValue, Fault> {
+    vm.host_value_depth(v, 0u32)
+}
+
+priv fn Vm.host_value_depth(vm: Vm, v: VbaValue, depth: u32) -> Result<HostValue, Fault> {
+    if depth > MAX_HOST_ARRAY_DEPTH {
+        return .Err(host_stop(.UnsupportedFeature, "VB4003", "host array nesting exceeds limit"))
+    }
     match v {
         .Empty => .Ok(.Empty),
         .Null => .Ok(.Null),
@@ -240,7 +272,15 @@ fn Vm.host_value(vm: Vm, v: VbaValue) -> Result<HostValue, Fault> {
         .Date(d) => .Ok(.Date(d)),
         .Double(x) => .Ok(.Double(x)),
         .Single(x) => .Ok(.Double(x.to_f64())),
-        .Arr(_) | .Udt(_) => .Err(host_stop(.UnsupportedFeature, "VB4003", "an array or UDT cannot go to a host object yet")),
+        .Arr(a) => {
+            let count = a.item_len()
+            let out: Vec<HostValue> = Vec.with_capacity(count)
+            for i in 0..count {
+                out.push(vm.host_value_depth(a.get_item(i), depth + 1u32)?)
+            }
+            .Ok(.Array(move out))
+        },
+        .Udt(_) => .Err(host_stop(.UnsupportedFeature, "VB4003", "a UDT cannot go to a host object yet")),
         .LongLong(n) => match i64_to_i32_checked(n) {
             .Ok(small) => .Ok(.Long(small)),
             .Err(e) => .Err(vba_fault(e)),

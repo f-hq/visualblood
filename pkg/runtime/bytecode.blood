@@ -176,6 +176,8 @@ pub enum Instr {
     AndBool { dst: u16, lhs: u16, rhs: u16 },
     OrBool { dst: u16, lhs: u16, rhs: u16 },
     ConcatStr { dst: u16, lhs: u16, rhs: u16 },
+    /// Pads or truncates a string to exactly `len` UTF-16 code units (`String * N`).
+    FixStr { dst: u16, src: u16, len: u32 },
     CmpStr { op: BinaryOp, dst: u16, lhs: u16, rhs: u16, text_compare: bool = false },
     /// Comparison with a text of `string_consts`.
     CmpStrConst { op: BinaryOp, dst: u16, lhs: u16, const_id: u32, text_compare: bool = false },
@@ -320,6 +322,14 @@ pub enum Instr {
     /// Empties Var registers, which releases the objects that they hold.
     DropVars { first: u16, count: u16 },
 
+    /// `End` statement: cleanly halts execution keeping printed output.
+    EndRun,
+    /// `Stop` statement: halts execution in non-IDE runtime.
+    StopRun,
+    /// `GoSub label`: pushes return IP onto the frame's local GoSub stack and jumps.
+    GoSub { target: u32 },
+    /// `Return`: pops return IP from the frame's local GoSub stack and jumps.
+    GoSubReturn,
     /// Sets the frame's error mode. Like every `On Error`, it clears `Err`.
     SetHandler { mode: ErrorHandlerMode },
     /// `On Error GoTo -1`: leaves the active handler.
@@ -390,6 +400,7 @@ pub fn jump_target(instr: Instr) -> Option<u32> {
         .JumpUnlessLtImm { target, .. } | .JumpUnlessGtImm { target, .. } => .Some(target),
         .JumpUnlessEqImm { target, .. } | .JumpUnlessNeImm { target, .. } => .Some(target),
         .NextLong { target, .. } | .NextInteger { target, .. } | .ForEachNext { target, .. } => .Some(target),
+        .GoSub { target } => .Some(target),
         .SetHandler { mode: .GoToLabel { target_ip } } => .Some(target_ip),
         _ => .None,
     }
@@ -412,6 +423,7 @@ pub fn with_jump_target(instr: Instr, target: u32) -> Instr {
         .NextLong { counter, limit, step, .. } => .NextLong { counter, limit, step, target },
         .NextInteger { counter, limit, step, .. } => .NextInteger { counter, limit, step, target },
         .ForEachNext { dst, items, wants_object, .. } => .ForEachNext { dst, items, wants_object, target },
+        .GoSub { .. } => .GoSub { target },
         .SetHandler { mode: .GoToLabel { .. } } => .SetHandler { mode: .GoToLabel { target_ip: target } },
         _ => instr,
     }
@@ -476,6 +488,8 @@ pub struct ProcCode {
     pub byte_regs: Vec<u16> = [],
     pub currency_regs: Vec<u16> = [],
     pub date_regs: Vec<u16> = [],
+    /// Str registers initialized to `N` spaces (`String * N`).
+    pub fixed_str_regs: Vec<(u16, u32)> = [],
     /// Var registers of type UDT `(reg, udt_id)` initialized on frame entry.
     pub udt_regs: Vec<(u16, u16)> = [],
     /// Order in which variables release their objects. The rest follows.
@@ -601,6 +615,8 @@ pub struct UdtFieldInfo {
     /// Fixed array bounds when the field is a fixed array; empty for scalar or dynamic.
     pub dims: Vec<Bounds> = [],
     pub is_dynamic_array: bool = false,
+    /// Fixed-length string width (`String * N`), or `0` for variable-length strings.
+    pub fixed_len: u32 = 0u32,
 }
 
 /// Compiled layout of a `Type ... End Type` record.

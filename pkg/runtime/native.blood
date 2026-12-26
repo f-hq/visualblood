@@ -19,6 +19,8 @@ pub struct Native {
     lent: Vec<LentText>,
     /// Why the program stopped before its end.
     ended: Option<Diagnostic>,
+    /// True when `End` halted the program cleanly with exit 0.
+    ended_cleanly: bool = false,
     /// Whether something comes before the next instruction.
     pub busy: bool,
     /// Address of the last instruction that failed.
@@ -152,7 +154,7 @@ pub fn Native.next_frame(mut rt: Native, me: u64) -> Option<u32> {
         rt.stop_at_limit(rt.proc_at(rt.short_at), rt.line_at(rt.short_at))
     }
     loop {
-        if rt.ended.is_some() || rt.vm.top < me {
+        if rt.ended.is_some() || rt.ended_cleanly || rt.vm.top < me {
             rt.busy = true
             return .None
         }
@@ -364,6 +366,10 @@ priv fn Native.raise_in(mut rt: Native, id: u32, line: u32, fault: Fault) {
             rt.ended = .Some(uncaught_diag(rt.vp.program.label_of(id), line, p.err))
         },
         .Stop { kind, code, message } => rt.stop(id, line, kind, code, message),
+        .EndRun => {
+            rt.ended_cleanly = true
+            rt.busy = true
+        },
     }
 }
 
@@ -2212,4 +2218,54 @@ pub fn Native.raise_user(mut rt: Native, at: u32, number: i32, source: u16, desc
     let fault = rt.vm.raise_user(number, source, description)
     rt.raise(at, fault)
     true
+}
+
+/// Pads or truncates a string to exactly `len` UTF-16 code units (`String * N`).
+@inline(never)
+pub fn Native.fix_str(mut rt: Native, at: u32, dst: u16, src: u16, len: u32) -> bool {
+    rt.begin(at)
+    let text = vba_fixed_str(rt.vm.strs[rt.text_slot(src)], len)
+    let r = rt.vm.store_str(rt.text_slot(dst), move text)
+    rt.done(at, move r)
+}
+
+/// `End` statement: exits cleanly preserving printed output.
+@inline(never)
+pub fn Native.end_run(mut rt: Native, at: u32) -> bool {
+    rt.begin(at)
+    rt.ended_cleanly = true
+    rt.busy = true
+    true
+}
+
+/// `Stop` statement: halts execution.
+@inline(never)
+pub fn Native.stop_run(mut rt: Native, at: u32) -> bool {
+    rt.begin(at)
+    rt.raise(at, host_stop(.PolicyStop, "VB4000", "execution halted by Stop statement"))
+    true
+}
+
+/// `GoSub label`: pushes return address onto the frame's local stack and jumps.
+@inline(never)
+pub fn Native.gosub(mut rt: Native, at: u32, ret_at: u32, target: u32) {
+    rt.begin(at)
+    rt.vm.frames[rt.vm.top].gosub_stack.push(ret_at)
+    rt.vm.frames[rt.vm.top].ip = target
+    rt.busy = true
+}
+
+/// `Return`: pops return address from the frame's local stack and jumps, or raises Error 3.
+@inline(never)
+pub fn Native.gosub_return(mut rt: Native, at: u32) {
+    rt.begin(at)
+    let n = rt.vm.frames[rt.vm.top].gosub_stack.len()
+    if n == 0 {
+        rt.raise(at, vba_fault(VbaRuntimeErr.numbered(3i32)))
+        return
+    }
+    let ret_ip = rt.vm.frames[rt.vm.top].gosub_stack[n - 1]
+    rt.vm.frames[rt.vm.top].gosub_stack.truncate(n - 1)
+    rt.vm.frames[rt.vm.top].ip = ret_ip
+    rt.busy = true
 }

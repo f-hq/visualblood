@@ -42,7 +42,7 @@ FAILURES = (
     ("failure.overflow", 'Public Function F()\nDebug.Print "lost"\nF = 2147483647 + 1\nEnd Function\n', 4),
     ("failure.raise", 'Public Function F()\nErr.Raise 1234, "me", "Größe 血"\nEnd Function\n', 4),
     ("failure.limit", "Public Function F()\nDo\nLoop\nEnd Function\n", 5),
-    ("failure.unsupported", "Public Function F()\nGoSub Done\nEnd Function\n", 6),
+    ("failure.unsupported", "Public Function F()\nOpen \"a\" For Input As #1\nEnd Function\n", 6),
 )
 
 

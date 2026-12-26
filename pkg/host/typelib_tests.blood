@@ -26,6 +26,7 @@ priv fn format_hv(v: engine.HostValue) -> str {
         .Double(x) => "Dbl($x)",
         .Str(s) => "Str($s)",
         .Obj(h) => "Obj(${h.object_id})",
+        .Array(items) => "Arr([${format_hv_slice(items.view_of())}])",
         .Nothing => "Nothing",
     }
 }
@@ -53,9 +54,9 @@ impl engine.Host for NamedLogHost {
 
     fn host_roots(h: NamedLogHost) -> Vec<str> {
         if h.offers_vba {
-            ["ActiveDocument", "Selection", "Application", "Documents", "Scripting.Dictionary", "VBA"]
+            ["ActiveDocument", "Selection", "Application", "Documents", "ThisDocument", "BadEnum", "ErrEnum", "Scripting.Dictionary", "VBA"]
         } else {
-            ["ActiveDocument", "Selection", "Application", "Documents", "Scripting.Dictionary"]
+            ["ActiveDocument", "Selection", "Application", "Documents", "ThisDocument", "BadEnum", "ErrEnum", "Scripting.Dictionary"]
         }
     }
 
@@ -74,6 +75,18 @@ impl engine.Host for NamedLogHost {
         }
         if ascii_eq_ci(name, "Scripting.Dictionary") {
             return .Ok(engine.HostHandle { session_id: h.session_id, object_id: 5u32, generation: 1u32 })
+        }
+        if ascii_eq_ci(name, "ThisDocument") {
+            return .Ok(engine.HostHandle { session_id: h.session_id, object_id: 6u32, generation: 1u32 })
+        }
+        if ascii_eq_ci(name, "BadEnum") {
+            return .Ok(engine.HostHandle { session_id: h.session_id, object_id: 7u32, generation: 1u32 })
+        }
+        if ascii_eq_ci(name, "ErrEnum") {
+            return .Ok(engine.HostHandle { session_id: h.session_id, object_id: 8u32, generation: 1u32 })
+        }
+        if ascii_eq_ci(name, "Scripting.FileSystemObject") {
+            return .Err(.Denied { message: "root not permitted: Scripting.FileSystemObject" })
         }
         if h.offers_vba && ascii_eq_ci(name, "VBA") {
             return .Ok(engine.HostHandle { session_id: h.session_id, object_id: 9u32, generation: 1u32 })
@@ -111,7 +124,19 @@ impl engine.Host for NamedLogHost {
             if ascii_eq_ci(member, "MsgBox") {
                 return .Ok(.Long(6i32))
             }
+            if ascii_eq_ci(member, "InputBox") {
+                return .Ok(.Str("typed"))
+            }
             return .Err(.UnknownMember { name: member.clone() })
+        }
+        if receiver.object_id == 6u32 && ascii_eq_ci(member, "Name") {
+            return .Ok(.Str("this.docx"))
+        }
+        if receiver.object_id == 7u32 && ascii_eq_ci(member, "_NewEnum") {
+            return .Ok(.Long(99i32))
+        }
+        if receiver.object_id == 8u32 && ascii_eq_ci(member, "_NewEnum") {
+            return .Err(.VbaError { number: 438i32, message: "Object doesn't support this property or method" })
         }
         if receiver.object_id == 2u32 && ascii_eq_ci(member, "Find") {
             return .Ok(.Obj(engine.HostHandle { session_id: h.session_id, object_id: 20u32, generation: 1u32 }))
@@ -159,7 +184,7 @@ priv fn mock_typelibs() -> Vec<engine.TypeLibrary> {
     })
     let scripting = engine.TypeLibrary.from_compact(engine.TypeLibSpec {
         name: "Scripting",
-        types: "Dictionary",
+        types: "Dictionary,FileSystemObject",
     })
     [move word, move office, move scripting]
 }
@@ -283,6 +308,124 @@ test "host offering VBA answers Date, Date$, Now, Time, Time$, Timer, and MsgBox
         .Failed { diagnostics } => assert diagnostics[0].format() == "",
     }
     let (_, _) = session.close()
+}
+
+test "InputBox routes through Host with named args and denies with VB4001 standalone" {
+    let deny_src = "Option Explicit\nSub Main()\nOn Error Resume Next\nDim s As String\ns = InputBox(Prompt:=\"Name?\")\nDebug.Print \"escaped\"\nEnd Sub\n"
+    let .Ok(dvp) = engine.compile_buffer("Main.bas", std.bytes.of_str(deny_src), engine.Profile.default(), engine.Limits.default()) else {
+        assert false
+        return
+    }
+    match engine.run_main(dvp, engine.Limits.default()) {
+        .Failed { diagnostics } => assert diagnostics[0].code == "VB4001",
+        .Completed { .. } => assert false,
+    }
+    let src = "Option Explicit\nSub Main()\nDebug.Print InputBox(Prompt:=\"Name?\", Default:=\"abc\")\nEnd Sub\n"
+    let (outcome, calls) = run_with_log_host(src, engine.Profile.default(), true)
+    match outcome {
+        .Completed { output, .. } => assert output == "typed\n",
+        .Failed { diagnostics } => assert diagnostics[0].format() == "",
+    }
+    assert calls.len() == 1
+    assert calls[0] == "invoke(9,InputBox,InvokeKind.PropertyGet,[Str(Name?),Empty,Str(abc)])"
+}
+
+test "unqualified New TypeLibClass, WithEvents on TypeLib, doc-module fallback, and Host For Each errors" {
+    let word = engine.TypeLibrary.from_compact(engine.TypeLibSpec {
+        name: "Word",
+        types: "Document,Application",
+        globals: "ThisDocument:Document,Application:Application",
+    })
+    let scripting = engine.TypeLibrary.from_compact(engine.TypeLibSpec {
+        name: "Scripting",
+        types: "Dictionary,FileSystemObject",
+    })
+    let profile = engine.Profile { type_libraries: [move word, move scripting], ..engine.Profile.default() }
+
+    // Unqualified `New FileSystemObject` resolves to Scripting.FileSystemObject and is denied cleanly by host.
+    let fso_src = "Option Explicit\nSub Main()\nOn Error Resume Next\nDim fso As FileSystemObject\nSet fso = New FileSystemObject\nDebug.Print \"escaped\"\nEnd Sub\n"
+    let (fso_out, _) = run_with_log_host(fso_src, profile, false)
+    match fso_out {
+        .Failed { diagnostics } => assert diagnostics[0].code == "VB4001",
+        .Completed { .. } => assert false,
+    }
+
+    // Unqualified `New Dictionary` resolves to Scripting.Dictionary and succeeds via host.
+    let dict_src = "Option Explicit\nSub Main()\nDim d As Dictionary\nSet d = New Dictionary\nDebug.Print d.Count\nEnd Sub\n"
+    let (dict_out, _) = run_with_log_host(dict_src, profile, false)
+    match dict_out {
+        .Completed { output, .. } => assert output == "0\n",
+        .Failed { diagnostics } => assert diagnostics[0].format() == "",
+    }
+
+    // WithEvents on TypeLibrary object type + Document-module host member fallback.
+    let doc_src = "Attribute VB_Name = \"ThisDocument\"\nAttribute VB_PredeclaredId = True\nOption Explicit\nPrivate WithEvents app As Word.Application\nPublic Function UserFn() As Long\nUserFn = 7\nEnd Function\nPrivate Sub app_DocumentOpen(ByVal doc As Word.Document)\nEnd Sub\n"
+    let main_src = "Option Explicit\nSub Main()\nDebug.Print ThisDocument.UserFn() & \"|\" & ThisDocument.Name\nEnd Sub\n"
+    let host = NamedLogHost.new(false)
+    let roots: Vec<str> = ["ActiveDocument", "Selection", "Application", "Documents", "ThisDocument", "BadEnum", "ErrEnum", "Scripting.Dictionary"]
+    let mods = [
+        engine.ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main_src) },
+        engine.ModuleSource { label: "ThisDocument.cls", kind: .Class, bytes: std.bytes.of_str(doc_src) },
+    ]
+    let .Ok(vp) = engine.compile_project_for_host(mods, roots.view_of(), profile, engine.Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(sess) = engine.Session.open_with_host(vp, engine.Limits.default(), move host) else {
+        assert false
+        return
+    }
+    match sess.call_entry("Main", []) {
+        .Completed { output, .. } => assert output == "7|this.docx\n",
+        .Failed { diagnostics } => assert diagnostics[0].format() == "",
+    }
+    let (_, _) = sess.close()
+
+    // Non-matching standard module member lookup stays VB2123.
+    let bad_mod = [
+        engine.ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str("Sub Main()\nDebug.Print ModA.Missing\nEnd Sub\n") },
+        engine.ModuleSource { label: "ModA.bas", kind: .Standard, bytes: std.bytes.of_str("Public X As Long\n") },
+    ]
+    assert engine.compile_project_for_host(bad_mod, roots.view_of(), profile, engine.Limits.default()) is .Err(bd) && bd[0].code == "VB2123"
+
+    // Host _NewEnum returning HostError.VbaError propagates to On Error; non-array stops with VB4003.
+    let err_enum_src = "Option Explicit\nSub Main()\nOn Error Resume Next\nDim x\nFor Each x In ErrEnum\nDebug.Print Err.Number\nExit For\nNext x\nEnd Sub\n"
+    let (ee_out, _) = run_with_log_host(err_enum_src, profile, false)
+    match ee_out {
+        .Completed { output, .. } => assert output == "438\n",
+        .Failed { diagnostics } => assert diagnostics[0].format() == "",
+    }
+    let bad_enum_src = "Option Explicit\nSub Main()\nOn Error Resume Next\nDim x\nFor Each x In BadEnum\nNext x\nDebug.Print \"escaped\"\nEnd Sub\n"
+    let (be_out, _) = run_with_log_host(bad_enum_src, profile, false)
+    match be_out {
+        .Failed { diagnostics } => assert diagnostics[0].code == "VB4003",
+        .Completed { .. } => assert false,
+    }
+}
+
+test "End halts cleanly, Stop halts with VB4000, Beep is no-op, and Declare call-site ByVal parses" {
+    let end_src = "Sub Main()\nBeep\nDebug.Print \"before\"\nEnd\nDebug.Print \"after\"\nEnd Sub\n"
+    let .Ok(evp) = engine.compile_buffer("Main.bas", std.bytes.of_str(end_src), engine.Profile.default(), engine.Limits.default()) else {
+        assert false
+        return
+    }
+    match engine.run_main(evp, engine.Limits.default()) {
+        .Completed { output, .. } => assert output == "before\n",
+        .Failed { diagnostics } => assert diagnostics[0].format() == "",
+    }
+
+    let stop_src = "Sub Main()\nStop\nEnd Sub\n"
+    let .Ok(svp) = engine.compile_buffer("Main.bas", std.bytes.of_str(stop_src), engine.Profile.default(), engine.Limits.default()) else {
+        assert false
+        return
+    }
+    match engine.run_main(svp, engine.Limits.default()) {
+        .Failed { diagnostics } => assert diagnostics[0].code == "VB4000",
+        .Completed { .. } => assert false,
+    }
+
+    let decl_src = "Declare PtrSafe Sub ExtFoo Lib \"example\" (ByVal s As Any)\nSub Main()\nExtFoo ByVal \"hi\"\nEnd Sub\n"
+    assert engine.compile_buffer("Main.bas", std.bytes.of_str(decl_src), engine.Profile.default(), engine.Limits.default()).is_ok()
 }
 
 test "generated word and excel type libraries match official counts" {

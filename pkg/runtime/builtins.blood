@@ -74,6 +74,10 @@ pub enum Builtin {
     DatePart,
     Rgb,
     QBColor,
+    TimeValue,
+    DateValue,
+    DoEvents,
+    Beep,
     /// Internal target for the `Mid(target, start[, len]) = repl` statement.
     MidAssign,
 }
@@ -88,6 +92,7 @@ pub enum HostBuiltin {
     TimeStr,
     Timer,
     MsgBox,
+    InputBox,
 }
 
 /// What a library name stands for.
@@ -116,12 +121,14 @@ pub fn host_builtin_member(id: HostBuiltin) -> str {
         .TimeStr => "Time$",
         .Timer => "Timer",
         .MsgBox => "MsgBox",
+        .InputBox => "InputBox",
     }
 }
 
 pub fn host_builtin_arity(id: HostBuiltin) -> (u64, u64) {
     match id {
         .MsgBox => (1, 5),
+        .InputBox => (1, 7),
         _ => (0, 0),
     }
 }
@@ -129,13 +136,14 @@ pub fn host_builtin_arity(id: HostBuiltin) -> (u64, u64) {
 pub fn host_builtin_param_names(id: HostBuiltin) -> Vec<str> {
     match id {
         .MsgBox => ["Prompt", "Buttons", "Title", "HelpFile", "Context"],
+        .InputBox => ["Prompt", "Title", "Default", "XPos", "YPos", "HelpFile", "Context"],
         _ => [],
     }
 }
 
 pub fn host_builtin_result_type(id: HostBuiltin) -> VbaArrayElemKind {
     match id {
-        .DateStr | .TimeStr => .Str,
+        .DateStr | .TimeStr | .InputBox => .Str,
         _ => .Variant,
     }
 }
@@ -155,6 +163,7 @@ pub fn builtin_arity(id: Builtin) -> (u64, u64) {
         .DatePart => (2, 4),
         .Join | .Round => (1, 2),
         .Rnd | .Randomize => (0, 1),
+        .DoEvents | .Beep => (0, 0),
         .MidAssign => (3, 4),
         _ => (1, 1),
     }
@@ -190,6 +199,8 @@ pub fn builtin_param_names(id: Builtin) -> Vec<str> {
         .Year | .Month | .Day | .Hour | .Minute | .Second => ["Date"],
         .Rgb => ["Red", "Green", "Blue"],
         .QBColor => ["Color"],
+        .TimeValue => ["Time"],
+        .DateValue => ["Date"],
         _ => [],
     }
 }
@@ -253,7 +264,8 @@ pub fn builtin_result_type(id: Builtin, arg: VbaArrayElemKind, declared: VbaArra
         .Sgn | .StrComp | .Year | .Month | .Day | .Hour | .Minute | .Second | .Weekday | .DatePart => .Integer,
         .Like | .IsDate | .IsNumeric => .Bool,
         .Val => .Double,
-        .DateSerial | .TimeSerial => .Date,
+        .DateSerial | .TimeSerial | .TimeValue | .DateValue => .Date,
+        .DoEvents => .Integer,
         .MidAssign => .Str,
         .Int | .Fix | .Abs => match arg {
             .Byte => .Byte,
@@ -319,6 +331,10 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         "format" => function_name(.Format, .Variant),
         "dateserial" => function_name(.DateSerial, .Date),
         "timeserial" => function_name(.TimeSerial, .Date),
+        "timevalue" => function_name(.TimeValue, .Date),
+        "datevalue" => function_name(.DateValue, .Date),
+        "doevents" => function_name(.DoEvents, .Integer),
+        "beep" => function_name(.Beep, .Variant),
         "year" => function_name(.Year, .Variant),
         "month" => function_name(.Month, .Variant),
         "day" => function_name(.Day, .Variant),
@@ -362,6 +378,7 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         "time$" => .Some(.HostCall { id: .TimeStr }),
         "timer" => .Some(.HostCall { id: .Timer }),
         "msgbox" => .Some(.HostCall { id: .MsgBox }),
+        "inputbox" => .Some(.HostCall { id: .InputBox }),
         "ismissing" => function_name(.IsMissing, .Bool),
         "iif" => function_name(.IIf, .Variant),
         "chr" => function_name(.Chr, .Variant),
@@ -516,6 +533,12 @@ priv fn part_of(s: str, cut: Cut, room: u64) -> VbaValue fails { TextTooLong } {
 }
 
 priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark: TextMark) -> VbaValue fails { VbaRuntimeErr, TextTooLong, TooMuchWork, HalfCharacter } {
+    if id == .DoEvents {
+        return .Integer(0i16)
+    }
+    if id == .Beep {
+        return .Empty
+    }
     let room = limits.room
     let first = args[0]
     match id {
@@ -598,6 +621,10 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark:
         },
         .Rgb => return .Long(vba_rgb(first, args[1], args[2])?),
         .QBColor => return .Long(vba_qbcolor(first)?),
+        .TimeValue => return .Date(vba_time_value(first)?),
+        .DateValue => return .Date(vba_date_value(first)?),
+        .DoEvents => return .Integer(0i16),
+        .Beep => return .Empty,
         .MidAssign => {
             let t_made = made_text(first)?
             let start = vba_clng(args[1])?

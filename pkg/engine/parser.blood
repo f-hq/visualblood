@@ -16,7 +16,7 @@ priv const PREC_POWER: u32 = 14u32
 priv const RESERVED_WORDS: str = " addressof and any as attribute boolean byref byte byval call case const currency date debug declare dim do double each else elseif empty end endif enum eqv erase event exit false for friend function global gosub goto if imp implements in integer is let like long longlong longptr loop lset me mod new next not nothing null on open option optional or paramarray preserve print private public raiseevent redim rem resume return rset select set shared single static stop string sub then to true type typeof until variant wend while with withevents xor "
 
 /// Statement keywords that are valid VBA but not implemented.
-priv const UNSUPPORTED_STATEMENTS: str = " date declare end event get global gosub implements lset open print put return rset stop write "
+priv const UNSUPPORTED_STATEMENTS: str = " date declare event get global implements lset open print put rset write "
 
 /// Built-in type names that are valid VBA but not implemented.
 priv const UNSUPPORTED_TYPES: str = " any "
@@ -364,8 +364,25 @@ fn Parser.parse_as_type(mut p: Parser) -> Option<TypeRef> {
     }
     p.advance()
     if p.kind() == .Star {
-        p.unsupported("VB2901", "fixed-length strings are not supported yet", span)
-        return .None
+        if ty != .Str {
+            p.invalid("VB2001", "only 'String' may have a fixed length", span)
+            return .None
+        }
+        p.advance()
+        if p.kind() != .IntLit {
+            p.expected("a fixed string length")
+            return .None
+        }
+        let raw_len = p.toks[p.pos].lexeme.clone()
+        p.advance()
+        let parsed_len = match decode_int_literal(raw_len) {
+            .Value { val, .. } if val >= 1i32 && val <= 65535i32 => val.to_u32(),
+            _ => {
+                p.invalid("VB2002", "fixed-length string size must be between 1 and 65535", span)
+                return .None
+            },
+        }
+        return .Some(TypeRef { kind: .Str, fixed_len: parsed_len })
     }
     .Some(TypeRef { kind: ty })
 }
@@ -892,6 +909,10 @@ fn Parser.parse_args(mut p: Parser, mut args: Vec<u32>) -> bool {
             let height = p.height_of(value)
             let span = p.span_from(start)
             p.add_expr(.NamedArg { name: move name, value }, span, height)
+        } else if p.is_word("byval") && !p.profile.is_script() {
+            // Allow call-site `ByVal expr` (used on Declare calls); binder validates callee.
+            p.advance()
+            p.parse_expr()
         } else {
             p.parse_expr()
         }
@@ -1173,6 +1194,36 @@ fn Parser.parse_stmt_inner(mut p: Parser, inline: bool) -> Option<u32> {
     }
     if word == "erase" {
         return p.parse_erase()
+    }
+    if word == "end" {
+        if p.refuse_in_script("'End'", start) {
+            return .None
+        }
+        p.advance()
+        return p.add_stmt(.EndRun, start)
+    }
+    if word == "stop" {
+        if p.refuse_in_script("'Stop'", start) {
+            return .None
+        }
+        p.advance()
+        return p.add_stmt(.StopRun, start)
+    }
+    if word == "gosub" {
+        if p.refuse_in_script("'GoSub'", start) {
+            return .None
+        }
+        p.advance()
+        let .Some(label) = p.parse_label_ref() else { return .None }
+        return p.add_stmt(.GoSub { label: move label }, start)
+    }
+    if word == "return" {
+        if p.refuse_in_script("'Return'", start) {
+            return .None
+        }
+        p.advance()
+        p.saw_jump = true
+        return p.add_stmt(.Return, start)
     }
     if word_in(UNSUPPORTED_STATEMENTS, word) {
         let shown = p.toks[p.pos].lexeme.clone()

@@ -142,6 +142,12 @@ fn Compiler.resolve_type(mut c: Compiler, ty: TypeRef, span: Span) -> Option<(Vb
         if c.find_udt(ty.class_name) is .Some(udt_id) {
             return .Some((.Udt, udt_id))
         }
+        if !c.is_script && is_vba_enum_type(ascii_lower(ty.class_name)) {
+            return .Some((.Long, NO_CLASS))
+        }
+        if !c.is_script && ascii_eq_ignore_case(ty.class_name, "errobject") {
+            return .Some((.Object, NO_CLASS))
+        }
         let has_user_class = c.module_ids.lookup(ascii_lower(ty.class_name)) is .Some(module) && c.scopes[module.to_u64()].class != NO_CLASS
         if !has_user_class && !ascii_eq_ignore_case(ty.class_name, "collection") {
             if c.profile.resolve_typelib_type(ty.class_name) is .Some(kind) {
@@ -283,6 +289,8 @@ fn Compiler.const_value(c: Compiler, m: Module, id: u32) -> Result<VbaValue, Con
                             return .Ok(c.consts[index.to_u64()].value.clone())
                         }
                     } else if c.profile.find_typelib_enum_const(owner, name) is .Some(val) {
+                        return .Ok(.Long(val))
+                    } else if find_vba_enum_const(ascii_lower(owner), ascii_lower(name), c.profile) is .Some(val) {
                         return .Ok(.Long(val))
                     }
                 } else if m.exprs[object.to_u64()].kind is .Member { object: inner, name: enum_name, args: inner_args } {
@@ -584,8 +592,10 @@ fn Compiler.module_variable(mut c: Compiler, m: Module, d: VarDecl, ty: VbaArray
         let place = c.module_slot(ty)
         if ty == .Udt && place is .Global { slot } {
             c.global_udts.push((slot, class))
+        } else if ty == .Str && d.ty.fixed_len > 0u32 && place is .Global { slot } {
+            c.global_fixed_strs.push((slot, d.ty.fixed_len))
         }
-        return .Some(Variable { ty, place, class, is_new: d.ty.is_new })
+        return .Some(Variable { ty, place, class, is_new: d.ty.is_new, fixed_len: d.ty.fixed_len })
     }
     if d.shape is .FixedArray { dims: wanted } {
         let .Some(bounds) = c.array_bounds(m, d, wanted.view_of()) else { return .None }
@@ -623,10 +633,13 @@ priv fn Compiler.add_module_var(mut c: Compiler, m: Module, v: ModuleVar) {
     }
     let .Some(variable) = c.module_variable(m, d, ty, class) else { return }
     if v.with_events && variable.place is .Field { field } {
-        if class.to_u64() >= c.class_modules.len() || class == c.class || modules_events(c, class) == 0 {
-            c.invalid("VB2136", "'${d.name}' needs another class with events", d.span)
-        } else {
-            c.classes[c.class.to_u64()].event_fields.push(field)
+        let is_typelib_obj = class == NO_CLASS && c.profile.resolve_typelib_type(d.ty.class_name) is .Some(.Object)
+        if !is_typelib_obj {
+            if class.to_u64() >= c.class_modules.len() || class == c.class || modules_events(c, class) == 0 {
+                c.invalid("VB2136", "'${d.name}' needs another class with events", d.span)
+            } else {
+                c.classes[c.class.to_u64()].event_fields.push(field)
+            }
         }
     }
     c.add_symbol(d.name, v.is_public, .Var { var: variable }, "VB2104", "declaration of variable", d.span)
@@ -848,6 +861,7 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
                     udt_id: if fty == .Udt { fclass } else { NO_CLASS },
                     dims: move dims,
                     is_dynamic_array: is_dyn,
+                    fixed_len: f.ty.fixed_len,
                 })
             }
             c.udts[udt_cursor].fields = move fields

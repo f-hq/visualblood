@@ -304,11 +304,14 @@ fn Compiler.emit_new(mut c: Compiler, class: u16, dst: u16) {
 }
 
 fn Compiler.bind_new(mut c: Compiler, class_name: str, span: Span) -> Option<Value> {
-    if c.profile.has_typelib_creatable(class_name) {
-        let prog_id = c.emit_str(class_name, .None)
-        let dst = c.temp(.Var)
-        c.emit(.CreateObject { dst, prog_id: prog_id.reg, has_server: false, server: 0u16 })
-        return .Some(Value { ty: .Object, reg: dst, class: NO_CLASS })
+    let has_user_class = c.module_ids.lookup(ascii_lower(class_name)) is .Some(module) && c.scopes[module.to_u64()].class != NO_CLASS
+    if !has_user_class && !ascii_eq_ignore_case(class_name, "collection") {
+        if c.profile.resolve_typelib_creatable(class_name) is .Some(qualified) {
+            let prog_id = c.emit_str(qualified, .None)
+            let dst = c.temp(.Var)
+            c.emit(.CreateObject { dst, prog_id: prog_id.reg, has_server: false, server: 0u16 })
+            return .Some(Value { ty: .Object, reg: dst, class: NO_CLASS })
+        }
     }
     let .Some(class) = c.class_named(class_name, span) else { return .None }
     let dst = c.temp(.Var)
@@ -365,8 +368,8 @@ fn Compiler.bind_type_of(mut c: Compiler, m: Module, operand: u32, class_name: s
 // ---- Reading members ----------------------------------------------------
 
 /// Resolves a UDT member chain (`u1.Pt.Y`, `u1.Nums(1)`, or `.Pt.Y` inside `With u1`).
-/// Returns `(root_var, field_path, leaf_ty, leaf_udt_id, trailing_indices)`.
-priv fn Compiler.udt_chain(c: Compiler, m: Module, id: u32) -> Option<(Variable, Vec<u16>, VbaArrayElemKind, u16, Vec<u32>)> {
+/// Returns `(root_var, field_path, leaf_ty, leaf_udt_id, trailing_indices, leaf_fixed_len)`.
+priv fn Compiler.udt_chain(c: Compiler, m: Module, id: u32) -> Option<(Variable, Vec<u16>, VbaArrayElemKind, u16, Vec<u32>, u32)> {
     let .Member { object, name, args } = m.exprs[id.to_u64()].kind else { return .None }
     let segments: Vec<str> = [name.clone()]
     let cur = object
@@ -385,6 +388,7 @@ priv fn Compiler.udt_chain(c: Compiler, m: Module, id: u32) -> Option<(Variable,
                 let path: Vec<u16> = []
                 let cur_udt = root_var.class
                 let leaf_ty: VbaArrayElemKind = .Udt
+                let leaf_fixed: u32 = 0u32
                 for s_idx in 0..segments.len() {
                     let info = c.udts[cur_udt.to_u64()]
                     let found_idx: Option<u64> = .None
@@ -399,11 +403,12 @@ priv fn Compiler.udt_chain(c: Compiler, m: Module, id: u32) -> Option<(Variable,
                     let field = info.fields[fi]
                     leaf_ty = field.ty
                     cur_udt = field.udt_id
+                    leaf_fixed = field.fixed_len
                     if s_idx + 1 < segments.len() && (leaf_ty != .Udt || cur_udt == NO_CLASS) {
                         return .None
                     }
                 }
-                return .Some((root_var, move path, leaf_ty, cur_udt, args.clone()))
+                return .Some((root_var, move path, leaf_ty, cur_udt, args.clone(), leaf_fixed))
             },
             .WithTarget => {
                 if c.with_vars.is_empty() {
@@ -417,6 +422,7 @@ priv fn Compiler.udt_chain(c: Compiler, m: Module, id: u32) -> Option<(Variable,
                 let path: Vec<u16> = []
                 let cur_udt = root_var.class
                 let leaf_ty: VbaArrayElemKind = .Udt
+                let leaf_fixed: u32 = 0u32
                 for s_idx in 0..segments.len() {
                     let info = c.udts[cur_udt.to_u64()]
                     let found_idx: Option<u64> = .None
@@ -431,11 +437,12 @@ priv fn Compiler.udt_chain(c: Compiler, m: Module, id: u32) -> Option<(Variable,
                     let field = info.fields[fi]
                     leaf_ty = field.ty
                     cur_udt = field.udt_id
+                    leaf_fixed = field.fixed_len
                     if s_idx + 1 < segments.len() && (leaf_ty != .Udt || cur_udt == NO_CLASS) {
                         return .None
                     }
                 }
-                return .Some((root_var, move path, leaf_ty, cur_udt, args.clone()))
+                return .Some((root_var, move path, leaf_ty, cur_udt, args.clone(), leaf_fixed))
             },
             _ => return .None,
         }
@@ -460,8 +467,8 @@ priv fn Compiler.emit_udt_path_args(mut c: Compiler, path: [u16]) -> u32 {
     start
 }
 
-fn Compiler.bind_udt_get(mut c: Compiler, m: Module, move chain: (Variable, Vec<u16>, VbaArrayElemKind, u16, Vec<u32>), want: Option<Value>) -> Option<Value> {
-    let (root_var, path, leaf_ty, leaf_udt, args) = move chain
+fn Compiler.bind_udt_get(mut c: Compiler, m: Module, move chain: (Variable, Vec<u16>, VbaArrayElemKind, u16, Vec<u32>, u32), want: Option<Value>) -> Option<Value> {
+    let (root_var, path, leaf_ty, leaf_udt, args, _leaf_fixed) = move chain
     let root = udt_root_id(root_var)
     let arg_start = c.emit_udt_path_args(path.view_of())
     let depth = path.len().to_u8()
@@ -481,8 +488,8 @@ fn Compiler.bind_udt_get(mut c: Compiler, m: Module, move chain: (Variable, Vec<
     .Some(Value { ty: leaf_ty, reg: dst, class: leaf_udt })
 }
 
-fn Compiler.bind_udt_put(mut c: Compiler, m: Module, move chain: (Variable, Vec<u16>, VbaArrayElemKind, u16, Vec<u32>), value: u32) {
-    let (root_var, path, leaf_ty, _leaf_udt, args) = move chain
+fn Compiler.bind_udt_put(mut c: Compiler, m: Module, move chain: (Variable, Vec<u16>, VbaArrayElemKind, u16, Vec<u32>, u32), value: u32) {
+    let (root_var, path, leaf_ty, _leaf_udt, args, leaf_fixed) = move chain
     let root = udt_root_id(root_var)
     let arg_start = c.emit_udt_path_args(path.view_of())
     let depth = path.len().to_u8()
@@ -494,11 +501,25 @@ fn Compiler.bind_udt_put(mut c: Compiler, m: Module, move chain: (Variable, Vec<
             c.emit_move(Value { ty: .Long, reg: slot }, iv)
         }
         let .Some(rhs) = c.bind_as(m, value, leaf_ty) else { return }
-        c.emit(.StoreUdtElem { root, arg_start, depth, index: first_idx, rank: args.len().to_u8(), src: rhs.reg, ty: leaf_ty })
+        let src_reg = if leaf_ty == .Str && leaf_fixed > 0u32 {
+            let fixed = c.temp(.Str)
+            c.emit(.FixStr { dst: fixed, src: rhs.reg, len: leaf_fixed })
+            fixed
+        } else {
+            rhs.reg
+        }
+        c.emit(.StoreUdtElem { root, arg_start, depth, index: first_idx, rank: args.len().to_u8(), src: src_reg, ty: leaf_ty })
         return
     }
     let .Some(rhs) = c.bind_as(m, value, leaf_ty) else { return }
-    c.emit(.StoreUdtPath { root, arg_start, depth, src: rhs.reg, ty: leaf_ty })
+    let src_reg = if leaf_ty == .Str && leaf_fixed > 0u32 {
+        let fixed = c.temp(.Str)
+        c.emit(.FixStr { dst: fixed, src: rhs.reg, len: leaf_fixed })
+        fixed
+    } else {
+        rhs.reg
+    }
+    c.emit(.StoreUdtPath { root, arg_start, depth, src: src_reg, ty: leaf_ty })
 }
 
 /// Binds `object.name(args)`. Without `needs_value` it is a call statement.
@@ -519,6 +540,9 @@ fn Compiler.bind_member(
                 }
             }
             if c.find_module(owner).is_none() && c.profile.find_typelib_enum_const(owner, name) is .Some(val) {
+                return c.emit_const(.Long(val), want)
+            }
+            if c.find_module(owner).is_none() && find_vba_enum_const(ascii_lower(owner), ascii_lower(name), c.profile) is .Some(val) {
                 return c.emit_const(.Long(val), want)
             }
         }
@@ -569,7 +593,13 @@ fn Compiler.bind_member_of(
         },
         .Module { module } => {
             let .Some(symbol) = c.module_symbol(module, name) else {
-                c.invalid("VB2123", "module '${c.scopes[module.to_u64()].name}' has no public member '$name'", span)
+                let mod_name = c.scopes[module.to_u64()].name
+                let mod_key = ascii_lower(mod_name)
+                if c.profile.find_typelib_global(mod_key).is_some() || has_name(c.host_roots.view_of(), mod_key) {
+                    let root = c.bind_host_root(mod_name)
+                    return c.bind_late(m, .Value { v: root }, name, args, if needs_value { .Get } else { .Call }, .None)
+                }
+                c.invalid("VB2123", "module '$mod_name' has no public member '$name'", span)
                 return .None
             }
             return c.bind_module_member(m, symbol, name, args, needs_value, want, span)
@@ -588,7 +618,13 @@ fn Compiler.bind_member_of(
         return result
     }
     let .Some(symbol) = c.class_symbol(class, name) else {
-        c.invalid("VB2123", "class '${c.classes[class.to_u64()].name}' has no public member '$name'", span)
+        let cname = c.classes[class.to_u64()].name
+        let ckey = ascii_lower(cname)
+        if c.profile.find_typelib_global(ckey).is_some() || has_name(c.host_roots.view_of(), ckey) {
+            let root = c.bind_host_root(cname)
+            return c.bind_late(m, .Value { v: root }, name, args, if needs_value { .Get } else { .Call }, .None)
+        }
+        c.invalid("VB2123", "class '$cname' has no public member '$name'", span)
         return .None
     }
     let proc_id = match symbol.kind {
@@ -984,8 +1020,13 @@ fn Compiler.bind_assign_to(mut c: Compiler, m: Module, target: u32, value: u32, 
             match c.owner_of(m, whole(object)) {
                 .Module { module } => {
                     let symbol = c.module_symbol(module, name)
+                    let mod_name = c.scopes[module.to_u64()].name
+                    let mod_key = ascii_lower(mod_name)
                     if symbol is .Some(Symbol { kind: .Var { var }, .. }) {
                         c.bind_put_variable(m, var, name, args.view_of(), value, is_set, span)
+                    } else if symbol.is_none() && (c.profile.find_typelib_global(mod_key).is_some() || has_name(c.host_roots.view_of(), mod_key)) {
+                        let root = c.bind_host_root(mod_name)
+                        let _ = c.bind_late(m, .Value { v: root }, name, args.view_of(), if is_set { .Set } else { .Let }, .Some(NewValue { id: value }))
                     } else if !c.bind_result_put(m, target, args.view_of(), value, is_set, span) {
                         c.bind_property_put(m, symbol, name, .Own, args.view_of(), NewValue { id: value }, is_set, span)
                     }

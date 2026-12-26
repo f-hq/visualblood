@@ -56,6 +56,8 @@ struct Variable {
     /// `ty` is the type of the elements of an array.
     array: ArrayShape = .Scalar,
     is_param_array: bool = false,
+    /// Fixed-length string width (`String * N`), or `0` for variable-length strings.
+    fixed_len: u32 = 0u32,
 }
 
 /// Whether arguments behind the variable go to the default member of its object.
@@ -200,6 +202,7 @@ struct Compiler {
     global_currencies: Vec<u16>,
     global_dates: Vec<u16>,
     global_udts: Vec<(u16, u16)>,
+    global_fixed_strs: Vec<(u16, u32)>,
     /// Whether the project uses objects. Without them no code for their lifetime is
     /// emitted.
     has_objects: bool,
@@ -240,6 +243,7 @@ struct Compiler {
     currency_regs: Vec<u16>,
     date_regs: Vec<u16>,
     udt_regs: Vec<(u16, u16)>,
+    fixed_str_regs: Vec<(u16, u32)>,
     /// End of the Var temporaries used since they were last dropped.
     var_high: u32,
     unknown: Set<str>,
@@ -709,23 +713,35 @@ fn Compiler.read_variable(mut c: Compiler, found: Variable, name: str, want: Opt
 /// Stores a value of the variable's own type. The caller has rejected arrays.
 fn Compiler.store_place(mut c: Compiler, dst: Variable, v: Value) {
     let ty = dst.ty
+    let src_reg = if ty == .Str && dst.fixed_len > 0u32 {
+        let fixed = c.temp(.Str)
+        c.emit(.FixStr { dst: fixed, src: v.reg, len: dst.fixed_len })
+        fixed
+    } else {
+        v.reg
+    }
     match dst.place {
-        .Reg { reg } => c.emit_move(Value { ty, reg }, v),
-        .Ref { reg } => c.emit(.StoreRef { dst: reg, src: v.reg, ty }),
+        .Reg { reg } => c.emit_move(Value { ty, reg }, Value { ty, reg: src_reg }),
+        .Ref { reg } => c.emit(.StoreRef { dst: reg, src: src_reg, ty }),
         .Global { slot } => {
-            c.emit(.StoreGlobal { slot, src: v.reg, ty })
+            c.emit(.StoreGlobal { slot, src: src_reg, ty })
             c.mark_created(dst)
         },
         .Shadow { slot, flag, reg } => {
-            c.emit_either(flag, .StoreGlobal { slot, src: v.reg, ty }, .MoveVar { dst: reg, src: v.reg })
+            c.emit_either(flag, .StoreGlobal { slot, src: src_reg, ty }, .MoveVar { dst: reg, src: src_reg })
         },
-        .Field { field } => c.emit(.StoreField { obj: 0u16, class: c.class, field, src: v.reg, ty }),
+        .Field { field } => c.emit(.StoreField { obj: 0u16, class: c.class, field, src: src_reg, ty }),
     }
 }
 
 /// Converts a value and stores it in a scalar variable.
 fn Compiler.write_variable(mut c: Compiler, dst: Variable, v: Value) {
     if dst.place is .Reg { reg } {
+        if dst.ty == .Str && dst.fixed_len > 0u32 {
+            let converted = c.convert(v, .Str, .None)
+            c.emit(.FixStr { dst: reg, src: converted.reg, len: dst.fixed_len })
+            return
+        }
         c.move_into(v, Value { ty: dst.ty, reg })
         return
     }
@@ -1638,6 +1654,10 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
             }
         },
         .GoTo { label } => c.emit_label_jump(.Jump { target: 0u32 }, label, span),
+        .GoSub { label } => c.emit_label_jump(.GoSub { target: 0u32 }, label, span),
+        .Return => c.emit(.GoSubReturn),
+        .EndRun => c.emit(.EndRun),
+        .StopRun => c.emit(.StopRun),
         .OnError { action } => match action {
             .ResumeNext => c.emit(.SetHandler { mode: .ResumeNext }),
             .Disable => c.emit(.SetHandler { mode: .Disabled }),
@@ -1710,8 +1730,10 @@ fn Compiler.declare_local(mut c: Compiler, m: Module, d: VarDecl, is_static: boo
                 c.date_regs.push(reg)
             } else if ty == .Udt {
                 c.udt_regs.push((reg, class))
+            } else if ty == .Str && d.ty.fixed_len > 0u32 {
+                c.fixed_str_regs.push((reg, d.ty.fixed_len))
             }
-            Variable { ty, place: .Reg { reg }, class, is_new: d.ty.is_new }
+            Variable { ty, place: .Reg { reg }, class, is_new: d.ty.is_new, fixed_len: d.ty.fixed_len }
         },
         .DynamicArray => Variable { is_new: d.ty.is_new, ..c.add_array(ty, class, []) },
         .FixedArray { dims } => {
@@ -1760,7 +1782,7 @@ fn Compiler.bind_let_variable(mut c: Compiler, m: Module, dst: Variable, value: 
         c.invalid("VB2109", "a whole array does not fit a variable of this type", span)
         return
     }
-    if dst.place is .Reg { reg } && dst.ty != .Object && !(c.has_objects && dst.ty == .Variant) {
+    if dst.place is .Reg { reg } && dst.ty != .Object && dst.fixed_len == 0u32 && !(c.has_objects && dst.ty == .Variant) {
         c.bind_into(m, value, Value { ty: dst.ty, reg })
         return
     }
@@ -2624,6 +2646,7 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
     c.currency_regs.clear()
     c.date_regs.clear()
     c.udt_regs.clear()
+    c.fixed_str_regs.clear()
     c.var_high = 0u32
     c.unknown = Set.new()
     c.labels = Map.new()
@@ -2734,6 +2757,7 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
         currency_regs: std.mem.take(mut c.currency_regs),
         date_regs: std.mem.take(mut c.date_regs),
         udt_regs: std.mem.take(mut c.udt_regs),
+        fixed_str_regs: std.mem.take(mut c.fixed_str_regs),
     }
 }
 
@@ -2803,6 +2827,7 @@ priv fn new_compiler() -> Compiler {
         global_currencies: [],
         global_dates: [],
         global_udts: [],
+        global_fixed_strs: [],
         has_objects: false,
         string_consts: [],
         string_ids: Map.new(),
@@ -2832,6 +2857,7 @@ priv fn new_compiler() -> Compiler {
         currency_regs: [],
         date_regs: [],
         udt_regs: [],
+        fixed_str_regs: [],
         var_high: 0u32,
         unknown: Set.new(),
         loops: [],
@@ -2948,6 +2974,7 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
         currency_regs: std.mem.take(mut c.global_currencies),
         date_regs: std.mem.take(mut c.global_dates),
         udt_regs: std.mem.take(mut c.global_udts),
+        fixed_str_regs: std.mem.take(mut c.global_fixed_strs),
     }
     let Compiler { diags, string_consts, classes, udts, member_names, arg_names, used_roots, .. } = move c
     if diags.len() > 0 {

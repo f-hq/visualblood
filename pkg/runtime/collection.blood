@@ -396,6 +396,9 @@ fn Vm.start_each(mut vm: Vm, prog: Program, linked: Linked, dst: u16, src: u16) 
         let made = vm.enumerate_copy(v)?
         return vm.store_var(b.vars + dst.to_u64(), .Obj(made))
     }
+    if is_again && !(vm.vars[at] is .Obj(_)) {
+        return .Err(host_stop(.UnsupportedFeature, "VB4003", "'For Each' over a host object requires _NewEnum to return an array"))
+    }
     let .Obj(r) = vm.vars[at] else { return .Err(numbered_fault(if vm.is_script { 451i32 } else { 13i32 })) }
     if r.is_nothing() {
         return .Err(numbered_fault(424i32))
@@ -407,7 +410,13 @@ fn Vm.start_each(mut vm: Vm, prog: Program, linked: Linked, dst: u16, src: u16) 
             vm.store_var(b.vars + dst.to_u64(), .Obj(made))
         },
         .Enumerator => if is_again { .Ok(()) } else { vm.store_var(b.vars + dst.to_u64(), .Obj(r)) },
-        .Host => .Err(host_stop(.UnsupportedFeature, "VB4003", "'For Each' over a host object is not supported yet")),
+        .Host => {
+            if is_again {
+                return .Err(host_stop(.UnsupportedFeature, "VB4003", "'For Each' over a host object requires _NewEnum to return an array"))
+            }
+            vm.run_again(vm.top, true)
+            vm.call_host(object, "_NewEnum", .Get, [], dst)
+        },
         .Instance => {
             let target = prog.classes[vm.objects[object].class.to_u64()].enum_member
             let .Some(getter) = getter_of(target) else { return .Err(numbered_fault(438i32)) }

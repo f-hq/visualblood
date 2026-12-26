@@ -142,8 +142,8 @@ test "AutomationHost routes Dictionary and RegExp, denies OS objects, and releas
     assert engine.Host.invoke(mut a, dict, "Add", .Method, [.Str("Key1"), .Str("val")]) == .Ok(.Empty)
     assert engine.Host.invoke(mut a, dict, "", .PropertyGet, [.Str("KEY1")]) == .Ok(.Str("val"))
     assert engine.Host.invoke(mut a, dict, "Count", .PropertyGet, []) == .Ok(.Long(1i32))
-    assert engine.Host.invoke(mut a, dict, "Keys", .Method, []) is .Err(.InvalidArgs { .. })
-    assert engine.Host.invoke(mut a, dict, "Items", .Method, []) is .Err(.InvalidArgs { .. })
+    assert engine.Host.invoke(mut a, dict, "Keys", .Method, []) == .Ok(.Array([.Str("Key1")]))
+    assert engine.Host.invoke(mut a, dict, "Items", .Method, []) == .Ok(.Array([.Str("val")]))
 
     let re = expect_handle(engine.Host.resolve_root(mut a, "VBScript.RegExp"))
     assert engine.Host.invoke(mut a, re, "Pattern", .PropertyLet, [.Str("([a-z]+)(\\d+)")]) == .Ok(.Empty)
@@ -243,4 +243,23 @@ test "VBA and VBScript CreateObject route through AutomationHost and deny WScrip
     assert hs_srv.call_entry("Main", []) is .Completed { output: "429\n", .. }
     let (_, h_srv) = hs_srv.close()
     assert h_srv.live_handles() == 0u64
+}
+
+test "Dictionary Keys/Items and For Each over Dictionary and RegExp MatchCollection" {
+    let vba_src = "Option Explicit\nSub Main()\nDim d, re, k, m, ks, vs, out\nSet d = CreateObject(\"Scripting.Dictionary\")\nd.Add \"a\", 10\nd.Add \"b\", 20\nks = d.Keys\nvs = d.Items\nout = ks(0) & \":\" & vs(0) & \",\" & ks(1) & \":\" & vs(1) & \"|\"\nFor Each k In d\nout = out & k & \"=\" & d(k) & \";\"\nNext k\nout = out & \"|\"\nSet re = CreateObject(\"VBScript.RegExp\")\nre.Pattern = \"\\d+\"\nre.Global = True\nFor Each m In re.Execute(\"x12 y34 z5\")\nout = out & m.Value & \"@\" & m.FirstIndex & \";\"\nNext m\nDebug.Print out\nEnd Sub\n"
+    let mod_vba = engine.ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(vba_src) }
+    let .Ok(vp) = engine.compile_project_for_host([move mod_vba], [], engine.Profile.default(), engine.Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(hs) = engine.Session.open_with_host(vp, engine.Limits.default(), AutomationHost.new(11u64)) else {
+        assert false
+        return
+    }
+    match hs.call_entry("Main", []) {
+        .Completed { output, .. } => assert output == "a:10,b:20|a=10;b=20;|12@1;34@5;5@9;\n",
+        .Failed { diagnostics } => assert diagnostics[0].format() == "",
+    }
+    let (_, h) = hs.close()
+    assert h.live_handles() == 0u64
 }

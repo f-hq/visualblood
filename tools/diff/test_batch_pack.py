@@ -205,6 +205,11 @@ EXPECTED_CASES = {
     "types.date-add",
     "types.date-diff-and-part",
     "types.date-serial-and-parts",
+    "controlflow.gosub-return-and-doevents",
+    "strings.fixed-length-strings",
+    "types.timevalue-datevalue",
+    "types.vba-builtin-enums",
+    "values.len-numeric-types",
 }
 
 
