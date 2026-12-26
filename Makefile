@@ -20,7 +20,7 @@ check-native:
 	@sh tools/check-native.sh
 
 check-python:
-	@for dir in reference diff bench native; do python3 -m unittest discover -s tools/$$dir -p 'test_*.py' || exit 1; done
+	@for dir in reference diff bench native coverage; do python3 -m unittest discover -s tools/$$dir -p 'test_*.py' || exit 1; done
 
 check-c-abi:
 	@sh tools/check-c-abi.sh

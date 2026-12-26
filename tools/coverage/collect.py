@@ -17,8 +17,11 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import subprocess
@@ -41,13 +44,18 @@ OS_IO_MARKERS = (
     "statement 'open'",
     "statement 'name'",
     "statement 'close'",
+    "statement 'print'",
     "statement 'print #'",
+    "statement 'write'",
     "statement 'write #'",
+    "statement 'input'",
     "statement 'input #'",
+    "statement 'line'",
     "statement 'line input'",
     "statement 'put'",
     "statement 'get'",
     "library name 'dir'",
+    "library name 'dir$'",
     "library name 'shell'",
     "library name 'getobject'",
     "library name 'chdir'",
@@ -55,6 +63,7 @@ OS_IO_MARKERS = (
     "library name 'getattr'",
     "library name 'setattr'",
     "library name 'environ'",
+    "library name 'environ$'",
     "library name 'appactivate'",
     "library name 'sendkeys'",
     "library name 'macscript'",
@@ -63,6 +72,28 @@ OS_IO_MARKERS = (
     "library name 'rmdir'",
     "library name 'filecopy'",
     "library name 'curdir'",
+    "library name 'curdir$'",
+    "library name 'freefile'",
+    "library name 'getsetting'",
+    "library name 'savesetting'",
+    "library name 'deletesetting'",
+    "library name 'getallsettings'",
+    "library name 'eof'",
+    "library name 'lof'",
+    "library name 'loc'",
+    "library name 'filelen'",
+    "library name 'filedatetime'",
+    "library name 'fileattr'",
+    "library name 'seek'",
+    "library name 'reset'",
+    "file number",
+    "close #",
+)
+
+_OS_IO_REGEXES = (
+    re.compile(r"\[(?:parse|bind)/vb2901\].*\b(?:file number|close\s*#|#\d+)\b", re.IGNORECASE),
+    re.compile(r"\[parse/vb2911\]\s+statement\s+'(?:open|name|close|print|write|input|line|line input|put|get)'", re.IGNORECASE),
+    re.compile(r"\[bind/vb2920\]\s+library name\s+'(?:dir|dir\$|shell|getobject|chdir|chdrive|getattr|setattr|environ|environ\$|appactivate|sendkeys|macscript|kill|mkdir|rmdir|filecopy|curdir|curdir\$|freefile|getsetting|savesetting|deletesetting|getallsettings|eof|lof|loc|filelen|filedatetime|fileattr|seek|reset)'", re.IGNORECASE),
 )
 
 PROTECTED_OR_EMPTY_MARKERS = (
@@ -74,8 +105,9 @@ PROTECTED_OR_EMPTY_MARKERS = (
     "ovbaerror",
     "cfberror",
     "ziperror",
-    "timeout after ",
 )
+
+TIMEOUT_MARKER = "timeout after "
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _UNIX_PATH_RE = re.compile(r"/(?:tmp|home|Users|var|mnt|opt|srv|root)(?:/[^\s:!,'\"]+)+")
@@ -105,11 +137,13 @@ def sanitize_blocker(stderr: str) -> str:
 
 
 def classify_blocker(message: str) -> str:
-    """Bucket one sanitized blocker message into one of three honest categories."""
+    """Bucket one sanitized blocker message into an honest category."""
     low = message.lower()
+    if TIMEOUT_MARKER in low:
+        return "timed_out"
     if any(marker in low for marker in PROTECTED_OR_EMPTY_MARKERS):
         return "protected_or_empty_or_damaged"
-    if any(marker in low for marker in OS_IO_MARKERS):
+    if any(marker in low for marker in OS_IO_MARKERS) or any(rx.search(message) for rx in _OS_IO_REGEXES):
         return "sandbox_os_io"
     return "fixable_vba_or_host"
 
@@ -191,10 +225,13 @@ def measure_office_split(
 
     protected = 0
     damaged = 0
+    inspect_timeouts = 0
     ins_ok = 0
     for rc, err in ins_res:
         if rc == 0:
             ins_ok += 1
+        elif rc == 124:
+            inspect_timeouts += 1
         else:
             low = err.lower()
             if "protected with a password" in low or "locked for viewing" in low or "protectedproject" in low:
@@ -204,25 +241,32 @@ def measure_office_split(
 
     unlocked = len(files) - protected
     check_pass = sum(1 for rc, _ in chk_res if rc == 0)
+    check_standalone_timeouts = sum(1 for rc, _ in chk_res if rc == 124)
     check_host_pass = sum(1 for rc, _ in host_res if rc == 0)
+    check_host_timeouts = sum(1 for rc, _ in host_res if rc == 124)
     no_std_module = sum(
-        1 for rc, err in host_res if rc != 0 and "file has no standard module" in err.lower()
+        1 for rc, err in host_res if rc != 0 and rc != 124 and "file has no standard module" in err.lower()
     )
     unlocked_non_empty = max(0, unlocked - no_std_module)
 
+    base = {
+        "total": len(files),
+        "inspect_ok": ins_ok,
+        "protected": protected,
+        "damaged": damaged,
+        "timed_out": inspect_timeouts,
+        "inspect_timeouts": inspect_timeouts,
+        "check_standalone_timeouts": check_standalone_timeouts,
+        "check_host_timeouts": check_host_timeouts,
+        "unlocked": unlocked,
+        "pass_count": check_host_pass,
+        "check_standalone_pass": check_pass,
+        "check_host_pass": check_host_pass,
+        "unlocked_non_empty": unlocked_non_empty,
+    }
     if not record_blockers:
         # Strict privacy rule for validation and holdout splits: aggregate counts only.
-        return {
-            "total": len(files),
-            "inspect_ok": ins_ok,
-            "protected": protected,
-            "damaged": damaged,
-            "unlocked": unlocked,
-            "pass_count": check_host_pass,
-            "check_standalone_pass": check_pass,
-            "check_host_pass": check_host_pass,
-            "unlocked_non_empty": unlocked_non_empty,
-        }
+        return base
 
     buckets: Counter[str] = Counter()
     blocker_counts: Counter[str] = Counter()
@@ -231,28 +275,19 @@ def measure_office_split(
             continue
         msg = sanitize_blocker(err)
         blocker_counts[msg] += 1
-        buckets[classify_blocker(msg)] += 1
+        bucket = "timed_out" if rc == 124 else classify_blocker(msg)
+        buckets[bucket] += 1
 
-    for bucket_name in ("protected_or_empty_or_damaged", "sandbox_os_io", "fixable_vba_or_host"):
+    for bucket_name in ("protected_or_empty_or_damaged", "timed_out", "sandbox_os_io", "fixable_vba_or_host"):
         buckets.setdefault(bucket_name, 0)
 
     top_blockers = [
         {"message": msg, "count": count, "bucket": classify_blocker(msg)}
         for msg, count in sorted(blocker_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:top_n]
     ]
-    return {
-        "total": len(files),
-        "inspect_ok": ins_ok,
-        "protected": protected,
-        "damaged": damaged,
-        "unlocked": unlocked,
-        "pass_count": check_host_pass,
-        "check_standalone_pass": check_pass,
-        "check_host_pass": check_host_pass,
-        "unlocked_non_empty": unlocked_non_empty,
-        "buckets": dict(sorted(buckets.items(), key=lambda kv: (-kv[1], kv[0]))),
-        "top_blockers": top_blockers,
-    }
+    base["buckets"] = dict(sorted(buckets.items(), key=lambda kv: (-kv[1], kv[0])))
+    base["top_blockers"] = top_blockers
+    return base
 
 
 def measure_source_split(
@@ -267,8 +302,9 @@ def measure_source_split(
     with ThreadPoolExecutor(jobs) as pool:
         chk_res = list(pool.map(lambda p: _run_vb(vb, ["check"], p, timeout), files))
     passed = sum(1 for rc, _ in chk_res if rc == 0)
+    timed_out = sum(1 for rc, _ in chk_res if rc == 124)
     if not record_blockers:
-        return {"total": len(files), "pass_count": passed, "check_pass": passed}
+        return {"total": len(files), "pass_count": passed, "check_pass": passed, "timed_out": timed_out}
     counts: Counter[str] = Counter(sanitize_blocker(err) for rc, err in chk_res if rc != 0)
     top_blockers = [
         {"message": msg, "count": count, "bucket": classify_blocker(msg)}
@@ -278,37 +314,168 @@ def measure_source_split(
         "total": len(files),
         "pass_count": passed,
         "check_pass": passed,
+        "timed_out": timed_out,
         "top_blockers": top_blockers,
     }
 
 
-def read_conformance(repo_root: Path) -> dict:
-    excel_obs = repo_root / "tests" / "conformance" / "observations" / "vba71-win64-excel-en-SG.json"
-    vbs_obs = repo_root / "tests" / "conformance" / "observations" / "vbscript-win64-en-SG.json"
-    probes_obs = repo_root / "tests" / "probes" / "observations" / "vba71-win64-excel-en-SG.json"
-    known_diff_path = repo_root / "tests" / "conformance" / "known-differences.json"
+def _observation_row_count(path: Path) -> int | None:
+    if not path.is_file():
+        return None
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    rows = payload.get("result", {}).get("rows", [])
+    return len(rows) if isinstance(rows, list) else None
 
-    def _row_count(path: Path) -> int:
-        if not path.is_file():
-            return 0
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        rows = payload.get("result", {}).get("rows", [])
-        return len(rows) if isinstance(rows, list) else 0
 
-    excel_total = _row_count(excel_obs)
-    vbs_total = _row_count(vbs_obs)
-    probes_total = _row_count(probes_obs)
-    known_diffs = 0
-    if known_diff_path.is_file():
-        kd = json.loads(known_diff_path.read_text(encoding="utf-8"))
-        known_diffs = len(kd) if isinstance(kd, (dict, list)) else 0
+def read_conformance(
+    repo_root: Path,
+    measured_results: dict | None = None,
+    expected_commit: str | None = None,
+    expected_sha256: str | None = None,
+) -> dict:
+    """Return conformance metadata without inferring pass counts from static JSON rows."""
+    excel_total = _observation_row_count(repo_root / "tests" / "conformance" / "observations" / "vba71-win64-excel-en-SG.json")
+    vbs_total = _observation_row_count(repo_root / "tests" / "conformance" / "observations" / "vbscript-win64-en-SG.json")
+    probes_total = _observation_row_count(repo_root / "tests" / "probes" / "observations" / "vba71-win64-excel-en-SG.json")
+
+    def _entry(key: str, fallback_total: int | None) -> dict:
+        raw = (measured_results or {}).get(key)
+        if not isinstance(raw, dict) or raw.get("pass_count") is None or raw.get("total") is None:
+            return {
+                "status": "unmeasured",
+                "pass_count": None,
+                "total": fallback_total,
+                "known_differences": None,
+            }
+        stale = False
+        if expected_commit and raw.get("source_commit") and raw["source_commit"] != expected_commit:
+            stale = True
+        if expected_sha256 and raw.get("binary_sha256") and raw["binary_sha256"] != expected_sha256:
+            stale = True
+        return {
+            "status": "stale" if stale else str(raw.get("status") or "measured"),
+            "pass_count": int(raw["pass_count"]),
+            "total": int(raw["total"]),
+            "known_differences": int(raw["known_differences"]) if raw.get("known_differences") is not None else None,
+        }
+
+    excel_entry = _entry("excel_vba71", excel_total)
+    vbs_entry = _entry("vbscript", vbs_total)
+    probes_entry = _entry("probes", probes_total)
+    word_entry = _entry("word_scenarios", None)
 
     return {
-        "excel_vba71": {"pass_count": max(0, excel_total - known_diffs), "total": excel_total},
-        "vbscript": {"pass_count": vbs_total, "total": vbs_total},
-        "probes": {"pass_count": probes_total, "total": probes_total},
-        "known_differences": known_diffs,
+        "excel_vba71": excel_entry,
+        "vbscript": vbs_entry,
+        "probes": probes_entry,
+        "word_scenarios": word_entry,
+        "known_differences": excel_entry["known_differences"],
     }
+
+
+def run_conformance_suites(repo_root: Path, vb_path: Path, meta: dict) -> dict:
+    """Execute conformance suites and Word scenario checks, returning measured counts."""
+    results: dict[str, dict] = {}
+    stamp = {
+        "source_commit": meta.get("source_commit") or meta.get("commit"),
+        "binary_sha256": meta.get("binary_sha256"),
+        "measured_at": meta.get("measured_at"),
+    }
+
+    # Excel VBA 7.1 and VBScript conformance via run_conformance.py
+    proc = subprocess.run(
+        ["python3", "tools/diff/run_conformance.py", "--profile", "all", "--vb", str(vb_path)],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    out = proc.stdout + "\n" + proc.stderr
+    m_xl = re.search(r"(\d+)/(\d+)\s+cases match vba71-win64-excel-en-SG.*?,\s*(\d+)\s+known differences?", out)
+    if m_xl:
+        results["excel_vba71"] = {
+            "status": "measured",
+            "pass_count": int(m_xl.group(1)),
+            "total": int(m_xl.group(2)),
+            "known_differences": int(m_xl.group(3)),
+            **stamp,
+        }
+    m_vbs = re.search(r"(\d+)/(\d+)\s+scripts match vbscript-win64-en-SG", out)
+    if m_vbs:
+        results["vbscript"] = {
+            "status": "measured",
+            "pass_count": int(m_vbs.group(1)),
+            "total": int(m_vbs.group(2)),
+            "known_differences": 0,
+            **stamp,
+        }
+
+    # Core VBA probes
+    with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tf:
+        probes_tmp = Path(tf.name)
+    try:
+        p_run = subprocess.run(
+            [str(vb_path), "run", "tests/probes/VbaProbes.bas", "--entry", "VbaProbes.ProbeReport"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if p_run.returncode == 0:
+            probes_tmp.write_text(p_run.stdout, encoding="utf-8")
+            p_cmp = subprocess.run(
+                [
+                    "python3",
+                    "tools/diff/compare.py",
+                    "--reference",
+                    "tests/probes/observations/vba71-win64-excel-en-SG.json",
+                    "--candidate",
+                    str(probes_tmp),
+                    "--source",
+                    "tests/probes/VbaProbes.bas",
+                    "--profile",
+                    "vba71-win64-excel-en-SG",
+                    "--format",
+                    "scorecard",
+                ],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            m_pr = re.search(r"\*\*(\d+)/(\d+)\*\*\s+rows matched", p_cmp.stdout)
+            if m_pr:
+                passed, total = int(m_pr.group(1)), int(m_pr.group(2))
+                results["probes"] = {
+                    "status": "measured",
+                    "pass_count": passed,
+                    "total": total,
+                    "known_differences": max(0, total - passed),
+                    **stamp,
+                }
+    finally:
+        probes_tmp.unlink(missing_ok=True)
+
+    # Word editing scenarios via check-word.sh (only if word_runner is built or script succeeds)
+    w_proc = subprocess.run(
+        ["sh", "tools/check-word.sh"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    w_out = w_proc.stdout + "\n" + w_proc.stderr
+    m_w = re.search(r"(\d+)\s*(?:/|of)\s*(\d+)\s+(?:word\s+)?scenarios?", w_out, re.IGNORECASE)
+    if m_w:
+        passed, total = int(m_w.group(1)), int(m_w.group(2))
+        results["word_scenarios"] = {
+            "status": "measured",
+            "pass_count": passed,
+            "total": total,
+            "known_differences": max(0, total - passed),
+            **stamp,
+        }
+    return results
 
 
 def read_benchmarks(repo_root: Path) -> list[dict]:
@@ -360,7 +527,34 @@ def read_benchmarks(repo_root: Path) -> list[dict]:
     return rows
 
 
-def git_meta(repo_root: Path) -> dict:
+def binary_sha256(vb_path: Path | None) -> str:
+    if vb_path is None or not vb_path.is_file():
+        return ""
+    h = hashlib.sha256()
+    with vb_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def blood_version() -> str:
+    try:
+        proc = subprocess.run(
+            ["blood", "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.stdout.splitlines()[0].strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown"
+    except OSError:
+        return "unknown"
+
+
+def host_profile() -> str:
+    return f"{platform.system().lower()}-{platform.machine().lower()}"
+
+
+def git_meta(repo_root: Path, vb_path: Path | None = None) -> dict:
     def _git(*args: str) -> str:
         proc = subprocess.run(
             ["git", *args],
@@ -371,31 +565,48 @@ def git_meta(repo_root: Path) -> dict:
         )
         return proc.stdout.strip() if proc.returncode == 0 else ""
 
+    commit = _git("rev-parse", "--short", "HEAD") or "unknown"
     return {
-        "commit": _git("rev-parse", "--short", "HEAD") or "unknown",
+        "commit": commit,
+        "source_commit": commit,
         "date": _git("show", "-s", "--format=%cs", "HEAD") or "unknown",
+        "measured_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "subject": _git("show", "-s", "--format=%s", "HEAD") or "",
+        "binary_sha256": binary_sha256(vb_path),
+        "blood_version": blood_version(),
+        "host_profile": host_profile(),
     }
 
 
+def _history_key(item: dict) -> tuple[str, str]:
+    commit = str(item.get("source_commit") or item.get("commit") or "")
+    sha = str(item.get("binary_sha256") or "")
+    return (commit, sha)
+
+
 def update_history(history_path: Path | None, entry: dict) -> list[dict]:
-    """Append or replace by commit SHA, returning entries sorted oldest -> newest."""
+    """Append or replace by (commit, binary_sha256), returning entries oldest -> newest."""
     items: list[dict] = []
     if history_path and history_path.is_file():
         loaded = json.loads(history_path.read_text(encoding="utf-8"))
         if isinstance(loaded, list):
             items = loaded
 
-    by_commit: dict[str, dict] = {}
+    by_key: dict[tuple[str, str], dict] = {}
     for item in items:
-        cid = str(item.get("commit") or "")
-        if cid:
-            by_commit[cid] = item
-    by_commit[str(entry["commit"])] = entry
+        key = _history_key(item)
+        if key[0]:
+            by_key[key] = item
+    by_key[_history_key(entry)] = entry
 
     ordered = sorted(
-        by_commit.values(),
-        key=lambda item: (str(item.get("date") or ""), str(item.get("commit") or "")),
+        by_key.values(),
+        key=lambda item: (
+            str(item.get("date") or ""),
+            str(item.get("measured_at") or ""),
+            str(item.get("commit") or ""),
+            str(item.get("binary_sha256") or ""),
+        ),
     )
     if history_path:
         history_path.parent.mkdir(parents=True, exist_ok=True)
@@ -416,8 +627,17 @@ def build_history_entry(meta: dict, datasets: dict, conformance: dict) -> dict:
     docm_v = (datasets.get("f-office-docm") or {}).get("visible") or {}
     xlsm_v = (datasets.get("f-office-xlsm") or {}).get("visible") or {}
     src_v = (datasets.get("f-office-vba-source") or {}).get("visible") or {}
+
+    def _opt_int(section: dict, key: str) -> int | None:
+        val = (section.get(key) or {}).get("pass_count")
+        return int(val) if val is not None else None
+
     return {
         "commit": meta["commit"],
+        "source_commit": meta.get("source_commit", meta["commit"]),
+        "binary_sha256": meta.get("binary_sha256", ""),
+        "blood_version": meta.get("blood_version", "unknown"),
+        "host_profile": meta.get("host_profile", "unknown"),
         "date": meta["date"],
         "measured_at": meta.get("measured_at", meta["date"]),
         "subject": meta["subject"],
@@ -426,15 +646,18 @@ def build_history_entry(meta: dict, datasets: dict, conformance: dict) -> dict:
         "docm_unlocked": int(docm_v.get("unlocked", 0)),
         "docm_readable": int(docm_v.get("unlocked_non_empty", docm_v.get("unlocked", 0))),
         "docm_inspect_ok": int(docm_v.get("inspect_ok", 0)),
+        "docm_timed_out": int(docm_v.get("timed_out", 0)),
         "xlsm_pass": int(xlsm_v.get("check_host_pass", 0)),
         "xlsm_total": int(xlsm_v.get("total", 0)),
         "xlsm_unlocked": int(xlsm_v.get("unlocked", 0)),
         "xlsm_readable": int(xlsm_v.get("unlocked_non_empty", xlsm_v.get("unlocked", 0))),
+        "xlsm_timed_out": int(xlsm_v.get("timed_out", 0)),
         "vba_source_pass": int(src_v.get("check_pass", 0)),
         "vba_source_total": int(src_v.get("total", 0)),
-        "excel_conformance": int((conformance.get("excel_vba71") or {}).get("pass_count", 0)),
-        "vbscript_conformance": int((conformance.get("vbscript") or {}).get("pass_count", 0)),
-        "probes_conformance": int((conformance.get("probes") or {}).get("pass_count", 0)),
+        "excel_conformance": _opt_int(conformance, "excel_vba71"),
+        "vbscript_conformance": _opt_int(conformance, "vbscript"),
+        "probes_conformance": _opt_int(conformance, "probes"),
+        "word_scenarios_conformance": _opt_int(conformance, "word_scenarios"),
     }
 
 
@@ -450,6 +673,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--include-validation", action="store_true", help="Measure aggregate-only validation counts")
     parser.add_argument("--include-holdout", action="store_true", help="Measure aggregate-only holdout counts (off by default)")
+    parser.add_argument("--run-conformance", action="store_true", help="Execute live conformance and Word scenario checks")
+    parser.add_argument("--conformance-results", type=Path, default=None, help="Path to JSON file of measured conformance results")
     parser.add_argument("--jobs", type=int, default=8, help="Parallel worker count")
     parser.add_argument("--timeout", type=int, default=30, help="Per-file timeout in seconds")
     parser.add_argument("--cli", type=Path, default=DEFAULT_CLI, help="Path to f-dataset CLI main.js")
@@ -458,10 +683,14 @@ def main(argv: list[str] | None = None) -> int:
     datasets_list = [d.strip() for d in args.datasets.split(",") if d.strip()]
     store_path = args.store or (args.out / "history.json")
     datasets_out: dict[str, dict] = {}
+    measured_conf: dict | None = None
+    if args.conformance_results is not None and args.conformance_results.is_file():
+        measured_conf = json.loads(args.conformance_results.read_text(encoding="utf-8"))
 
     with tempfile.TemporaryDirectory(prefix="vb-coverage-") as tmp:
         tmp_root = Path(tmp)
         vb_path = args.vb or build_vb(REPO_ROOT, tmp_root / "vb")
+        meta = git_meta(REPO_ROOT, vb_path)
 
         for ds in datasets_list:
             ds_entry: dict[str, dict] = {}
@@ -489,9 +718,16 @@ def main(argv: list[str] | None = None) -> int:
 
             datasets_out[ds] = ds_entry
 
-    conformance = read_conformance(REPO_ROOT)
+        if args.run_conformance:
+            measured_conf = run_conformance_suites(REPO_ROOT, vb_path, meta)
+
+    conformance = read_conformance(
+        REPO_ROOT,
+        measured_results=measured_conf,
+        expected_commit=meta.get("source_commit"),
+        expected_sha256=meta.get("binary_sha256"),
+    )
     benchmarks = read_benchmarks(REPO_ROOT)
-    meta = git_meta(REPO_ROOT)
     entry = build_history_entry(meta, datasets_out, conformance)
     history = update_history(store_path, entry)
 

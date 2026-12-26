@@ -587,12 +587,14 @@ HTML_TEMPLATE = r"""<!doctype html>
         unlocked: (dv.unlocked || 0) + (xv.unlocked || 0) + (sv.total || 0),
         unlocked_non_empty: (dv.unlocked_non_empty || 0) + (xv.unlocked_non_empty || 0) + (sv.total || 0),
         protected: (dv.protected || 0) + (xv.protected || 0),
+        timed_out: (dv.timed_out || 0) + (xv.timed_out || 0) + (sv.timed_out || 0),
         damaged: (dv.damaged || 0) + (xv.damaged || 0),
         pass_count: (dv.pass_count || 0) + (xv.pass_count || 0) + (sv.pass_count || 0),
         check_standalone_pass: (dv.check_standalone_pass || 0) + (xv.check_standalone_pass || 0) + (sv.pass_count || 0),
         check_host_pass: (dv.pass_count || 0) + (xv.pass_count || 0) + (sv.pass_count || 0),
         buckets: {
           protected_or_empty_or_damaged: sumBucket("protected_or_empty_or_damaged"),
+          timed_out: sumBucket("timed_out"),
           sandbox_os_io: sumBucket("sandbox_os_io"),
           fixable_vba_or_host: sumBucket("fixable_vba_or_host")
         },
@@ -618,13 +620,34 @@ HTML_TEMPLATE = r"""<!doctype html>
       return v.unlocked_non_empty ?? v.unlocked ?? v.total ?? 0;
     }
 
+    function suiteStatus(suite) {
+      if (!suite || suite.pass_count === null || suite.pass_count === undefined || suite.total === null || suite.total === undefined) {
+        return { measured: false, label: "Not run", sub: suite?.total ? `${fmtInt(suite.total)} recorded cases` : "no results recorded", cls: "muted", diffs: "–", pass: null, whole: suite?.total ?? 0 };
+      }
+      const isStale = suite.status === "stale";
+      const diffs = suite.known_differences !== null && suite.known_differences !== undefined
+        ? fmtInt(suite.known_differences)
+        : fmtInt(Math.max(0, suite.total - suite.pass_count));
+      const allPass = !isStale && suite.pass_count === suite.total && (suite.known_differences ?? 0) === 0;
+      return {
+        measured: !isStale,
+        stale: isStale,
+        label: isStale ? `${fmtInt(suite.pass_count)} / ${fmtInt(suite.total)} (stale)` : `${fmtInt(suite.pass_count)} / ${fmtInt(suite.total)}`,
+        sub: isStale ? "stale measurement" : `${fmtInt(suite.pass_count)} of ${fmtInt(suite.total)}`,
+        cls: allPass ? "strong good" : "muted",
+        diffs,
+        pass: suite.pass_count,
+        whole: suite.total
+      };
+    }
+
     function kpiCards(target, dsInfo, conf) {
       const v = dsInfo.entry.visible || {};
       const val = dsInfo.entry.validation || null;
-      const xl = conf.excel_vba71 || { pass_count: 0, total: 0 };
-      const vbs = conf.vbscript || { pass_count: 0, total: 0 };
-      const probes = conf.probes || { pass_count: 0, total: 0 };
-      const wordScenarios = conf.word_scenarios || { pass_count: 34, total: 35 };
+      const xl = suiteStatus(conf.excel_vba71);
+      const vbs = suiteStatus(conf.vbscript);
+      const probes = suiteStatus(conf.probes);
+      const wordScenarios = suiteStatus(conf.word_scenarios);
 
       const readable = readableCount(v);
       const valReadable = val ? readableCount(val) : null;
@@ -654,7 +677,7 @@ HTML_TEMPLATE = r"""<!doctype html>
           part: sandboxCount,
           whole: readable,
           unit: "files",
-          note: "Open, Dir, Shell, etc."
+          note: "Open, Dir, Close #, etc."
         },
         {
           label: "Missing support",
@@ -665,17 +688,21 @@ HTML_TEMPLATE = r"""<!doctype html>
         },
         {
           label: "Matches Excel",
-          part: xl.pass_count,
-          whole: xl.total,
+          part: xl.pass,
+          whole: xl.whole,
           unit: "cases",
-          note: `${vbs.pass_count}/${vbs.total} VBScript · ${probes.pass_count}/${probes.total} probes · ${conf.known_differences ?? 0} diffs`
+          subOverride: xl.pass === null ? "Not run" : (xl.stale ? `${fmtInt(xl.pass)} of ${fmtInt(xl.whole)} cases (stale)` : null),
+          note: xl.pass === null
+            ? "Run --run-conformance to measure"
+            : `VBScript ${vbs.label} · Probes ${probes.label} · ${xl.diffs} diffs`
         },
         {
           label: "Word scenarios",
-          part: wordScenarios.pass_count,
-          whole: wordScenarios.total,
+          part: wordScenarios.pass,
+          whole: wordScenarios.whole,
           unit: "scenarios",
-          note: "editing parity vs Word"
+          subOverride: wordScenarios.pass === null ? "Not run" : (wordScenarios.stale ? `${fmtInt(wordScenarios.pass)} of ${fmtInt(wordScenarios.whole)} scenarios (stale)` : null),
+          note: wordScenarios.pass === null ? "editing parity vs Word (not run)" : "editing parity vs Word"
         }
       ];
     }
@@ -860,7 +887,7 @@ HTML_TEMPLATE = r"""<!doctype html>
           <div class="card kpi-card ${idx === 0 ? "first" : ""}">
             <h3 class="kpi-label">${esc(c.label)}</h3>
             <p class="kpi-val">${c.part === null ? "–" : fmtPct(c.part, c.whole)}</p>
-            <p class="kpi-sub">${c.part === null ? "not measured" : `${fmtInt(c.part)} of ${fmtInt(c.whole)} ${esc(c.unit)}`}</p>
+            <p class="kpi-sub">${c.subOverride ? esc(c.subOverride) : (c.part === null ? "Not run" : `${fmtInt(c.part)} of ${fmtInt(c.whole)} ${esc(c.unit)}`)}</p>
             ${c.valPart !== undefined ? `<p class="kpi-val-line">${esc(c.valLabel || "Validation")} ${c.valPart === null ? "not measured" : fmtPct(c.valPart, c.valWhole)}</p>` : ""}
             ${c.note ? `<p class="kpi-val-line">${esc(c.note)}</p>` : ""}
             ${c.extra ? `<div class="kpi-extra">${c.extra.map(line => `<p>${esc(line)}</p>`).join("")}</div>` : ""}
@@ -888,6 +915,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       const emptyCount = Math.max(0, (v.unlocked || 0) - (v.unlocked_non_empty || v.unlocked || 0));
       if (emptyCount) excludedParts.push(`${fmtInt(emptyCount)} empty`);
       if (v.damaged) excludedParts.push(`${fmtInt(v.damaged)} damaged`);
+      if (v.timed_out) excludedParts.push(`${fmtInt(v.timed_out)} timed out`);
 
       const docRows = [
         {
@@ -955,9 +983,10 @@ HTML_TEMPLATE = r"""<!doctype html>
         </section>`;
       }).join("");
 
-      const xl = conf.excel_vba71 || { pass_count: 0, total: 0 };
-      const vbs = conf.vbscript || { pass_count: 0, total: 0 };
-      const probes = conf.probes || { pass_count: 0, total: 0 };
+      const xl = suiteStatus(conf.excel_vba71);
+      const vbs = suiteStatus(conf.vbscript);
+      const probes = suiteStatus(conf.probes);
+      const wordScenarios = suiteStatus(conf.word_scenarios);
 
       const symptomsHtml = `<div class="two-col">
         <div class="stack-4">
@@ -978,10 +1007,10 @@ HTML_TEMPLATE = r"""<!doctype html>
             <table class="tabular">
               <thead><tr><th>Suite</th><th class="num">Pass</th><th class="num">Diffs</th></tr></thead>
               <tbody>
-                <tr><td>Excel VBA 7.1 (64-bit)</td><td class="num strong good">${fmtInt(xl.pass_count)} / ${fmtInt(xl.total)}</td><td class="num">${fmtInt(conf.known_differences ?? 0)}</td></tr>
-                <tr><td>VBScript (cscript.exe)</td><td class="num strong good">${fmtInt(vbs.pass_count)} / ${fmtInt(vbs.total)}</td><td class="num">0</td></tr>
-                <tr><td>VBA quirk probes</td><td class="num strong good">${fmtInt(probes.pass_count)} / ${fmtInt(probes.total)}</td><td class="num">0</td></tr>
-                <tr><td>Word editing scenarios</td><td class="num strong good">34 / 35</td><td class="num">1</td></tr>
+                <tr><td>Excel VBA 7.1 (64-bit)</td><td class="num ${xl.cls}">${esc(xl.label)}</td><td class="num">${esc(xl.diffs)}</td></tr>
+                <tr><td>VBScript (cscript.exe)</td><td class="num ${vbs.cls}">${esc(vbs.label)}</td><td class="num">${esc(vbs.diffs)}</td></tr>
+                <tr><td>VBA quirk probes</td><td class="num ${probes.cls}">${esc(probes.label)}</td><td class="num">${esc(probes.diffs)}</td></tr>
+                <tr><td>Word editing scenarios</td><td class="num ${wordScenarios.cls}">${esc(wordScenarios.label)}</td><td class="num">${esc(wordScenarios.diffs)}</td></tr>
               </tbody>
             </table>
           </section>
