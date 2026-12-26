@@ -57,3 +57,11 @@ When asking, show the exact proposed name or signature, say whether a Microsoft 
 - **npm:** `visualblood` (`https://www.npmjs.com/package/visualblood`, live at `0.1.0`, OIDC trusted publishing enabled for `f-hq/visualblood` / `release.yml` / `release`).
 - **Skipped for now:** PyPI (no Python package planned) and NuGet.
 
+### 5. Data-driven `TypeLibrary`, `Host.invoke_named`, and Host-routed clock/dialog calls (2026-12-26)
+
+- **Generic `TypeLibrary` in `Profile` (zero hardcoded Office logic in the compiler):** `Profile` carries a list of `TypeLibrary` tables (`name`, global roots, object type names, and enum/constant definitions). The compiler resolves qualified (`Word.Document`, `Office.IRibbonControl`, `WdStyleType.wdStyleTypeParagraph`) and unqualified (`Document`, `wdReplaceAll`, `ActiveDocument`) names through that one generic table.
+- **Official Microsoft type library data (`--host word` / `TypeLibrary::Word`):** extract Word (`MSWORD.OLB`), shared Office (`MSO.DLL`), and Scripting (`scrrun.dll`) type names, globals, and exact `Wd*`/`Mso*` enum values from real Office installations into compact data tables, loaded opt-in via `--host word` in the CLI and `TypeLibrary::Word` in Blood/C/Rust (default stays standalone pure VBA).
+- **Additive `Host.invoke_named`:** keep existing `Host.invoke` unchanged for positional calls, and add an optional `invoke_named` method/callback passing `(name, value)` pairs (matching COM `IDispatch::Invoke` named arguments; defaults to `Unsupported` when not overridden).
+- **Host-routed `Date`, `Now`, `Time`, `Timer`, and `MsgBox`:** keep `pkg/runtime` and `pkg/engine` at `caps: []`; allow all five to pass `vb check` and dispatch them through `Host` at runtime (denied with `VB4001` by default when no host handles them, while an embedding host such as F-Office may opt in).
+
+
