@@ -26,8 +26,17 @@ SOURCES = (
     ("scripting.json", "SCRIPTING"),
     ("vbscript_regexp55.json", "REGEXP"),
     ("msxml2.json", "MSXML2"),
+    ("adodb.json", "ADODB"),
     ("winhttp.json", "WINHTTP"),
 )
+
+EXTRA_SOURCES: dict[str, tuple[str, ...]] = {
+    "MSXML2": ("msxml3.json",),
+}
+
+EXTRA_GLOBALS: dict[str, tuple[tuple[str, str], ...]] = {
+    "WORD": (("ThisDocument", "Document"),),
+}
 
 SHARED_ORDER = (
     "OFFICE",
@@ -36,6 +45,7 @@ SHARED_ORDER = (
     "SCRIPTING",
     "REGEXP",
     "MSXML2",
+    "ADODB",
     "WINHTTP",
 )
 
@@ -70,38 +80,77 @@ def format_blood_raw_str(name: str, body: str) -> str:
     return f'priv const {name}: str = "\n{body}\n"\n'
 
 
-def generate_library_consts(json_path: Path, prefix: str) -> tuple[str, str, int, int, int, int]:
+def generate_library_consts(
+    json_path: Path,
+    prefix: str,
+    extra_paths: tuple[Path, ...] = (),
+    extra_globals: tuple[tuple[str, str], ...] = (),
+) -> tuple[str, str, int, int, int, int]:
     data = json.loads(json_path.read_text(encoding="utf-8"))
     lib_name = data["library"]
     check_token("library", lib_name)
 
-    types = list(data["types"])
-    for t in types:
-        check_token("type", t)
+    sources = [data]
+    for ep in extra_paths:
+        extra = json.loads(ep.read_text(encoding="utf-8"))
+        if extra["library"] != lib_name:
+            raise ValueError(f"Cannot merge {extra['library']!r} from {ep.name} into {lib_name!r}")
+        sources.append(extra)
 
-    globals_raw = list(data["globals"])
-    globals_items: list[str] = []
-    for g in globals_raw:
-        gname = g["name"]
-        gtype = g.get("return_type", "")
+    types_by_lower: dict[str, str] = {}
+    globals_by_lower: dict[str, tuple[str, str]] = {}
+    enums_by_name: dict[str, dict[str, int]] = {}
+
+    for src in sources:
+        for t in src["types"]:
+            check_token("type", t)
+            types_by_lower.setdefault(t.lower(), t)
+        for g in src["globals"]:
+            gname = g["name"]
+            gtype = g.get("return_type", "")
+            check_token("global name", gname)
+            check_token("global return_type", gtype)
+            key = gname.lower()
+            if key in globals_by_lower and globals_by_lower[key][1] != gtype:
+                raise ValueError(f"Conflicting global return type for {lib_name}.{gname}")
+            globals_by_lower.setdefault(key, (gname, gtype))
+        for enum_name, members in src["enums"].items():
+            check_token("enum name", enum_name)
+            dst_members = enums_by_name.setdefault(enum_name, {})
+            for member_name, val in members.items():
+                check_token("enum member", member_name)
+                if not isinstance(val, int) or isinstance(val, bool) or val < -2147483648 or val > 2147483647:
+                    raise ValueError(f"Enum value out of i32 range: {enum_name}.{member_name} = {val!r}")
+                if member_name in dst_members and dst_members[member_name] != val:
+                    raise ValueError(
+                        f"Conflicting enum value for {lib_name}.{enum_name}.{member_name}: "
+                        f"{dst_members[member_name]} vs {val}"
+                    )
+                dst_members.setdefault(member_name, val)
+
+    for gname, gtype in extra_globals:
         check_token("global name", gname)
         check_token("global return_type", gtype)
-        globals_items.append(f"{gname}:{gtype}")
+        key = gname.lower()
+        if key in globals_by_lower and globals_by_lower[key][1] != gtype:
+            raise ValueError(f"Conflicting extra global return type for {lib_name}.{gname}")
+        globals_by_lower.setdefault(key, (gname, gtype))
 
-    enums_dict = data["enums"]
+    types = sorted(types_by_lower.values(), key=str.lower)
+    globals_items = [
+        f"{gname}:{gtype}"
+        for gname, gtype in sorted(globals_by_lower.values(), key=lambda pair: pair[0].lower())
+    ]
+
     enum_lines: list[str] = []
     const_count = 0
-    for enum_name in sorted(enums_dict.keys()):
-        check_token("enum name", enum_name)
-        members = enums_dict[enum_name]
-        member_pairs: list[str] = []
-        for member_name in sorted(members.keys()):
-            val = members[member_name]
-            check_token("enum member", member_name)
-            if not isinstance(val, int) or isinstance(val, bool) or val < -2147483648 or val > 2147483647:
-                raise ValueError(f"Enum value out of i32 range: {enum_name}.{member_name} = {val!r}")
-            member_pairs.append(f"{member_name}={val}")
-            const_count += 1
+    for enum_name in sorted(enums_by_name.keys()):
+        members = enums_by_name[enum_name]
+        member_pairs = [
+            f"{member_name}={members[member_name]}"
+            for member_name in sorted(members.keys())
+        ]
+        const_count += len(member_pairs)
         if member_pairs:
             enum_lines.append(f"{enum_name}:{','.join(member_pairs)}")
 
@@ -157,7 +206,14 @@ def render() -> str:
 
     for filename, prefix in SOURCES:
         path = TYPELIB_DIR / filename
-        consts_block, lib_name, nt, ng, ne, nc = generate_library_consts(path, prefix)
+        extra_paths = tuple(TYPELIB_DIR / ef for ef in EXTRA_SOURCES.get(prefix, ()))
+        extra_globals = EXTRA_GLOBALS.get(prefix, ())
+        consts_block, lib_name, nt, ng, ne, nc = generate_library_consts(
+            path,
+            prefix,
+            extra_paths=extra_paths,
+            extra_globals=extra_globals,
+        )
         sections.append(consts_block)
         lib_names[prefix] = lib_name
         total_types += nt

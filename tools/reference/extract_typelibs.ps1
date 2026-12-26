@@ -378,7 +378,9 @@ if (-not (Test-Path -LiteralPath $msforms)) {
 }
 $scrrun = Join-Path $env:SystemRoot 'System32\scrrun.dll'
 $vbscript = Join-Path $env:SystemRoot 'System32\vbscript.dll'
+$msxml3 = Join-Path $env:SystemRoot 'System32\msxml3.dll'
 $msxml6 = Join-Path $env:SystemRoot 'System32\msxml6.dll'
+$adodb = Join-Path $env:CommonProgramFiles 'System\ado\msado15.dll'
 $winhttp = Join-Path $env:SystemRoot 'System32\winhttpcom.dll'
 
 Export-Dump $officeWord $officeWord 'word16.json'
@@ -388,5 +390,7 @@ Export-Dump $msforms $msforms 'msforms.json'
 Export-Dump $officeExcel $officeExcel 'excel16.json'
 Export-Dump $scrrun $scrrun 'scripting.json'
 Export-Dump "$vbscript\3" $vbscript 'vbscript_regexp55.json'
+Export-Dump $msxml3 $msxml3 'msxml3.json'
 Export-Dump $msxml6 $msxml6 'msxml2.json'
+Export-Dump $adodb $adodb 'adodb.json'
 Export-Dump $winhttp $winhttp 'winhttp.json'

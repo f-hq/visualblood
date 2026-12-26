@@ -17,6 +17,8 @@ REQUIRED_FILES = {
     "scripting.json": "Scripting",
     "vbscript_regexp55.json": "VBScript_RegExp_55",
     "msxml2.json": "MSXML2",
+    "msxml3.json": "MSXML2",
+    "adodb.json": "ADODB",
     "winhttp.json": "WinHttp",
 }
 FORBIDDEN_TOKENS = ("c:\\", "/home/", "/users/", "appdata\\local")
@@ -168,11 +170,27 @@ class TypeLibSnapshotTests(unittest.TestCase):
         self.assertEqual(excel_globals["Workbooks"], "Workbooks")
         self.assertEqual(excel_globals["ActiveWorkbook"], "Workbook")
         self.assertEqual(excel_globals["ActiveSheet"], "Object")
+        self.assertEqual(excel_globals["ThisWorkbook"], "Workbook")
         self.assertEqual(excel["enums"]["XlDirection"]["xlUp"], -4162)
 
         msxml = _load_no_duplicate_keys(TYPELIBS_DIR / "msxml2.json")
         for name in ("DOMDocument60", "ServerXMLHTTP60"):
             self.assertIn(name, msxml["types"])
+
+        msxml3 = _load_no_duplicate_keys(TYPELIBS_DIR / "msxml3.json")
+        for name in ("DOMDocument", "ServerXMLHTTP", "XMLHTTP"):
+            self.assertIn(name, msxml3["types"])
+        for ename, members3 in msxml3["enums"].items():
+            members6 = msxml["enums"].get(ename, {})
+            for mname, mval in members3.items():
+                if mname in members6:
+                    self.assertEqual(members6[mname], mval, f"MSXML2 enum mismatch {ename}.{mname}")
+
+        adodb = _load_no_duplicate_keys(TYPELIBS_DIR / "adodb.json")
+        for name in ("Stream", "Connection", "Recordset", "Command"):
+            self.assertIn(name, adodb["types"])
+        self.assertEqual(adodb["enums"]["StreamTypeEnum"]["adTypeBinary"], 1)
+        self.assertEqual(adodb["enums"]["StreamTypeEnum"]["adTypeText"], 2)
 
         winhttp = _load_no_duplicate_keys(TYPELIBS_DIR / "winhttp.json")
         self.assertIn("WinHttpRequest", winhttp["types"])
