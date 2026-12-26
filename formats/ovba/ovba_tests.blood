@@ -1057,6 +1057,100 @@ test "MS-OFORMS parser reads compressed, UTF-16LE, and nested Frame controls" {
     assert !project.diagnostics.contains(.FormNotSupported { module: "UserForm1" })
 }
 
+test "MS-OFORMS parser discovers nested MultiPage page f streams without intermediate f" {
+    // Layout mimics a MultiPage where `i0005` has NO direct `f` stream and its page lives at `i0005/i0012/f`.
+    let root_f = build_form_f_stream_opts([
+        ("MultiPage1", true, 5u32, 57u16),
+    ], false, false)
+    let page_f = build_form_f_stream_opts([
+        ("ListBox1", true, 12u32, 24u16),
+    ], false, true)
+
+    let mini: Vec<u8> = []
+    let mini_fat: Vec<u8> = []
+    let entries: Vec<u8> = []
+    let vba_dir = literal_container(dir_stream(1252, [TestModule { kind: 0x0022, ..module("UserForm1") }]).view_of())
+    let vba_mod = literal_container(text_bytes("Sub A()\r\nEnd Sub\r\n").view_of())
+    let project = text_bytes("BaseClass=UserForm1\r\n")
+
+    // 0: Root (child=1)
+    // 1: PROJECT (right=2)
+    // 2: VBA (child=3, right=5)
+    // 3: dir (right=4)
+    // 4: UserForm1
+    // 5: UserForm1 storage (child=6)
+    // 6: f (right=7)
+    // 7: i0005 storage (child=8, NO f stream directly!)
+    // 8: i0012 storage (child=9)
+    // 9: f
+    let proj_e: Vec<u8> = []
+    push_mini_stream(mut proj_e, mut mini, mut mini_fat, "PROJECT", 2u32, project)
+    let dir_e: Vec<u8> = []
+    push_mini_stream(mut dir_e, mut mini, mut mini_fat, "dir", 4u32, vba_dir.view_of())
+    let mod_e: Vec<u8> = []
+    push_mini_stream(mut mod_e, mut mini, mut mini_fat, "UserForm1", 0xFFFFFFFFu32, vba_mod.view_of())
+    let rf_e: Vec<u8> = []
+    push_mini_stream(mut rf_e, mut mini, mut mini_fat, "f", 7u32, root_f.view_of())
+    let pf_e: Vec<u8> = []
+    push_mini_stream(mut pf_e, mut mini, mut mini_fat, "f", 0xFFFFFFFFu32, page_f.view_of())
+
+    let mini_len = mini.len()
+    pad_to_sector(mut mini, 0)
+    let mini_sectors = mini.len() / 512
+    pad_to_sector(mut mini_fat, 0xFF)
+    push_dir_entry(mut entries, "Root Entry", 5, 0xFFFFFFFFu32, 1, 3, mini_len)
+    entries.push_bytes(proj_e)
+    push_dir_entry(mut entries, "VBA", 1, 5u32, 3, 0, 0)
+    entries.push_bytes(dir_e)
+    entries.push_bytes(mod_e)
+    push_dir_entry(mut entries, "UserForm1", 1, 0xFFFFFFFFu32, 6, 0, 0)
+    entries.push_bytes(rf_e)
+    push_dir_entry(mut entries, "i0005", 1, 0xFFFFFFFFu32, 8, 0, 0)
+    push_dir_entry(mut entries, "i0012", 1, 0xFFFFFFFFu32, 9, 0, 0)
+    entries.push_bytes(pf_e)
+    pad_to_sector(mut entries, 0)
+    let dir_sectors = entries.len() / 512
+
+    let header = Vec.filled<u8>(512, 0)
+    let magic: Vec<u8> = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+    for i: u64 in 0u64..8u64 { header[i] = magic[i] }
+    header[24] = 0x3E; header[26] = 3; header[28] = 0xFE; header[29] = 0xFF
+    header[30] = 9; header[32] = 6; header[44] = 1
+    header[48] = 2; header[57] = 0x10; header[60] = 1; header[64] = 1
+    for at: u64 in [68u64, 80u64] {
+        for j: u64 in 0u64..4u64 { header[at + j] = if at == 68 && j == 0 { 0xFE } else { 0xFF } }
+    }
+    for i: u64 in 84u64..512u64 { header[i] = 0xFF }
+    header[76] = 0
+
+    let fat: Vec<u8> = []
+    fat.push_u32_le(0xFFFFFFFDu32)
+    fat.push_u32_le(0xFFFFFFFEu32)
+    push_chain(mut fat, 2, dir_sectors)
+    let root_start: u32 = (2 + dir_sectors).to_u32()
+    entries[116] = (root_start & 0xFFu32).to_u8()
+    entries[117] = ((root_start >> 8) & 0xFFu32).to_u8()
+    entries[118] = ((root_start >> 16) & 0xFFu32).to_u8()
+    entries[119] = ((root_start >> 24) & 0xFFu32).to_u8()
+    push_chain(mut fat, 2 + dir_sectors, mini_sectors)
+    pad_to_sector(mut fat, 0xFF)
+
+    let bin: Vec<u8> = []
+    bin.push_bytes(header)
+    bin.push_bytes(fat)
+    bin.push_bytes(mini_fat)
+    bin.push_bytes(entries)
+    bin.push_bytes(mini)
+
+    let project_out = extract_vba_project(bin.view_of(), Limits {})?
+    assert project_out.modules.len() == 1
+    assert project_out.modules[0].controls == [
+        FormControl { name: "MultiPage1", class_name: "MultiPage" },
+        FormControl { name: "ListBox1", class_name: "ListBox" },
+    ]
+    assert !project_out.diagnostics.contains(.FormNotSupported { module: "UserForm1" })
+}
+
 test "MS-OFORMS malformed f stream falls back gracefully without failing extraction" {
     let broken_f: Vec<u8> = [0x00u8, 0x04u8, 0x08u8, 0x00u8, 0xFFu8]
     let bin = build_cfb_with_form(broken_f.view_of(), [0u8])
