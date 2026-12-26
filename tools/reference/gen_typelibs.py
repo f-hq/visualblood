@@ -33,6 +33,7 @@ SOURCES = (
     ("shdocvw.json", "SHDOCVW"),
     ("wshom.json", "WSHOM"),
     ("stdole.json", "STDOLE"),
+    ("mshtml.json", "MSHTML"),
 )
 
 EXTRA_SOURCES: dict[str, tuple[str, ...]] = {
@@ -57,6 +58,7 @@ SHARED_ORDER = (
     "SHDOCVW",
     "WSHOM",
     "STDOLE",
+    "MSHTML",
 )
 
 FORBIDDEN_DELIMS = set(",:;=\r\n\"\\$`")

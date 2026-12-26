@@ -25,6 +25,7 @@ REQUIRED_FILES = {
     "shdocvw.json": "SHDocVw",
     "wshom.json": "IWshRuntimeLibrary",
     "stdole.json": "stdole",
+    "mshtml.json": "MSHTML",
 }
 FORBIDDEN_TOKENS = ("c:\\", "/home/", "/users/", "appdata\\local")
 
@@ -232,6 +233,15 @@ class TypeLibSnapshotTests(unittest.TestCase):
         cdo = _load_no_duplicate_keys(TYPELIBS_DIR / "cdo.json")
         for name in ("Configuration", "Message"):
             self.assertIn(name, cdo["types"])
+        cdo_strs = cdo.get("string_constants", {})
+        self.assertEqual(
+            cdo_strs.get("cdoSendUsingMethod"),
+            "http://schemas.microsoft.com/cdo/configuration/sendusing",
+        )
+        self.assertEqual(
+            cdo_strs.get("cdoSMTPServer"),
+            "http://schemas.microsoft.com/cdo/configuration/smtpserver",
+        )
 
         winhttp = _load_no_duplicate_keys(TYPELIBS_DIR / "winhttp.json")
         self.assertIn("WinHttpRequest", winhttp["types"])
@@ -251,6 +261,10 @@ class TypeLibSnapshotTests(unittest.TestCase):
         stdole = _load_no_duplicate_keys(TYPELIBS_DIR / "stdole.json")
         for name in ("IPicture", "IPictureDisp", "IFont", "StdPicture", "StdFont"):
             self.assertIn(name, stdole["types"])
+
+        mshtml = _load_no_duplicate_keys(TYPELIBS_DIR / "mshtml.json")
+        for name in ("HTMLDocument", "HTMLAnchorElement", "IHTMLElement"):
+            self.assertIn(name, mshtml["types"])
 
     def test_creatable_coclasses_and_global_accessors(self) -> None:
         w = _load_no_duplicate_keys(TYPELIBS_DIR / "word16.json")
