@@ -883,6 +883,7 @@ priv fn Compiler.bind_typed(mut c: Compiler, m: Module, id: u32, want: Option<Va
             .Some(c.withs[c.withs.len() - 1])
         },
         .New { class_name } => c.bind_new(class_name, expr.span),
+        .AddressOf { name } => c.bind_address_of(name, want, expr.span),
         .TypeOf { operand, class_name } => c.bind_type_of(m, operand, class_name, want, expr.span),
         .Member { .. } => c.bind_member(m, id, true, want),
         .Paren { inner } => {
@@ -1618,6 +1619,20 @@ fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, param: ParamSig) -
     let expr = m.exprs[id.to_u64()]
     match expr.kind {
         .Name { name } => {
+            if c.use_variable(name).is_none() && c.is_form_control(name) {
+                let form_name = c.scopes[c.module.to_u64()].name
+                let .Some(ctrl) = c.bind_late(m, .Value { v: c.bind_host_root(form_name) }, name, [], .Get, .None) else { return .None }
+                if param.ty == .Object || param.ty == .Variant {
+                    let typed = if param.ty == .Object {
+                        let tmp = c.temp(.Var)
+                        c.emit(.MoveVar { dst: tmp, src: ctrl.reg })
+                        Value { ty: .Object, reg: tmp }
+                    } else {
+                        if c.is_kept(ctrl) { c.copy_to_temp(ctrl) } else { ctrl }
+                    }
+                    return .Some(c.ref_to(typed))
+                }
+            }
             let key = ascii_lower(name)
             let is_other = c.named_const(key).is_some() || ascii_eq_ignore_case(name, "err")
             let found = if is_other { c.use_variable(name) } else { c.find_or_declare(name) }
@@ -2172,6 +2187,26 @@ priv fn Compiler.bind_mid_assign(
         },
         _ => c.invalid("VB2108", "'Mid' statement needs a writable string variable", span),
     }
+}
+
+fn Compiler.bind_address_of(mut c: Compiler, name: str, want: Option<Value>, span: Span) -> Option<Value> {
+    let key = ascii_lower(name)
+    let .Some(sym) = c.find_symbol(key) else {
+        c.report_unknown(name, true, span)
+        return .None
+    }
+    let .Proc { .. } = sym.kind else {
+        c.invalid("VB2109", "'$name' is not a procedure", span)
+        return .None
+    }
+    let mod_idx = sym.module.to_u64()
+    if mod_idx < c.scopes.len() && c.scopes[mod_idx].class != NO_CLASS {
+        c.invalid("VB2109", "'AddressOf' requires a standard-module procedure", span)
+        return .None
+    }
+    let dst = c.dest(.Var, want)
+    c.emit(.FileCall { op: .AddressOf, dst, arg_start: 0u32, arg_count: 0u8 })
+    .Some(Value { ty: .Variant, reg: dst })
 }
 
 fn Compiler.bind_file_op(mut c: Compiler, m: Module, op: FileOp, args: [u32], want: Option<Value>, span: Span) -> Value {
@@ -3149,7 +3184,6 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
         let class = NO_CLASS
         if info.is_empty_document {
             c.host_roots.push(info.name.clone())
-            c.has_host = true
             c.has_objects = true
             c.scopes.push(ModuleScope {
                 name: info.name.clone(),

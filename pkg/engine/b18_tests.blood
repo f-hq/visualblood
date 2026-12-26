@@ -1,0 +1,177 @@
+/// Tests for Lane B18: qualified TypeLibrary globals, VBA.Err, `$` aliases, LenB,
+/// dynamic typed array assignment, AddressOf/VarPtr/StrPtr/ObjPtr, form control ByRef,
+/// RunOutcome.Failed.output, cancellation before run_fast, and lazy empty-doc roots.
+namespace engine
+
+priv fn b18_run(src: str) -> str {
+    let .Ok(vp) = compile_buffer("b18.bas", std.bytes.of_str(src), Profile.default(), Limits.default()) else {
+        return "compile_err"
+    }
+    match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => output,
+        .Failed { diagnostics, output } => {
+            let code = if diagnostics.is_empty() { "fail" } else { diagnostics[0].code.clone() }
+            if output.is_empty() { code } else { "$code|$output" }
+        },
+    }
+}
+
+@derive(Copy)
+priv struct B18Host {
+    session_id: u64,
+    doc_h: HostHandle,
+    live: i32,
+}
+
+impl Host for B18Host {
+    fn host_session_id(b: Self) -> u64 {
+        b.session_id
+    }
+    fn host_roots(b: Self) -> Vec<str> {
+        ["ActiveDocument", "UserForm1"]
+    }
+    fn resolve_root(mut b: Self, name: str) -> Result<HostHandle, HostError> {
+        b.live = b.live + 1
+        .Ok(b.doc_h)
+    }
+    fn invoke(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, args: [HostValue]) -> Result<HostValue, HostError> {
+        let m = ascii_lower(member)
+        if m == "name" {
+            return .Ok(.Str("B18.docm"))
+        }
+        if m == "textbox1" {
+            return .Ok(.Obj(b.doc_h))
+        }
+        .Err(.UnknownMember { name: member.clone() })
+    }
+    fn invoke_named(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, positional: [HostValue], named: [HostNamedArg]) -> Result<HostValue, HostError> {
+        .Err(.InvalidArgs { message: "unused" })
+    }
+    fn release(mut b: Self, handle: HostHandle) {
+        b.live = b.live - 1
+    }
+}
+
+test "b18: qualified TypeLibrary globals and VBA.Err" {
+    let word = TypeLibrary.from_compact(TypeLibSpec {
+        name: "Word",
+        types: "Document",
+        globals: "ActiveDocument:Document",
+    })
+    let profile = Profile { type_libraries: [word], ..Profile.default() }
+    let src = "Option Explicit\nSub Main()\n  On Error Resume Next\n  Debug.Print Word.ActiveDocument.Name\n  Err.Raise 13\n  Debug.Print VBA.Err.Number\nEnd Sub\n"
+    let mods = [ModuleSource { label: "M.bas", kind: .Standard, bytes: std.bytes.of_str(src) }]
+    let .Ok(vp) = compile_project_for_host(mods, ["ActiveDocument"], profile, Limits.default()) else {
+        assert false
+        return
+    }
+    let host = B18Host { session_id: 9, doc_h: HostHandle { session_id: 9, object_id: 1u32, generation: 1u32 }, live: 0 }
+    let .Ok(hs) = Session.open_with_host(move vp, Limits.default(), move host) else {
+        assert false
+        return
+    }
+    match hs.call_entry("Main", []) {
+        .Completed { output, .. } => assert output == "B18.docm\n13\n",
+        .Failed { .. } => assert false,
+    }
+    let _ = hs.close()
+}
+
+test "b18: string-suffix aliases and LenB" {
+    let src = "Sub Main()\n  Dim arr() As String\n  arr = Split(\"a,b\", \",\")\n  Debug.Print Replace$(\"abc\", \"b\", \"B\") & \"|\" & Join$(arr, \"-\") & \"|\" & Format$(12, \"0.00\")\n  Debug.Print MonthName$(1, True) & \"|\" & WeekdayName$(2, True) & \"|\" & FormatNumber$(1.5, 2) & \"|\" & FormatPercent$(0.5, 0)\n  Debug.Print LenB(\"ab\") & \"|\" & LenB(1&) & \"|\" & LenB(1%) & \"|\" & LenB(1#) & \"|\" & IsNull(LenB(Null))\nEnd Sub\n"
+    assert b18_run(src) == "aBc|a-b|12.00\nJan|Mon|1.50|50%\n4|4|2|8|True\n"
+    assert b18_run("Sub Main()\n  Debug.Print Error$(11)\nEnd Sub\n") == "Division by zero\n"
+    assert b18_run("Type Pair\n  a As Long\n  s As String * 3\nEnd Type\nSub Main()\n  Dim p As Pair\n  Debug.Print LenB(p)\nEnd Sub\n") == "10\n"
+}
+
+test "b18: dynamic typed array assignment from Split, Filter, Variant, and Variant() from String()" {
+    let src = "Sub Main()\n  Dim parts() As String, filtered() As String, v As Variant, box() As Variant\n  parts = Split(\"alpha,beta,gamma\", \",\")\n  filtered = Filter(parts, \"a\")\n  v = parts\n  Dim copy() As String\n  copy = v\n  box = parts\n  Debug.Print UBound(parts) & \"|\" & UBound(filtered) & \"|\" & copy(1) & \"|\" & box(2)\nEnd Sub\n"
+    assert b18_run(src) == "2|2|beta|gamma\n"
+    assert b18_run("Sub Main()\n  Dim parts() As String\n  On Error Resume Next\n  parts = Array(\"a\")\n  Debug.Print Err.Number\nEnd Sub\n") == "13\n"
+}
+
+test "b18: AddressOf, VarPtr, StrPtr, and ObjPtr record NativeCode and stop with VB4001" {
+    let src = "Sub Target()\nEnd Sub\nSub Main()\n  Dim x As Long, p\n  p = AddressOf Target\n  p = VarPtr(x)\n  p = StrPtr(\"hi\")\n  p = ObjPtr(Nothing)\nEnd Sub\n"
+    let .Ok(vp) = compile_buffer("nat.bas", std.bytes.of_str(src), Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    let info = program_info(vp)
+    let seen_addr = false
+    let seen_var = false
+    let seen_str = false
+    let seen_obj = false
+    for c in info.capabilities {
+        if c.kind == .NativeCode {
+            if c.detail == "AddressOf" {
+                seen_addr = true
+            } else if c.detail == "VarPtr" {
+                seen_var = true
+            } else if c.detail == "StrPtr" {
+                seen_str = true
+            } else if c.detail == "ObjPtr" {
+                seen_obj = true
+            }
+        }
+    }
+    assert seen_addr && seen_var && seen_str && seen_obj
+    assert b18_run("Sub T()\nEnd Sub\nSub Main()\n  On Error Resume Next\n  Dim p\n  p = AddressOf T\nEnd Sub\n") == "VB4001"
+    assert b18_run("Sub Main()\n  On Error Resume Next\n  Dim x As Long, p\n  p = VarPtr(x)\nEnd Sub\n") == "VB4001"
+}
+
+test "b18: form controls pass ByRef to MSForms/Object parameters" {
+    let msforms = TypeLibrary.from_compact(TypeLibSpec {
+        name: "MSForms",
+        types: "Control,TextBox,UserForm",
+    })
+    let profile = Profile { type_libraries: [msforms], ..Profile.default() }
+    let form_src = "Attribute VB_Name = \"UserForm1\"\nAttribute VB_PredeclaredId = True\nPrivate Sub Touch(ByRef tb As MSForms.TextBox)\nEnd Sub\nPublic Sub Go()\n  Touch TextBox1\nEnd Sub\n"
+    let main_src = "Sub Main()\n  UserForm1.Go\nEnd Sub\n"
+    let mods = [
+        ModuleSource {
+            label: "UserForm1.frm",
+            kind: .Class,
+            bytes: std.bytes.of_str(form_src),
+            is_form: true,
+            controls: ["TextBox1"],
+        },
+        ModuleSource {
+            label: "Main.bas",
+            kind: .Standard,
+            bytes: std.bytes.of_str(main_src),
+        },
+    ]
+    let .Ok(vp) = compile_project_for_host(mods, ["UserForm1"], profile, Limits.default()) else {
+        assert false
+        return
+    }
+    let host = B18Host { session_id: 3, doc_h: HostHandle { session_id: 3, object_id: 1u32, generation: 1u32 }, live: 0 }
+    let .Ok(hs) = Session.open_with_host(move vp, Limits.default(), move host) else {
+        assert false
+        return
+    }
+    assert hs.call_entry("Main", []) is .Completed { .. }
+    let _ = hs.close()
+}
+
+test "b18: RunOutcome.Failed preserves prior output, unused empty docs stay lazy, and cancel stops immediately" {
+    assert b18_run("Sub Main()\n  Debug.Print \"before\"\n  Dim x As Long\n  x = 1 / 0\nEnd Sub\n") == "VB4011|before\n"
+    let unused_mods = [
+        ModuleSource { label: "M.bas", kind: .Standard, bytes: std.bytes.of_str("Sub Main()\nDebug.Print 42\nEnd Sub\n") },
+        ModuleSource { label: "Sheet1.cls", kind: .Class, bytes: std.bytes.of_str(""), is_document: true, is_empty_document: true },
+    ]
+    let .Ok(vp) = compile_project_for_host(unused_mods, [], Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    assert vp.program.host_roots.is_empty()
+    let .Ok(s) = Session.open(move vp, Limits.default()) else {
+        assert false
+        return
+    }
+    s.cancel()
+    match s.call_entry("Main", []) {
+        .Failed { diagnostics, .. } => assert diagnostics[0].code == "VB5004",
+        .Completed { .. } => assert false,
+    }
+}

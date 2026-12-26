@@ -21,6 +21,8 @@ enum Owner {
     Library,
     /// `WScript` of a script.
     Script,
+    /// A loaded TypeLibrary qualifier such as `Word` or `Excel`.
+    TypeLib,
     Object { class: u16 },
 }
 
@@ -101,7 +103,7 @@ fn Compiler.symbol_of(c: Compiler, m: Module, id: u32) -> Option<Symbol> {
         },
         .Member { object, name, .. } => match c.owner_of(m, whole(object)) {
             .Module { module } => c.module_symbol(module, name),
-            .Library | .Script => .None,
+            .Library | .Script | .TypeLib => .None,
             .Object { class } => if class == NO_CLASS { .None } else { c.class_symbol(class, name) },
         },
         _ => .None,
@@ -209,6 +211,9 @@ fn Compiler.owner_of(c: Compiler, m: Module, r: Receiver) -> Owner {
             if ascii_eq_ignore_case(name, "vba") && !c.is_script && !c.is_procedure("vba") {
                 return .Library
             }
+            if !c.is_script && c.profile.has_typelib(name) {
+                return .TypeLib
+            }
         }
     }
     let t = c.receiver_type(m, r)
@@ -242,8 +247,9 @@ fn Compiler.plain(mut c: Compiler, m: Module, id: u32, v: Value, how: PlainUse) 
 
 /// Whether a name that the program does not declare belongs to the host.
 fn Compiler.is_host_root(c: Compiler, key: str) -> bool {
-    (c.has_host && (word_in(OUTWARD_NAMES, key) || has_name(c.host_roots.view_of(), key))) ||
-        c.profile.find_typelib_global(key).is_some()
+    (c.has_host && word_in(OUTWARD_NAMES, key))
+        || has_name(c.host_roots.view_of(), key)
+        || c.profile.find_typelib_global(key).is_some()
 }
 
 fn Compiler.bind_host_root(mut c: Compiler, name: str) -> Value {
@@ -669,8 +675,14 @@ fn Compiler.bind_member_of(
     let class = match c.owner_of(m, owner) {
         .Script => return c.bind_wscript(m, name, args, span),
         .Library => {
-            let .Some(target) = c.library_name(ascii_lower(name)) else {
-                if find_library_constant(ascii_lower(name), c.profile) is .Some(v) {
+            let member_key = ascii_lower(name)
+            if member_key == "err" && args.is_empty() {
+                let dst = c.dest(.Var, want)
+                c.emit(.ErrObject { dst })
+                return .Some(Value { ty: .Object, reg: dst })
+            }
+            let .Some(target) = c.library_name(member_key) else {
+                if find_library_constant(member_key, c.profile) is .Some(v) {
                     return c.emit_const(v, want)
                 }
                 c.report_unknown(name, true, span)
@@ -681,6 +693,19 @@ fn Compiler.bind_member_of(
                 return c.bind_default_get(m, uf, args, needs_value, want, span)
             }
             return c.bind_library_call(m, target, name, args, want, span)
+        },
+        .TypeLib => {
+            if owner is .Expr { id, .. } && m.exprs[id.to_u64()].kind is .Name { name: lib_name } {
+                if c.profile.find_typelib_lib_global(lib_name, name).is_some() {
+                    let root = c.bind_host_root(name)
+                    if args.len > 0 {
+                        return c.bind_default_get(m, root, args, needs_value, want, span)
+                    }
+                    return .Some(root)
+                }
+            }
+            c.report_unknown(name, true, span)
+            return .None
         },
         .Module { module } => {
             let .Some(symbol) = c.module_symbol(module, name) else {
@@ -1142,6 +1167,18 @@ fn Compiler.bind_assign_to(mut c: Compiler, m: Module, target: u32, value: u32, 
                         c.bind_property_put(m, symbol, name, .Own, args.view_of(), NewValue { id: value }, is_set, span)
                     }
                 },
+                .TypeLib => {
+                    if m.exprs[object.to_u64()].kind is .Name { name: lib_name } && c.profile.find_typelib_lib_global(lib_name, name).is_some() {
+                        let root = c.bind_host_root(name)
+                        if args.len() > 0 {
+                            c.bind_default_put(m, .Value { v: root }, args.view_of(), NewValue { id: value }, is_set, span)
+                        } else {
+                            c.invalid("VB2108", "cannot assign to '$name'", span)
+                        }
+                    } else {
+                        c.invalid("VB2108", "cannot assign to '$name'", span)
+                    }
+                },
                 .Library | .Script => c.invalid("VB2108", "cannot assign to '$name'", span),
                 .Object { class } => c.bind_member_put(m, target, class, value, is_set, span),
             }
@@ -1488,7 +1525,15 @@ fn Compiler.udt_id_of(c: Compiler, m: Module, id: u32) -> Option<u16> {
 
 /// Computes the packed byte size of a UDT for `Len(udt_var)` (matching VBA 7.1).
 /// `depth` guards against impossible cyclic definitions.
+fn Compiler.udt_byte_size_b(c: Compiler, udt_id: u16, depth: u32) -> i32 {
+    c.udt_byte_size_mode(udt_id, depth, true)
+}
+
 fn Compiler.udt_byte_size(c: Compiler, udt_id: u16, depth: u32) -> i32 {
+    c.udt_byte_size_mode(udt_id, depth, false)
+}
+
+fn Compiler.udt_byte_size_mode(c: Compiler, udt_id: u16, depth: u32, is_byte_len: bool) -> i32 {
     if depth > 64u32 || udt_id.to_u64() >= c.udts.len() {
         return 0i32
     }
@@ -1504,10 +1549,10 @@ fn Compiler.udt_byte_size(c: Compiler, udt_id: u16, depth: u32) -> i32 {
                 .Bool | .Integer => 2i32,
                 .Long | .Single => 4i32,
                 .Double | .Currency | .Date | .LongLong => 8i32,
-                .Str => if field.fixed_len > 0u32 { field.fixed_len.to_i32() } else { ptr_size },
+                .Str => if field.fixed_len > 0u32 { field.fixed_len.to_i32() * (if is_byte_len { 2i32 } else { 1i32 }) } else { ptr_size },
                 .Object => ptr_size,
                 .Variant => if c.profile.target == .Win64 { 24i32 } else { 16i32 },
-                .Udt => c.udt_byte_size(field.udt_id, depth + 1u32),
+                .Udt => c.udt_byte_size_mode(field.udt_id, depth + 1u32, is_byte_len),
             }
         }
         let count: i32 = 1i32

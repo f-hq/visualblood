@@ -102,6 +102,10 @@ pub enum Builtin {
     NPV,
     Rate,
     IRR,
+    /// `LenB(expr)`: UTF-16LE byte length for strings or declared byte size for numbers/UDTs.
+    LenB,
+    /// `Error(number)` / `Error$(number)`: default VBA error description string.
+    ErrorDesc,
     /// Internal target for the `Mid(target, start[, len]) = repl` statement.
     MidAssign,
 }
@@ -242,6 +246,8 @@ pub fn builtin_param_names(id: Builtin) -> Vec<str> {
         .StringOf => ["Number", "Character"],
         .Space => ["Number"],
         .Len => ["Expression"],
+        .LenB => ["Expression"],
+        .ErrorDesc => ["ErrorNumber"],
         .Trim | .LTrim | .RTrim | .UCase | .LCase | .StrReverse | .Asc | .AscW => ["String"],
         .Chr | .ChrW => ["CharCode"],
         .Hex | .Oct | .Int | .Fix | .Abs | .Sgn | .Sqr | .Str => ["Number"],
@@ -353,7 +359,8 @@ priv fn function_name(id: Builtin, result: VbaArrayElemKind) -> Option<LibraryNa
 /// `arg` is the type of the first argument, and `declared` that of the type library.
 pub fn builtin_result_type(id: Builtin, arg: VbaArrayElemKind, declared: VbaArrayElemKind) -> VbaArrayElemKind {
     match id {
-        .Len | .InStr | .InStrRev => .Long,
+        .Len | .LenB | .InStr | .InStrRev => .Long,
+        .ErrorDesc => .Str,
         .Sgn | .StrComp | .Year | .Month | .Day | .Hour | .Minute | .Second | .Weekday | .DatePart => .Integer,
         .Like | .IsDate | .IsNumeric => .Bool,
         .Val => .Double,
@@ -388,9 +395,10 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
     }
     if key.ends_with("$") {
         return match find_library_name(key[0..key.len() - 1].clone()) {
-            .Some(.Function { id, result: .Variant }) => match id {
+            .Some(.Function { id, result: .Variant | .Str }) => match id {
                 .Left | .Right | .Mid | .Trim | .LTrim | .RTrim | .UCase | .LCase | .Space | .Str | .Chr | .ChrW
-                | .StringOf | .Hex | .Oct | .Format => {
+                | .StringOf | .Hex | .Oct | .Format | .Replace | .Join | .MonthName | .WeekdayName
+                | .FormatDateTime | .FormatNumber | .FormatCurrency | .FormatPercent | .ErrorDesc => {
                     function_name(id, .Str)
                 },
                 _ => .None,
@@ -447,6 +455,8 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         "strcomp" => function_name(.StrComp, .Variant),
         "cverr" => function_name(.CVErr, .Variant),
         "len" => function_name(.Len, .Variant),
+        "lenb" => function_name(.LenB, .Variant),
+        "error" => function_name(.ErrorDesc, .Variant),
         "left" => function_name(.Left, .Variant),
         "right" => function_name(.Right, .Variant),
         "mid" => function_name(.Mid, .Variant),
@@ -688,6 +698,23 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark:
         .VarType => return .Long(vba_var_type(first)),
         .IsNull => return .Bool(vba_is_null(first)),
         .IsEmpty => return .Bool(vba_is_empty(first)),
+        .LenB => return match first {
+            .Null => .Null,
+            .Empty => .Long(0i32),
+            .Str(s) => .Long(vba_len(s) * 2i32),
+            .Byte(_) => .Long(1i32),
+            .Bool(_) | .Integer(_) => .Long(2i32),
+            .Long(_) | .Single(_) => .Long(4i32),
+            .Double(_) | .Currency(_) | .Date(_) | .LongLong(_) => .Long(8i32),
+            _ => .Long(vba_len(vba_cstr(first)?) * 2i32),
+        },
+        .ErrorDesc => {
+            let n = vba_clng(first)?
+            if n < 0i32 || n > 65_535i32 {
+                fail VbaRuntimeErr.invalid_procedure_call()
+            }
+            return .Str(vba_default_error_description(n))
+        },
         .IsObject => return .Bool(first is .Obj(_)),
         .IsError => return .Bool(first is .ErrVal(_)),
         .IsDate => return .Bool(vba_is_date(first)),
