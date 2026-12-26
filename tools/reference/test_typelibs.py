@@ -21,6 +21,10 @@ REQUIRED_FILES = {
     "adodb.json": "ADODB",
     "cdo.json": "CDO",
     "winhttp.json": "WinHttp",
+    "shell32.json": "Shell32",
+    "shdocvw.json": "SHDocVw",
+    "wshom.json": "IWshRuntimeLibrary",
+    "stdole.json": "stdole",
 }
 FORBIDDEN_TOKENS = ("c:\\", "/home/", "/users/", "appdata\\local")
 
@@ -231,6 +235,22 @@ class TypeLibSnapshotTests(unittest.TestCase):
 
         winhttp = _load_no_duplicate_keys(TYPELIBS_DIR / "winhttp.json")
         self.assertIn("WinHttpRequest", winhttp["types"])
+
+        shell32 = _load_no_duplicate_keys(TYPELIBS_DIR / "shell32.json")
+        for name in ("Shell", "Folder", "FolderItem"):
+            self.assertIn(name, shell32["types"])
+
+        shdocvw = _load_no_duplicate_keys(TYPELIBS_DIR / "shdocvw.json")
+        for name in ("InternetExplorer", "WebBrowser"):
+            self.assertIn(name, shdocvw["types"])
+
+        wshom = _load_no_duplicate_keys(TYPELIBS_DIR / "wshom.json")
+        for name in ("WshShell", "WshNetwork"):
+            self.assertIn(name, wshom["types"])
+
+        stdole = _load_no_duplicate_keys(TYPELIBS_DIR / "stdole.json")
+        for name in ("IPicture", "IPictureDisp", "IFont", "StdPicture", "StdFont"):
+            self.assertIn(name, stdole["types"])
 
     def test_creatable_coclasses_and_global_accessors(self) -> None:
         w = _load_no_duplicate_keys(TYPELIBS_DIR / "word16.json")

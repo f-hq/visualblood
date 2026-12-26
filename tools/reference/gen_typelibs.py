@@ -29,6 +29,10 @@ SOURCES = (
     ("adodb.json", "ADODB"),
     ("cdo.json", "CDO"),
     ("winhttp.json", "WINHTTP"),
+    ("shell32.json", "SHELL32"),
+    ("shdocvw.json", "SHDOCVW"),
+    ("wshom.json", "WSHOM"),
+    ("stdole.json", "STDOLE"),
 )
 
 EXTRA_SOURCES: dict[str, tuple[str, ...]] = {
@@ -49,6 +53,10 @@ SHARED_ORDER = (
     "ADODB",
     "CDO",
     "WINHTTP",
+    "SHELL32",
+    "SHDOCVW",
+    "WSHOM",
+    "STDOLE",
 )
 
 FORBIDDEN_DELIMS = set(",:;=\r\n\"\\$`")
