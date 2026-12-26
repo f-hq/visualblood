@@ -44,7 +44,7 @@ When asking, show the exact proposed name or signature, say whether a Microsoft 
 
 ### 3. In-the-wild macro corpora and split discipline (2026-12-25)
 
-- Real-world macro corpora are curated in `f-dataset` across three datasets (`f-office-vba-source`: 750 files, `f-office-xlsm`: 416 files, `f-office-docm`: 70 files; 1,236 verified files total), grouped by source repository or domain into `visible` (70%), `validation` (15%), and `holdout` (15%) splits.
+- Real-world macro corpora are curated in `f-dataset` across three datasets (`f-office-docm`: 1,000 active files [672 visible, 163 validation, 165 holdout], `f-office-xlsm`: 416 files, `f-office-vba-source`: 750 files; 2,166 verified files total), grouped by source repository or domain into `visible` (~70%), `validation` (~15%), and `holdout` (~15%) splits.
 - Use only the `visible` split for failure diagnosis and feature ranking. Keep `validation` and `holdout` unopened during development.
 - Never commit third-party wild files into Git, and never execute untrusted wild macros in Microsoft Office. Turn discovered gaps into small clean-room test cases and capture those in isolated reference sessions.
 
@@ -63,5 +63,15 @@ When asking, show the exact proposed name or signature, say whether a Microsoft 
 - **Official Microsoft type library data (`--host word` / `TypeLibrary::Word`):** extract Word (`MSWORD.OLB`), shared Office (`MSO.DLL`), and Scripting (`scrrun.dll`) type names, globals, and exact `Wd*`/`Mso*` enum values from real Office installations into compact data tables, loaded opt-in via `--host word` in the CLI and `TypeLibrary::Word` in Blood/C/Rust (default stays standalone pure VBA).
 - **Additive `Host.invoke_named`:** keep existing `Host.invoke` unchanged for positional calls, and add an optional `invoke_named` method/callback passing `(name, value)` pairs (matching COM `IDispatch::Invoke` named arguments; defaults to `Unsupported` when not overridden).
 - **Host-routed `Date`, `Now`, `Time`, `Timer`, and `MsgBox`:** keep `pkg/runtime` and `pkg/engine` at `caps: []`; allow all five to pass `vb check` and dispatch them through `Host` at runtime (denied with `VB4001` by default when no host handles them, while an embedding host such as F-Office may opt in).
+
+### 6. Blood 0.0.23, host arrays/enumeration, Office runners, UserForms, and cross-platform releases (2026-12-26)
+
+- **Blood `0.0.23` upgrade:** pin workspace and all lockfiles (`package.lock`, `apps/vb98/package.lock`, `apps/vb98-native/package.lock`) to Blood `0.0.23`, using explicit trait-qualified calls (`engine.Host.*`), `ui.engine.SemTree.name_bytes`, `v1/pkgs/` cache paths, and `.exe` temp output handling on Windows.
+- **`HostValue::Array` and `For Each` over `Host`:** allow arrays to cross the `Host` boundary as `HostValue::Array`, and support `For Each` iteration over host collections via standard COM `_NewEnum`.
+- **Office host runners (`open_office_with_host` / `run_office_with_host`):** expose convenience APIs for opening and running Office macro containers (`.xlsm`, `.xlam`, `.docm`, `.dotm`) directly against a `Host`.
+- **Host-routed `InputBox`:** allow `InputBox` through `Host` alongside `MsgBox` and clock calls while keeping `pkg/runtime` and `pkg/engine` at `caps: []`.
+- **UserForm code module loading:** load MS-OVBA `Form` modules as `.Class` modules with `Attribute VB_Name` and `Attribute VB_PredeclaredId = True` (preserving existing attributes) so default-instance references and `Dim f As MyForm` resolve cleanly; `vb inspect` continues to note that form UI layout is not read.
+- **Official Office type libraries:** cover `Word`, `Office`, `Scripting`, `RegExp` (`VBScript_RegExp_55`), `VBIDE`, `MSForms`, `Excel`, `MSXML2`, and `WinHttp` via reproducible generated tables outside `pkg/runtime` and `pkg/engine`.
+- **Cross-platform release builds:** expand `.github/workflows/release.yml` to publish artifacts for all four Blood `0.0.23` platforms (`linux-x86_64` with `visualblood.wasm`, `linux-aarch64`, `macos-arm64`, and `windows-x86_64` DLL + import lib) alongside `SHA256SUMS.txt`.
 
 

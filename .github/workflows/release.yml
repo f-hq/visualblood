@@ -104,8 +104,100 @@ jobs:
           name: release-${{ matrix.target }}
           path: dist/*
 
+  build-macos:
+    needs: verify-tag
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.tag }}
+          persist-credentials: false
+      - name: Install pinned Blood v0.0.23
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
+          sh install.sh --version 0.0.23
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - name: Build CLI and C library
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          mkdir -p dist stage/vb/bin stage/vb/share/visualblood/pkg stage/lib/include stage/lib/lib
+          blood build apps/cli --opt 3 --lto thin -o stage/vb/bin/vb
+          cp -R pkg/runtime pkg/launch stage/vb/share/visualblood/pkg/
+          cp package.lock LICENSE stage/vb/share/visualblood/
+          tar -C stage/vb -czf "dist/vb-${VERSION}-macos-arm64.tar.gz" .
+
+          blood build bindings/c --emit cdylib --rt-prefix vb_rt -o stage/lib/lib/libvisualblood.dylib
+          blood build bindings/c --emit staticlib --rt-prefix vb_rt -o stage/lib/lib/libvisualblood.a
+          cp bindings/c/include/visualblood.h stage/lib/include/
+          cp LICENSE stage/lib/
+          tar -C stage/lib -czf "dist/libvisualblood-${VERSION}-macos-arm64.tar.gz" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: dist/*
+
+  build-windows:
+    needs: verify-tag
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.tag }}
+          persist-credentials: false
+      - name: Install pinned Blood v0.0.23
+        shell: pwsh
+        run: |
+          $version = '0.0.23'
+          $sha256 = '5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc'
+          $zip = Join-Path $env:RUNNER_TEMP "blood-$version-windows-x86_64.zip"
+          $dest = Join-Path $env:RUNNER_TEMP "blood-$version"
+          $url = "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-windows-x86_64.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $sha256) { throw "SHA-256 mismatch: expected $sha256, got $actual" }
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force
+          Remove-Item -LiteralPath $zip -Force
+          $exe = Get-ChildItem -LiteralPath $dest -Filter blood.exe -Recurse | Select-Object -First 1
+          if (-not $exe) { throw "blood.exe not found under $dest" }
+          Add-Content -Path $env:GITHUB_PATH -Value $exe.DirectoryName
+          $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (Test-Path -LiteralPath $llvm) {
+            Add-Content -Path $env:GITHUB_PATH -Value $llvm
+          }
+      - shell: pwsh
+        run: |
+          blood --version
+          clang --version
+          blood pkg fetch
+      - name: Build CLI and C DLL
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage\vb\bin, stage\vb\share\visualblood\pkg, stage\lib\include, stage\lib\lib | Out-Null
+          blood build apps/cli --opt 3 --lto thin -o stage\vb\bin\vb.exe
+          Copy-Item -Recurse pkg\runtime, pkg\launch stage\vb\share\visualblood\pkg\
+          Copy-Item package.lock, LICENSE stage\vb\share\visualblood\
+          Compress-Archive -Path stage\vb\* -DestinationPath "dist\vb-$env:VERSION-windows-x86_64.zip" -Force
+
+          # Blood 0.0.23 on Windows builds a DLL (cdylib) and import library, not a staticlib.
+          blood build bindings/c --emit cdylib --rt-prefix vb_rt -o stage\lib\lib\visualblood.dll
+          Copy-Item bindings\c\include\visualblood.h stage\lib\include\
+          Copy-Item LICENSE stage\lib\
+          Compress-Archive -Path stage\lib\* -DestinationPath "dist\libvisualblood-$env:VERSION-windows-x86_64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/*
+
   publish-release-assets:
-    needs: [verify-tag, build-linux]
+    needs: [verify-tag, build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -120,8 +212,8 @@ jobs:
           TAG: ${{ needs.verify-tag.outputs.tag }}
         run: |
           cd artifacts
-          sha256sum vb-*.tar.gz libvisualblood-*.tar.gz visualblood.wasm > SHA256SUMS.txt
-          gh release upload "${TAG}" vb-*.tar.gz libvisualblood-*.tar.gz visualblood.wasm SHA256SUMS.txt -R "${GITHUB_REPOSITORY}" --clobber
+          sha256sum vb-*.tar.gz vb-*.zip libvisualblood-*.tar.gz libvisualblood-*.zip visualblood.wasm > SHA256SUMS.txt
+          gh release upload "${TAG}" vb-*.tar.gz vb-*.zip libvisualblood-*.tar.gz libvisualblood-*.zip visualblood.wasm SHA256SUMS.txt -R "${GITHUB_REPOSITORY}" --clobber
 
   publish-crates:
     needs: [verify-tag, publish-release-assets]

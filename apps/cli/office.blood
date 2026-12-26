@@ -147,8 +147,43 @@ priv fn has_code(text: str) -> bool {
     false
 }
 
-/// Takes every standard, class, and non-empty document module, or only the one that
-/// `--module` names. Form modules stay skipped with a warning.
+/// Ensures a UserForm module declares `VB_Name` and `VB_PredeclaredId = True`
+/// so default-instance calls and `Dim f As MyForm` resolve cleanly while
+/// preserving any existing `Attribute VB_Name` / `VB_PredeclaredId` lines.
+priv fn ensure_form_attributes(name: str, text: str) -> str {
+    let has_vb_name = false
+    let has_predeclared = false
+    for line in text.lines() {
+        let lower = engine.ascii_lower(line.trim())
+        if lower.starts_with("attribute vb_name") {
+            let rest = lower[17..lower.len()].trim()
+            if rest.starts_with("=") {
+                has_vb_name = true
+            }
+        } else if lower.starts_with("attribute vb_predeclaredid") {
+            let rest = lower[26..lower.len()].trim()
+            if rest.starts_with("=") {
+                has_predeclared = true
+            }
+        }
+    }
+    if has_vb_name && has_predeclared {
+        return text.clone()
+    }
+    let prefix = ""
+    if !has_vb_name {
+        prefix.push("Attribute VB_Name = \"${name}\"\r\n")
+    }
+    if !has_predeclared {
+        prefix.push("Attribute VB_PredeclaredId = True\r\n")
+    }
+    prefix.push(text)
+    move prefix
+}
+
+/// Takes every standard, class, non-empty document, and form module, or only the
+/// one that `--module` names. Form modules load as predeclared classes; UI layout
+/// stays unread and is still noted by `vb inspect`.
 priv fn load_project(path: str, data: [u8], only: Option<str>) -> Result<LoadedProject, Problem> {
     let project = match open_project(data, false) {
         .Ok(opened) => move opened,
@@ -164,13 +199,14 @@ priv fn load_project(path: str, data: [u8], only: Option<str>) -> Result<LoadedP
         let is_standard = m.kind == .Standard
         let is_class = m.kind == .Class
         let is_document = m.kind == .Document
+        let is_form = m.kind == .Form
         if is_standard {
             names.push(name.clone())
         }
         if !is_wanted {
             continue
         }
-        if !is_standard && !is_class && !is_document {
+        if !is_standard && !is_class && !is_document && !is_form {
             if only.is_some() {
                 return .Err(unsupported("module '$name' is a ${kind_name(m.kind)} module, which cannot run yet"))
             }
@@ -179,11 +215,11 @@ priv fn load_project(path: str, data: [u8], only: Option<str>) -> Result<LoadedP
             }
             continue
         }
-        let .Some(text) = m.text else {
+        let .Some(raw_text) = m.text else {
             return .Err(unsupported("source of '$name' uses code page ${project.code_page}, which cannot be decoded yet"))
         }
         if is_document {
-            let coded = has_code(text)
+            let coded = has_code(raw_text)
             if !coded {
                 if only.is_some() {
                     return .Err(unsupported("document module '$name' has no code"))
@@ -192,10 +228,11 @@ priv fn load_project(path: str, data: [u8], only: Option<str>) -> Result<LoadedP
             }
             names.push(name.clone())
         }
-        has_runnable = has_runnable || is_standard || is_document
+        let text = if is_form { ensure_form_attributes(m.name, raw_text) } else { raw_text.clone() }
+        has_runnable = has_runnable || is_standard || is_document || is_form
         modules.push(engine.ModuleSource {
             label: "$path!$name",
-            kind: if is_class { .Class } else { .Standard },
+            kind: if is_class || is_form { .Class } else { .Standard },
             bytes: std.bytes.of_str(text),
         })
         for d in project.diagnostics {

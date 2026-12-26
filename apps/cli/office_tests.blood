@@ -173,11 +173,111 @@ test "document-only docm and xlsm files check and run" {
     }
 }
 
+test "UserForm modules load as predeclared classes in docm and xlsm" {
+    assert ensure_form_attributes("MyForm", "Option Explicit\r\n") == "Attribute VB_Name = \"MyForm\"\r\nAttribute VB_PredeclaredId = True\r\nOption Explicit\r\n"
+    let kept = "Attribute VB_Name = \"F\"\r\nAttribute VB_PredeclaredId = True\r\nOption Explicit\r\n"
+    assert ensure_form_attributes("F", kept) == kept
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.Fs.write("form.docm", workbook(USERFORM_DOCM)?)?
+        assert exec_args(["inspect", "form.docm"]) == 0u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("module: form ")
+        assert out.contains("form layout not read: MyForm")
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.Fs.write("form.docm", workbook(USERFORM_DOCM)?)?
+        assert exec_args(["check", "form.docm"]) == 0u8
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.Fs.write("form.docm", workbook(USERFORM_DOCM)?)?
+        assert exec_args(["run", "form.docm"]) == 0u8
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "ok\n"
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.Fs.write("form_only.xlsm", workbook(FORM_ONLY_XLSM)?)?
+        assert exec_args(["check", "form_only.xlsm"]) == 0u8
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+    }
+}
+
 test "names from a file cannot forge output lines" {
     assert printable("A\nmodule: x\u{1B}[2J") == "A<U+000A>module: x<U+001B>[2J"
     assert printable("a\u{202E}b") == "a<U+202E>b"
     assert printable("Modul é 1") == "Modul é 1"
 }
+
+/// Word document with a UserForm module called by a standard module (`Dim f As MyForm`, `MyForm.RunHelper`).
+priv const USERFORM_DOCM: str = r#"
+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
+BgAAAAAFAAUARAEAAIMHAAAAAA==
+"#
+
+/// Excel workbook containing only UserForm modules (including an empty form referenced by type).
+priv const FORM_ONLY_XLSM: str = r#"
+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
+"#
 
 /// Word document with VBA code only inside `ThisDocument`.
 priv const DOC_ONLY_DOCM: str = r#"
