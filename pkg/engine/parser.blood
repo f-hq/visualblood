@@ -871,7 +871,7 @@ fn Parser.parse_function_name(mut p: Parser) -> Option<str> {
     p.parse_name("an expression")
 }
 
-/// Parses `Err.Number`, `Err.Description` or `Err.Source`.
+/// Parses `Err.Number`, `Err.Description`, `Err.Source` or `Err.LastDllError`.
 fn Parser.parse_err_field(mut p: Parser) -> Option<u32> {
     let start = p.span()
     p.advance()
@@ -883,6 +883,8 @@ fn Parser.parse_err_field(mut p: Parser) -> Option<u32> {
         .Description
     } else if word == "source" {
         .Source
+    } else if word == "lastdllerror" {
+        .LastDllError
     } else {
         p.unsupported("VB2905", "this member of Err is not supported yet", start)
         return .None
@@ -1122,7 +1124,7 @@ fn Parser.parse_stmt_inner(mut p: Parser, inline: bool) -> Option<u32> {
             return p.parse_label_def()
         }
         if word == "err" && p.kind_at(1) == .Dot {
-            return p.parse_err_stmt()
+            return p.parse_err_stmt(false)
         }
         if !p.profile.is_script() && (word == "mid" || word == "mid$") && p.kind_after_index() is .Some(.Eq) {
             return p.parse_mid_assign()
@@ -1322,17 +1324,22 @@ fn Parser.parse_resume(mut p: Parser) -> Option<u32> {
 }
 
 /// Parses `Err.Clear` or `Err.Raise number[, source][, description]` (positional or named).
-fn Parser.parse_err_stmt(mut p: Parser) -> Option<u32> {
+fn Parser.parse_err_stmt(mut p: Parser, in_call: bool) -> Option<u32> {
     let start = p.span()
     p.advance()
     p.advance()
     if p.eat_word("clear") {
+        if in_call && p.eat(.LParen) && !p.eat(.RParen) {
+            p.expected("')'")
+            return .None
+        }
         return p.add_stmt(.ErrClear, start)
     }
     if !p.eat_word("raise") {
         p.unsupported("VB2905", "this use of Err is not supported yet", start)
         return .None
     }
+    let has_paren = in_call && p.eat(.LParen)
     if p.kind_at(1) == .ColonEq {
         let number: Option<u32> = .None
         let source: Option<u32> = .None
@@ -1361,6 +1368,10 @@ fn Parser.parse_err_stmt(mut p: Parser) -> Option<u32> {
                 break
             }
         }
+        if has_paren && !p.eat(.RParen) {
+            p.expected("')'")
+            return .None
+        }
         let .Some(num) = number else {
             p.invalid("VB2105", "Err.Raise requires 'Number'", start)
             return .None
@@ -1386,6 +1397,10 @@ fn Parser.parse_err_stmt(mut p: Parser) -> Option<u32> {
     }
     if p.kind() == .Comma {
         p.unsupported("VB2907", "help arguments of Err.Raise are not supported yet", start)
+        return .None
+    }
+    if has_paren && !p.eat(.RParen) {
+        p.expected("')'")
         return .None
     }
     p.add_stmt(.ErrRaise { number, source, description }, start)
@@ -1819,6 +1834,9 @@ fn Parser.parse_const_stmt(mut p: Parser) -> Option<u32> {
 fn Parser.parse_call_stmt(mut p: Parser) -> Option<u32> {
     let start = p.span()
     p.advance()
+    if p.is_word("err") && p.kind_at(1) == .Dot && (p.is_word_at(2, "raise") || p.is_word_at(2, "clear")) {
+        return p.parse_err_stmt(true)
+    }
     if p.kind() == .Dot || p.is_word("me") || p.kind_at(1) == .Dot || p.kind_after_index() is .Some(.Dot | .LParen) {
         let .Some(target) = p.parse_operand() else { return .None }
         return p.add_member_call(target, start)
@@ -2488,12 +2506,9 @@ fn Parser.parse_module_item(mut p: Parser) {
     let has_modifier = false
     let first = p.word_lower()
     if first == "public" || first == "private" || first == "friend" || first == "global" {
-        is_public = first == "public" || first == "global"
+        is_public = first == "public" || first == "global" || first == "friend"
         has_modifier = true
         p.advance()
-        if first == "friend" {
-            p.unsupported("VB2915", "'Friend' is not supported yet", start)
-        }
     }
     let is_static = p.eat_word("static")
     let starts_property = p.is_word("property") &&

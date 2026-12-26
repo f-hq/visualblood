@@ -215,6 +215,12 @@ EXPECTED_CASES = {
     "types.udt-keyword-field",
     "types.vba-builtin-enums",
     "values.len-numeric-types",
+    "classes.friend-and-class-enum",
+    "controlflow.choose-and-switch",
+    "errors.err-lastdllerror-and-call-raise",
+    "strings.format-helpers",
+    "strings.monthname-weekdayname",
+    "types.len-udt",
 }
 
 

@@ -78,6 +78,14 @@ pub enum Builtin {
     DateValue,
     DoEvents,
     Beep,
+    MonthName,
+    WeekdayName,
+    FormatNumber,
+    FormatCurrency,
+    FormatPercent,
+    FormatDateTime,
+    Choose,
+    Switch,
     /// Internal target for the `Mid(target, start[, len]) = repl` statement.
     MidAssign,
 }
@@ -95,6 +103,8 @@ pub enum HostBuiltin {
     InputBox,
     Load,
     Unload,
+    UserForms,
+    LoadPicture,
 }
 
 /// What a library name stands for.
@@ -126,6 +136,8 @@ pub fn host_builtin_member(id: HostBuiltin) -> str {
         .InputBox => "InputBox",
         .Load => "Load",
         .Unload => "Unload",
+        .UserForms => "UserForms",
+        .LoadPicture => "LoadPicture",
     }
 }
 
@@ -134,6 +146,7 @@ pub fn host_builtin_arity(id: HostBuiltin) -> (u64, u64) {
         .MsgBox => (1, 5),
         .InputBox => (1, 7),
         .Load | .Unload => (1, 1),
+        .LoadPicture => (0, 5),
         _ => (0, 0),
     }
 }
@@ -143,6 +156,7 @@ pub fn host_builtin_param_names(id: HostBuiltin) -> Vec<str> {
         .MsgBox => ["Prompt", "Buttons", "Title", "HelpFile", "Context"],
         .InputBox => ["Prompt", "Title", "Default", "XPos", "YPos", "HelpFile", "Context"],
         .Load | .Unload => ["Object"],
+        .LoadPicture => ["FileName", "Size", "ColorDepth", "X", "Y"],
         _ => [],
     }
 }
@@ -167,7 +181,10 @@ pub fn builtin_arity(id: Builtin) -> (u64, u64) {
         .Format => (1, 4),
         .DateDiff => (3, 5),
         .DatePart => (2, 4),
-        .Join | .Round => (1, 2),
+        .Join | .Round | .MonthName | .FormatDateTime => (1, 2),
+        .WeekdayName => (1, 3),
+        .FormatNumber | .FormatCurrency | .FormatPercent => (1, 5),
+        .Choose | .Switch => (2, 254),
         .Rnd | .Randomize => (0, 1),
         .DoEvents | .Beep => (0, 0),
         .MidAssign => (3, 4),
@@ -207,6 +224,10 @@ pub fn builtin_param_names(id: Builtin) -> Vec<str> {
         .QBColor => ["Color"],
         .TimeValue => ["Time"],
         .DateValue => ["Date"],
+        .MonthName => ["Month", "Abbreviate"],
+        .WeekdayName => ["Weekday", "Abbreviate", "FirstDayOfWeek"],
+        .FormatNumber | .FormatCurrency | .FormatPercent => ["Expression", "NumDigitsAfterDecimal", "IncludeLeadingDigit", "UseParensForNegativeNumbers", "GroupDigits"],
+        .FormatDateTime => ["Date", "NamedFormat"],
         _ => [],
     }
 }
@@ -235,6 +256,22 @@ pub fn builtin_default(id: Builtin, i: u64) -> Option<VbaValue> {
         } else {
             .None
         },
+        .MonthName => if i == 1 { .Some(.Bool(false)) } else { .None },
+        .WeekdayName => if i == 1 {
+            .Some(.Bool(false))
+        } else if i == 2 {
+            .Some(.Integer(0i16))
+        } else {
+            .None
+        },
+        .FormatNumber | .FormatCurrency | .FormatPercent => if i == 1 {
+            .Some(.Integer(-1i16))
+        } else if i >= 2 && i <= 4 {
+            .Some(.Integer(-2i16))
+        } else {
+            .None
+        },
+        .FormatDateTime => if i == 1 { .Some(.Integer(0i16)) } else { .None },
         _ => .None,
     }
 }
@@ -272,7 +309,7 @@ pub fn builtin_result_type(id: Builtin, arg: VbaArrayElemKind, declared: VbaArra
         .Val => .Double,
         .DateSerial | .TimeSerial | .TimeValue | .DateValue => .Date,
         .DoEvents => .Integer,
-        .MidAssign => .Str,
+        .MidAssign | .MonthName | .WeekdayName | .FormatNumber | .FormatCurrency | .FormatPercent | .FormatDateTime => .Str,
         .Int | .Fix | .Abs => match arg {
             .Byte => .Byte,
             .Long => .Long,
@@ -387,6 +424,16 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         "inputbox" => .Some(.HostCall { id: .InputBox }),
         "load" => .Some(.HostCall { id: .Load }),
         "unload" => .Some(.HostCall { id: .Unload }),
+        "userforms" => .Some(.HostCall { id: .UserForms }),
+        "loadpicture" => .Some(.HostCall { id: .LoadPicture }),
+        "monthname" => function_name(.MonthName, .Str),
+        "weekdayname" => function_name(.WeekdayName, .Str),
+        "formatnumber" => function_name(.FormatNumber, .Str),
+        "formatcurrency" => function_name(.FormatCurrency, .Str),
+        "formatpercent" => function_name(.FormatPercent, .Str),
+        "formatdatetime" => function_name(.FormatDateTime, .Str),
+        "choose" => function_name(.Choose, .Variant),
+        "switch" => function_name(.Switch, .Variant),
         "ismissing" => function_name(.IsMissing, .Bool),
         "iif" => function_name(.IIf, .Variant),
         "chr" => function_name(.Chr, .Variant),
@@ -633,6 +680,29 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark:
         .DateValue => return .Date(vba_date_value(first)?),
         .DoEvents => return .Integer(0i16),
         .Beep => return .Empty,
+        .MonthName => {
+            let abbr = if args.len > 1 { vba_cbool(args[1])? } else { false }
+            return .Str(vba_month_name(first, abbr)?)
+        },
+        .WeekdayName => {
+            let abbr = if args.len > 1 { vba_cbool(args[1])? } else { false }
+            let fdow = if args.len > 2 { vba_clng(args[2])? } else { 0i32 }
+            return .Str(vba_weekday_name(first, abbr, fdow)?)
+        },
+        .FormatNumber | .FormatCurrency | .FormatPercent => {
+            let nd = if args.len > 1 { vba_clng(args[1])? } else { -1i32 }
+            let ld = if args.len > 2 { vba_clng(args[2])? } else { -2i32 }
+            let pr = if args.len > 3 { vba_clng(args[3])? } else { -2i32 }
+            let gr = if args.len > 4 { vba_clng(args[4])? } else { -2i32 }
+            let mode: u8 = if id == .FormatCurrency { 1u8 } else if id == .FormatPercent { 2u8 } else { 0u8 }
+            return .Str(vba_format_with_mode(first, nd, ld, pr, gr, mode)?)
+        },
+        .FormatDateTime => {
+            let nf = if args.len > 1 { vba_clng(args[1])? } else { 0i32 }
+            return .Str(vba_format_datetime(first, nf)?)
+        },
+        .Choose => return vba_choose(args)?,
+        .Switch => return vba_switch(args)?,
         .MidAssign => {
             let t_made = made_text(first)?
             let start = vba_clng(args[1])?

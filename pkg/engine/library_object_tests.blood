@@ -190,3 +190,35 @@ test "UserForm host-backed classes, Load/Unload, document modules, New Lib.Type,
     }
     assert run_main(dvp, Limits.default()) is .Completed { output: "3\n", .. }
 }
+
+test "document module thunks do not shift proc sig indices or block localized sheet hosts" {
+    let excel = TypeLibrary.from_compact(TypeLibSpec {
+        name: "Excel",
+        types: "Application,Workbook,Worksheet,Range",
+        globals: "Application:Application,ActiveSheet:Worksheet",
+    })
+    let profile = Profile { type_libraries: [move excel], ..Profile.default() }
+    let sheet_src = "Attribute VB_Name = \"Tabelle1\"\nAttribute VB_PredeclaredId = True\nOption Explicit\nPublic Sub Touch()\nEnd Sub\nPublic Sub Sync()\nDim v As Variant\nv = Tabelle1.Cells\nTabelle1.Protect\nTabelle1.Saved = True\nEnd Sub\n"
+    let helper_src = "Option Explicit\nPublic Enum Mode\nBinaryCompare = VBA.vbBinaryCompare\nEnd Enum\nFriend Function Add(ByVal a As Long, Optional ByVal b As Long = 5) As Long\nAdd = a + b\nEnd Function\n"
+    let main_src = "Option Explicit\nSub Main()\nDim h As New Helper\nDebug.Print h.Add(3) & \"|\" & Mode.BinaryCompare\nEnd Sub\n"
+    let mods = [
+        ModuleSource { label: "Tabelle1.cls", kind: .Class, bytes: std.bytes.of_str(sheet_src), is_document: true },
+        ModuleSource { label: "Helper.cls", kind: .Class, bytes: std.bytes.of_str(helper_src) },
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main_src) },
+    ]
+    let .Ok(vp) = compile_project(mods, profile, Limits.default()) else {
+        assert false
+        return
+    }
+    assert run_main(vp, Limits.default()) is .Completed { output: "8|0\n", .. }
+
+    // Non-document class modules must remain strict on unknown members.
+    let bad = [
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str("Sub Main()\nDim h As New Helper\nh.Nope\nEnd Sub\n") },
+        ModuleSource { label: "Helper.cls", kind: .Class, bytes: std.bytes.of_str("Public X As Long\n") },
+    ]
+    match compile_project(bad, profile, Limits.default()) {
+        .Ok(_) => assert false,
+        .Err(diags) => assert diags[0].code == "VB2123",
+    }
+}

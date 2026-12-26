@@ -609,6 +609,10 @@ fn Compiler.bind_member_of(
                 c.report_unknown(name, true, span)
                 return .None
             }
+            if target is .HostCall { id: .UserForms } && args.len > 0 {
+                let .Some(uf) = c.bind_host_library_call(m, .UserForms, name, [], .None, span) else { return .None }
+                return c.bind_default_get(m, uf, args, needs_value, want, span)
+            }
             return c.bind_library_call(m, target, name, args, want, span)
         },
         .Module { module } => {
@@ -641,7 +645,8 @@ fn Compiler.bind_member_of(
         let cname = c.classes[class.to_u64()].name
         let ckey = ascii_lower(cname)
         let is_form = class.to_u64() < c.class_modules.len() && c.scopes[c.class_modules[class.to_u64()].to_u64()].is_form
-        if is_form || c.profile.find_typelib_global(ckey).is_some() || has_name(c.host_roots.view_of(), ckey) {
+        let is_doc_host = !c.profile.type_libraries.is_empty() && class.to_u64() < c.class_modules.len() && c.scopes[c.class_modules[class.to_u64()].to_u64()].is_document
+        if is_form || is_doc_host || c.profile.find_typelib_global(ckey).is_some() || has_name(c.host_roots.view_of(), ckey) {
             let root = c.bind_host_root(cname)
             return c.bind_late(m, .Value { v: root }, name, args, if needs_value { .Get } else { .Call }, .None)
         }
@@ -1102,7 +1107,8 @@ priv fn Compiler.bind_member_put(mut c: Compiler, m: Module, target: u32, class:
             let cname = c.classes[class.to_u64()].name
             let ckey = ascii_lower(cname)
             let is_form = c.scopes[c.class_modules[class.to_u64()].to_u64()].is_form
-            if is_form || c.profile.find_typelib_global(ckey).is_some() || has_name(c.host_roots.view_of(), ckey) {
+            let is_doc_host = !c.profile.type_libraries.is_empty() && c.scopes[c.class_modules[class.to_u64()].to_u64()].is_document
+            if is_form || is_doc_host || c.profile.find_typelib_global(ckey).is_some() || has_name(c.host_roots.view_of(), ckey) {
                 let root = c.bind_host_root(cname)
                 let _ = c.bind_late(m, .Value { v: root }, name, args.view_of(), if is_set { .Set } else { .Let }, .Some(new))
                 return
@@ -1381,4 +1387,60 @@ fn Compiler.bind_with(mut c: Compiler, m: Module, object: u32, body: [u32], end_
     c.line = end_line
     c.mark_stmt()
     c.emit(.DropVars { first: reg, count: 1u16 })
+}
+
+// ---- UDT byte size (`Len(udt_var)`) -------------------------------------
+
+/// Returns the `udt_id` if `id` refers directly to a UDT variable or field chain.
+fn Compiler.udt_id_of(c: Compiler, m: Module, id: u32) -> Option<u16> {
+    match m.exprs[id.to_u64()].kind {
+        .Paren { inner } => c.udt_id_of(m, inner),
+        .Name { name } => match c.find_variable(name) {
+            .Some(v) if v.ty == .Udt && v.class != NO_CLASS && !v.is_array() => .Some(v.class),
+            _ => .None,
+        },
+        .Member { .. } => match c.udt_chain(m, id) {
+            .Some((_, _, .Udt, udt_id, trailing, _)) if udt_id != NO_CLASS && trailing.is_empty() => .Some(udt_id),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Computes the packed byte size of a UDT for `Len(udt_var)` (matching VBA 7.1).
+/// `depth` guards against impossible cyclic definitions.
+fn Compiler.udt_byte_size(c: Compiler, udt_id: u16, depth: u32) -> i32 {
+    if depth > 64u32 || udt_id.to_u64() >= c.udts.len() {
+        return 0i32
+    }
+    let ptr_size: i32 = if c.profile.target == .Win64 { 8i32 } else { 4i32 }
+    let info = c.udts[udt_id.to_u64()]
+    let total: i32 = 0i32
+    for field in info.fields {
+        let elem_size: i32 = if field.is_dynamic_array {
+            ptr_size
+        } else {
+            match field.ty {
+                .Byte => 1i32,
+                .Bool | .Integer => 2i32,
+                .Long | .Single => 4i32,
+                .Double | .Currency | .Date | .LongLong => 8i32,
+                .Str => if field.fixed_len > 0u32 { field.fixed_len.to_i32() } else { ptr_size },
+                .Object => ptr_size,
+                .Variant => if c.profile.target == .Win64 { 24i32 } else { 16i32 },
+                .Udt => c.udt_byte_size(field.udt_id, depth + 1u32),
+            }
+        }
+        let count: i32 = 1i32
+        if !field.is_dynamic_array && !field.dims.is_empty() {
+            for b in field.dims {
+                let span = b.upper - b.lower + 1i32
+                if span > 0i32 {
+                    count = count * span
+                }
+            }
+        }
+        total = total + elem_size * count
+    }
+    total
 }

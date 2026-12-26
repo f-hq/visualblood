@@ -783,7 +783,7 @@ pub fn vba_format(v: VbaValue, fmt: str) -> Result<str, VbaRuntimeErr> {
         return .Ok(format_date_pattern(vba_cdate(v)?, "dddd, d mmmm yyyy"))
     }
     if key == "long time" {
-        return .Ok(format_date_pattern(vba_cdate(v)?, "h:nn:ss AM/PM"))
+        return .Ok(format_date_pattern(vba_cdate(v)?, "h:nn:ss am/pm"))
     }
     if key == "short time" {
         return .Ok(format_date_pattern(vba_cdate(v)?, "hh:nn"))
@@ -920,4 +920,141 @@ pub fn vba_qbcolor(c_val: VbaValue) -> Result<i32, VbaRuntimeErr> {
         return .Err(VbaRuntimeErr.invalid_procedure_call())
     }
     .Ok(QBCOLOR_TABLE[c.to_u64()])
+}
+
+// ---- MonthName, WeekdayName, Format* helpers, Choose, Switch ------------
+
+/// `MonthName(month[, abbreviate])`: 1..12, Error 5 out of range, Error 94 on Null.
+pub fn vba_month_name(m_val: VbaValue, abbreviate: bool) -> Result<str, VbaRuntimeErr> {
+    if m_val is .Null {
+        return .Err(VbaRuntimeErr.invalid_use_of_null())
+    }
+    let m = vba_clng(m_val)?
+    if m < 1i32 || m > 12i32 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let idx = (m - 1i32).to_u64()
+    .Ok(if abbreviate { MONTH_SHORT[idx].clone() } else { MONTH_LONG[idx].clone() })
+}
+
+/// `WeekdayName(weekday[, abbreviate][, firstdayofweek])`: 1..7, Error 5 out of range.
+pub fn vba_weekday_name(w_val: VbaValue, abbreviate: bool, fdow: i32) -> Result<str, VbaRuntimeErr> {
+    if w_val is .Null {
+        return .Err(VbaRuntimeErr.invalid_use_of_null())
+    }
+    let w = vba_clng(w_val)?
+    if w < 1i32 || w > 7i32 || fdow < 0i32 || fdow > 7i32 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let start = if fdow == 0i32 { 1i32 } else { fdow }
+    let idx = ((start - 1i32 + w - 1i32) % 7i32).to_u64()
+    .Ok(if abbreviate { DAY_SHORT[idx].clone() } else { DAY_LONG[idx].clone() })
+}
+
+priv fn tristate_flag(v: i32, default_val: bool) -> Result<bool, VbaRuntimeErr> {
+    if v == -2i32 {
+        return .Ok(default_val)
+    }
+    if v == -1i32 {
+        return .Ok(true)
+    }
+    if v == 0i32 {
+        return .Ok(false)
+    }
+    .Err(VbaRuntimeErr.invalid_procedure_call())
+}
+
+/// Shared implementation for `FormatNumber` (mode 0), `FormatCurrency` (mode 1), `FormatPercent` (mode 2).
+pub fn vba_format_with_mode(
+    expr: VbaValue,
+    num_digits: i32,
+    include_leading: i32,
+    use_parens: i32,
+    group_digits: i32,
+    mode: u8,
+) -> Result<str, VbaRuntimeErr> {
+    if expr is .Null {
+        return .Err(VbaRuntimeErr.invalid_use_of_null())
+    }
+    if num_digits < -1i32 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let digits: u64 = if num_digits == -1i32 { 2 } else { num_digits.to_u64() }
+    let leading = tristate_flag(include_leading, true)?
+    let parens = tristate_flag(use_parens, mode == 1u8)?
+    let group = tristate_flag(group_digits, true)?
+    let raw = vba_cdbl(expr)?
+    let val = if mode == 2u8 { raw * 100.0 } else { raw }
+    let formatted = format_fixed_decimal(val, digits, group)
+    let is_neg = formatted.starts_with("-")
+    let body = if is_neg { formatted[1..formatted.len()].clone() } else { move formatted }
+    if !leading && body.starts_with("0.") {
+        body = body[1..body.len()].clone()
+    } else if !leading && body == "0" {
+        body = ""
+    }
+    let core = if mode == 1u8 {
+        let out = "$"
+        out.push(body)
+        out
+    } else if mode == 2u8 {
+        "$body%"
+    } else {
+        move body
+    }
+    if is_neg {
+        return .Ok(if parens { "($core)" } else { "-$core" })
+    }
+    .Ok(move core)
+}
+
+/// `FormatDateTime(date[, namedFormat])` where `namedFormat` is `0..4`.
+pub fn vba_format_datetime(expr: VbaValue, named_format: i32) -> Result<str, VbaRuntimeErr> {
+    if expr is .Null {
+        return .Err(VbaRuntimeErr.invalid_use_of_null())
+    }
+    let serial = vba_cdate(expr)?
+    match named_format {
+        0i32 => .Ok(format_vba_date(serial, .EnSg)),
+        1i32 => .Ok(format_date_pattern(serial, "dddd, d mmmm yyyy")),
+        2i32 => .Ok(format_date_pattern(serial, "d/m/yyyy")),
+        3i32 => .Ok(format_date_pattern(serial, "h:nn:ss am/pm")),
+        4i32 => .Ok(format_date_pattern(serial, "hh:nn")),
+        _ => .Err(VbaRuntimeErr.invalid_procedure_call()),
+    }
+}
+
+/// `Choose(index, choice1, ...)`: matches Excel VBA 7.1 (`Int(index)` truncation,
+/// `Null` index raises Error 94, out-of-range returns `Null`).
+pub fn vba_choose(args: [VbaValue]) -> Result<VbaValue, VbaRuntimeErr> {
+    if args[0] is .Null {
+        return .Err(VbaRuntimeErr.invalid_use_of_null())
+    }
+    let f = std.f64.floor(vba_cdbl(args[0])?)
+    if f < 1.0 || f >= args.len.to_f64() {
+        return .Ok(.Null)
+    }
+    .Ok(args[f.to_u64()].clone())
+}
+
+/// `Switch(expr1, val1, expr2, val2, ...)`: returns value of first True expr, or `Null`.
+/// Odd argument count raises Error 5 (matching Excel VBA 7.1).
+pub fn vba_switch(args: [VbaValue]) -> Result<VbaValue, VbaRuntimeErr> {
+    if args.len % 2 != 0 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let i: u64 = 0
+    while i < args.len {
+        let cond = args[i]
+        let matched = if cond is .Null || cond is .Empty {
+            false
+        } else {
+            vba_cbool(cond)?
+        }
+        if matched {
+            return .Ok(args[i + 1].clone())
+        }
+        i = i + 2
+    }
+    .Ok(.Null)
 }
