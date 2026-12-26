@@ -285,8 +285,8 @@ async function welcome() {
     ["CInt(2.5) and CInt(3.5)", "2 and 4", "MATCH"], ["CInt(True)", "-1", "MATCH"], ["Null + 1", "<Null>", "MATCH"],
     ["ByRef and (x)", "11 and 10", "MATCH"], ["2000 * 365", "Error 6", "MATCH"], [`UCase("\u00e9")`, "\u00c9", "MATCH"],
   ]);
-  await page.reads("172/172 Excel");
-  await page.shot("welcome-cursed");
+  await page.reads("187/187 Excel");
+  await page.shot("welcome-quirks");
   await tab(page, "Sandbox", [
     ["Call Windows (Declare)", "VB4001"], ["Start a program (Shell)", "VB2920"], ["Loop forever", "VB5002"], ["Fill the memory", "VB5004"],
   ]);
@@ -512,7 +512,7 @@ async function phone() {
   await page.eval("window.opened = []");
   await page.shot("phone-welcome-speed");
   await tab(page, "Quirks", [["CInt(True)", "MATCH"]]);
-  await page.shot("phone-welcome-cursed");
+  await page.shot("phone-welcome-quirks");
   await tab(page, "Sandbox", [["Loop forever", "VB5002"]]);
   await page.shot("phone-welcome-sandbox");
   await tab(page, "X-Ray", [["Fibonacci(10)", "55"]]);

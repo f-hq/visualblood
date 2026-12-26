@@ -40,7 +40,7 @@ An internal error ends the session. Return the best available source location an
 | `vb run file.bas --entry Module1.ProbeReport` | Run one public parameterless procedure, with or without the module name (implemented). See the output rule below |
 | `vb run file.bas --entry Find --arg-file log.txt --arg TEXT` | Pass texts, in this order, to the `ByVal` String or Variant parameters of the entry (implemented). Without `--entry` the entry is `Main` |
 | `vb run --max-storage-bytes N file.bas` | Replace the default of 32 MiB for variables, which also bounds each `--arg-file` (implemented) |
-| `vb run file.bas --dialect vba71 --target win64 --locale en-US --host none|word` | Select the profile (and optionally attach the official Word, Office, Scripting, and `VBScript_RegExp_55` type libraries), for `check`, `run`, `build` and `inspect` (implemented). See [the profiles](#dialects-and-targets) |
+| `vb run file.bas --dialect vba71 --target win64 --locale en-US --host none|word|excel` | Select the profile (and optionally attach the official Word or Excel plus shared Office/COM type libraries), for `check`, `run`, `build` and `inspect` (implemented). See [the profiles](#dialects-and-targets) |
 | `vb run script.vbs` | Run a VBScript file (implemented). The name selects the dialect |
 | `vb run app.vbp` | Run the modules of a Visual Basic 6 project from `Sub Main` (implemented). `vb inspect app.vbp` lists the project and opens none of its files |
 | `vb build Ledger.vbp -o ledger` | Make a native program from the same files that `vb run` takes (implemented). It takes `--entry`, `--module`, the profile and the limits like `vb run`, and `--opt 0`, `2` or `3`. See [native programs](#native-programs) |
@@ -65,8 +65,8 @@ After a VBA error that nothing handled, the session goes on with the state that 
 
 ### A session with a host
 
-An application implements the trait `Host` ([host.blood](../pkg/runtime/host.blood)): the global names it offers, `invoke`, `invoke_named` for named arguments, and the release of a handle.
-`compile_project_for_host` takes those names (and any attached `TypeLibrary` tables, such as `host.word_type_libraries()` generated from official Microsoft JSON snapshots), so that `ActiveDocument`, `Word.Document`, and Word/Office enum constants compile under `Option Explicit`. `Session.open_with_host` checks the names and returns a `HostSession`, whose `call_entry` and `close` work like those of `Session`. `close` also gives the host back.
+An application implements the trait `Host` ([host.blood](../pkg/runtime/host.blood)): the global names it offers, `invoke`, `invoke_named` for named arguments, and the release of a handle. `HostValue::Array` carries 1D arrays across the boundary (including COM `_NewEnum` for `For Each` over host collections), and `InputBox`, `MsgBox`, `Load`, `Unload`, `Date`, `Now`, `Time`, and `Timer` route to root `"VBA"` when offered.
+`compile_project_for_host` takes those names (and any attached `TypeLibrary` tables, such as `host.word_type_libraries()` and `host.excel_type_libraries()` generated from official Microsoft JSON snapshots), so that `ActiveDocument`, `ActiveSheet`, `Word.Document`, `Excel.Worksheet`, and Office/COM enum constants compile under `Option Explicit`. `Session.open_with_host` checks the names and returns a `HostSession`, whose `call_entry` and `close` work like those of `Session`. `close` also gives the host back.
 
 The VM never calls the host. It stops with a typed request, the `HostSession` asks the host, and the VM goes on with the reply. The VM is the same with and without a host, and a host cannot enter a session that runs.
 

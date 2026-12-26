@@ -30,6 +30,8 @@ target/vb run tests/examples/hello.bas
 target/vb run tests/examples/fibonacci.bas
 target/vb run bench/cases/vbgrep/vbgrep.bas --entry VbGrep.CountMatches --arg-file path/to/file.log --arg ERROR
 target/vb inspect path/to/workbook.xlsm
+target/vb check --host word path/to/document.docm
+target/vb check --host excel path/to/workbook.xlsm
 target/vb run path/to/workbook.xlsm --entry Module1.Main
 target/vb run path/to/project.vbp
 target/vb run path/to/script.vbs
@@ -69,9 +71,9 @@ For a native GPU desktop executable on Windows or Linux, run `tools/build-vb98-n
 | Target | Entry point | Check |
 |---|---|---|
 | Blood library | `pkg/engine/engine.blood` | `make check` |
-| C ABI | `bindings/c/include/visualblood.h` | `sh tools/check-c-abi.sh` |
-| Rust crate | `bindings/rust/` | `cargo test --manifest-path bindings/rust/Cargo.toml` |
-| WebAssembly (0 imports) | `bindings/wasm/visualblood.mjs` | `sh tools/check-wasm.sh` |
+| C ABI (v2, `vb_host` + Office runners) | `bindings/c/include/visualblood.h` | `sh tools/check-c-abi.sh` |
+| Rust crate ([crates.io](https://crates.io/crates/visualblood): `Host`, `open_office_with_host`, `run_office_with_host`) | `bindings/rust/` | `cargo test --manifest-path bindings/rust/Cargo.toml` |
+| WebAssembly (0 imports, [npm](https://www.npmjs.com/package/visualblood)) | `bindings/wasm/visualblood.mjs` | `sh tools/check-wasm.sh` |
 
 ## Compatibility and speed
 
