@@ -74,4 +74,9 @@ When asking, show the exact proposed name or signature, say whether a Microsoft 
 - **Official Office type libraries:** cover `Word`, `Office`, `Scripting`, `RegExp` (`VBScript_RegExp_55`), `VBIDE`, `MSForms`, `Excel`, `MSXML2`, and `WinHttp` via reproducible generated tables outside `pkg/runtime` and `pkg/engine`.
 - **Cross-platform release builds:** expand `.github/workflows/release.yml` to publish artifacts for all four Blood `0.0.23` platforms (`linux-x86_64` with `visualblood.wasm`, `linux-aarch64`, `macos-arm64`, and `windows-x86_64` DLL + import lib) alongside `SHA256SUMS.txt`.
 
+### 7. Alpha mode and in-place ABI cutovers (2026-12-26)
+
+- **Alpha mode (`0.x`):** Visual Blood is in alpha. Do not increment `VB_ABI_VERSION` or accumulate legacy compatibility shims (`*_with_host` / `*_with_host_options` sprawl) until the ABI is declared stable.
+- **Cut over cleanly in place:** evolve `visualblood.h`, `bindings/c`, and `bindings/rust` directly to the cleanest long-term shape (e.g., `struct_size`, `max_host_requests`, cancel flag, `VB_HOST_VAL_MISSING`, structured diagnostics) and ship matched headers, libraries, and crates together per release.
+
 

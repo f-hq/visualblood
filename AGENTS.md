@@ -7,6 +7,7 @@ Run `make public-check` after committing on a clean checkout. Supply a reviewed 
 Start with [the handoff](docs/HANDOFF.md), [the architecture and naming decisions](docs/DECISIONS.md), and the first unfinished item in [the implementation plan](docs/PLAN.md).
 The handoff records the last verified result. Examples in the plan describe future behavior.
 
+- Visual Blood is in **alpha mode (`0.x`)**: cut over cleanly in place when improving the C/Rust/WASM ABI or internal interfaces instead of keeping legacy shims or incrementing `VB_ABI_VERSION`. Do not bump `VB_ABI_VERSION` until the owner declares the ABI stable; keep matched header, library, and crate builds paired per release.
 - Ask the owner before introducing or changing a public interface (C/Rust/WASM ABI, CLI commands or flags, or the embedding `Host` interface), inventing a non-standard or coined name, changing the `caps: []` sandbox boundary, or adding internal milestone jargon to public docs. Follow [docs/DECISIONS.md](docs/DECISIONS.md).
 - Write all compiler and interpreter code in Blood. Keep one source of truth for each language rule. Add a package when the first caller needs it.
 - Keep compiler and runtime behavior independent of the file system, the clock and Office. Pass external services through narrow interfaces.
