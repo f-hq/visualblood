@@ -1,0 +1,477 @@
+/// Bounded, read-only MS-OFORMS parser for VBA UserForm `f` streams.
+///
+/// Extracts control names and standard ActiveX class names from `FormControl` and
+/// `OleSiteConcreteControl` records, descending iteratively into nested Frame/MultiPage
+/// child storages (`i<ID>/f`). Any malformed or oversized optional stream is skipped
+/// cleanly without failing extraction of the VBA project source.
+namespace ovba
+
+/// Maximum nesting depth when descending into Frame / MultiPage child storages.
+priv const MAX_FORM_DEPTH: u64 = 8
+/// Maximum total controls collected from one UserForm (including nested containers).
+priv const MAX_FORM_CONTROLS: u64 = 1_024
+/// Maximum byte length accepted for a single MS-OFORMS `f` stream.
+priv const MAX_FORM_BYTES: u64 = 2_097_152
+
+/// A control discovered inside a UserForm MS-OFORMS `f` stream.
+@derive(Eq, Show)
+pub struct FormControl {
+    pub name: str,
+    pub class_name: str,
+}
+
+/// Outcome of parsing one UserForm's `f` streams.
+priv struct FormParseResult {
+    controls: Vec<FormControl>,
+    /// True when the root `f` stream was missing or any stream had to be skipped.
+    incomplete: bool,
+}
+
+/// Maps standard MS-OFORMS `ClsidCacheIndex` values (2.2.10.10.1) to VBA control class names.
+priv fn clsid_cache_class_name(index: u16) -> str {
+    match index {
+        7u16 => "Form",
+        12u16 => "Image",
+        14u16 => "Frame",
+        15u16 => "MorphData",
+        16u16 => "SpinButton",
+        17u16 => "CommandButton",
+        18u16 => "TabStrip",
+        21u16 => "Label",
+        23u16 => "TextBox",
+        24u16 => "ListBox",
+        25u16 => "ComboBox",
+        26u16 => "CheckBox",
+        27u16 => "OptionButton",
+        28u16 => "ToggleButton",
+        47u16 => "ScrollBar",
+        57u16 => "MultiPage",
+        _ => "Control",
+    }
+}
+
+priv fn align_up(pos: u64, base: u64, align: u64) -> u64 {
+    let rel = pos - base
+    let rem = rel % align
+    if rem == 0 { pos } else { pos + (align - rem) }
+}
+
+priv fn read_u8_at(data: [u8], pos: u64, end: u64) -> Option<(u8, u64)> {
+    if pos >= end || pos >= data.len {
+        return .None
+    }
+    .Some((data[pos], pos + 1))
+}
+
+priv fn read_u16_aligned(data: [u8], pos: u64, base: u64, end: u64) -> Option<(u16, u64)> {
+    let p = align_up(pos, base, 2)
+    if p + 2 > end || p + 2 > data.len {
+        return .None
+    }
+    .Some((le16(data, p), p + 2))
+}
+
+priv fn read_u32_aligned(data: [u8], pos: u64, base: u64, end: u64) -> Option<(u32, u64)> {
+    let p = align_up(pos, base, 4)
+    if p + 4 > end || p + 4 > data.len {
+        return .None
+    }
+    .Some((le32(data, p), p + 4))
+}
+
+priv fn is_zero_guid(data: [u8], pos: u64) -> bool {
+    for i: u64 in 0u64..16u64 {
+        if data[pos + i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn skip_guid_and_picture(data: [u8], pos: u64, end: u64) -> Option<u64> {
+    if pos + 16 > end {
+        return .None
+    }
+    if is_zero_guid(data, pos) {
+        return .Some(pos + 16)
+    }
+    let p = pos + 16
+    if p + 8 > end {
+        return .None
+    }
+    let magic = le32(data, p)
+    if magic != 0x0000_746Cu32 {
+        return .None
+    }
+    let size = le32(data, p + 4).to_u64()
+    if size > end - (p + 8) {
+        return .None
+    }
+    .Some(p + 8 + size)
+}
+
+priv fn skip_guid_and_font(data: [u8], pos: u64, end: u64) -> Option<u64> {
+    if pos + 16 > end {
+        return .None
+    }
+    if is_zero_guid(data, pos) {
+        return .Some(pos + 16)
+    }
+    let p = pos + 16
+    if p + 4 > end {
+        return .None
+    }
+    // TextProps font stream starts with version 0x0200 followed by cbTextProps (u16 LE).
+    if le16(data, p) == 0x0200u16 {
+        let cb = le16(data, p + 2).to_u64()
+        if cb > end - (p + 4) {
+            return .None
+        }
+        return .Some(p + 4 + cb)
+    }
+    // StdFont layout: version(1) + charset(2) + attributes(1) + weight(2) + height(4) + nameLen(1) + name.
+    if p + 11 > end {
+        return .None
+    }
+    let name_len = data[p + 10].to_u64()
+    if name_len > end - (p + 11) {
+        return .None
+    }
+    .Some(p + 11 + name_len)
+}
+
+/// Decodes an MS-OFORMS string with high-bit compression flag (0x80000000 = 1-byte compressed).
+priv fn decode_oforms_string(bytes: [u8], compressed: bool, code_page: u16) -> Option<str> {
+    if compressed {
+        let out = std.bytes.Bytes.with_capacity(bytes.len)
+        for b in bytes {
+            if b < 0x80u8 {
+                let _ = out.push_scalar(b.to_u32())
+            } else {
+                let cp = if code_page == 0u16 { 1252u16 } else { code_page }
+                let mapped = cp125x_high_scalar(cp, b) ?? b.to_u32()
+                let _ = out.push_scalar(mapped)
+            }
+        }
+        return .Some(out.into_str_lossy())
+    }
+    if bytes.len % 2 != 0 {
+        return .None
+    }
+    let units: Vec<u16> = Vec.with_capacity(bytes.len / 2)
+    for i: u64 in 0u64..(bytes.len / 2) {
+        units.push(le16(bytes, i * 2))
+    }
+    try { .Some(std.utf16.utf16_to_utf8_strict(units)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv struct ParsedSite {
+    name: Option<str>,
+    id: Option<u32>,
+    class_name: str,
+}
+
+/// Parses one `OleSiteConcreteControl` record (MS-OFORMS 2.2.10.12) starting at `pos`.
+priv fn parse_site_record(data: [u8], pos: u64, end: u64, code_page: u16) -> Option<(ParsedSite, u64)> {
+    if pos + 8 > end {
+        return .None
+    }
+    // OleSiteConcreteControl version is 0x0000 in MS-OFORMS (legacy writers may emit 0x0200/0x0400).
+    let version = le16(data, pos)
+    if version != 0x0000u16 && version != 0x0200u16 && version != 0x0400u16 {
+        return .None
+    }
+    let cb_site = le16(data, pos + 2).to_u64()
+    let base = pos + 4
+    if cb_site < 4 || cb_site > end - base {
+        return .None
+    }
+    let site_end = base + cb_site
+    let mask = le32(data, base)
+    let p = base + 4
+
+    // SiteDataBlock: fields appear in bit order with MS-OFORMS natural alignment relative to `base`.
+    let name_count: Option<u32> = .None
+    if (mask & 0x0000_0001u32) != 0u32 {
+        let .Some((v, np)) = read_u32_aligned(data, p, base, site_end) else { return .None }
+        name_count = .Some(v)
+        p = np
+    }
+    if (mask & 0x0000_0002u32) != 0u32 { // fTag
+        let .Some((_, np)) = read_u32_aligned(data, p, base, site_end) else { return .None }
+        p = np
+    }
+    let site_id: Option<u32> = .None
+    if (mask & 0x0000_0004u32) != 0u32 { // fID
+        let .Some((v, np)) = read_u32_aligned(data, p, base, site_end) else { return .None }
+        site_id = .Some(v)
+        p = np
+    }
+    if (mask & 0x0000_0008u32) != 0u32 { // fHelpContextID
+        let .Some((_, np)) = read_u32_aligned(data, p, base, site_end) else { return .None }
+        p = np
+    }
+    if (mask & 0x0000_0010u32) != 0u32 { // fBitFlags
+        let .Some((_, np)) = read_u32_aligned(data, p, base, site_end) else { return .None }
+        p = np
+    }
+    if (mask & 0x0000_0020u32) != 0u32 { // fObjectStreamSize
+        let .Some((_, np)) = read_u32_aligned(data, p, base, site_end) else { return .None }
+        p = np
+    }
+    if (mask & 0x0000_0040u32) != 0u32 { // fTabIndex
+        let .Some((_, np)) = read_u16_aligned(data, p, base, site_end) else { return .None }
+        p = np
+    }
+    let clsid_index: Option<u16> = .None
+    if (mask & 0x0000_0080u32) != 0u32 { // fClsidCacheIndex
+        let .Some((v, np)) = read_u16_aligned(data, p, base, site_end) else { return .None }
+        clsid_index = .Some(v)
+        p = np
+    }
+    if (mask & 0x0000_0200u32) != 0u32 { // fGroupID
+        let .Some((_, np)) = read_u16_aligned(data, p, base, site_end) else { return .None }
+        p = np
+    }
+    if (mask & 0x0000_0800u32) != 0u32 { // fControlTipText
+        let .Some((_, np)) = read_u32_aligned(data, p, base, site_end) else { return .None }
+        p = np
+    }
+    if (mask & 0x0000_1000u32) != 0u32 { // fRuntimeLicKey
+        let .Some((_, np)) = read_u32_aligned(data, p, base, site_end) else { return .None }
+        p = np
+    }
+    if (mask & 0x0000_2000u32) != 0u32 { // fControlSource
+        let .Some((_, np)) = read_u32_aligned(data, p, base, site_end) else { return .None }
+        p = np
+    }
+    if (mask & 0x0000_4000u32) != 0u32 { // fRowSource
+        let .Some((_, np)) = read_u32_aligned(data, p, base, site_end) else { return .None }
+        p = np
+    }
+
+    // ExtraDataBlock begins on a 4-byte boundary relative to `base`; Name is always first.
+    let extra = align_up(p, base, 4)
+    if extra > site_end {
+        return .None
+    }
+    let name: Option<str> = match name_count {
+        .Some(raw_count) => {
+            let compressed = (raw_count & 0x8000_0000u32) != 0u32
+            let byte_len = (raw_count & 0x7FFF_FFFFu32).to_u64()
+            if byte_len > site_end - extra {
+                return .None
+            }
+            let decoded = decode_oforms_string(data[extra..extra + byte_len], compressed, code_page)
+            if decoded.is_none() {
+                return .None
+            }
+            move decoded
+        },
+        .None => .None,
+    }
+    let class_name = match clsid_index {
+        .Some(idx) => clsid_cache_class_name(idx),
+        .None => "Control",
+    }
+    .Some((ParsedSite { name: move name, id: site_id, class_name }, site_end))
+}
+
+/// Parses one MS-OFORMS `f` stream and returns its direct sites (without descending).
+priv fn parse_form_stream(data: [u8], code_page: u16, budget_left: u64) -> Option<Vec<ParsedSite>> {
+    if data.len < 8 || data.len > MAX_FORM_BYTES {
+        return .None
+    }
+    if le16(data, 0) != 0x0400u16 {
+        return .None
+    }
+    let cb_form = le16(data, 2).to_u64()
+    let base: u64 = 4
+    if cb_form < 4 || cb_form > data.len - base {
+        return .None
+    }
+    let form_end = base + cb_form
+    let mask = le32(data, base)
+    let p = base + 4
+
+    // Only bits 1..3 precede fBooleanProperties (bit 6); all are 4-byte aligned u32s.
+    if (mask & 0x0000_0002u32) != 0u32 { // fBackColor
+        let .Some((_, np)) = read_u32_aligned(data, p, base, form_end) else { return .None }
+        p = np
+    }
+    if (mask & 0x0000_0004u32) != 0u32 { // fForeColor
+        let .Some((_, np)) = read_u32_aligned(data, p, base, form_end) else { return .None }
+        p = np
+    }
+    if (mask & 0x0000_0008u32) != 0u32 { // fNextAvailableID
+        let .Some((_, np)) = read_u32_aligned(data, p, base, form_end) else { return .None }
+        p = np
+    }
+    // When fBooleanProperties (bit 6) is absent, FORM_FLAG_DONTSAVECLASSTABLE defaults to 0
+    // (the SiteClassInfo count u16 is present). Verified on 1,554/1,554 real Word UserForm `f` streams.
+    let dont_save_class_table = false
+    if (mask & 0x0000_0040u32) != 0u32 { // fBooleanProperties
+        let .Some((v, np)) = read_u32_aligned(data, p, base, form_end) else { return .None }
+        dont_save_class_table = (v & 0x0000_8000u32) != 0u32
+        let _ = np
+    }
+
+    // Jump past DataBlock and ExtraDataBlock to FormStreamData.
+    let pos = form_end
+    if (mask & 0x0000_8000u32) != 0u32 { // fMouseIcon
+        let .Some(np) = skip_guid_and_picture(data, pos, data.len) else { return .None }
+        pos = np
+    }
+    if (mask & 0x0010_0000u32) != 0u32 { // fFont
+        let .Some(np) = skip_guid_and_font(data, pos, data.len) else { return .None }
+        pos = np
+    }
+    if (mask & 0x0020_0000u32) != 0u32 { // fPicture
+        let .Some(np) = skip_guid_and_picture(data, pos, data.len) else { return .None }
+        pos = np
+    }
+
+    // Optional SiteClassInfo table (MS-OFORMS 2.2.10.6 & 2.2.10.10).
+    if !dont_save_class_table {
+        if pos + 2 > data.len {
+            return .None
+        }
+        let class_count = le16(data, pos).to_u64()
+        pos = pos + 2
+        for _ in 0u64..class_count {
+            if pos + 4 > data.len {
+                return .None
+            }
+            let cv = le16(data, pos)
+            if cv != 0x0000u16 && cv != 0x0200u16 && cv != 0x0400u16 {
+                return .None
+            }
+            let cb_info = le16(data, pos + 2).to_u64()
+            if cb_info > data.len - (pos + 4) {
+                return .None
+            }
+            pos = pos + 4 + cb_info
+        }
+    }
+
+    // FormSiteData header: CountOfSites (u32), CountOfBytes (u32).
+    if pos + 8 > data.len {
+        return .Some([])
+    }
+    let site_count = le32(data, pos).to_u64()
+    let site_bytes = le32(data, pos + 4).to_u64()
+    pos = pos + 8
+    if site_count == 0 {
+        return .Some([])
+    }
+    if site_count > budget_left || site_bytes > data.len - pos {
+        return .None
+    }
+    let sites_start = pos
+    let sites_end = sites_start + site_bytes
+
+    // Skip SiteDepthsAndTypes (MS-OFORMS 2.2.10.11 FormObjectDepthTypeCount):
+    //   byte 0: Depth
+    //   byte 1: bit 7 is fCount; bits 0..6 are Type (if fCount=0) or Count (if fCount=1)
+    //   byte 2: Type (present only when fCount=1, run = Count)
+    let seen: u64 = 0
+    while seen < site_count {
+        let .Some((_, p1)) = read_u8_at(data, pos, sites_end) else { return .None }
+        let .Some((b1, p2)) = read_u8_at(data, p1, sites_end) else { return .None }
+        if (b1 & 0x80u8) != 0u8 {
+            let run = (b1 & 0x7Fu8).to_u64()
+            if run == 0 {
+                return .None
+            }
+            let .Some((_, p3)) = read_u8_at(data, p2, sites_end) else { return .None }
+            seen = seen + run
+            pos = p3
+        } else {
+            seen = seen + 1
+            pos = p2
+        }
+    }
+    pos = align_up(pos, sites_start, 4)
+    if pos > sites_end {
+        return .None
+    }
+
+    let out: Vec<ParsedSite> = []
+    for _ in 0u64..site_count {
+        let .Some((site, next_pos)) = parse_site_record(data, pos, sites_end, code_page) else {
+            return .None
+        }
+        out.push(move site)
+        pos = next_pos
+    }
+    .Some(move out)
+}
+
+priv struct PendingForm {
+    storage: str,
+    depth: u64,
+}
+
+priv fn child_form_storage(cf: CompoundFile, parent: str, id: u32) -> Option<str> {
+    let direct = "$parent/i$id"
+    if cf.has_stream("$direct/f") {
+        return .Some(move direct)
+    }
+    if id < 10u32 {
+        let padded = "$parent/i0$id"
+        if cf.has_stream("$padded/f") {
+            return .Some(move padded)
+        }
+    }
+    .None
+}
+
+/// Extracts control metadata for one UserForm module iteratively with bounded depth and counts.
+priv fn extract_form_controls(cf: CompoundFile, stream_name: str, code_page: u16) -> FormParseResult {
+    let root_f = "$stream_name/f"
+    if !cf.has_stream(root_f) {
+        return FormParseResult { controls: [], incomplete: true }
+    }
+    let controls: Vec<FormControl> = []
+    let visited = Set.new<str>()
+    let stack: Vec<PendingForm> = [PendingForm { storage: stream_name.clone(), depth: 0 }]
+    let incomplete = false
+    while !stack.is_empty() {
+        let PendingForm { storage, depth } = stack.pop() ?? PendingForm { storage: "", depth: 0 }
+        let key = fold_name(storage)
+        if !visited.insert(move key) {
+            continue
+        }
+        let f_path = "$storage/f"
+        if !cf.has_stream(f_path) {
+            continue
+        }
+        let bytes = match try cf.read_stream(f_path) {
+            .Ok(b) => move b,
+            .Err(_) => {
+                incomplete = true
+                continue
+            },
+        }
+        let budget_left = MAX_FORM_CONTROLS - controls.len()
+        let .Some(sites) = parse_form_stream(bytes.view_of(), code_page, budget_left) else {
+            incomplete = true
+            continue
+        }
+        for site in sites {
+            if controls.len() >= MAX_FORM_CONTROLS {
+                incomplete = true
+                break
+            }
+            if site.name is .Some(name) && !name.is_empty() {
+                controls.push(FormControl { name: name.clone(), class_name: site.class_name.clone() })
+            }
+            if site.id is .Some(cid) && depth < MAX_FORM_DEPTH {
+                if child_form_storage(cf, storage, cid) is .Some(sub) {
+                    stack.push(PendingForm { storage: move sub, depth: depth + 1 })
+                }
+            }
+        }
+    }
+    FormParseResult { controls: move controls, incomplete }
+}

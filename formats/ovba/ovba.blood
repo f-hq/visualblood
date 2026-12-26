@@ -32,6 +32,14 @@ pub enum ModuleKind {
     Unlisted
 }
 
+/// Options controlling project extraction behavior.
+@derive(Eq, Show, Copy)
+pub struct ExtractOptions {
+    /// When true, view-locked projects (`CMG`/`DPB` non-zero or unviewable add-in hex)
+    /// still extract source text and set `ExtractedProject.is_view_locked = true`.
+    pub allow_view_locked: bool = false,
+}
+
 @derive(Eq, Show)
 pub struct ExtractedModule {
     pub name: str,
@@ -43,6 +51,8 @@ pub struct ExtractedModule {
     pub text: Option<str>,
     /// Where the compressed source starts in the module stream.
     pub text_offset: u64,
+    /// Controls discovered in MS-OFORMS `f` streams for UserForm modules.
+    pub controls: Vec<FormControl> = [],
 }
 
 /// Facts that a caller must show with an extracted project.
@@ -83,6 +93,8 @@ pub struct ExtractedProject {
     pub diagnostics: Vec<Diagnostic>,
     /// Project-level `#If` constants from `PROJECTCONSTANTS` / `PROJECTCONSTANTSUNICODE`.
     pub constants: Vec<CondConst> = [],
+    /// True when `CMG`/`DPB` indicated a view-locked project and extraction allowed it.
+    pub is_view_locked: bool = false,
 }
 
 /// Why an extraction stopped. Offsets named `at` are in the decompressed `dir` stream.
@@ -160,10 +172,9 @@ priv fn decode_text_cached(bytes: [u8], code_page: u16, mut cache: DbcsCache) ->
         return try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
     }
     // Windows code pages 1250..=1258 and Mac Roman (10000) have exact single-byte tables in
-    // `codepages.blood`, and DBCS code pages 932/936/950 have full RLE tables there. Code page
-    // 0 (CP_ACP), Thai (874), and Korean (949) are ASCII supersets below 0x80; non-ASCII bytes
-    // in those return `.None`.
-    if code_page == 932 || code_page == 936 || code_page == 950 {
+    // `codepages.blood`, and DBCS code pages 932/936/949/950 have full RLE tables there. Code page
+    // 0 (CP_ACP) and Thai (874) are ASCII supersets below 0x80; non-ASCII bytes in those return `.None`.
+    if code_page == 932 || code_page == 936 || code_page == 949 || code_page == 950 {
         return decode_dbcs_cached(bytes, code_page, mut cache)
     }
     let ascii_superset = code_page == 0 || code_page == 874 || is_dbcs_code_page(code_page) ||
@@ -640,14 +651,28 @@ priv fn push_listed_module(mut out: Vec<ListedModule>, max_listed: u64, move nam
     out.push(ListedModule { name: move name, kind })
 }
 
+priv struct ParsedProjectStream {
+    modules: Vec<ListedModule>,
+    is_view_locked: bool,
+}
+
 /// Reads the module list of the `PROJECT` stream from raw bytes and refuses a protected project.
 priv fn parse_project_stream_bytes(raw: [u8], code_page: u16, wm: [NameMapEntry]) -> Vec<ListedModule> fails { OvbaError } {
     let cache = DbcsCache.new(code_page)
-    parse_project_stream_limited(raw, code_page, wm, MAX_MODULES, mut cache)?
+    let parsed = parse_project_stream_limited(raw, code_page, wm, MAX_MODULES, false, mut cache)?
+    parsed.modules
 }
 
-priv fn parse_project_stream_limited(raw: [u8], code_page: u16, wm: [NameMapEntry], max_listed: u64, mut cache: DbcsCache) -> Vec<ListedModule> fails { OvbaError } {
+priv fn parse_project_stream_limited(
+    raw: [u8],
+    code_page: u16,
+    wm: [NameMapEntry],
+    max_listed: u64,
+    allow_view_locked: bool,
+    mut cache: DbcsCache,
+) -> ParsedProjectStream fails { OvbaError } {
     let out: Vec<ListedModule> = []
+    let is_view_locked = false
     let pos: u64 = 0
     let n = raw.len
     while pos < n {
@@ -685,18 +710,40 @@ priv fn parse_project_stream_limited(raw: [u8], code_page: u16, wm: [NameMapEntr
             push_listed_module(mut out, max_listed, move name, .Document)?
         } else if key == "CMG" || key == "DPB" {
             let hex = try { std.text.from_utf8_slice(val)? } catch {
-                std.Malformed { .. } => fail OvbaError.MalformedProjectStream,
+                std.Malformed { .. } => {
+                    if allow_view_locked {
+                        is_view_locked = true
+                        continue
+                    }
+                    fail OvbaError.MalformedProjectStream
+                },
             }
-            let state = decode_state(hex.replace("\"", ""))?
-            // CMG holds protection flags and DPB a password. All zero means neither is set.
-            for b in state {
-                if b != 0 {
-                    fail OvbaError.ProtectedProject
-                }
+            let state_res = try decode_state(hex.replace("\"", ""))
+            match state_res {
+                .Ok(state) => {
+                    // CMG holds protection flags and DPB a password. All zero means neither is set.
+                    for b in state {
+                        if b != 0 {
+                            if allow_view_locked {
+                                is_view_locked = true
+                                break
+                            }
+                            fail OvbaError.ProtectedProject
+                        }
+                    }
+                },
+                .Err(.ProtectedProject) => {
+                    if allow_view_locked {
+                        is_view_locked = true
+                    } else {
+                        fail OvbaError.ProtectedProject
+                    }
+                },
+                .Err(e) => fail e,
             }
         }
     }
-    out
+    ParsedProjectStream { modules: move out, is_view_locked }
 }
 
 priv fn read_stream(cf: CompoundFile, path: str) -> Vec<u8> fails { OvbaError } {
@@ -705,11 +752,16 @@ priv fn read_stream(cf: CompoundFile, path: str) -> Vec<u8> fails { OvbaError } 
 
 /// Extracts module source and metadata from the bytes of a `vbaProject.bin` part.
 pub fn extract_vba_project(data: [u8], limits: Limits) -> ExtractedProject fails { OvbaError } {
-    let budget = Budget.new(limits)
-    extract_with_budget(data, mut budget)?
+    extract_vba_project_with_options(data, limits, ExtractOptions {})?
 }
 
-priv fn extract_with_budget(data: [u8], mut budget: Budget) -> ExtractedProject fails { OvbaError } {
+/// Extracts module source and metadata from a `vbaProject.bin` part with caller-supplied options.
+pub fn extract_vba_project_with_options(data: [u8], limits: Limits, options: ExtractOptions) -> ExtractedProject fails { OvbaError } {
+    let budget = Budget.new(limits)
+    extract_with_budget(data, mut budget, options)?
+}
+
+priv fn extract_with_budget(data: [u8], mut budget: Budget, options: ExtractOptions) -> ExtractedProject fails { OvbaError } {
     let limits = budget.limits
     if data.len > limits.max_input_bytes {
         fail OvbaError.InputTooLarge { size: data.len, limit: limits.max_input_bytes }
@@ -731,7 +783,16 @@ priv fn extract_with_budget(data: [u8], mut budget: Budget) -> ExtractedProject 
         []
     }
     let max_listed = decl.modules.len() + MAX_PROJECT_MODULE_SLACK
-    let listed = parse_project_stream_limited(read_stream(cf, "PROJECT")?, code_page, wm.view_of(), max_listed, mut cache)?
+    let parsed_project = parse_project_stream_limited(
+        read_stream(cf, "PROJECT")?,
+        code_page,
+        wm.view_of(),
+        max_listed,
+        options.allow_view_locked,
+        mut cache,
+    )?
+    let listed = parsed_project.modules
+    let is_view_locked = parsed_project.is_view_locked
 
     let kinds = Map.new<str, ModuleKind>()
     for entry in listed {
@@ -769,8 +830,13 @@ priv fn extract_with_budget(data: [u8], mut budget: Budget) -> ExtractedProject 
         if listed_kind.is_none() || (kind == .Standard) != procedural {
             diagnostics.push(.ModuleListMismatch { module: m.name.clone() })
         }
+        let controls: Vec<FormControl> = []
         if kind == .Form {
-            diagnostics.push(.FormNotSupported { module: m.name.clone() })
+            let parsed_form = extract_form_controls(cf, stream_name, code_page)
+            controls = move parsed_form.controls
+            if parsed_form.incomplete {
+                diagnostics.push(.FormNotSupported { module: m.name.clone() })
+            }
         }
         if offset > 0 {
             diagnostics.push(.CompiledCodeIgnored { module: m.name.clone(), bytes: offset })
@@ -786,6 +852,7 @@ priv fn extract_with_budget(data: [u8], mut budget: Budget) -> ExtractedProject 
             source: move source,
             text: move text,
             text_offset: offset,
+            controls: move controls,
         })
         index = index + 1
     }
@@ -798,5 +865,6 @@ priv fn extract_with_budget(data: [u8], mut budget: Budget) -> ExtractedProject 
         modules: move modules,
         diagnostics: move diagnostics,
         constants: decl.constants,
+        is_view_locked,
     }
 }

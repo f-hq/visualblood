@@ -475,11 +475,12 @@ test "code pages decode or fail in a visible way" {
     // UTF-16 is not a superset of ASCII, so even ASCII names are refused.
     assert error_of(build_modules(1200, "Module=A\r\n", [module("A")])) == .Some(.UnsupportedCodePage { code_page: 1200 })
 
+    // Code page 874 (Thai) still leaves non-ASCII bytes undecoded and records SourceNotDecoded.
     let modules = [TestModule { source: "' \u{E9}", ..module("A") }]
-    let p = extract_vba_project(build_modules(949, "Module=A\r\n", modules), Limits {})?
+    let p = extract_vba_project(build_modules(874, "Module=A\r\n", modules), Limits {})?
     assert p.modules[0].source == text_bytes("' \u{E9}")
     assert p.modules[0].text == .None
-    assert p.diagnostics.contains(.SourceNotDecoded { module: "A", code_page: 949 })
+    assert p.diagnostics.contains(.SourceNotDecoded { module: "A", code_page: 874 })
 }
 
 test "Mac Roman code page 10000 decodes high bytes accurately" {
@@ -806,7 +807,7 @@ test "dir rejects reference bombs above MAX_REFERENCES and PROJECT module bombs"
         proj.push("Module=M$i\r\n")
     }
     let cache = DbcsCache.new(1252u16)
-    let r = try parse_project_stream_limited(text_bytes(proj).view_of(), 1252u16, [], 65u64, mut cache)
+    let r = try parse_project_stream_limited(text_bytes(proj).view_of(), 1252u16, [], 65u64, false, mut cache)
     assert r is .Err(.TooManyModules { limit }) && limit == 65u64
 }
 
@@ -838,7 +839,264 @@ test "PROJECTwm binary search finds unsorted entries and DbcsCache loads once" {
     assert cache.table.len() == len_after_first
 }
 
+// ---- View-locked, MS-OFORMS, and CP949 tests ----
+
+test "allow_view_locked extracts CMG/DPB locked and unviewable projects" {
+    let modules = [module("A")]
+    let open = "Module=A\r\nCMG=\"0705D8E3D8EDDBF1DBF1DBF1DBF1\"\r\nDPB=\"0E0CD1ECDFF4E7F5E7F5E7\"\r\n"
+    let locked = open.replace("F5E7\"", "F5E6\"")
+    let bin = build_modules(1252, locked, modules)
+    assert error_of(bin.view_of()) == .Some(.ProtectedProject)
+
+    let unlocked = extract_vba_project_with_options(bin.view_of(), Limits {}, ExtractOptions { allow_view_locked: true })?
+    assert unlocked.is_view_locked
+    assert unlocked.modules.len() == 1
+    assert unlocked.modules[0].text == .Some("Sub A()\r\nEnd Sub\r\n")
+
+    // Unviewable add-in hex (seed ^ raw[1] != 2) also fails closed by default and extracts when allowed.
+    let unviewable = build_modules(1252, "Module=A\r\nCMG=\"AABBCCDD\"\r\n", modules)
+    assert error_of(unviewable.view_of()) == .Some(.ProtectedProject)
+    let ok_unviewable = extract_vba_project_with_options(unviewable.view_of(), Limits {}, ExtractOptions { allow_view_locked: true })?
+    assert ok_unviewable.is_view_locked
+    assert ok_unviewable.modules.len() == 1
+
+    // Unprotected project reports is_view_locked = false.
+    let bin_open = build_modules(1252, open, modules)
+    let ok_open = extract_vba_project_with_options(bin_open.view_of(), Limits {}, ExtractOptions { allow_view_locked: true })?
+    assert !ok_open.is_view_locked
+}
+
+priv fn push_site_record(mut out: Vec<u8>, name: str, compressed: bool, id: u32, clsid_idx: u16) {
+    let name_bytes: Vec<u8> = []
+    if compressed {
+        name_bytes.push_bytes(text_bytes(name))
+    } else {
+        for u in std.utf16.utf8_to_utf16(name) {
+            name_bytes.push_u16_le(u)
+        }
+    }
+    let name_count: u32 = name_bytes.len().to_u32() | (if compressed { 0x8000_0000u32 } else { 0u32 })
+    // Bits: fName (0x01) | fID (0x04) | fClsidCacheIndex (0x80).
+    let mask: u32 = 0x0000_0085u32
+    let body: Vec<u8> = []
+    body.push_u32_le(mask)
+    body.push_u32_le(name_count)
+    body.push_u32_le(id)
+    body.push_u16_le(clsid_idx)
+    while body.len() % 4 != 0 {
+        body.push(0u8)
+    }
+    body.push_bytes(name_bytes)
+    while body.len() % 4 != 0 {
+        body.push(0u8)
+    }
+    // OleSiteConcreteControl version 0x0000 (MS-OFORMS standard).
+    out.push_u16_le(0x0000u16)
+    out.push_u16_le(body.len().to_u16())
+    out.push_bytes(body)
+}
+
+/// Builds a synthetic MS-OFORMS `f` stream.
+/// When `use_run_encoding` is true, encodes `SiteDepthsAndTypes` using a 3-byte
+/// `FormObjectDepthTypeCount` entry (fCount=1: Depth, 0x80|Count, Type); otherwise uses
+/// 2-byte entries (fCount=0: Depth, Type). When `omit_bool_props` is true, omits bit 6
+/// so the default `SiteClassInfo` count `u16` (0) is emitted before `FormSiteData`.
+priv fn build_form_f_stream_opts(sites: [(str, bool, u32, u16)], use_run_encoding: bool, omit_bool_props: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if omit_bool_props {
+        // FormControl header: version 0x0400, cbForm=4 (PropMask only; default class table present).
+        out.push_u16_le(0x0400u16)
+        out.push_u16_le(4u16)
+        out.push_u32_le(0x0000_0000u32)
+        // CountOfSiteClassInfo = 0.
+        out.push_u16_le(0u16)
+    } else {
+        // FormControl header: version 0x0400, cbForm=8 (PropMask + fBooleanProperties).
+        // Bit 6 (0x40) present, FORM_FLAG_DONTSAVECLASSTABLE (0x8000) set.
+        out.push_u16_le(0x0400u16)
+        out.push_u16_le(8u16)
+        out.push_u32_le(0x0000_0040u32)
+        out.push_u32_le(0x0000_8000u32)
+    }
+
+    let site_data: Vec<u8> = []
+    if use_run_encoding && sites.len > 0 {
+        // MS-OFORMS 2.2.10.11 3-byte entry: Depth=0, fCount=1|Count, Type=1.
+        site_data.push(0u8)
+        site_data.push((0x80u64 | sites.len).to_u8())
+        site_data.push(1u8)
+    } else {
+        // MS-OFORMS 2.2.10.11 2-byte entries: Depth=0, Type=1 (fCount=0).
+        for _ in 0u64..sites.len {
+            site_data.push(0u8)
+            site_data.push(1u8)
+        }
+    }
+    while site_data.len() % 4 != 0 {
+        site_data.push(0u8)
+    }
+    for s in sites {
+        push_site_record(mut site_data, s.0, s.1, s.2, s.3)
+    }
+    out.push_u32_le(sites.len.to_u32())
+    out.push_u32_le(site_data.len().to_u32())
+    out.push_bytes(site_data)
+    out
+}
+
+priv fn build_form_f_stream(sites: [(str, bool, u32, u16)]) -> Vec<u8> {
+    build_form_f_stream_opts(sites, false, false)
+}
+
+priv fn build_cfb_with_form(parent_f: [u8], child_f: [u8]) -> Vec<u8> {
+    let mini: Vec<u8> = []
+    let mini_fat: Vec<u8> = []
+    let entries: Vec<u8> = []
+    let vba_dir = literal_container(dir_stream(1252, [TestModule { kind: 0x0022, ..module("UserForm1") }]).view_of())
+    let vba_mod = literal_container(text_bytes("Sub A()\r\nEnd Sub\r\n").view_of())
+    let project = text_bytes("BaseClass=UserForm1\r\n")
+
+    // Directory layout:
+    // 0: Root (child=1)
+    // 1: PROJECT (right=2)
+    // 2: VBA (child=3, right=5)
+    // 3: dir (right=4)
+    // 4: UserForm1
+    // 5: UserForm1 storage (child=6)
+    // 6: f (right=7)
+    // 7: i05 storage (child=8)
+    // 8: f
+    let proj_e: Vec<u8> = []
+    push_mini_stream(mut proj_e, mut mini, mut mini_fat, "PROJECT", 2u32, project)
+    let dir_e: Vec<u8> = []
+    push_mini_stream(mut dir_e, mut mini, mut mini_fat, "dir", 4u32, vba_dir.view_of())
+    let mod_e: Vec<u8> = []
+    push_mini_stream(mut mod_e, mut mini, mut mini_fat, "UserForm1", 0xFFFFFFFFu32, vba_mod.view_of())
+    let pf_e: Vec<u8> = []
+    push_mini_stream(mut pf_e, mut mini, mut mini_fat, "f", 7u32, parent_f)
+    let cf_e: Vec<u8> = []
+    push_mini_stream(mut cf_e, mut mini, mut mini_fat, "f", 0xFFFFFFFFu32, child_f)
+
+    let mini_len = mini.len()
+    pad_to_sector(mut mini, 0)
+    let mini_sectors = mini.len() / 512
+    pad_to_sector(mut mini_fat, 0xFF)
+    push_dir_entry(mut entries, "Root Entry", 5, 0xFFFFFFFFu32, 1, 3, mini_len)
+    entries.push_bytes(proj_e)
+    push_dir_entry(mut entries, "VBA", 1, 5u32, 3, 0, 0)
+    entries.push_bytes(dir_e)
+    entries.push_bytes(mod_e)
+    push_dir_entry(mut entries, "UserForm1", 1, 0xFFFFFFFFu32, 6, 0, 0)
+    entries.push_bytes(pf_e)
+    push_dir_entry(mut entries, "i05", 1, 0xFFFFFFFFu32, 8, 0, 0)
+    entries.push_bytes(cf_e)
+    pad_to_sector(mut entries, 0)
+    let dir_sectors = entries.len() / 512
+
+    let header = Vec.filled<u8>(512, 0)
+    let magic: Vec<u8> = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+    for i: u64 in 0u64..8u64 { header[i] = magic[i] }
+    header[24] = 0x3E; header[26] = 3; header[28] = 0xFE; header[29] = 0xFF
+    header[30] = 9; header[32] = 6; header[44] = 1
+    header[48] = 2; header[57] = 0x10; header[60] = 1; header[64] = 1
+    for at: u64 in [68u64, 80u64] {
+        for j: u64 in 0u64..4u64 { header[at + j] = if at == 68 && j == 0 { 0xFE } else { 0xFF } }
+    }
+    for i: u64 in 84u64..512u64 { header[i] = 0xFF }
+    header[76] = 0
+
+    let fat: Vec<u8> = []
+    fat.push_u32_le(0xFFFFFFFDu32)
+    fat.push_u32_le(0xFFFFFFFEu32)
+    // Directory chain starting at sector 2.
+    push_chain(mut fat, 2, dir_sectors)
+    // Update Root mini-stream start sector (after dir sectors).
+    let root_start: u32 = (2 + dir_sectors).to_u32()
+    header[48] = 2
+    entries[116] = (root_start & 0xFFu32).to_u8()
+    entries[117] = ((root_start >> 8) & 0xFFu32).to_u8()
+    entries[118] = ((root_start >> 16) & 0xFFu32).to_u8()
+    entries[119] = ((root_start >> 24) & 0xFFu32).to_u8()
+    push_chain(mut fat, 2 + dir_sectors, mini_sectors)
+    pad_to_sector(mut fat, 0xFF)
+
+    let out: Vec<u8> = []
+    out.push_bytes(header)
+    out.push_bytes(fat)
+    out.push_bytes(mini_fat)
+    out.push_bytes(entries)
+    out.push_bytes(mini)
+    out
+}
+
+test "MS-OFORMS parser reads compressed, UTF-16LE, and nested Frame controls" {
+    // Parent uses 3-byte run-encoded FormObjectDepthTypeCount (fCount=1) and omits fBooleanProperties
+    // (default class table count u16 present). Child uses 2-byte entries (fCount=0) with bit 15 set.
+    let parent_f = build_form_f_stream_opts([
+        ("ComboBox1", true, 1u32, 25u16),
+        ("txtProductIdentifier", true, 2u32, 23u16),
+        ("lblColor", true, 3u32, 21u16),
+        ("Btn_\u{00E9}", false, 4u32, 17u16),
+        ("Frame1", true, 5u32, 14u16),
+    ], true, true)
+    let child_f = build_form_f_stream_opts([
+        ("CheckBox1", true, 6u32, 26u16),
+    ], false, false)
+    let bin = build_cfb_with_form(parent_f.view_of(), child_f.view_of())
+    let project = extract_vba_project(bin.view_of(), Limits {})?
+    assert project.modules.len() == 1
+    assert project.modules[0].kind == .Form
+    assert project.modules[0].controls == [
+        FormControl { name: "ComboBox1", class_name: "ComboBox" },
+        FormControl { name: "txtProductIdentifier", class_name: "TextBox" },
+        FormControl { name: "lblColor", class_name: "Label" },
+        FormControl { name: "Btn_\u{00E9}", class_name: "CommandButton" },
+        FormControl { name: "Frame1", class_name: "Frame" },
+        FormControl { name: "CheckBox1", class_name: "CheckBox" },
+    ]
+    assert !project.diagnostics.contains(.FormNotSupported { module: "UserForm1" })
+}
+
+test "MS-OFORMS malformed f stream falls back gracefully without failing extraction" {
+    let broken_f: Vec<u8> = [0x00u8, 0x04u8, 0x08u8, 0x00u8, 0xFFu8]
+    let bin = build_cfb_with_form(broken_f.view_of(), [0u8])
+    let project = extract_vba_project(bin.view_of(), Limits {})?
+    assert project.modules.len() == 1
+    assert project.modules[0].controls.is_empty()
+    assert project.diagnostics.contains(.FormNotSupported { module: "UserForm1" })
+}
+
+test "CP949 decodes Hangul, Hanja, and UHC characters and rejects invalid bytes" {
+    let cache = DbcsCache.new(949u16)
+    let sample: Vec<u8> = [0xB0u8, 0xA1u8, 0xC7u8, 0xD1u8, 0xB1u8, 0xDBu8, 0xF9u8, 0xDBu8, 0x81u8, 0x41u8, 0x94u8, 0xEEu8]
+    assert decode_text_cached(sample.view_of(), 949u16, mut cache) == .Some("\u{AC00}\u{D55C}\u{AE00}\u{97D3}\u{AC02}\u{BDC1}")
+    assert cache.loaded
+    let cached_len = cache.table.len()
+    assert cached_len == 23940
+    assert decode_text_cached([0xB0u8, 0xA1u8], 949u16, mut cache) == .Some("\u{AC00}")
+    assert cache.table.len() == cached_len
+
+    // Truncated trailing lead byte and unmapped pair must return .None.
+    assert decode_text_cached([0xB0u8], 949u16, mut cache) == .None
+    assert decode_text_cached([0x81u8, 0x40u8], 949u16, mut cache) == .None
+    assert decode_text_cached([0xFFu8, 0xFEu8], 949u16, mut cache) == .None
+}
+
 // ---- Random damage ----
+
+test "property: random MS-OFORMS mutations never trap" (seed: u64, mut t: std.Tape) {
+    let stream = build_form_f_stream([
+        ("ComboBox1", true, 1u32, 25u16),
+        ("lbl\u{00E9}", false, 2u32, 21u16),
+    ])
+    for _ in 0u64..(1 + t.pick(8)) {
+        stream[t.pick(stream.len())] = t.pick(256).to_u8()
+    }
+    let parsed = parse_form_stream(stream.view_of(), 1252u16, MAX_FORM_CONTROLS)
+    let count: u64 = if parsed is .Some(sites) { sites.len() } else { 0 }
+    assert count <= MAX_FORM_CONTROLS
+    let _ = seed
+}
 
 test "property: random damage to a project never traps" (seed: u64, mut t: std.Tape) {
     let bin = fixture_bin()?
