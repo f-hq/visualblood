@@ -237,6 +237,41 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(result["buckets"]["timed_out"], 1)
             self.assertEqual(result["buckets"]["protected_or_empty_or_damaged"], 2)
 
+    def test_check_readable_includes_view_locked_files_and_never_undercounts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            split_dir = Path(tmp) / "visible"
+            split_dir.mkdir()
+            # 3 view-locked files that compile cleanly, 1 normal pass, 1 empty, 1 damaged.
+            names = ("vl1.docm", "vl2.docm", "vl3.docm", "ok.docm", "empty.docm", "dmg.docm")
+            for name in names:
+                (split_dir / name).write_bytes(b"x")
+
+            def fake_run(vb: Path, args: list[str], path: Path, timeout: int) -> tuple[int, str]:
+                if args == ["inspect"]:
+                    if path.name.startswith("vl"):
+                        return 3, "VBA project is protected with a password or locked for viewing"
+                    if path.name == "dmg.docm":
+                        return 3, "damaged VBA project (OvbaError.Cfb)"
+                    return 0, ""
+                if path.name == "empty.docm":
+                    return 1, "file has no standard module"
+                if path.name == "dmg.docm":
+                    return 3, "damaged VBA project (OvbaError.Cfb)"
+                return 0, ""
+
+            with mock.patch.object(collect, "_run_vb", side_effect=fake_run):
+                result = collect.measure_office_split(Path("vb"), split_dir, "word", 2, 30, record_blockers=True)
+
+            self.assertEqual(result["total"], 6)
+            self.assertEqual(result["view_locked"], 3)
+            self.assertEqual(result["protected"], 3)
+            self.assertEqual(result["no_std_module"], 1)
+            self.assertEqual(result["damaged"], 1)
+            self.assertEqual(result["check_host_pass"], 4)
+            # Honest denominator: 6 - 1 (empty) - 1 (damaged) - 0 (timed_out) = 4 (includes all 3 view-locked!).
+            self.assertEqual(result["check_readable"], 4)
+            self.assertGreaterEqual(result["check_readable"], result["check_host_pass"])
+
     def test_validation_measurement_stores_counts_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             split_dir = Path(tmp) / "validation"

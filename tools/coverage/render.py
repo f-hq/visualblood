@@ -586,6 +586,9 @@ HTML_TEMPLATE = r"""<!doctype html>
         inspect_ok: (dv.inspect_ok || 0) + (xv.inspect_ok || 0),
         unlocked: (dv.unlocked || 0) + (xv.unlocked || 0) + (sv.total || 0),
         unlocked_non_empty: (dv.unlocked_non_empty || 0) + (xv.unlocked_non_empty || 0) + (sv.total || 0),
+        check_readable: (dv.check_readable ?? dv.unlocked_non_empty ?? dv.total ?? 0) + (xv.check_readable ?? xv.unlocked_non_empty ?? xv.total ?? 0) + (sv.total || 0),
+        view_locked: (dv.view_locked ?? dv.protected ?? 0) + (xv.view_locked ?? xv.protected ?? 0),
+        no_std_module: (dv.no_std_module || 0) + (xv.no_std_module || 0),
         protected: (dv.protected || 0) + (xv.protected || 0),
         timed_out: (dv.timed_out || 0) + (xv.timed_out || 0) + (sv.timed_out || 0),
         damaged: (dv.damaged || 0) + (xv.damaged || 0),
@@ -607,6 +610,9 @@ HTML_TEMPLATE = r"""<!doctype html>
           inspect_ok: (dval?.inspect_ok || 0) + (xval?.inspect_ok || 0),
           unlocked: (dval?.unlocked || 0) + (xval?.unlocked || 0) + (sval?.total || 0),
           unlocked_non_empty: (dval?.unlocked_non_empty || 0) + (xval?.unlocked_non_empty || 0) + (sval?.total || 0),
+          check_readable: (dval?.check_readable ?? dval?.unlocked_non_empty ?? dval?.total ?? 0) + (xval?.check_readable ?? xval?.unlocked_non_empty ?? xval?.total ?? 0) + (sval?.total || 0),
+          view_locked: (dval?.view_locked ?? dval?.protected ?? 0) + (xval?.view_locked ?? xval?.protected ?? 0),
+          no_std_module: (dval?.no_std_module || 0) + (xval?.no_std_module || 0),
           pass_count: (dval?.pass_count || 0) + (xval?.pass_count || 0) + (sval?.pass_count || 0),
           check_standalone_pass: (dval?.check_standalone_pass || 0) + (xval?.check_standalone_pass || 0) + (sval?.pass_count || 0),
           check_host_pass: (dval?.pass_count || 0) + (xval?.pass_count || 0) + (sval?.pass_count || 0)
@@ -617,7 +623,7 @@ HTML_TEMPLATE = r"""<!doctype html>
 
     function readableCount(v) {
       if (!v) return 0;
-      return v.unlocked_non_empty ?? v.unlocked ?? v.total ?? 0;
+      return v.check_readable ?? v.unlocked_non_empty ?? v.unlocked ?? v.total ?? 0;
     }
 
     function suiteStatus(suite) {
@@ -708,8 +714,8 @@ HTML_TEMPLATE = r"""<!doctype html>
     }
 
     function seriesFor(target) {
-      const docmDenom = (h) => h.docm_readable || h.docm_unlocked || h.docm_total;
-      const xlsmDenom = (h) => h.xlsm_readable || h.xlsm_unlocked || h.xlsm_total;
+      const docmDenom = (h) => h.docm_check_readable || h.docm_readable || h.docm_unlocked || h.docm_total;
+      const xlsmDenom = (h) => h.xlsm_check_readable || h.xlsm_readable || h.xlsm_unlocked || h.xlsm_total;
       if (target === "word") {
         return [
           { key: "word", label: "Word compiles", color: SERIES_COLORS.primary, strong: true, fn: (h) => pctNum(h.docm_pass, docmDenom(h)) },
@@ -911,11 +917,16 @@ HTML_TEMPLATE = r"""<!doctype html>
       const nonSandboxDenom = Math.max(0, readable - sandboxCount);
       const excludedCount = Math.max(0, (v.total || 0) - readable);
       const excludedParts = [];
-      if (v.protected) excludedParts.push(`${fmtInt(v.protected)} password-locked`);
-      const emptyCount = Math.max(0, (v.unlocked || 0) - (v.unlocked_non_empty || v.unlocked || 0));
+      const viewLocked = v.view_locked ?? v.protected ?? 0;
+      const emptyCount = v.no_std_module ?? Math.max(0, (v.unlocked || 0) - (v.unlocked_non_empty || v.unlocked || 0));
       if (emptyCount) excludedParts.push(`${fmtInt(emptyCount)} empty`);
       if (v.damaged) excludedParts.push(`${fmtInt(v.damaged)} damaged`);
       if (v.timed_out) excludedParts.push(`${fmtInt(v.timed_out)} timed out`);
+      const infoParts = [];
+      if (viewLocked) infoParts.push(`${fmtInt(viewLocked)} view-locked`);
+      if (emptyCount) infoParts.push(`${fmtInt(emptyCount)} empty`);
+      if (v.damaged) infoParts.push(`${fmtInt(v.damaged)} damaged`);
+      if (v.timed_out) infoParts.push(`${fmtInt(v.timed_out)} timed out`);
 
       const docRows = [
         {
@@ -961,7 +972,14 @@ HTML_TEMPLATE = r"""<!doctype html>
           </tr>`).join("")}
         </tbody>
       </table></div>` +
-      (excludedCount > 0 ? `<p class="small muted" style="margin:0.75rem 0 0">Excluded from denominator: ${fmtInt(excludedCount)} files (${excludedParts.join(", ")}).</p>` : "");
+      (infoParts.length > 0
+        ? `<p class="small muted" style="margin:0.75rem 0 0">${esc(infoParts.join(" · "))}. ` +
+          (excludedCount > 0
+            ? `Excluded from denominator: ${fmtInt(excludedCount)} (${esc(excludedParts.join(", "))}).`
+            : `All ${fmtInt(v.total || 0)} files included in denominator.`) +
+          (viewLocked > 0 ? ` View-locked projects are compiled like Word and Excel, so they remain in the denominator.` : ``) +
+          `</p>`
+        : "");
 
       // Symptoms card (focus on readable failures only — drop password-locked/empty noise)
       const activeBlockers = blockers.filter(b => (b.bucket || "fixable_vba_or_host") !== "protected_or_empty_or_damaged");

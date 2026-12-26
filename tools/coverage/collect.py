@@ -248,12 +248,21 @@ def measure_office_split(
         1 for rc, err in host_res if rc != 0 and rc != 124 and "file has no standard module" in err.lower()
     )
     unlocked_non_empty = max(0, unlocked - no_std_module)
+    # Since vb check compiles view-locked (CMG/DPB) projects like Word and Excel,
+    # the honest denominator includes view-locked files and only excludes empty,
+    # damaged, and timed-out files. Never drop below check_host_pass.
+    check_readable = max(
+        check_host_pass,
+        len(files) - no_std_module - damaged - inspect_timeouts,
+    )
 
     base = {
         "total": len(files),
         "inspect_ok": ins_ok,
         "protected": protected,
+        "view_locked": protected,
         "damaged": damaged,
+        "no_std_module": no_std_module,
         "timed_out": inspect_timeouts,
         "inspect_timeouts": inspect_timeouts,
         "check_standalone_timeouts": check_standalone_timeouts,
@@ -263,6 +272,7 @@ def measure_office_split(
         "check_standalone_pass": check_pass,
         "check_host_pass": check_host_pass,
         "unlocked_non_empty": unlocked_non_empty,
+        "check_readable": check_readable,
     }
     if not record_blockers:
         # Strict privacy rule for validation and holdout splits: aggregate counts only.
@@ -644,13 +654,17 @@ def build_history_entry(meta: dict, datasets: dict, conformance: dict) -> dict:
         "docm_pass": int(docm_v.get("check_host_pass", 0)),
         "docm_total": int(docm_v.get("total", 0)),
         "docm_unlocked": int(docm_v.get("unlocked", 0)),
-        "docm_readable": int(docm_v.get("unlocked_non_empty", docm_v.get("unlocked", 0))),
+        "docm_view_locked": int(docm_v.get("view_locked", docm_v.get("protected", 0))),
+        "docm_check_readable": int(docm_v.get("check_readable", docm_v.get("unlocked_non_empty", docm_v.get("total", 0)))),
+        "docm_readable": int(docm_v.get("check_readable", docm_v.get("unlocked_non_empty", docm_v.get("unlocked", 0)))),
         "docm_inspect_ok": int(docm_v.get("inspect_ok", 0)),
         "docm_timed_out": int(docm_v.get("timed_out", 0)),
         "xlsm_pass": int(xlsm_v.get("check_host_pass", 0)),
         "xlsm_total": int(xlsm_v.get("total", 0)),
         "xlsm_unlocked": int(xlsm_v.get("unlocked", 0)),
-        "xlsm_readable": int(xlsm_v.get("unlocked_non_empty", xlsm_v.get("unlocked", 0))),
+        "xlsm_view_locked": int(xlsm_v.get("view_locked", xlsm_v.get("protected", 0))),
+        "xlsm_check_readable": int(xlsm_v.get("check_readable", xlsm_v.get("unlocked_non_empty", xlsm_v.get("total", 0)))),
+        "xlsm_readable": int(xlsm_v.get("check_readable", xlsm_v.get("unlocked_non_empty", xlsm_v.get("unlocked", 0)))),
         "xlsm_timed_out": int(xlsm_v.get("timed_out", 0)),
         "vba_source_pass": int(src_v.get("check_pass", 0)),
         "vba_source_total": int(src_v.get("total", 0)),
