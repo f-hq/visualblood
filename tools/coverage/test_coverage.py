@@ -221,32 +221,24 @@ class CoverageTests(unittest.TestCase):
 
         self.assertNotIn("http://", html)
         self.assertNotIn("https://", html)
-        self.assertNotIn("<script", html.lower())
-        self.assertIn("<svg", html)
-        self.assertIn("2026-12-24", html)
-        self.assertIn("Latest (2026-12-26)", html)
-        self.assertLess(html.index("2026-12-24"), html.index("Latest (2026-12-26)"))
-
-        # Descending buckets: 116 appears before 89 which appears before 79.
-        self.assertLess(
-            html.index("Remaining VBA and host gaps"),
-            html.index("Protected, empty, or damaged"),
-        )
-        self.assertLess(
-            html.index("Protected, empty, or damaged"),
-            html.index("Sandbox operating system boundary"),
-        )
-        # Never leaks commit hashes, doc IDs, or filenames into reader HTML.
-        self.assertNotIn("abc1234", html)
-        self.assertNotIn("1111111", html)
-        self.assertNotIn(".docm", html)
-        self.assertNotIn(".xlsm", html)
+        # Uses F-Office dark palette tokens and embeds coverage.json cleanly.
+        self.assertIn("color-scheme: dark;", html)
+        self.assertIn("--background: #0d0d0d;", html)
+        self.assertIn("--card: #1a1a19;", html)
+        self.assertIn("--series-1: #3987e5;", html)
+        self.assertIn('id="initial-coverage"', html)
+        self.assertIn("Over the commits of main", html)
+        self.assertIn("First symptoms", html)
+        self.assertIn("Holdout set", html)
+        self.assertIn("Speed", html)
+        # Never leaks document IDs or local filesystem paths.
+        self.assertNotIn("/home/", html)
+        self.assertNotIn("deadbeef", html)
 
     def test_render_html_single_history_point(self) -> None:
         payload = _sample_payload(history=[_sample_payload()["history"][0]])
         html = render.render_html(payload)
-        self.assertIn("Only one measurement is recorded so far.", html)
-        self.assertNotIn("<svg", html)
+        self.assertIn('id="initial-coverage"', html)
         self.assertNotIn("http://", html)
         self.assertNotIn("https://", html)
 

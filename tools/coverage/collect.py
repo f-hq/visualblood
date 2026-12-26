@@ -419,10 +419,12 @@ def build_history_entry(meta: dict, datasets: dict, conformance: dict) -> dict:
     return {
         "commit": meta["commit"],
         "date": meta["date"],
+        "measured_at": meta.get("measured_at", meta["date"]),
         "subject": meta["subject"],
         "docm_pass": int(docm_v.get("check_host_pass", 0)),
         "docm_total": int(docm_v.get("total", 0)),
         "docm_unlocked": int(docm_v.get("unlocked", 0)),
+        "docm_inspect_ok": int(docm_v.get("inspect_ok", 0)),
         "xlsm_pass": int(xlsm_v.get("check_host_pass", 0)),
         "xlsm_total": int(xlsm_v.get("total", 0)),
         "xlsm_unlocked": int(xlsm_v.get("unlocked", 0)),
