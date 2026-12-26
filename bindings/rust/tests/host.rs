@@ -790,7 +790,7 @@ impl Host for ArrayAndInputHost {
     }
 
     fn roots(&self) -> &[&str] {
-        &["Items", "VBA"]
+        &["Items", "VBA", "ThisWorkbook", "Sheet1"]
     }
 
     fn get_root(&mut self, name: &str) -> Result<HostHandle, HostError> {
@@ -798,6 +798,10 @@ impl Host for ArrayAndInputHost {
             1
         } else if name.eq_ignore_ascii_case("VBA") {
             2
+        } else if name.eq_ignore_ascii_case("ThisWorkbook") {
+            3
+        } else if name.eq_ignore_ascii_case("Sheet1") {
+            4
         } else {
             return Err(HostError::UnknownRoot(name.to_owned()));
         };
@@ -1096,4 +1100,176 @@ fn callback_panics_in_invoke_named_and_release_are_contained() {
     assert_eq!(err.status, Status::Unsupported);
     assert!(err.to_string().contains("VB4003"), "{err}");
     assert_eq!(h_deep.released, 1);
+}
+
+struct AlphaHost {
+    session_id: u64,
+    saw_missing: bool,
+    pings: u64,
+    released: usize,
+}
+
+impl Host for AlphaHost {
+    fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    fn roots(&self) -> &[&str] {
+        &["Doc"]
+    }
+
+    fn get_root(&mut self, name: &str) -> Result<HostHandle, HostError> {
+        if name.eq_ignore_ascii_case("Doc") {
+            return Ok(HostHandle {
+                session_id: self.session_id,
+                object_id: 1,
+                generation: 1,
+            });
+        }
+        Err(HostError::UnknownRoot(name.to_owned()))
+    }
+
+    fn invoke(
+        &mut self,
+        _receiver: HostHandle,
+        member: &str,
+        _kind: InvokeKind,
+        args: &[HostValue],
+    ) -> Result<HostValue, HostError> {
+        if member.eq_ignore_ascii_case("Opt") {
+            if matches!(
+                args,
+                [
+                    HostValue::Int(1) | HostValue::Long(1),
+                    HostValue::Missing,
+                    HostValue::Int(3) | HostValue::Long(3),
+                ]
+            ) {
+                self.saw_missing = true;
+                return Ok(HostValue::Missing);
+            }
+            return Err(HostError::InvalidArgs("expected Missing".to_owned()));
+        }
+        if member.eq_ignore_ascii_case("Ping") {
+            self.pings += 1;
+            return Ok(HostValue::Long(
+                i32::try_from(self.pings).expect("pings fit i32"),
+            ));
+        }
+        if member.eq_ignore_ascii_case("CustomErr") {
+            return Err(HostError::Vba {
+                number: 4608,
+                message: "Out of range".to_owned(),
+            });
+        }
+        Err(HostError::Denied(member.to_owned()))
+    }
+
+    fn release_handle(&mut self, _handle: HostHandle) {
+        self.released += 1;
+    }
+}
+
+#[test]
+fn alpha_abi_missing_limits_structured_errors_and_cancel() {
+    let parse_err = Engine::default()
+        .run("p.bas", b"Sub Main()\nDim x As Long\nx = = 1\nEnd Sub\n")
+        .unwrap_err();
+    assert_eq!(parse_err.error_code.as_deref(), Some("VB2001"));
+    assert_eq!(parse_err.error_line, Some(3));
+    assert_eq!(parse_err.vba_error_number, None);
+
+    let ovf_err = Engine::default()
+        .run(
+            "o.bas",
+            b"Sub Main()\nDebug.Print 2147483647 + 1\nEnd Sub\n",
+        )
+        .unwrap_err();
+    assert_eq!(ovf_err.error_code.as_deref(), Some("VB4006"));
+    assert_eq!(ovf_err.error_line, Some(2));
+    assert_eq!(ovf_err.vba_error_number, Some(6));
+
+    let missing_src =
+        b"Public Sub Main()\nDim v\nv = Doc.Opt(1, , 3)\nDebug.Print IsMissing(v)\nEnd Sub\n";
+    let mut h = AlphaHost {
+        session_id: 601,
+        saw_missing: false,
+        pings: 0,
+        released: 0,
+    };
+    let out = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", missing_src)],
+            "Main",
+            &mut h,
+        )
+        .unwrap();
+    assert_eq!(out.printed, "True\n");
+    assert!(h.saw_missing);
+    assert_eq!(h.released, 1);
+
+    let custom_err = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard(
+                "Main.bas",
+                b"Public Sub Main()\nDoc.CustomErr\nEnd Sub\n",
+            )],
+            "Main",
+            &mut h,
+        )
+        .unwrap_err();
+    assert_eq!(custom_err.error_code.as_deref(), Some("VB4999"));
+    assert_eq!(custom_err.vba_error_number, Some(4608));
+
+    let ping_src =
+        b"Public Sub Main()\nDim i As Long, d As Object\nSet d = Doc\nFor i = 1 To 1100\nd.Ping\nNext\nEnd Sub\n";
+    let mut h_lim = AlphaHost {
+        session_id: 602,
+        saw_missing: false,
+        pings: 0,
+        released: 0,
+    };
+    let err_lim = Engine::new(Limits {
+        max_host_requests: 5,
+        ..Limits::default()
+    })
+    .run_with_host(
+        &[ModuleSource::standard("Main.bas", ping_src)],
+        "Main",
+        &mut h_lim,
+    )
+    .unwrap_err();
+    assert_eq!(err_lim.error_code.as_deref(), Some("VB5006"));
+
+    let mut h_big = AlphaHost {
+        session_id: 603,
+        saw_missing: false,
+        pings: 0,
+        released: 0,
+    };
+    Engine::new(Limits {
+        max_host_requests: 1200,
+        ..Limits::default()
+    })
+    .run_with_host(
+        &[ModuleSource::standard("Main.bas", ping_src)],
+        "Main",
+        &mut h_big,
+    )
+    .unwrap();
+    assert_eq!(h_big.pings, 1100);
+
+    let h_sess = AlphaHost {
+        session_id: 604,
+        saw_missing: false,
+        pings: 0,
+        released: 0,
+    };
+    let mut sess = Engine::default()
+        .open_session_with_host(&[ModuleSource::standard("Main.bas", ping_src)], h_sess)
+        .unwrap();
+    sess.cancel();
+    let cancel_err = sess.call("Main", &[]).unwrap_err();
+    assert_eq!(cancel_err.status, Status::Limit);
+    assert_eq!(cancel_err.error_code.as_deref(), Some("VB5007"));
 }

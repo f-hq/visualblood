@@ -50,21 +50,25 @@ struct RawText {
 /// `vb_limits`.
 #[repr(C)]
 struct RawLimits {
+    struct_size: u64,
     source_bytes: u64,
     instructions: u64,
     output_bytes: u64,
     string_bytes: u64,
     call_frames: u64,
+    max_host_requests: u64,
 }
 
 impl From<&Limits> for RawLimits {
     fn from(limits: &Limits) -> Self {
         Self {
+            struct_size: size_of::<Self>() as u64,
             source_bytes: limits.source_bytes,
             instructions: limits.instructions,
             output_bytes: limits.output_bytes,
             string_bytes: limits.string_bytes,
             call_frames: limits.call_frames,
+            max_host_requests: limits.max_host_requests,
         }
     }
 }
@@ -184,6 +188,7 @@ const HOST_VAL_STRING: u32 = 9;
 const HOST_VAL_OBJECT: u32 = 10;
 const HOST_VAL_NOTHING: u32 = 11;
 const HOST_VAL_ARRAY: u32 = 12;
+const HOST_VAL_MISSING: u32 = 13;
 
 const MAX_HOST_ARRAY_DEPTH: usize = 16;
 const MAX_HOST_ARRAY_ELEMS: usize = 65_536;
@@ -263,6 +268,7 @@ fn decode_host_value(raw: &RawHostValue, depth: usize) -> Result<HostValue, Host
         }
         HOST_VAL_OBJECT => Ok(HostValue::Object(HostHandle::from(raw.obj))),
         HOST_VAL_NOTHING => Ok(HostValue::Nothing),
+        HOST_VAL_MISSING => Ok(HostValue::Missing),
         HOST_VAL_ARRAY => {
             if depth >= MAX_HOST_ARRAY_DEPTH {
                 return Err(HostError::InvalidArgs(
@@ -379,6 +385,7 @@ fn encode_host_value(
             raw.obj = RawHostHandle::from(h);
         }
         HostValue::Nothing => raw.kind = HOST_VAL_NOTHING,
+        HostValue::Missing => raw.kind = HOST_VAL_MISSING,
         HostValue::Array(items) => {
             if depth >= MAX_HOST_ARRAY_DEPTH {
                 return Err(HostError::InvalidArgs(
@@ -835,6 +842,7 @@ unsafe extern "C" {
         args: *const RawText,
         arg_count: usize,
     ) -> *mut RawResult;
+    fn vb_session_cancel(session: *mut RawSession);
     fn vb_session_close(session: *mut *mut RawSession);
     fn vb_inspect_office_bytes(data: *const u8, len: usize) -> *mut RawResult;
     fn vb_result_status(result: *const RawResult) -> u32;
@@ -842,6 +850,10 @@ unsafe extern "C" {
     fn vb_result_output_len(result: *const RawResult) -> usize;
     fn vb_result_diag_ptr(result: *const RawResult) -> *const u8;
     fn vb_result_diag_len(result: *const RawResult) -> usize;
+    fn vb_result_error_code_ptr(result: *const RawResult) -> *const u8;
+    fn vb_result_error_code_len(result: *const RawResult) -> usize;
+    fn vb_result_error_line(result: *const RawResult) -> u32;
+    fn vb_result_vba_error_number(result: *const RawResult) -> i32;
     fn vb_result_value_type(result: *const RawResult) -> i32;
     fn vb_result_value_ptr(result: *const RawResult) -> *const u8;
     fn vb_result_value_len(result: *const RawResult) -> usize;
@@ -1044,8 +1056,35 @@ impl Handle {
             Some(status) => Err(Failure {
                 status,
                 diagnostics: self.diagnostics(),
+                output: self.output(),
+                error_code: self.error_code(),
+                error_line: self.error_line(),
+                vba_error_number: self.vba_error_number(),
             }),
         }
+    }
+
+    fn error_code(&self) -> Option<String> {
+        // SAFETY: both functions accept null and any live result.
+        let (data, len) = unsafe {
+            (
+                vb_result_error_code_ptr(self.0),
+                vb_result_error_code_len(self.0),
+            )
+        };
+        (!data.is_null() && len > 0).then(|| self.text(data, len))
+    }
+
+    fn error_line(&self) -> Option<u32> {
+        // SAFETY: the function accepts null and any live result.
+        let line = unsafe { vb_result_error_line(self.0) };
+        (line > 0).then_some(line)
+    }
+
+    fn vba_error_number(&self) -> Option<i32> {
+        // SAFETY: the function accepts null and any live result.
+        let number = unsafe { vb_result_vba_error_number(self.0) };
+        (number != 0).then_some(number)
     }
 
     /// What the program printed, and the value of a Function.
@@ -1280,7 +1319,16 @@ impl SessionHandle {
         session.ok_or_else(|| Failure {
             status: Status::Internal,
             diagnostics: "Visual Blood returned no session\n".to_owned(),
+            output: String::new(),
+            error_code: None,
+            error_line: None,
+            vba_error_number: None,
         })
+    }
+
+    pub(crate) fn cancel(&self) {
+        // SAFETY: `self.raw` is a live session handle for the lifetime of `&self`.
+        unsafe { vb_session_cancel(self.raw) };
     }
 
     pub(crate) fn call(&mut self, entry: &str, args: &[&str]) -> Result<Handle, Failure> {
@@ -1314,10 +1362,14 @@ fn require_abi() -> Result<(), Failure> {
     Err(Failure {
         status: Status::Internal,
         diagnostics: format!("Visual Blood ABI {found} is linked, but {ABI_VERSION} is needed\n"),
+        output: String::new(),
+        error_code: None,
+        error_line: None,
+        vba_error_number: None,
     })
 }
 
-const _: () = assert!(size_of::<RawLimits>() == 40 && size_of::<usize>() == 8);
+const _: () = assert!(size_of::<RawLimits>() == 56 && size_of::<usize>() == 8);
 const _: () = assert!(size_of::<RawModule>() == 40 && size_of::<RawText>() == 16);
 const _: () = assert!(size_of::<RawHostHandle>() == 16 && size_of::<RawHostValue>() == 72);
 const _: () = assert!(size_of::<RawHostError>() == 24 && size_of::<RawHost>() == 56);

@@ -29,6 +29,7 @@
  *   until it ends or reaches a limit; there is no way to cancel it. Allow at least 1 MiB of stack.
  *   A session may move from thread to thread, but only one call at a time may use it. A second
  *   call at the same time fails and does nothing. Do not close a session during a call.
+ *   vb_session_cancel() may be called from another thread to request cooperative cancellation.
  *   Do not unload the shared library while a thread that called it is alive.
  */
 #ifndef VISUALBLOOD_H
@@ -82,6 +83,7 @@ typedef struct vb_session vb_session;
 #define VB_HOST_VAL_OBJECT 10u  /* Host handle in `obj`. */
 #define VB_HOST_VAL_NOTHING 11u
 #define VB_HOST_VAL_ARRAY 12u   /* Element slice in `arr_data`/`arr_len`. */
+#define VB_HOST_VAL_MISSING 13u /* Omitted optional Variant argument (`IsMissing`). */
 
 /* Error codes returned by host callbacks. Only VB_HOST_ERR_VBA reaches `On Error`. */
 #define VB_HOST_ERR_OK 0u
@@ -117,13 +119,15 @@ typedef struct vb_text {
 } vb_text;
 
 /* Limits for one check, one run, or each call of a session. A field that is 0 uses the default in
- * its comment. */
+ * its comment. `struct_size` must be 0 or sizeof(vb_limits). */
 typedef struct vb_limits {
-    uint64_t max_source_bytes; /* 1 MiB */
-    uint64_t max_instructions; /* 1,000,000 */
-    uint64_t max_output_bytes; /* 64 KiB */
-    uint64_t max_string_bytes; /* 32 MiB of live data. A session counts all that it keeps. */
-    uint64_t max_call_frames;  /* 256 */
+    uint64_t struct_size;       /* 0 or sizeof(vb_limits). */
+    uint64_t max_source_bytes;  /* 1 MiB */
+    uint64_t max_instructions;  /* 1,000,000 */
+    uint64_t max_output_bytes;  /* 64 KiB */
+    uint64_t max_string_bytes;  /* 32 MiB of live data. A session counts all that it keeps. */
+    uint64_t max_call_frames;   /* 256 */
+    uint64_t max_host_requests; /* 1,000 */
 } vb_limits;
 
 /* Names one object of a host. Only valid for the session and generation it was made for. */
@@ -256,7 +260,8 @@ vb_result *vb_check_with_options(const uint8_t *name, size_t name_len,
 
 /*
  * Checks one VBA module and runs its public, parameterless `Sub Main` in fresh state.
- * Arguments and return value are the same as for vb_check_utf8. A run that fails has no output.
+ * Arguments and return value are the same as for vb_check_utf8. Any output printed before a
+ * failure is retained when supplied by the engine.
  */
 vb_result *vb_run_utf8(const uint8_t *name, size_t name_len,
                        const uint8_t *source, size_t source_len,
@@ -367,6 +372,13 @@ vb_result *vb_session_call(vb_session *session,
                            const vb_text *args, size_t arg_count);
 
 /*
+ * Requests cooperative cancellation of the current or next call on `session`.
+ * Safe to call from another thread while vb_session_call is active. Passing NULL or a closed
+ * session handle does nothing.
+ */
+void vb_session_cancel(vb_session *session);
+
+/*
  * Ends `*session` and sets it to NULL, so a repeated call on the same variable does nothing.
  * `session` itself may be NULL. No Class_Terminate runs, as when Excel resets a project. Another
  * copy of the handle is stale after this: a call with it fails, and closing it does nothing.
@@ -392,6 +404,17 @@ size_t vb_result_output_len(const vb_result *result);
 /* Diagnostics, one per line. The pointer is NULL only when `result` is NULL. */
 const uint8_t *vb_result_diag_ptr(const vb_result *result);
 size_t vb_result_diag_len(const vb_result *result);
+
+/*
+ * Structured diagnostic fields for the first error, when present.
+ * `vb_result_error_code_ptr` is NULL when no code is recorded or `result` is NULL.
+ * `vb_result_error_line` is 0 when no source line applies.
+ * `vb_result_vba_error_number` is 0 when the failure is not a VBA runtime error.
+ */
+const uint8_t *vb_result_error_code_ptr(const vb_result *result);
+size_t vb_result_error_code_len(const vb_result *result);
+uint32_t vb_result_error_line(const vb_result *result);
+int32_t vb_result_vba_error_number(const vb_result *result);
 
 /*
  * The value that a Function returned. The type is the VarType number of VBA, such as 3 for a Long

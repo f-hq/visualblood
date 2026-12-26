@@ -54,6 +54,7 @@ priv const HOST_VAL_STRING: u32 = 9u32
 priv const HOST_VAL_OBJECT: u32 = 10u32
 priv const HOST_VAL_NOTHING: u32 = 11u32
 priv const HOST_VAL_ARRAY: u32 = 12u32
+priv const HOST_VAL_MISSING: u32 = 13u32
 
 priv const HOST_VALUE_SIZE: u64 = 72u64
 priv const MAX_HOST_ARRAY_DEPTH: u64 = 16u64
@@ -124,8 +125,8 @@ priv extern service CHostCalls {
     )
 }
 
-/// Start of every result block. The name table, the output, the diagnostics, the value and the
-/// names follow.
+/// Start of every result block. The name table, the output, the diagnostics, the value, the
+/// error code, and the names follow.
 @repr(C)
 @derive(Copy)
 pub struct ResultHeader {
@@ -134,7 +135,10 @@ pub struct ResultHeader {
     output_len: u64,
     diag_len: u64,
     value_len: u64,
+    error_code_len: u64,
     value_type: i32,
+    error_line: u32,
+    vba_error_number: i32,
     reserved: u32,
 }
 
@@ -248,6 +252,7 @@ struct SessionRef {
     live_box: u64,
     tracker_ptr: u64,
     state: u32,
+    cancelled: u32,
 }
 
 priv const SESSION_IDLE: u32 = 0u32
@@ -410,14 +415,17 @@ priv struct NameSpan {
 }
 
 /// `vb_limits` in the header. Zero selects the engine default for that field.
+/// `struct_size` must be 0 or `sizeof(vb_limits)`.
 @repr(C)
 @derive(Copy)
 pub struct RunLimits {
+    struct_size: u64,
     max_source_bytes: u64,
     max_instructions: u64,
     max_output_bytes: u64,
     max_string_bytes: u64,
     max_call_frames: u64,
+    max_host_requests: u64,
 }
 
 /// What an operation found, before it is copied into C memory.
@@ -428,11 +436,22 @@ struct Report {
     diagnostics: str = "",
     value: str = "",
     value_type: i32 = NO_VALUE,
+    error_code: str = "",
+    error_line: u32 = 0u32,
+    vba_error_number: i32 = 0i32,
     modules: Vec<str> = [],
 }
 
 fn refuse(status: u32, message: str) -> Report {
     Report { status, diagnostics: message.clone() }
+}
+
+priv fn refuse_coded(status: u32, code: str, message: str) -> Report {
+    Report {
+        status,
+        diagnostics: "$code: $message\n",
+        error_code: code.clone(),
+    }
 }
 
 /// Reads a caller buffer into Blood memory. It refuses a null pointer, a length that no C object
@@ -560,23 +579,90 @@ fn engine_limits(l: RunLimits) -> engine.Limits {
         max_output_bytes: or_default(l.max_output_bytes, d.max_output_bytes),
         max_storage_bytes: or_default(l.max_string_bytes, d.max_storage_bytes),
         max_call_frames: std.num.min(or_default(l.max_call_frames, d.max_call_frames.to_u64()), std.u32.MAX.to_u64()).to_u32(),
+        max_host_requests: or_default(l.max_host_requests, d.max_host_requests),
         ..d
     }
 }
 
-priv fn read_limits(limits: Option<std.ffi.Ptr<RunLimits>>) -> engine.Limits needs { std.Unsafe } {
-    if limits is .Some(l) { engine_limits(l.read()) } else { engine.Limits.default() }
+priv fn read_limits(limits: Option<std.ffi.Ptr<RunLimits>>) -> Result<engine.Limits, Report> needs { std.Unsafe } {
+    let .Some(l) = limits else {
+        return .Ok(engine.Limits.default())
+    }
+    let raw = l.read()
+    let expected = std.mem.size_of<RunLimits>()
+    if raw.struct_size != 0u64 && raw.struct_size != expected {
+        return .Err(refuse(STATUS_INVALID, "vb_limits.struct_size ${raw.struct_size} does not match expected $expected"))
+    }
+    .Ok(engine_limits(raw))
+}
+
+priv fn parse_ascii_i32(text: str) -> Option<i32> {
+    if text.is_empty() || text.len() > 10 {
+        return .None
+    }
+    let acc: i64 = 0
+    for i: u64 in 0u64..text.len() {
+        let b = text.byte(i)
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        acc = acc * 10 + (b - 0x30u8).to_i64()
+        if acc > std.i32.MAX.to_i64() {
+            return .None
+        }
+    }
+    .Some(acc.to_i32())
+}
+
+/// Extracts the exact VBA `Err.Number` from an uncaught `Diagnostic`.
+priv fn parse_vba_error_number(d: engine.Diagnostic) -> i32 {
+    if d.kind != .VbaError {
+        return 0i32
+    }
+    let marker = " (Error "
+    let msg = d.message
+    if msg.ends_with(")") && msg.len() > marker.len() + 1 {
+        let end = msg.len() - 1
+        let pos = end
+        while pos > marker.len() {
+            if msg[pos - marker.len()..pos] == marker {
+                if parse_ascii_i32(msg[pos..end]) is .Some(n) {
+                    return n
+                }
+                break
+            }
+            pos = pos - 1
+        }
+    }
+    if d.code.len() == 6 && d.code.starts_with("VB4") && d.code != "VB4999" {
+        if parse_ascii_i32(d.code[3..6]) is .Some(n) {
+            return n
+        }
+    }
+    0i32
 }
 
 priv fn failed(diagnostics: [engine.Diagnostic]) -> Report {
     let lines = ""
-    for d in diagnostics {
+    let error_code = ""
+    let error_line = 0u32
+    let vba_error_number = 0i32
+    for i: u64 in 0u64..diagnostics.len {
+        let d = diagnostics[i]
+        if i == 0 {
+            error_code = d.code.clone()
+            error_line = d.span.line
+            vba_error_number = parse_vba_error_number(d)
+        }
         lines.push(printable(d.format()))
         lines.push("\n")
     }
     Report {
         status: engine.exit_code_for_diagnostics(diagnostics).to_u32(),
         diagnostics: move lines,
+        error_code: move error_code,
+        error_line,
+        vba_error_number,
     }
 }
 
@@ -781,6 +867,7 @@ priv fn read_c_value_at(
             .Ok(.Obj(engine.HostHandle { session_id: sid, object_id: oid, generation: gen }))
         },
         HOST_VAL_NOTHING => .Ok(.Nothing),
+        HOST_VAL_MISSING => .Ok(.Missing),
         HOST_VAL_ARRAY => {
             if depth >= MAX_HOST_ARRAY_DEPTH {
                 return .Err(.InvalidArgs { message: "host array nesting exceeds limit" })
@@ -881,7 +968,7 @@ priv fn write_c_value_at(
             true
         },
         .Missing => {
-            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_EMPTY)
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_MISSING)
             true
         },
         .Array(items) => {
@@ -1153,21 +1240,63 @@ priv fn answer_c_request(
     }
 }
 
+priv fn take_session_cancelled(raw: u64) -> bool {
+    if raw == 0u64 {
+        return false
+    }
+    loop {
+        match std.hot.try_box_claim<SessionRef>(raw) {
+            .Claimed { value: cur } => {
+                let was_cancelled = cur.cancelled != 0u32
+                if was_cancelled {
+                    std.hot.box_put<SessionRef>(raw, SessionRef { cancelled: 0u32, ..cur })
+                } else {
+                    std.hot.box_put<SessionRef>(raw, cur)
+                }
+                return was_cancelled
+            },
+            .Busy => {},
+            .Invalid => return false,
+        }
+    }
+}
+
 priv fn call_hosted(
     mut session: engine.Session,
     host: CHostState,
     entry: str,
     move args: Vec<engine.VbaValue>,
+    session_box: u64,
 ) -> Report needs { CMemory, CHostCalls, std.Unsafe } {
     if session.begin_host_call(entry, move args) is .Err(outcome) {
         return report_of(move outcome)
     }
     loop {
+        if take_session_cancelled(session_box) {
+            session.cancel()
+            let rest = session.drain_host_handles()
+            for h in rest {
+                tracker_remove(host.tracker_ptr, h)
+                release_c_handle(host, h)
+            }
+            session.reset_cancel()
+            return refuse_coded(STATUS_POLICY, "VB5007", "session call was cancelled")
+        }
         match session.step_host_call() {
             .Request { request, freed } => {
                 for h in freed {
                     tracker_remove(host.tracker_ptr, h)
                     release_c_handle(host, h)
+                }
+                if take_session_cancelled(session_box) {
+                    session.cancel()
+                    let rest = session.drain_host_handles()
+                    for h in rest {
+                        tracker_remove(host.tracker_ptr, h)
+                        release_c_handle(host, h)
+                    }
+                    session.reset_cancel()
+                    return refuse_coded(STATUS_POLICY, "VB5007", "session call was cancelled")
                 }
                 let reply = answer_c_request(host, move request)
                 session.supply_host_reply(move reply)
@@ -1253,8 +1382,13 @@ priv fn ensure_form_attributes(name: str, text: str) -> str {
 priv fn extract_office_modules(data: [u8]) -> Result<(Vec<engine.ModuleSource>, Vec<engine.CondConst>), Report> {
     let is_compound = data.len >= 4 && data[0] == 0xD0 && data[1] == 0xCF && data[2] == 0x11 && data[3] == 0xE0
     let limits = ovba.Limits {}
+    let options = ovba.ExtractOptions { allow_view_locked: true }
     let project = try {
-        if is_compound { ovba.extract_vba_project(data, limits)? } else { ovba.extract_office_file(data, limits)? }
+        if is_compound {
+            ovba.extract_vba_project_with_options(data, limits, options)?
+        } else {
+            ovba.extract_office_file_with_options(data, limits, options)?
+        }
     } catch {
         e => return .Err(refuse(status_of(e), "$e\n")),
     }
@@ -1271,17 +1405,23 @@ priv fn extract_office_modules(data: [u8]) -> Result<(Vec<engine.ModuleSource>, 
         let .Some(raw_text) = m.text else {
             return .Err(refuse(STATUS_UNSUPPORTED, "source of '${printable(m.name)}' uses code page ${project.code_page}, which cannot be decoded yet"))
         }
-        if is_document && !has_office_code(raw_text) {
-            continue
+        let is_empty_document = is_document && !has_office_code(raw_text)
+        let controls: Vec<str> = []
+        if is_form {
+            for fc in m.controls {
+                controls.push(fc.name.clone())
+            }
         }
         let text = if is_form || is_document { ensure_form_attributes(m.name, raw_text) } else { raw_text.clone() }
-        has_runnable = has_runnable || is_standard || is_document || is_form
+        has_runnable = has_runnable || is_standard || (is_document && !is_empty_document) || is_form
         modules.push(engine.ModuleSource {
             label: m.name.clone(),
             kind: if is_class || is_form || is_document { .Class } else { .Standard },
             bytes: std.bytes.of_str(text),
             is_form,
             is_document,
+            controls: move controls,
+            is_empty_document,
         })
     }
     if !has_runnable {
@@ -1437,7 +1577,7 @@ fn inspect_office(data: [u8]) -> Report {
 priv fn publish(r: Report) -> Option<std.ffi.MutPtr<ResultHeader>> needs { CMemory, std.Unsafe } {
     let header_len = std.mem.size_of<ResultHeader>()
     let text_at = header_len + r.modules.len() * std.mem.size_of<NameSpan>()
-    let total = text_at + r.output.len() + r.diagnostics.len() + r.value.len()
+    let total = text_at + r.output.len() + r.diagnostics.len() + r.value.len() + r.error_code.len()
     for name in r.modules {
         total = total + name.len()
     }
@@ -1449,12 +1589,16 @@ priv fn publish(r: Report) -> Option<std.ffi.MutPtr<ResultHeader>> needs { CMemo
         output_len: r.output.len(),
         diag_len: r.diagnostics.len(),
         value_len: r.value.len(),
+        error_code_len: r.error_code.len(),
         value_type: r.value_type,
+        error_line: r.error_line,
+        vba_error_number: r.vba_error_number,
         reserved: 0,
     })
     let at = put_text(block, text_at, r.output)
     at = put_text(block, at, r.diagnostics)
     at = put_text(block, at, r.value)
+    at = put_text(block, at, r.error_code)
     let table = std.ffi.MutPtr.from_raw<NameSpan>(block.raw() + header_len)
     for i: u64 in 0u64..r.modules.len() {
         table.write_at(i, NameSpan { offset: at, len: r.modules[i].len() })
@@ -1500,7 +1644,10 @@ pub fn vb_check_with_options(
         if (typelibs & TYPELIB_ALL_MASK) != typelibs {
             return publish(refuse(STATUS_INVALID, "unknown host typelib flag"))
         }
-        let bounds = read_limits(limits)
+        let bounds = match read_limits(limits) {
+            .Ok(b) => b,
+            .Err(r) => return publish(r),
+        }
         publish(match read_module(name, name_len, source, source_len, bounds) {
             .Ok(m) => {
                 if typelibs == 0u32 {
@@ -1528,7 +1675,10 @@ pub fn vb_run_utf8(
     limits: Option<std.ffi.Ptr<RunLimits>>,
 ) -> Option<std.ffi.MutPtr<ResultHeader>> {
     provide { CMemory, std.Unsafe } {
-        let bounds = read_limits(limits)
+        let bounds = match read_limits(limits) {
+            .Ok(b) => b,
+            .Err(r) => return publish(r),
+        }
         publish(match read_module(name, name_len, source, source_len, bounds) {
             .Ok(m) => run_source(m.name, m.source, .None, bounds),
             .Err(r) => move r,
@@ -1545,7 +1695,10 @@ pub fn vb_run_entry(
     limits: Option<std.ffi.Ptr<RunLimits>>,
 ) -> Option<std.ffi.MutPtr<ResultHeader>> {
     provide { CMemory, std.Unsafe } {
-        let bounds = read_limits(limits)
+        let bounds = match read_limits(limits) {
+            .Ok(b) => b,
+            .Err(r) => return publish(r),
+        }
         let proc = match read_entry(entry, entry_len) {
             .Ok(p) => move p,
             .Err(r) => return publish(r),
@@ -1573,7 +1726,7 @@ priv fn publish_session(
     }
     match std.hot.try_box_new_shared<LiveSession>(move live) {
         .Ok(live_box) => {
-            let sref = SessionRef { live_box, tracker_ptr, state: SESSION_IDLE }
+            let sref = SessionRef { live_box, tracker_ptr, state: SESSION_IDLE, cancelled: 0u32 }
             match std.hot.try_box_new_shared<SessionRef>(sref) {
                 .Ok(handle) => {
                     let result = publish(Report { status: STATUS_OK })
@@ -1612,7 +1765,10 @@ pub fn vb_session_open(
             return publish(refuse(STATUS_INVALID, "session output pointer is NULL"))
         }
         slot.write(std.ffi.MutPtr.null())
-        let bounds = read_limits(limits)
+        let bounds = match read_limits(limits) {
+            .Ok(b) => b,
+            .Err(r) => return publish(r),
+        }
         publish_session(slot, match read_module(.None, 0, src, src_len, bounds) {
             .Ok(m) => open_live([engine.ModuleSource { label: m.name.clone(), kind: .Standard, bytes: m.source.clone() }], bounds),
             .Err(r) => .Err(move r),
@@ -1632,7 +1788,10 @@ pub fn vb_session_open_project(
             return publish(refuse(STATUS_INVALID, "session output pointer is NULL"))
         }
         slot.write(std.ffi.MutPtr.null())
-        let bounds = read_limits(limits)
+        let bounds = match read_limits(limits) {
+            .Ok(b) => b,
+            .Err(r) => return publish(r),
+        }
         publish_session(slot, match read_modules(modules, module_count, bounds) {
             .Ok(sources) => open_live(sources, bounds),
             .Err(r) => .Err(move r),
@@ -1665,7 +1824,10 @@ pub fn vb_session_open_with_host_options(
             return publish(refuse(STATUS_INVALID, "session output pointer is NULL"))
         }
         slot.write(std.ffi.MutPtr.null())
-        let bounds = read_limits(limits)
+        let bounds = match read_limits(limits) {
+            .Ok(b) => b,
+            .Err(r) => return publish(r),
+        }
         let (host_state, roots, typelibs) = match read_host_vtable(host, options, bounds) {
             .Ok(triple) => move triple,
             .Err(r) => return publish(r),
@@ -1701,7 +1863,10 @@ pub fn vb_run_with_host_options(
 ) -> Option<std.ffi.MutPtr<ResultHeader>> {
     provide { CMemory, std.Unsafe } {
         provide { CHostCalls } {
-            let bounds = read_limits(limits)
+            let bounds = match read_limits(limits) {
+                .Ok(b) => b,
+                .Err(r) => return publish(r),
+            }
             let proc = match read_entry(entry, entry_len) {
                 .Ok(p) => move p,
                 .Err(r) => return publish(r),
@@ -1720,7 +1885,7 @@ pub fn vb_run_with_host_options(
             }
             let report = match live.host {
                 .Some(hs) => {
-                    let r = call_hosted(mut live.session, hs, proc, [])
+                    let r = call_hosted(mut live.session, hs, proc, [], 0u64)
                     let rest = live.session.drain_host_handles()
                     for h in rest {
                         release_c_handle(hs, h)
@@ -1752,7 +1917,10 @@ pub fn vb_session_open_office_with_host(
             return publish(refuse(STATUS_INVALID, "session output pointer is NULL"))
         }
         slot.write(std.ffi.MutPtr.null())
-        let bounds = read_limits(limits)
+        let bounds = match read_limits(limits) {
+            .Ok(b) => b,
+            .Err(r) => return publish(r),
+        }
         let (host_state, roots, typelibs) = match read_host_vtable(host, options, bounds) {
             .Ok(triple) => move triple,
             .Err(r) => return publish(r),
@@ -1781,7 +1949,10 @@ pub fn vb_run_office_with_host(
 ) -> Option<std.ffi.MutPtr<ResultHeader>> {
     provide { CMemory, std.Unsafe } {
         provide { CHostCalls } {
-            let bounds = read_limits(limits)
+            let bounds = match read_limits(limits) {
+                .Ok(b) => b,
+                .Err(r) => return publish(r),
+            }
             let proc = match read_entry(entry, entry_len) {
                 .Ok(p) => move p,
                 .Err(r) => return publish(r),
@@ -1805,7 +1976,7 @@ pub fn vb_run_office_with_host(
             }
             let report = match live.host {
                 .Some(hs) => {
-                    let r = call_hosted(mut live.session, hs, proc, [])
+                    let r = call_hosted(mut live.session, hs, proc, [], 0u64)
                     let rest = live.session.drain_host_handles()
                     for h in rest {
                         release_c_handle(hs, h)
@@ -1829,7 +2000,11 @@ priv fn call_live(
     entry_len: u64,
     args: Option<std.ffi.Ptr<TextArg>>,
     arg_count: u64,
+    session_box: u64,
 ) -> Report needs { CMemory, CHostCalls, std.Unsafe } {
+    if take_session_cancelled(session_box) {
+        return refuse_coded(STATUS_POLICY, "VB5007", "session call was cancelled")
+    }
     let proc = match read_entry(entry, entry_len) {
         .Ok(p) => move p,
         .Err(r) => return move r,
@@ -1840,7 +2015,7 @@ priv fn call_live(
     }
     match live.host {
         .None => report_of(live.session.call_entry(proc, move values)),
-        .Some(hs) => call_hosted(mut live.session, hs, proc, move values),
+        .Some(hs) => call_hosted(mut live.session, hs, proc, move values, session_box),
     }
 }
 
@@ -1889,7 +2064,7 @@ pub fn vb_session_call(
             match std.hot.try_box_claim<LiveSession>(sref.live_box) {
                 .Claimed { value } => {
                     let live = move value
-                    let report = call_live(mut live, entry, entry_len, args, arg_count)
+                    let report = call_live(mut live, entry, entry_len, args, arg_count, s.raw())
                     std.hot.box_put<LiveSession>(sref.live_box, move live)
                     set_session_state(s.raw(), SESSION_IDLE)
                     publish(report)
@@ -1899,6 +2074,24 @@ pub fn vb_session_call(
                     publish(refuse(STATUS_INTERNAL, "session ended after an internal error"))
                 },
             }
+        }
+    }
+}
+
+/// Requests cooperative cancellation of the current or next call on `session`.
+@export("vb_session_cancel")
+pub fn vb_session_cancel(session: Option<std.ffi.MutPtr<SessionTag>>) {
+    let .Some(s) = session else {
+        return
+    }
+    loop {
+        match std.hot.try_box_claim<SessionRef>(s.raw()) {
+            .Claimed { value: cur } => {
+                std.hot.box_put<SessionRef>(s.raw(), SessionRef { cancelled: 1u32, ..cur })
+                return
+            },
+            .Busy => {},
+            .Invalid => return,
         }
     }
 }
@@ -1968,7 +2161,18 @@ priv fn header_of(result: Option<std.ffi.Ptr<ResultHeader>>) -> ResultHeader nee
     if result is .Some(r) {
         r.read()
     } else {
-        ResultHeader { status: STATUS_INTERNAL, module_count: 0, output_len: 0, diag_len: 0, value_len: 0, value_type: NO_VALUE, reserved: 0 }
+        ResultHeader {
+            status: STATUS_INTERNAL,
+            module_count: 0,
+            output_len: 0,
+            diag_len: 0,
+            value_len: 0,
+            error_code_len: 0,
+            value_type: NO_VALUE,
+            error_line: 0u32,
+            vba_error_number: 0i32,
+            reserved: 0,
+        }
     }
 }
 
@@ -2029,6 +2233,32 @@ pub fn vb_result_value_ptr(result: Option<std.ffi.Ptr<ResultHeader>>) -> Option<
 @export("vb_result_value_len")
 pub fn vb_result_value_len(result: Option<std.ffi.Ptr<ResultHeader>>) -> u64 {
     provide { std.Unsafe } { header_of(result).value_len }
+}
+
+@export("vb_result_error_code_ptr")
+pub fn vb_result_error_code_ptr(result: Option<std.ffi.Ptr<ResultHeader>>) -> Option<std.ffi.Ptr<u8>> {
+    provide { std.Unsafe } {
+        let h = header_of(result)
+        if h.error_code_len == 0 {
+            return .None
+        }
+        text_at(result, output_offset(h) + h.output_len + h.diag_len + h.value_len)
+    }
+}
+
+@export("vb_result_error_code_len")
+pub fn vb_result_error_code_len(result: Option<std.ffi.Ptr<ResultHeader>>) -> u64 {
+    provide { std.Unsafe } { header_of(result).error_code_len }
+}
+
+@export("vb_result_error_line")
+pub fn vb_result_error_line(result: Option<std.ffi.Ptr<ResultHeader>>) -> u32 {
+    provide { std.Unsafe } { header_of(result).error_line }
+}
+
+@export("vb_result_vba_error_number")
+pub fn vb_result_vba_error_number(result: Option<std.ffi.Ptr<ResultHeader>>) -> i32 {
+    provide { std.Unsafe } { header_of(result).vba_error_number }
 }
 
 @export("vb_result_module_count")

@@ -85,13 +85,14 @@ priv fn describe_error(e: ovba.OvbaError) -> Problem {
 }
 
 /// Extracts the project of an Office package, or of a bare `vbaProject.bin`.
-priv fn open_project(data: [u8], is_bin: bool) -> Result<ovba.ExtractedProject, Problem> {
+priv fn open_project(data: [u8], is_bin: bool, allow_view_locked: bool) -> Result<ovba.ExtractedProject, Problem> {
     let limits = ovba.Limits {}
+    let options = ovba.ExtractOptions { allow_view_locked }
     try {
         if is_bin {
-            .Ok(ovba.extract_vba_project(data, limits)?)
+            .Ok(ovba.extract_vba_project_with_options(data, limits, options)?)
         } else {
-            .Ok(ovba.extract_office_file(data, limits)?)
+            .Ok(ovba.extract_office_file_with_options(data, limits, options)?)
         }
     } catch {
         e => .Err(describe_error(e)),
@@ -184,15 +185,18 @@ priv fn ensure_predeclared_attributes(name: str, text: str) -> str {
     move prefix
 }
 
-/// Takes every standard, class, non-empty document, and form module, or only the
-/// one that `--module` names. Form modules load as predeclared classes; UI layout
-/// stays unread and is still noted by `vb inspect`.
+/// Takes every standard, class, document (binding empty ones as host objects), and form
+/// module, or only the one that `--module` names. Form modules load as predeclared classes
+/// carrying their MS-OFORMS control names; UI layout stays unread and is noted by `vb inspect`.
+/// View-locked projects (`CMG`/`DPB`) compile and run just like Word and Excel, while
+/// `vb inspect` keeps refusing them without a password.
 priv fn load_project(path: str, data: [u8], only: Option<str>) -> Result<LoadedProject, Problem> {
-    let project = match open_project(data, false) {
+    let project = match open_project(data, false, true) {
         .Ok(opened) => move opened,
         .Err(problem) => return .Err(move problem),
     }
     let modules: Vec<engine.ModuleSource> = []
+    let empty_docs: Vec<engine.ModuleSource> = []
     let warnings: Vec<str> = []
     let names: Vec<str> = []
     let has_runnable = false
@@ -221,30 +225,48 @@ priv fn load_project(path: str, data: [u8], only: Option<str>) -> Result<LoadedP
         let .Some(raw_text) = m.text else {
             return .Err(unsupported("source of '$name' uses code page ${project.code_page}, which cannot be decoded yet"))
         }
+        let is_empty_document = false
         if is_document {
             let coded = has_code(raw_text)
             if !coded {
                 if only.is_some() {
                     return .Err(unsupported("document module '$name' has no code"))
                 }
-                continue
+                is_empty_document = true
+            } else {
+                names.push(name.clone())
             }
-            names.push(name.clone())
+        }
+        let controls: Vec<str> = []
+        if is_form {
+            for fc in m.controls {
+                controls.push(fc.name.clone())
+            }
         }
         let text = if is_form || is_document { ensure_predeclared_attributes(m.name, raw_text) } else { raw_text.clone() }
-        has_runnable = has_runnable || is_standard || is_document || is_form
-        modules.push(engine.ModuleSource {
+        has_runnable = has_runnable || is_standard || (is_document && !is_empty_document) || is_form
+        let src = engine.ModuleSource {
             label: "$path!$name",
             kind: if is_class || is_form || is_document { .Class } else { .Standard },
             bytes: std.bytes.of_str(text),
             is_form,
             is_document,
-        })
+            controls: move controls,
+            is_empty_document,
+        }
+        if is_empty_document {
+            empty_docs.push(move src)
+        } else {
+            modules.push(move src)
+        }
         for d in project.diagnostics {
             if d is .ModuleListMismatch { module: listed } && listed == m.name {
                 warnings.push(describe_note(d))
             }
         }
+    }
+    for doc in move empty_docs {
+        modules.push(move doc)
     }
     if !has_runnable {
         let list = if names.is_empty() { "none" } else { std.text.join(names, ", ") }

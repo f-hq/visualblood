@@ -26,6 +26,16 @@
 
 static_assert(sizeof(size_t) == sizeof(uint64_t), "the ABI passes lengths as 64-bit integers");
 
+static_assert(sizeof(vb_limits) == 56 && alignof(vb_limits) == 8, "vb_limits layout");
+static_assert(sizeof(vb_limits) == sizeof(vb_cabi_RunLimits), "vb_limits size matches generated");
+static_assert(offsetof(vb_limits, struct_size) == 0, "vb_limits.struct_size");
+static_assert(offsetof(vb_limits, max_source_bytes) == 8, "vb_limits.max_source_bytes");
+static_assert(offsetof(vb_limits, max_instructions) == 16, "vb_limits.max_instructions");
+static_assert(offsetof(vb_limits, max_output_bytes) == 24, "vb_limits.max_output_bytes");
+static_assert(offsetof(vb_limits, max_string_bytes) == 32, "vb_limits.max_string_bytes");
+static_assert(offsetof(vb_limits, max_call_frames) == 40, "vb_limits.max_call_frames");
+static_assert(offsetof(vb_limits, max_host_requests) == 48, "vb_limits.max_host_requests");
+
 static_assert(sizeof(vb_host_handle) == 16 && alignof(vb_host_handle) == 8, "vb_host_handle layout");
 static_assert(offsetof(vb_host_handle, session_id) == 0, "vb_host_handle.session_id");
 static_assert(offsetof(vb_host_handle, object_id) == 8, "vb_host_handle.object_id");

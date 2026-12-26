@@ -901,6 +901,16 @@ static uint32_t c_word_get_root(void *user_data, const uint8_t *name, size_t nam
         h->live_mask |= (1ull << 2);
         return VB_HOST_ERR_OK;
     }
+    if (c_name_eq(name, name_len, "ThisWorkbook")) {
+        *out_handle = (vb_host_handle){h->session_id, 3u, 1u};
+        h->live_mask |= (1ull << 3);
+        return VB_HOST_ERR_OK;
+    }
+    if (c_name_eq(name, name_len, "Sheet1")) {
+        *out_handle = (vb_host_handle){h->session_id, 4u, 1u};
+        h->live_mask |= (1ull << 4);
+        return VB_HOST_ERR_OK;
+    }
     out_error->kind = VB_HOST_ERR_UNKNOWN_ROOT;
     return VB_HOST_ERR_UNKNOWN_ROOT;
 }
@@ -1029,6 +1039,16 @@ static uint32_t c_arr_get_root(void *user_data, const uint8_t *name, size_t name
         h->live_mask |= (1ull << 2);
         return VB_HOST_ERR_OK;
     }
+    if (c_name_eq(name, name_len, "ThisWorkbook")) {
+        *out_handle = (vb_host_handle){h->session_id, 3u, 1u};
+        h->live_mask |= (1ull << 3);
+        return VB_HOST_ERR_OK;
+    }
+    if (c_name_eq(name, name_len, "Sheet1")) {
+        *out_handle = (vb_host_handle){h->session_id, 4u, 1u};
+        h->live_mask |= (1ull << 4);
+        return VB_HOST_ERR_OK;
+    }
     out_error->kind = VB_HOST_ERR_UNKNOWN_ROOT;
     return VB_HOST_ERR_UNKNOWN_ROOT;
 }
@@ -1109,7 +1129,14 @@ static void test_host_array_inputbox_and_office(buffer xlsm, buffer bin) {
     /* For Each over HostValue::Array (_NewEnum), Array round-trip, and InputBox via VBA root. */
     const char *r0 = "Items";
     const char *r1 = "VBA";
-    vb_text roots[2] = {{bytes(r0), strlen(r0)}, {bytes(r1), strlen(r1)}};
+    const char *r2 = "ThisWorkbook";
+    const char *r3 = "Sheet1";
+    vb_text roots[4] = {
+        {bytes(r0), strlen(r0)},
+        {bytes(r1), strlen(r1)},
+        {bytes(r2), strlen(r2)},
+        {bytes(r3), strlen(r3)},
+    };
     test_array_host state = {
         .session_id = 88u,
         .enum_items = {
@@ -1122,7 +1149,7 @@ static void test_host_array_inputbox_and_office(buffer xlsm, buffer bin) {
     vb_host host = {
         .session_id = 88u,
         .roots = roots,
-        .root_count = 2u,
+        .root_count = 4u,
         .user_data = &state,
         .get_root = c_arr_get_root,
         .invoke = c_arr_invoke,
@@ -1287,6 +1314,183 @@ static void test_host_safety_regressions(void) {
     CHECK(state.live_mask == 0u && state.double_releases == 0u && state.released_count == 3);
 }
 
+typedef struct test_a16_host {
+    uint64_t session_id;
+    uint64_t live_mask;
+    int saw_missing;
+    int ping_count;
+    vb_session *cancel_target;
+    int cancel_after;
+} test_a16_host;
+
+static uint32_t c_a16_get_root(void *user_data, const uint8_t *name, size_t name_len,
+                               vb_host_handle *out_handle, vb_host_error *out_error) {
+    test_a16_host *h = user_data;
+    if (c_name_eq(name, name_len, "Doc")) {
+        *out_handle = (vb_host_handle){h->session_id, 1u, 1u};
+        h->live_mask |= (1ull << 1);
+        return VB_HOST_ERR_OK;
+    }
+    out_error->kind = VB_HOST_ERR_UNKNOWN_ROOT;
+    return VB_HOST_ERR_UNKNOWN_ROOT;
+}
+
+static uint32_t c_a16_invoke(void *user_data, vb_host_handle receiver,
+                             const uint8_t *member, size_t member_len,
+                             uint32_t kind, const vb_host_value *args, size_t arg_count,
+                             vb_host_value *out_value, vb_host_error *out_error) {
+    test_a16_host *h = user_data;
+    (void)receiver;
+    (void)kind;
+    if (c_name_eq(member, member_len, "Opt") && arg_count == 3) {
+        if ((args[0].kind == VB_HOST_VAL_INT || args[0].kind == VB_HOST_VAL_LONG) && args[0].int_val == 1 &&
+            args[1].kind == VB_HOST_VAL_MISSING &&
+            (args[2].kind == VB_HOST_VAL_INT || args[2].kind == VB_HOST_VAL_LONG) && args[2].int_val == 3) {
+            h->saw_missing = 1;
+            out_value->kind = VB_HOST_VAL_MISSING;
+            return VB_HOST_ERR_OK;
+        }
+        out_error->kind = VB_HOST_ERR_INVALID_ARGS;
+        return VB_HOST_ERR_INVALID_ARGS;
+    }
+    if (c_name_eq(member, member_len, "Ping")) {
+        h->ping_count++;
+        if (h->cancel_target != NULL && h->ping_count == h->cancel_after) {
+            vb_session_cancel(h->cancel_target);
+        }
+        out_value->kind = VB_HOST_VAL_LONG;
+        out_value->int_val = h->ping_count;
+        return VB_HOST_ERR_OK;
+    }
+    if (c_name_eq(member, member_len, "CustomErr")) {
+        const char *msg = "Custom Word failure";
+        out_error->kind = VB_HOST_ERR_VBA;
+        out_error->number = 4608;
+        out_error->message = bytes(msg);
+        out_error->message_len = strlen(msg);
+        return VB_HOST_ERR_VBA;
+    }
+    out_error->kind = VB_HOST_ERR_DENIED;
+    return VB_HOST_ERR_DENIED;
+}
+
+static void c_a16_release(void *user_data, vb_host_handle handle) {
+    test_a16_host *h = user_data;
+    if (handle.session_id == h->session_id && handle.object_id > 0u && handle.object_id < 64u) {
+        h->live_mask &= ~(1ull << handle.object_id);
+    }
+}
+
+static void test_alpha_abi_features(void) {
+    /* vb_limits.struct_size validation. */
+    vb_limits bad_size = {.struct_size = 123u};
+    expect_failure(run("Sub Main()\nEnd Sub\n", &bad_size), VB_STATUS_INVALID, "struct_size");
+    vb_limits ok_size = {.struct_size = sizeof(vb_limits), .max_instructions = 10000u};
+    vb_result *r = run("Sub Main()\nDebug.Print 7\nEnd Sub\n", &ok_size);
+    CHECK(vb_result_status(r) == VB_STATUS_OK && output_is(r, "7\n"));
+    CHECK(vb_result_error_code_ptr(r) == NULL && vb_result_error_code_len(r) == 0);
+    CHECK(vb_result_error_line(r) == 0u && vb_result_vba_error_number(r) == 0);
+    vb_result_free(&r);
+
+    /* Structured error fields on NULL, parse error, and VBA runtime error. */
+    CHECK(vb_result_error_code_ptr(NULL) == NULL && vb_result_error_code_len(NULL) == 0);
+    CHECK(vb_result_error_line(NULL) == 0u && vb_result_vba_error_number(NULL) == 0);
+    r = run("Sub Main()\nDim x As Long\nx = = 1\nEnd Sub\n", NULL);
+    CHECK(vb_result_status(r) == VB_STATUS_INVALID);
+    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB2001"));
+    CHECK(vb_result_error_line(r) == 3u && vb_result_vba_error_number(r) == 0);
+    vb_result_free(&r);
+
+    r = run("Sub Main()\nDebug.Print 2147483647 + 1\nEnd Sub\n", NULL);
+    CHECK(vb_result_status(r) == VB_STATUS_VBA_ERROR);
+    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB4006"));
+    CHECK(vb_result_error_line(r) == 2u && vb_result_vba_error_number(r) == 6);
+    vb_result_free(&r);
+
+    /* HostValue::Missing round-trip, custom VBA error number 4608, and max_host_requests. */
+    const char *r0 = "Doc";
+    vb_text roots[1] = {{bytes(r0), 3u}};
+    test_a16_host state = {.session_id = 120u};
+    vb_host host = {
+        .session_id = 120u,
+        .roots = roots,
+        .root_count = 1u,
+        .user_data = &state,
+        .get_root = c_a16_get_root,
+        .invoke = c_a16_invoke,
+        .release_handle = c_a16_release,
+    };
+    const char *missing_src =
+        "Public Sub Main()\n"
+        "  Dim v\n"
+        "  v = Doc.Opt(1, , 3)\n"
+        "  Debug.Print IsMissing(v)\n"
+        "End Sub\n";
+    vb_module_source missing_m = module("Main.bas", VB_MODULE_STANDARD, missing_src);
+    r = vb_run_with_host(&missing_m, 1, NULL, 0, NULL, &host);
+    CHECK(vb_result_status(r) == VB_STATUS_OK && output_is(r, "True\n") && state.saw_missing);
+    vb_result_free(&r);
+    CHECK(state.live_mask == 0u);
+
+    const char *custom_err_src = "Public Sub Main()\n  Doc.CustomErr\nEnd Sub\n";
+    vb_module_source custom_m = module("Main.bas", VB_MODULE_STANDARD, custom_err_src);
+    r = vb_run_with_host(&custom_m, 1, NULL, 0, NULL, &host);
+    CHECK(vb_result_status(r) == VB_STATUS_VBA_ERROR);
+    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB4999"));
+    CHECK(vb_result_vba_error_number(r) == 4608);
+    vb_result_free(&r);
+    CHECK(state.live_mask == 0u);
+
+    const char *loop_host_src =
+        "Public Sub Main()\n"
+        "  Dim i As Long, d As Object\n"
+        "  Set d = Doc\n"
+        "  For i = 1 To 1100\n"
+        "    d.Ping\n"
+        "  Next\n"
+        "End Sub\n";
+    vb_module_source loop_m = module("Main.bas", VB_MODULE_STANDARD, loop_host_src);
+    state = (test_a16_host){.session_id = 121u};
+    host.session_id = 121u;
+    vb_limits small_host_lim = {.struct_size = sizeof(vb_limits), .max_host_requests = 5u};
+    r = vb_run_with_host(&loop_m, 1, NULL, 0, &small_host_lim, &host);
+    CHECK(vb_result_status(r) == VB_STATUS_LIMIT);
+    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB5006"));
+    vb_result_free(&r);
+    CHECK(state.live_mask == 0u);
+
+    state = (test_a16_host){.session_id = 122u};
+    host.session_id = 122u;
+    vb_limits big_host_lim = {.struct_size = sizeof(vb_limits), .max_host_requests = 1200u};
+    r = vb_run_with_host(&loop_m, 1, NULL, 0, &big_host_lim, &host);
+    CHECK(vb_result_status(r) == VB_STATUS_OK && state.ping_count == 1100);
+    vb_result_free(&r);
+    CHECK(state.live_mask == 0u);
+
+    /* Cooperative cancellation (NULL-safe, pre-call, and mid-host-loop). */
+    vb_session_cancel(NULL);
+    state = (test_a16_host){.session_id = 123u};
+    host.session_id = 123u;
+    vb_session *s = NULL;
+    r = vb_session_open_with_host(&loop_m, 1, &big_host_lim, &host, &s);
+    CHECK(vb_result_status(r) == VB_STATUS_OK && s != NULL);
+    vb_result_free(&r);
+    vb_session_cancel(s);
+    r = vb_session_call(s, bytes("Main"), 4, NULL, 0);
+    CHECK(vb_result_status(r) == VB_STATUS_LIMIT);
+    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB5007"));
+    vb_result_free(&r);
+    state.cancel_target = s;
+    state.cancel_after = 3;
+    r = vb_session_call(s, bytes("Main"), 4, NULL, 0);
+    CHECK(vb_result_status(r) == VB_STATUS_LIMIT);
+    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB5007"));
+    CHECK(state.ping_count == 3);
+    vb_result_free(&r);
+    vb_session_close(&s);
+    CHECK(s == NULL && state.live_mask == 0u);
+}
+
 int main(int argc, char **argv) {
     if (argc != 7) {
         fprintf(stderr, "usage: %s hello.bas fibonacci.bas workbook.xlsm vbaProject.bin VbaProbes.bas rows\n", argv[0]);
@@ -1320,6 +1524,7 @@ int main(int argc, char **argv) {
     test_host_options_word();
     test_host_array_inputbox_and_office(files[2], files[3]);
     test_host_safety_regressions();
+    test_alpha_abi_features();
     for (int i = 0; i < 6; i++) {
         free(files[i].data);
     }

@@ -30,6 +30,8 @@ pub struct Limits {
     pub string_bytes: u64,
     /// Nested procedure calls. The default is 256.
     pub call_frames: u64,
+    /// Host requests during one call. The default is 1,000.
+    pub max_host_requests: u64,
 }
 
 /// Why a call failed.
@@ -62,13 +64,21 @@ impl Status {
     }
 }
 
-/// A failed call with its diagnostics.
+/// A failed call with its diagnostics and structured error metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
     /// The kind of failure.
     pub status: Status,
     /// Diagnostics, one per line. Empty when memory ran out.
     pub diagnostics: String,
+    /// Any `Debug.Print` output captured before the failure, when provided by the engine.
+    pub output: String,
+    /// Diagnostic code for the first error (for example, `"VB2001"` or `"VB4006"`).
+    pub error_code: Option<String>,
+    /// 1-based source line of the first error, when applicable.
+    pub error_line: Option<u32>,
+    /// Exact VBA `Err.Number` for uncaught runtime errors (`Status::VbaError`).
+    pub vba_error_number: Option<i32>,
 }
 
 impl fmt::Display for Failure {
@@ -189,6 +199,8 @@ pub enum HostValue {
     Array(Vec<HostValue>),
     /// VBA `Nothing`.
     Nothing,
+    /// Omitted optional `Variant` argument (`IsMissing`).
+    Missing,
 }
 
 /// Type libraries that can be attached to an [`Engine`] for host object models.
@@ -593,6 +605,11 @@ impl fmt::Debug for Session {
 }
 
 impl Session {
+    /// Requests cooperative cancellation of the current or next call on this session.
+    pub fn cancel(&self) {
+        self.handle.cancel();
+    }
+
     /// Runs a public procedure of a standard module, named `Proc` or `Module.Proc`.
     ///
     /// There is one argument for each parameter, at most 60, and each parameter must be `ByVal`.
