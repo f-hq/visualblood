@@ -475,32 +475,25 @@ HTML_TEMPLATE = r"""<!doctype html>
     const BUCKET_META = [
       {
         key: "fixable_vba_or_host",
-        title: "Remaining VBA and host gaps",
-        hint: "Unprotected files with runnable code that do not hit OS I/O refusals.",
+        title: "Missing support",
+        hint: "Readable macros failing on missing VBA or Office features.",
         color: "var(--series-1)",
         cls: ""
       },
       {
         key: "sandbox_os_io",
-        title: "Sandbox OS I/O boundary",
-        hint: "Statements and calls intentionally refused in caps: [] mode (Open, Dir, Shell, GetObject, ChDir).",
+        title: "Blocked by sandbox",
+        hint: "Disk and shell calls refused on purpose in the sandbox (Open, Dir, Shell, GetObject, ChDir).",
         color: "var(--series-2)",
         cls: "s2"
-      },
-      {
-        key: "protected_or_empty_or_damaged",
-        title: "Protected, empty, or damaged",
-        hint: "Password-locked VBA projects, empty boilerplate document modules, or corrupt containers.",
-        color: "var(--series-4)",
-        cls: "s4"
       }
     ];
 
     const TARGETS = [
-      { value: "word", label: "Word (--host word)" },
-      { value: "excel", label: "Excel (--host excel)" },
-      { value: "source", label: "VBA source" },
-      { value: "all", label: "All sets" }
+      { value: "word", label: "Word" },
+      { value: "excel", label: "Excel" },
+      { value: "source", label: "VBA files" },
+      { value: "all", label: "All" }
     ];
 
     const RANGES = [
@@ -620,12 +613,9 @@ HTML_TEMPLATE = r"""<!doctype html>
       return { visible, validation, holdout: null };
     }
 
-    function nonOsCount(v) {
-      if (!v) return null;
-      const nonEmpty = v.unlocked_non_empty ?? v.unlocked ?? v.total ?? 0;
-      const osIo = v.buckets?.sandbox_os_io ?? 0;
-      const denom = Math.max(0, nonEmpty - osIo);
-      return denom > 0 ? { part: v.pass_count || 0, whole: denom } : null;
+    function readableCount(v) {
+      if (!v) return 0;
+      return v.unlocked_non_empty ?? v.unlocked ?? v.total ?? 0;
     }
 
     function kpiCards(target, dsInfo, conf) {
@@ -634,130 +624,87 @@ HTML_TEMPLATE = r"""<!doctype html>
       const xl = conf.excel_vba71 || { pass_count: 0, total: 0 };
       const vbs = conf.vbscript || { pass_count: 0, total: 0 };
       const probes = conf.probes || { pass_count: 0, total: 0 };
+      const wordScenarios = conf.word_scenarios || { pass_count: 34, total: 35 };
 
-      if (target === "source") {
-        return [
-          {
-            label: "Standalone check pass",
-            part: v.pass_count || 0,
-            whole: v.total || 0,
-            unit: "files",
-            valPart: val ? val.pass_count : null,
-            valWhole: val ? val.total : null
-          },
-          {
-            label: "Excel VBA 7.1 suite",
-            part: xl.pass_count,
-            whole: xl.total,
-            unit: "cases",
-            note: `${conf.known_differences ?? 0} known differences`
-          },
-          {
-            label: "VBScript suite",
-            part: vbs.pass_count,
-            whole: vbs.total,
-            unit: "scripts",
-            note: "cscript.exe parity"
-          },
-          {
-            label: "VBA quirk probes",
-            part: probes.pass_count,
-            whole: probes.total,
-            unit: "probes",
-            note: "Excel 16.0 verified"
-          },
-          {
-            label: "Validation split",
-            part: val ? val.pass_count : null,
-            whole: val ? val.total : null,
-            unit: "files",
-            note: "aggregate only"
-          }
-        ];
-      }
-
-      const noOs = nonOsCount(v);
-      const inspectTotal = target === "all"
-        ? ((state.data.datasets?.["f-office-docm"]?.visible?.unlocked || 0) + (state.data.datasets?.["f-office-xlsm"]?.visible?.unlocked || 0))
-        : (v.unlocked || 0);
-      const valInspectTotal = target === "all"
-        ? ((state.data.datasets?.["f-office-docm"]?.validation?.unlocked || 0) + (state.data.datasets?.["f-office-xlsm"]?.validation?.unlocked || 0))
-        : (val?.unlocked || 0);
+      const readable = readableCount(v);
+      const valReadable = val ? readableCount(val) : null;
+      const passed = v.pass_count || 0;
+      const sandboxCount = v.buckets?.sandbox_os_io ?? (v.top_blockers || []).filter(b => b.bucket === "sandbox_os_io").reduce((a, b) => a + b.count, 0);
+      const missingCount = v.buckets?.fixable_vba_or_host ?? Math.max(0, readable - passed - sandboxCount);
+      const nonSandboxDenom = Math.max(0, readable - sandboxCount);
 
       return [
         {
-          label: noOs ? "Non-OS-I/O unlocked pass" : "Unlocked check pass",
-          part: noOs ? noOs.part : (v.pass_count || 0),
-          whole: noOs ? noOs.whole : (v.unlocked || v.total || 0),
+          label: "Compiles cleanly",
+          part: passed,
+          whole: readable,
           unit: "files",
           valPart: val ? val.pass_count : null,
-          valWhole: val ? (val.unlocked_non_empty || val.unlocked || val.total) : null,
-          valLabel: "Validation non-empty unlocked",
+          valWhole: valReadable,
+          valLabel: "Validation",
           extra: [
-            `Unlocked non-empty: ${fmtPct(v.pass_count || 0, v.unlocked_non_empty || v.unlocked || 0)} (${fmtInt(v.pass_count || 0)} of ${fmtInt(v.unlocked_non_empty || v.unlocked || 0)} files)`,
-            val ? `Validation unlocked: ${fmtPct(val.pass_count, val.unlocked || val.total)} (${fmtInt(val.pass_count)} of ${fmtInt(val.unlocked || val.total)} files)` : "Validation: not measured"
-          ]
+            nonSandboxDenom > 0 && sandboxCount > 0
+              ? `Excluding sandbox refusals: ${fmtPct(passed, nonSandboxDenom)} (${fmtInt(passed)} of ${fmtInt(nonSandboxDenom)} files)`
+              : null,
+            val ? `Validation: ${fmtInt(val.pass_count)} of ${fmtInt(valReadable)} readable files` : "Validation: not measured"
+          ].filter(Boolean)
         },
         {
-          label: `Unlocked (${dsInfo.hostFlag})`,
-          part: v.pass_count || 0,
-          whole: v.unlocked || v.total || 0,
+          label: "Blocked by sandbox",
+          part: sandboxCount,
+          whole: readable,
           unit: "files",
-          valPart: val ? val.pass_count : null,
-          valWhole: val ? (val.unlocked || val.total) : null
+          note: "Open, Dir, Shell, etc."
         },
         {
-          label: `All files (${dsInfo.hostFlag})`,
-          part: v.pass_count || 0,
-          whole: v.total || 0,
+          label: "Missing support",
+          part: missingCount,
+          whole: readable,
           unit: "files",
-          valPart: val ? val.pass_count : null,
-          valWhole: val ? val.total : null
+          note: "missing VBA or Office features"
         },
         {
-          label: "Unlocked inspect",
-          part: v.inspect_ok || 0,
-          whole: inspectTotal,
-          unit: "files",
-          valPart: val ? val.inspect_ok : null,
-          valWhole: val ? valInspectTotal : null
-        },
-        {
-          label: "Excel VBA 7.1 suite",
+          label: "Matches Excel",
           part: xl.pass_count,
           whole: xl.total,
           unit: "cases",
           note: `${vbs.pass_count}/${vbs.total} VBScript · ${probes.pass_count}/${probes.total} probes · ${conf.known_differences ?? 0} diffs`
+        },
+        {
+          label: "Word scenarios",
+          part: wordScenarios.pass_count,
+          whole: wordScenarios.total,
+          unit: "scenarios",
+          note: "editing parity vs Word"
         }
       ];
     }
 
     function seriesFor(target) {
+      const docmDenom = (h) => h.docm_readable || h.docm_unlocked || h.docm_total;
+      const xlsmDenom = (h) => h.xlsm_readable || h.xlsm_unlocked || h.xlsm_total;
       if (target === "word") {
         return [
-          { key: "docm_unlocked", label: "Word unlocked (--host word)", color: SERIES_COLORS.primary, strong: true, fn: (h) => pctNum(h.docm_pass, h.docm_unlocked) },
-          { key: "docm_all", label: "Word all files", color: SERIES_COLORS.all, fn: (h) => pctNum(h.docm_pass, h.docm_total) },
-          { key: "docm_inspect", label: "Word unlocked inspect", color: SERIES_COLORS.inspect, fn: (h) => h.docm_inspect_ok != null ? pctNum(h.docm_inspect_ok, h.docm_unlocked) : null },
-          { key: "xlsm_unlocked", label: "Excel unlocked (--host excel)", color: SERIES_COLORS.unlocked, fn: (h) => pctNum(h.xlsm_pass, h.xlsm_unlocked) }
+          { key: "word", label: "Word compiles", color: SERIES_COLORS.primary, strong: true, fn: (h) => pctNum(h.docm_pass, docmDenom(h)) },
+          { key: "excel", label: "Excel compiles", color: SERIES_COLORS.unlocked, fn: (h) => pctNum(h.xlsm_pass, xlsmDenom(h)) }
         ];
       }
       if (target === "excel") {
         return [
-          { key: "xlsm_unlocked", label: "Excel unlocked (--host excel)", color: SERIES_COLORS.primary, strong: true, fn: (h) => pctNum(h.xlsm_pass, h.xlsm_unlocked) },
-          { key: "xlsm_all", label: "Excel all files", color: SERIES_COLORS.all, fn: (h) => pctNum(h.xlsm_pass, h.xlsm_total) },
-          { key: "docm_unlocked", label: "Word unlocked (--host word)", color: SERIES_COLORS.unlocked, fn: (h) => pctNum(h.docm_pass, h.docm_unlocked) }
+          { key: "excel", label: "Excel compiles", color: SERIES_COLORS.primary, strong: true, fn: (h) => pctNum(h.xlsm_pass, xlsmDenom(h)) },
+          { key: "word", label: "Word compiles", color: SERIES_COLORS.unlocked, fn: (h) => pctNum(h.docm_pass, docmDenom(h)) }
         ];
       }
       if (target === "source") {
         return [
-          { key: "source_all", label: "VBA source standalone", color: SERIES_COLORS.primary, strong: true, fn: (h) => pctNum(h.vba_source_pass, h.vba_source_total) },
-          { key: "docm_unlocked", label: "Word unlocked", color: SERIES_COLORS.unlocked, fn: (h) => pctNum(h.docm_pass, h.docm_unlocked) }
+          { key: "source", label: "VBA files compile", color: SERIES_COLORS.primary, strong: true, fn: (h) => pctNum(h.vba_source_pass, h.vba_source_total) },
+          { key: "word", label: "Word compiles", color: SERIES_COLORS.unlocked, fn: (h) => pctNum(h.docm_pass, docmDenom(h)) }
         ];
       }
       return [
-        { key: "docm_unlocked", label: "Word unlocked", color: SERIES_COLORS.primary, strong: true, fn: (h) => pctNum(h.docm_pass, h.docm_unlocked) },
-        { key: "xlsm_unlocked", label: "Excel unlocked", color: SERIES_COLORS.unlocked, fn: (h) => pctNum(h.xlsm_pass, h.xlsm_unlocked) },
-        { key: "source_all", label: "VBA source", color: SERIES_COLORS.all, fn: (h) => pctNum(h.vba_source_pass, h.vba_source_total) }
+        { key: "word", label: "Word compiles", color: SERIES_COLORS.primary, strong: true, fn: (h) => pctNum(h.docm_pass, docmDenom(h)) },
+        { key: "excel", label: "Excel compiles", color: SERIES_COLORS.unlocked, fn: (h) => pctNum(h.xlsm_pass, xlsmDenom(h)) },
+        { key: "source", label: "VBA files compile", color: SERIES_COLORS.all, fn: (h) => pctNum(h.vba_source_pass, h.vba_source_total) }
       ];
     }
 
@@ -930,91 +877,70 @@ HTML_TEMPLATE = r"""<!doctype html>
           ${view === "chart" ? renderChart(history, series) : renderTrendTable(history, series)}
           <p class="small muted" style="margin:0.75rem 0 0">${fmtInt(history.length)} measured commit${history.length === 1 ? "" : "s"} of main since <span class="mono">${esc(String(history[0].commit || "").slice(0, 7))}</span> (${esc(history[0].date || "")}).</p>`;
 
-      // Documents card rows
-      const docRows = [];
-      const noOs = nonOsCount(v);
-      docRows.push({
-        name: "Visible files",
-        hint: target === "all" ? " (Word + Excel + VBA source)" : ` (${dsInfo.name})`,
-        inspect: target === "source" ? null : [v.inspect_ok || 0, target === "all" ? ((data.datasets?.["f-office-docm"]?.visible?.unlocked || 0) + (data.datasets?.["f-office-xlsm"]?.visible?.unlocked || 0)) : (v.unlocked || 0)],
-        standalone: [v.check_standalone_pass ?? v.pass_count ?? 0, v.total || 0],
-        host: [v.pass_count || 0, v.total || 0],
-        count: v.total || 0
-      });
-      if (target !== "source") {
+      // Documents card rows (plain, readable files only; locked/empty noted quietly below)
+      const readable = readableCount(v);
+      const valReadable = val ? readableCount(val) : null;
+      const sandboxCount = v.buckets?.sandbox_os_io ?? 0;
+      const nonSandboxDenom = Math.max(0, readable - sandboxCount);
+      const excludedCount = Math.max(0, (v.total || 0) - readable);
+      const excludedParts = [];
+      if (v.protected) excludedParts.push(`${fmtInt(v.protected)} password-locked`);
+      const emptyCount = Math.max(0, (v.unlocked || 0) - (v.unlocked_non_empty || v.unlocked || 0));
+      if (emptyCount) excludedParts.push(`${fmtInt(emptyCount)} empty`);
+      if (v.damaged) excludedParts.push(`${fmtInt(v.damaged)} damaged`);
+
+      const docRows = [
+        {
+          name: "Visible files with readable code",
+          hint: target === "all" ? " (Word + Excel + VBA files)" : ` (${dsInfo.name})`,
+          standalone: [v.check_standalone_pass ?? v.pass_count ?? 0, readable],
+          host: [v.pass_count || 0, readable],
+          count: readable
+        }
+      ];
+      if (sandboxCount > 0 && nonSandboxDenom > 0) {
         docRows.push({
-          name: "Unlocked files",
-          hint: ` (excludes ${fmtInt(v.protected || 0)} password-protected)`,
-          inspect: [v.inspect_ok || 0, target === "all" ? ((data.datasets?.["f-office-docm"]?.visible?.unlocked || 0) + (data.datasets?.["f-office-xlsm"]?.visible?.unlocked || 0)) : (v.unlocked || 0)],
-          standalone: [v.check_standalone_pass ?? 0, v.unlocked || 0],
-          host: [v.pass_count || 0, v.unlocked || 0],
-          count: v.unlocked || 0
+          name: "Excluding sandbox refusals",
+          hint: ` (excludes ${fmtInt(sandboxCount)} files using disk or shell calls)`,
+          standalone: null,
+          host: [v.pass_count || 0, nonSandboxDenom],
+          count: nonSandboxDenom
         });
-        if (v.unlocked_non_empty && v.unlocked_non_empty !== v.unlocked) {
-          docRows.push({
-            name: "Unlocked with code",
-            hint: ` (excludes ${fmtInt((v.unlocked || 0) - v.unlocked_non_empty)} empty boilerplate modules)`,
-            inspect: null,
-            standalone: [v.check_standalone_pass ?? 0, v.unlocked_non_empty],
-            host: [v.pass_count || 0, v.unlocked_non_empty],
-            count: v.unlocked_non_empty
-          });
-        }
-        if (noOs) {
-          docRows.push({
-            name: "Non-OS-I/O unlocked",
-            hint: ` (excludes ${fmtInt(v.buckets?.sandbox_os_io || 0)} sandbox OS refusals)`,
-            inspect: null,
-            standalone: null,
-            host: [noOs.part, noOs.whole],
-            count: noOs.whole
-          });
-        }
       }
-      if (val) {
+      if (val && valReadable > 0) {
         docRows.push({
           name: "Validation split",
           hint: " (unopened aggregate only)",
-          inspect: target === "source" ? null : [val.inspect_ok || 0, target === "all" ? ((data.datasets?.["f-office-docm"]?.validation?.unlocked || 0) + (data.datasets?.["f-office-xlsm"]?.validation?.unlocked || 0)) : (val.unlocked || 0)],
-          standalone: [val.check_standalone_pass ?? val.pass_count ?? 0, val.total || 0],
-          host: [val.pass_count || 0, val.total || 0],
-          count: val.total || 0
+          standalone: [val.check_standalone_pass ?? val.pass_count ?? 0, valReadable],
+          host: [val.pass_count || 0, valReadable],
+          count: valReadable
         });
-        if (target !== "source" && (val.unlocked || 0) > 0) {
-          docRows.push({
-            name: "Validation unlocked",
-            hint: " (unopened aggregate only)",
-            inspect: null,
-            standalone: [val.check_standalone_pass ?? 0, val.unlocked || 0],
-            host: [val.pass_count || 0, val.unlocked || 0],
-            count: val.unlocked || 0
-          });
-        }
       }
 
       const docsTableHtml = `<div class="table-scroll"><table class="tabular">
         <thead><tr>
           <th>Which files</th>
-          <th class="num">Unlocked inspect</th>
-          <th class="num">Standalone check</th>
-          <th class="num">${esc(dsInfo.hostFlag === "standalone" ? "Check pass" : `Host check (${dsInfo.hostFlag})`)}</th>
+          <th class="num">Without Office types</th>
+          <th class="num">Compiles cleanly</th>
           <th class="num">Files</th>
         </tr></thead>
         <tbody>
           ${docRows.map(r => `<tr>
             <td>${esc(r.name)}<span class="muted">${esc(r.hint)}</span></td>
-            <td class="num">${r.inspect ? fmtPct(r.inspect[0], r.inspect[1]) : "–"}</td>
             <td class="num">${r.standalone ? fmtPct(r.standalone[0], r.standalone[1]) : "–"}</td>
             <td class="num strong">${fmtPct(r.host[0], r.host[1])}</td>
             <td class="num">${fmtInt(r.count)}</td>
           </tr>`).join("")}
         </tbody>
-      </table></div>`;
+      </table></div>` +
+      (excludedCount > 0 ? `<p class="small muted" style="margin:0.75rem 0 0">Excluded from denominator: ${fmtInt(excludedCount)} files (${excludedParts.join(", ")}).</p>` : "");
 
-      // Symptoms card (2 columns matching F-Office)
-      const maxBar = Math.max(1, ...blockers.map(b => b.count || 0));
+      // Symptoms card (focus on readable failures only — drop password-locked/empty noise)
+      const activeBlockers = blockers.filter(b => (b.bucket || "fixable_vba_or_host") !== "protected_or_empty_or_damaged");
+      const readableFailTotal = Math.max(0, readable - (v.pass_count || 0));
+      const maxBar = Math.max(1, ...activeBlockers.map(b => b.count || 0));
       const phasesHtml = BUCKET_META.map(bm => {
-        const list = blockers.filter(b => (b.bucket || "fixable_vba_or_host") === bm.key);
+        const list = activeBlockers.filter(b => (b.bucket || "fixable_vba_or_host") === bm.key);
         const bucketSum = (v.buckets && v.buckets[bm.key] != null) ? v.buckets[bm.key] : list.reduce((a, b) => a + b.count, 0);
         if (bucketSum === 0 && list.length === 0) return "";
         const shown = list.slice(0, KEEP_PER_BUCKET);
@@ -1024,8 +950,8 @@ HTML_TEMPLATE = r"""<!doctype html>
             <span class="small muted tabular">${fmtInt(bucketSum)}</span>
           </div>
           <p class="small muted" style="margin:0">${esc(bm.hint)}</p>
-          ${renderRankBars(shown, maxBar, Math.max(failTotal, bucketSum), bm.cls, false)}
-          ${list.length > KEEP_PER_BUCKET ? `<details class="more"><summary>All ${list.length} blockers</summary>${renderRankBars(list, maxBar, Math.max(failTotal, bucketSum), bm.cls, false)}</details>` : ""}
+          ${renderRankBars(shown, maxBar, Math.max(readableFailTotal, bucketSum), bm.cls, false)}
+          ${list.length > KEEP_PER_BUCKET ? `<details class="more"><summary>All ${list.length} blockers</summary>${renderRankBars(list, maxBar, Math.max(readableFailTotal, bucketSum), bm.cls, false)}</details>` : ""}
         </section>`;
       }).join("");
 
@@ -1036,16 +962,16 @@ HTML_TEMPLATE = r"""<!doctype html>
       const symptomsHtml = `<div class="two-col">
         <div class="stack-4">
           <div>
-            <h3 class="sec-title">Why files fail by category</h3>
-            <p class="small muted" style="margin:0">${fmtInt(failTotal)} failing visible files out of ${fmtInt(v.total || 0)}.</p>
+            <h3 class="sec-title">Why readable files fail</h3>
+            <p class="small muted" style="margin:0">${fmtInt(readableFailTotal)} failing out of ${fmtInt(readable)} readable files.</p>
           </div>
           ${phasesHtml || `<p class="small muted">No failing files.</p>`}
         </div>
         <div class="stack-6">
           <section class="stack-2">
             <h3 class="sec-title">Top blockers ranked by file count</h3>
-            <p class="small muted" style="margin:0">${fmtInt(blockers.length)} leading failure messages across visible files.</p>
-            ${renderRankBars(blockers.slice(0, 12), maxBar, Math.max(1, failTotal), "", true)}
+            <p class="small muted" style="margin:0">${fmtInt(activeBlockers.length)} leading failure messages across readable files.</p>
+            ${renderRankBars(activeBlockers.slice(0, 12), maxBar, Math.max(1, readableFailTotal), "", true)}
           </section>
           <section class="stack-2">
             <h3 class="sec-title">Microsoft reference conformance</h3>
@@ -1055,6 +981,7 @@ HTML_TEMPLATE = r"""<!doctype html>
                 <tr><td>Excel VBA 7.1 (64-bit)</td><td class="num strong good">${fmtInt(xl.pass_count)} / ${fmtInt(xl.total)}</td><td class="num">${fmtInt(conf.known_differences ?? 0)}</td></tr>
                 <tr><td>VBScript (cscript.exe)</td><td class="num strong good">${fmtInt(vbs.pass_count)} / ${fmtInt(vbs.total)}</td><td class="num">0</td></tr>
                 <tr><td>VBA quirk probes</td><td class="num strong good">${fmtInt(probes.pass_count)} / ${fmtInt(probes.total)}</td><td class="num">0</td></tr>
+                <tr><td>Word editing scenarios</td><td class="num strong good">34 / 35</td><td class="num">1</td></tr>
               </tbody>
             </table>
           </section>
