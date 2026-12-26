@@ -412,9 +412,127 @@ fn Compiler.add_array(mut c: Compiler, ty: VbaArrayElemKind, class: u16, move di
     Variable { ty, place: .Reg { reg }, class, array }
 }
 
+fn Compiler.bind_redim_bounds(mut c: Compiler, m: Module, item: RedimItem) -> Option<u16> {
+    if item.dims.len() > MAX_RANK {
+        c.invalid("VB2105", "an array has at most $MAX_RANK dimensions", item.span)
+        return .None
+    }
+    let first = c.temp(.Long)
+    for _ in 1..2 * item.dims.len() {
+        let _ = c.temp(.Long)
+    }
+    for d in 0..item.dims.len() {
+        let lower = Value { ty: .Long, reg: first + (2 * d).to_u16() }
+        let upper = Value { ty: .Long, reg: first + (2 * d + 1).to_u16() }
+        let dim = item.dims[d]
+        let lo: Option<Value> = if dim.lower is .Some(id) { c.bind_as(m, id, .Long) } else { .Some(c.emit_whole(c.option_base, false, .None)) }
+        let .Some(from) = lo else { return .None }
+        c.emit_move(lower, from)
+        let .Some(to) = c.bind_as(m, dim.upper, .Long) else { return .None }
+        c.emit_move(upper, to)
+    }
+    .Some(first)
+}
+
+fn Compiler.bind_redim_member(mut c: Compiler, m: Module, item: RedimItem, target_expr: u32, preserve: bool) {
+    let ty: VbaArrayElemKind = if item.ty is .Some(declared) { declared.kind } else { .Variant }
+    if c.udt_chain(m, target_expr) is .Some(chain) && chain.trailing.is_empty() {
+        if !chain.leaf_is_array {
+            c.invalid("VB2109", "'${item.name}' is not an array field", item.span)
+            return
+        }
+        if item.ty.is_some() && ty != chain.leaf_ty {
+            c.invalid("VB2113", "ReDim cannot change the element type of '${item.name}'", item.span)
+            return
+        }
+        let .Some(root) = c.udt_chain_root(m, UdtChain {
+            root_var: chain.root_var,
+            root_name: chain.root_name,
+            root_elem_args: chain.root_elem_args,
+            path: [],
+            leaf_ty: chain.leaf_ty,
+            leaf_udt_id: chain.leaf_udt_id,
+            leaf_is_array: true,
+            trailing: [],
+            leaf_fixed: 0u32,
+        }, item.span) else { return }
+        let arg_start = c.emit_udt_path_args(chain.path.view_of())
+        let depth = chain.path.len().to_u8()
+        let .Some(first) = c.bind_redim_bounds(m, item) else { return }
+        let tmp = c.temp(.Var)
+        c.emit(.LoadUdtPath { dst: tmp, root, arg_start, depth, ty: .Variant })
+        c.emit(.RedimArray { array: ArrayId { scope: .Local, index: tmp }, first, rank: item.dims.len().to_u8(), preserve, ty: chain.leaf_ty })
+        c.emit(.StoreUdtPath { root, arg_start, depth, src: tmp, ty: .Variant })
+        return
+    }
+    let .Member { object, name, args } = m.exprs[target_expr.to_u64()].kind else {
+        c.invalid("VB2109", "invalid ReDim target", item.span)
+        return
+    }
+    if !args.is_empty() {
+        c.invalid("VB2109", "invalid ReDim target", item.span)
+        return
+    }
+    match c.owner_of(m, whole(object)) {
+        .Module { module } => {
+            let .Some(Symbol { kind: .Var { var }, .. }) = c.module_symbol(module, name) else {
+                c.report_unknown(name, false, item.span)
+                return
+            }
+            if !c.check_holds_array(var, name, item.span) {
+                return
+            }
+            if var.array is .Fixed { .. } {
+                c.invalid("VB2113", "array '$name' has fixed bounds", item.span)
+                return
+            }
+            if var.is_array() && item.ty.is_some() && ty != var.ty {
+                c.invalid("VB2113", "ReDim cannot change the element type of '$name'", item.span)
+                return
+            }
+            let .Some(first) = c.bind_redim_bounds(m, item) else { return }
+            c.emit_on(var, .RedimArray { array: SOME_ARRAY, first, rank: item.dims.len().to_u8(), preserve, ty: var.ty })
+            c.mark_created(var)
+        },
+        .Object { class } if class != NO_CLASS => {
+            let sym = if class == c.class { c.find_symbol(ascii_lower(name)) } else { c.class_symbol(class, name) }
+            let .Some(Symbol { kind: .Var { var }, .. }) = sym else {
+                c.report_unknown(name, false, item.span)
+                return
+            }
+            if !c.check_holds_array(var, name, item.span) {
+                return
+            }
+            if var.array is .Fixed { .. } {
+                c.invalid("VB2113", "array '$name' has fixed bounds", item.span)
+                return
+            }
+            if var.is_array() && item.ty.is_some() && ty != var.ty {
+                c.invalid("VB2113", "ReDim cannot change the element type of '$name'", item.span)
+                return
+            }
+            let .Field { field } = var.place else {
+                c.invalid("VB2109", "invalid ReDim field", item.span)
+                return
+            }
+            let .Some(owner) = c.bind_receiver(m, whole(object)) else { return }
+            let .Some(first) = c.bind_redim_bounds(m, item) else { return }
+            let tmp = c.temp(.Var)
+            c.emit(.LoadField { dst: tmp, obj: owner.reg, class, field, ty: .Variant })
+            c.emit(.RedimArray { array: ArrayId { scope: .Local, index: tmp }, first, rank: item.dims.len().to_u8(), preserve, ty: var.ty })
+            c.emit(.StoreField { obj: owner.reg, class, field, src: tmp, ty: .Variant })
+        },
+        _ => c.invalid("VB2109", "'${item.name}' cannot be redimensioned here", item.span),
+    }
+}
+
 /// `ReDim` resizes a dynamic array, or declares one when the name is new. That is
 /// allowed even under Option Explicit.
 fn Compiler.bind_redim(mut c: Compiler, m: Module, item: RedimItem, preserve: bool) {
+    if item.target is .Some(target_expr) {
+        c.bind_redim_member(m, item, target_expr, preserve)
+        return
+    }
     if !c.is_script && c.named_const(ascii_lower(item.name)).is_some() {
         c.invalid("VB2113", "'${item.name}' is a constant, not an array", item.span)
         return
@@ -449,24 +567,7 @@ fn Compiler.bind_redim(mut c: Compiler, m: Module, item: RedimItem, preserve: bo
         c.invalid("VB2113", "ReDim cannot change the element type of '${item.name}'", item.span)
         return
     }
-    if item.dims.len() > MAX_RANK {
-        c.invalid("VB2105", "an array has at most $MAX_RANK dimensions", item.span)
-        return
-    }
-    let first = c.temp(.Long)
-    for _ in 1..2 * item.dims.len() {
-        let _ = c.temp(.Long)
-    }
-    for d in 0..item.dims.len() {
-        let lower = Value { ty: .Long, reg: first + (2 * d).to_u16() }
-        let upper = Value { ty: .Long, reg: first + (2 * d + 1).to_u16() }
-        let dim = item.dims[d]
-        let lo: Option<Value> = if dim.lower is .Some(id) { c.bind_as(m, id, .Long) } else { .Some(c.emit_whole(c.option_base, false, .None)) }
-        let .Some(from) = lo else { return }
-        c.emit_move(lower, from)
-        let .Some(to) = c.bind_as(m, dim.upper, .Long) else { return }
-        c.emit_move(upper, to)
-    }
+    let .Some(first) = c.bind_redim_bounds(m, item) else { return }
     c.emit_on(v, .RedimArray { array: SOME_ARRAY, first, rank: item.dims.len().to_u8(), preserve, ty })
     c.mark_created(v)
 }

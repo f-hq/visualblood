@@ -1,0 +1,133 @@
+/// Tests for Lane B19: ReDim/Preserve on member & With fields, Err.Raise mixed named args,
+/// Input(n, #f)/Input$(n, #f), VBA submodule qualifiers, stepped hosted events, and tail polish.
+namespace engine
+
+priv fn b19_run(src: str) -> str {
+    let .Ok(vp) = compile_buffer("b19.bas", std.bytes.of_str(src), Profile.default(), Limits.default()) else {
+        return "compile_err"
+    }
+    match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => output,
+        .Failed { diagnostics, .. } => if diagnostics.is_empty() { "fail" } else { diagnostics[0].code.clone() },
+    }
+}
+
+test "b19: ReDim and ReDim Preserve on UDT fields, class fields, and With blocks" {
+    let udt_src = "Type State\n  output() As Long\n  iParamTypes() As String\nEnd Type\nSub Main()\n  Dim st As State, n As Long\n  n = 3\n  ReDim st.output(0 To n - 1)\n  st.output(0) = 10: st.output(1) = 20\n  ReDim Preserve st.output(0 To n)\n  st.output(3) = 40\n  With st\n    ReDim .iParamTypes(0 To 1)\n    .iParamTypes(1) = \"ok\"\n  End With\n  Debug.Print st.output(0) & \"|\" & st.output(1) & \"|\" & st.output(3) & \"|\" & st.iParamTypes(1)\nEnd Sub\n"
+    assert b19_run(udt_src) == "10|20|40|ok\n"
+
+    let cls = "Private Words() As String\nPublic RowCount As Long\nPublic Function Run() As String\n  ReDim Me.Words(1 To Me.RowCount)\n  Words(1) = \"hi\"\n  ReDim Preserve Me.Words(1 To 3)\n  Words(3) = \"bye\"\n  Run = Words(1) & \"|\" & Words(3)\nEnd Function\n"
+    let mod1 = "Public Items() As Long\n"
+    let main = "Sub Main()\n  Dim list As New WordList\n  list.RowCount = 2\n  ReDim Mod1.Items(1 To 2)\n  Mod1.Items(2) = 7\n  Debug.Print list.Run() & \"|\" & Mod1.Items(2)\nEnd Sub\n"
+    let mods = [
+        ModuleSource { label: "WordList.cls", kind: .Class, bytes: std.bytes.of_str(cls) },
+        ModuleSource { label: "Mod1.bas", kind: .Standard, bytes: std.bytes.of_str(mod1) },
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main) },
+    ]
+    let .Ok(vp) = compile_project(mods, Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => assert output == "hi|bye|7\n",
+        .Failed { .. } => assert false,
+    }
+}
+
+test "b19: Err.Raise accepts mixed leading positional and named arguments" {
+    let src = "Sub Main()\n  On Error Resume Next\n  Err.Raise 1005, Description:=\"mixed\", HelpFile:=\"h.chm\", HelpContext:=7\n  Debug.Print Err.Number & \"|\" & Err.Description & \"|\" & Err.HelpFile & \"|\" & Err.HelpContext\n  Err.Clear\n  Call Err.Raise(Context:=9, Number:=1006, Source:=\"src\")\n  Debug.Print Err.Number & \"|\" & Err.Source & \"|\" & Err.HelpContext\nEnd Sub\n"
+    assert b19_run(src) == "1005|mixed|h.chm|7\n1006|src|9\n"
+}
+
+test "b19: Input(n, #f) and Input$(n, #f) report FileSystem capability and stop with VB4001" {
+    let src = "Sub Main()\n  Dim f As Long, s\n  f = 1\n  s = Input(5, #1)\n  s = Input$(LOF(f), #f)\nEnd Sub\n"
+    let .Ok(vp) = compile_buffer("inp.bas", std.bytes.of_str(src), Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    let info = program_info(vp)
+    let saw_input = false
+    for c in info.capabilities {
+        if c.kind == .FileSystem && c.detail == "Input" {
+            saw_input = true
+        }
+    }
+    assert saw_input
+    assert b19_run("Sub Main()\n  On Error Resume Next\n  Dim s\n  s = Input$(1, #1)\nEnd Sub\n") == "VB4001"
+}
+
+test "b19: standard VBA library submodule qualifiers, duplicate Option Explicit, and Erase arr()" {
+    let src = "Option Explicit\nOption Explicit\nSub Main()\n  Dim a() As Long\n  ReDim a(1 To 2)\n  a(1) = 9\n  Erase a()\n  Debug.Print Strings.Mid(\"abcd\", 2, 2) & \"|\" & VBA.Strings.Replace$(\"xy\", \"y\", \"Z\") & \"|\" & Conversion.CStr(Math.Sqr(9)) & \"|\" & Interaction.IIf(Information.IsNull(Null), \"yes\", \"no\")\nEnd Sub\n"
+    assert b19_run(src) == "bc|xZ|3|yes\n"
+}
+
+@derive(Copy)
+priv struct B19Host {
+    session_id: u64,
+    doc_h: HostHandle,
+    live: i32,
+}
+
+impl Host for B19Host {
+    fn host_session_id(b: Self) -> u64 {
+        b.session_id
+    }
+    fn host_roots(b: Self) -> Vec<str> {
+        ["ThisDocument", "ActiveDocument"]
+    }
+    fn resolve_root(mut b: Self, name: str) -> Result<HostHandle, HostError> {
+        b.live = b.live + 1
+        .Ok(b.doc_h)
+    }
+    fn invoke(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, args: [HostValue]) -> Result<HostValue, HostError> {
+        if ascii_eq_ignore_case(member, "title") {
+            return .Ok(.Str("Stepped.docm"))
+        }
+        .Err(.UnknownMember { name: member.clone() })
+    }
+    fn invoke_named(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, positional: [HostValue], named: [HostNamedArg]) -> Result<HostValue, HostError> {
+        .Err(.InvalidArgs { message: "unused" })
+    }
+    fn release(mut b: Self, handle: HostHandle) {
+        b.live = b.live - 1
+    }
+}
+
+test "b19: stepped hosted event handlers can call host objects and update ByRef args" {
+    let word = TypeLibrary.from_compact(TypeLibSpec {
+        name: "Word",
+        types: "Document",
+        globals: "ActiveDocument:Document",
+    })
+    let profile = Profile { type_libraries: [word], ..Profile.default() }
+    let doc_src = "Attribute VB_Name = \"ThisDocument\"\nAttribute VB_PredeclaredId = True\nPrivate Sub Document_BeforeSave(ByVal SaveAsUI As Boolean, ByRef Cancel As Boolean)\n  Debug.Print ActiveDocument.Title\n  Cancel = True\nEnd Sub\n"
+    let mods = [
+        ModuleSource {
+            label: "ThisDocument.cls",
+            kind: .Class,
+            bytes: std.bytes.of_str(doc_src),
+            is_document: true,
+            host_type: "Word.Document",
+        },
+    ]
+    let .Ok(vp) = compile_project_for_host(mods, ["ThisDocument", "ActiveDocument"], profile, Limits.default()) else {
+        assert false
+        return
+    }
+    let doc_h = HostHandle { session_id: 11, object_id: 1u32, generation: 1u32 }
+    let host = B19Host { session_id: 11, doc_h, live: 0 }
+    let .Ok(hs) = Session.open_with_host(move vp, Limits.default(), move host) else {
+        assert false
+        return
+    }
+    let ev = hs.raise_event(doc_h, "BeforeSave", [.Bool(false), .Bool(false)])
+    assert ev.handlers_run == 1
+    assert ev.updated_args[1] == .Bool(true)
+    match ev.outcome {
+        .Completed { output, .. } => assert output == "Stepped.docm\n",
+        .Failed { .. } => assert false,
+    }
+    let (report, done_host) = hs.close()
+    assert done_host.live == 0
+    assert report.live_objects == 0
+}

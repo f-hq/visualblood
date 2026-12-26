@@ -130,53 +130,16 @@ pub fn HostSession.has_listener<H: Host>(mut s: HostSession<H>, source: HostHand
 /// and drives any host requests made by the handlers.
 pub fn HostSession.raise_event<H: Host>(mut s: HostSession<H>, source: HostHandle, event_name: str, move args: Vec<HostValue>) -> EventResult {
     s.ensure_doc_hosts()
-    let listeners = s.session.collect_host_listeners(source, event_name)
-    if listeners.is_empty() {
-        return EventResult {
-            outcome: .Completed { output: "", value: .None },
-            updated_args: move args,
-            handlers_run: 0,
-        }
+    let state = match s.session.begin_host_event(source, event_name, move args) {
+        .Ok(st) => move st,
+        .Err(res) => return move res,
     }
-    if s.session.has_ended {
-        return EventResult {
-            outcome: project_failure(s.session.program.program, .PolicyStop, .Run, "VB5005", "the session has ended after an earlier stop"),
-            updated_args: move args,
-            handlers_run: 0,
-        }
-    }
-    let cell_opt = s.session.open_event_cells(args.view_of())
-    let cell_ref = match cell_opt {
-        .Ok(r) => r,
-        .Err(outcome) => return EventResult { outcome, updated_args: move args, handlers_run: 0 },
-    }
-    let cell_idx = cell_ref.index.to_u64()
-    let handlers_run: u64 = 0
-    let all_output = ""
-    let failed: Option<RunOutcome> = .None
-    for (listener_ref, proc_id) in listeners {
-        if s.session.begin_event_handler(listener_ref, proc_id, cell_ref) is .Err(outcome) {
-            failed = .Some(move outcome)
-            break
-        }
+    loop {
         let outcome = s.drive_host_loop()
-        handlers_run = handlers_run + 1
-        match outcome {
-            .Completed { output, .. } => all_output.push(output),
-            .Failed { .. } => {
-                failed = .Some(move outcome)
-                break
-            },
+        match s.session.next_host_event(move state, move outcome) {
+            .Ok(next_state) => state = move next_state,
+            .Err(res) => return move res,
         }
-    }
-    let updated = s.session.close_event_cells(cell_idx)
-    match failed {
-        .Some(outcome) => EventResult { outcome, updated_args: move updated, handlers_run },
-        .None => EventResult {
-            outcome: .Completed { output: move all_output, value: .None },
-            updated_args: move updated,
-            handlers_run,
-        },
     }
 }
 

@@ -13,6 +13,9 @@ struct ObjectType {
 
 priv const UNTYPED: ObjectType = ObjectType { ty: .Variant, class: NO_CLASS }
 
+/// Standard VBA library modules that qualify built-in functions (`Strings.Mid`, `DateTime.Now`, etc.).
+priv const VBA_SUBMODULES: str = " conversion datetime filesystem information interaction math strings "
+
 /// What stands in front of a dot.
 @derive(Copy, Eq, Show)
 enum Owner {
@@ -146,7 +149,7 @@ priv fn Compiler.receiver_type(c: Compiler, m: Module, r: Receiver) -> ObjectTyp
 }
 
 /// Evaluates a receiver other than `Own`.
-priv fn Compiler.bind_receiver(mut c: Compiler, m: Module, r: Receiver) -> Option<Value> {
+fn Compiler.bind_receiver(mut c: Compiler, m: Module, r: Receiver) -> Option<Value> {
     match r {
         .Own => .None,
         .Expr { id, is_bare } => if is_bare { c.bind_bare(m, id) } else { c.bind_expr(m, id, .None) },
@@ -209,6 +212,9 @@ fn Compiler.owner_of(c: Compiler, m: Module, r: Receiver) -> Owner {
                 return .Module { module }
             }
             if ascii_eq_ignore_case(name, "vba") && !c.is_script && !c.is_procedure("vba") {
+                return .Library
+            }
+            if !c.is_script && word_in(VBA_SUBMODULES, ascii_lower(name)) && !c.is_procedure(ascii_lower(name)) {
                 return .Library
             }
             if !c.is_script && c.profile.has_typelib(name) {
@@ -640,9 +646,14 @@ fn Compiler.bind_member(
             }
         }
     }
-    if needs_value && args.is_empty() && m.exprs[object.to_u64()].kind is .Member { object: inner, name: enum_name, args: inner_args } {
+    if m.exprs[object.to_u64()].kind is .Member { object: inner, name: enum_name, args: inner_args } {
         if inner_args.is_empty() && m.exprs[inner.to_u64()].kind is .Name { name: lib_name } {
-            if c.find_variable(lib_name).is_none() && c.find_module(lib_name).is_none() {
+            if !c.is_script && ascii_eq_ignore_case(lib_name, "vba") && word_in(VBA_SUBMODULES, ascii_lower(enum_name))
+                && c.find_variable(lib_name).is_none() && c.find_module(lib_name).is_none()
+            {
+                return c.bind_member_of(m, .Expr { id: inner, is_bare: false }, name, args.view_of(), needs_value, want, span)
+            }
+            if needs_value && args.is_empty() && c.find_variable(lib_name).is_none() && c.find_module(lib_name).is_none() {
                 if c.profile.find_typelib_lib_enum_const(lib_name, enum_name, name) is .Some(val) {
                     return c.emit_const(.Long(val), want)
                 }

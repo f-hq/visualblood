@@ -265,6 +265,103 @@ fn Session.close_event_cells(mut s: Session, cell_idx: u64) -> Vec<HostValue> {
     updated
 }
 
+/// State for stepped hosted event execution (`begin_host_event` / `next_host_event` / `finish_host_event`).
+pub struct EventRunState {
+    priv listeners: Vec<(ObjRef, u32)>,
+    priv next_idx: u64,
+    priv cell_ref: ObjRef,
+    priv handlers_run: u64,
+    priv output: str,
+    priv failed: Option<RunOutcome>,
+}
+
+/// Starts a stepped hosted event dispatch. Pair with `step_host_call` and
+/// `next_host_event` (or `finish_host_event`) so handlers can make host calls.
+pub fn Session.begin_host_event(mut s: Session, source: HostHandle, event_name: str, move args: Vec<HostValue>) -> Result<EventRunState, EventResult> {
+    let listeners = s.collect_host_listeners(source, event_name)
+    if listeners.is_empty() {
+        return .Err(EventResult {
+            outcome: .Completed { output: "", value: .None },
+            updated_args: move args,
+            handlers_run: 0,
+        })
+    }
+    if s.has_ended {
+        return .Err(EventResult {
+            outcome: project_failure(s.program.program, .PolicyStop, .Run, "VB5005", "the session has ended after an earlier stop"),
+            updated_args: move args,
+            handlers_run: 0,
+        })
+    }
+    let cell_ref = match s.open_event_cells(args.view_of()) {
+        .Ok(r) => r,
+        .Err(outcome) => return .Err(EventResult { outcome, updated_args: move args, handlers_run: 0 }),
+    }
+    let first = listeners[0]
+    if s.begin_event_handler(first.0, first.1, cell_ref) is .Err(outcome) {
+        let updated = s.close_event_cells(cell_ref.index.to_u64())
+        return .Err(EventResult { outcome, updated_args: move updated, handlers_run: 1 })
+    }
+    .Ok(EventRunState {
+        listeners: move listeners,
+        next_idx: 1,
+        cell_ref,
+        handlers_run: 0,
+        output: "",
+        failed: .None,
+    })
+}
+
+/// Records the outcome of the active event handler and either starts the next matching
+/// listener (`.Ok(state)`) or closes the shared cells and returns `.Err(EventResult)`.
+pub fn Session.next_host_event(mut s: Session, move state: EventRunState, move last_outcome: RunOutcome) -> Result<EventRunState, EventResult> {
+    state.handlers_run = state.handlers_run + 1
+    match last_outcome {
+        .Completed { output, .. } => state.output.push(output),
+        .Failed { .. } => {
+            state.failed = .Some(move last_outcome)
+        },
+    }
+    if state.failed.is_none() && state.next_idx < state.listeners.len() {
+        let next = state.listeners[state.next_idx]
+        state.next_idx = state.next_idx + 1
+        if s.begin_event_handler(next.0, next.1, state.cell_ref) is .Err(outcome) {
+            state.failed = .Some(move outcome)
+        } else {
+            return .Ok(move state)
+        }
+    }
+    let updated = s.close_event_cells(state.cell_ref.index.to_u64())
+    match state.failed {
+        .Some(outcome) => .Err(EventResult { outcome, updated_args: move updated, handlers_run: state.handlers_run }),
+        .None => .Err(EventResult {
+            outcome: .Completed { output: move state.output, value: .None },
+            updated_args: move updated,
+            handlers_run: state.handlers_run,
+        }),
+    }
+}
+
+/// Finalizes a stepped hosted event dispatch immediately after the active handler finishes.
+pub fn Session.finish_host_event(mut s: Session, move state: EventRunState, move last_outcome: RunOutcome) -> EventResult {
+    state.handlers_run = state.handlers_run + 1
+    match last_outcome {
+        .Completed { output, .. } => state.output.push(output),
+        .Failed { .. } => {
+            state.failed = .Some(move last_outcome)
+        },
+    }
+    let updated = s.close_event_cells(state.cell_ref.index.to_u64())
+    match state.failed {
+        .Some(outcome) => EventResult { outcome, updated_args: move updated, handlers_run: state.handlers_run },
+        .None => EventResult {
+            outcome: .Completed { output: move state.output, value: .None },
+            updated_args: move updated,
+            handlers_run: state.handlers_run,
+        },
+    }
+}
+
 /// Dispatches `event_name` on `source` across matching listeners using shared `ByRef` cells.
 pub fn Session.raise_event(mut s: Session, source: HostHandle, event_name: str, move args: Vec<HostValue>) -> EventResult {
     let listeners = s.collect_host_listeners(source, event_name)

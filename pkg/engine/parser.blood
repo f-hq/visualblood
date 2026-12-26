@@ -760,7 +760,13 @@ fn Parser.parse_word_operand(mut p: Parser) -> Option<u32> {
     let .Some(name) = p.parse_function_name() else { return .None }
     let result: Option<u32> = if p.kind() == .LParen {
         let args: Vec<u32> = []
-        if !p.parse_paren_args(mut args) {
+        let allow_hash = !p.profile.is_script() && (ascii_eq_ignore_case(name, "input") || ascii_eq_ignore_case(name, "input$"))
+        let ok = if allow_hash {
+            p.parse_input_paren_args(mut args)
+        } else {
+            p.parse_paren_args(mut args)
+        }
+        if !ok {
             return .None
         }
         let height = p.tallest(args.view_of())
@@ -882,6 +888,25 @@ fn Parser.parse_members(mut p: Parser, base: u32, start: Span, in_statement: boo
 }
 
 /// Parses `(args)` with the cursor on the opening parenthesis.
+/// Parses arguments for `Input(count, [#]filenum)` / `Input$(count, [#]filenum)`.
+priv fn Parser.parse_input_paren_args(mut p: Parser, mut args: Vec<u32>) -> bool {
+    p.advance()
+    if p.kind() != .RParen {
+        let .Some(first) = p.parse_expr() else { return false }
+        args.push(first)
+        if p.eat(.Comma) {
+            let _ = p.eat(.Hash)
+            let .Some(second) = p.parse_expr() else { return false }
+            args.push(second)
+        }
+    }
+    if !p.eat(.RParen) {
+        p.expected("')'")
+        return false
+    }
+    true
+}
+
 fn Parser.parse_paren_args(mut p: Parser, mut args: Vec<u32>) -> bool {
     p.advance()
     if p.kind() != .RParen && !p.parse_args(mut args) {
@@ -1392,18 +1417,32 @@ fn Parser.parse_err_stmt(mut p: Parser, in_call: bool) -> Option<u32> {
         return .None
     }
     let has_paren = in_call && p.eat(.LParen)
-    if p.kind_at(1) == .ColonEq {
-        let number: Option<u32> = .None
-        let source: Option<u32> = .None
-        let description: Option<u32> = .None
-        let help_file: Option<u32> = .None
-        let help_context: Option<u32> = .None
-        loop {
-            let nspan = p.span()
-            if p.kind() != .Ident || p.kind_at(1) != .ColonEq {
+    let number: Option<u32> = .None
+    let source: Option<u32> = .None
+    let description: Option<u32> = .None
+    let help_file: Option<u32> = .None
+    let help_context: Option<u32> = .None
+    let pos_idx: u64 = 0
+    let saw_named = false
+    loop {
+        if has_paren && p.kind() == .RParen {
+            break
+        }
+        if !has_paren && (p.at_stmt_end() || p.is_word("else")) {
+            break
+        }
+        let nspan = p.span()
+        if p.kind() == .Comma {
+            if saw_named {
                 p.invalid("VB2105", "a positional argument cannot follow a named argument", nspan)
                 return .None
             }
+            pos_idx = pos_idx + 1
+            p.advance()
+            continue
+        }
+        if p.kind() == .Ident && p.kind_at(1) == .ColonEq {
+            saw_named = true
             let arg_name = ascii_lower(p.toks[p.pos].lexeme)
             p.advance()
             p.advance()
@@ -1416,70 +1455,47 @@ fn Parser.parse_err_stmt(mut p: Parser, in_call: bool) -> Option<u32> {
                 description = .Some(val)
             } else if arg_name == "helpfile" {
                 help_file = .Some(val)
-            } else if arg_name == "helpcontext" {
+            } else if arg_name == "helpcontext" || arg_name == "context" {
                 help_context = .Some(val)
             } else {
                 p.unsupported("VB2907", "argument '$arg_name' of Err.Raise is not supported yet", nspan)
                 return .None
             }
-            if !p.eat(.Comma) {
-                break
-            }
-        }
-        if has_paren && !p.eat(.RParen) {
-            p.expected("')'")
-            return .None
-        }
-        let .Some(num) = number else {
-            p.invalid("VB2105", "Err.Raise requires 'Number'", start)
-            return .None
-        }
-        return p.add_stmt(.ErrRaise { number: num, source, description, help_file, help_context }, start)
-    }
-    let .Some(number) = p.parse_expr() else { return .None }
-    let source: Option<u32> = .None
-    let description: Option<u32> = .None
-    let help_file: Option<u32> = .None
-    let help_context: Option<u32> = .None
-    if p.eat(.Comma) {
-        if p.kind() != .Comma {
-            source = p.parse_expr()
-            if source.is_none() {
+        } else {
+            if saw_named {
+                p.invalid("VB2105", "a positional argument cannot follow a named argument", nspan)
                 return .None
             }
-        }
-        if p.eat(.Comma) {
-            if p.kind() != .Comma {
-                description = p.parse_expr()
-                if description.is_none() {
-                    return .None
-                }
+            let .Some(val) = p.parse_expr() else { return .None }
+            if pos_idx == 0 {
+                number = .Some(val)
+            } else if pos_idx == 1 {
+                source = .Some(val)
+            } else if pos_idx == 2 {
+                description = .Some(val)
+            } else if pos_idx == 3 {
+                help_file = .Some(val)
+            } else if pos_idx == 4 {
+                help_context = .Some(val)
+            } else {
+                p.invalid("VB2106", "too many arguments to Err.Raise", start)
+                return .None
             }
-            if p.eat(.Comma) {
-                if p.kind() != .Comma {
-                    help_file = p.parse_expr()
-                    if help_file.is_none() {
-                        return .None
-                    }
-                }
-                if p.eat(.Comma) {
-                    help_context = p.parse_expr()
-                    if help_context.is_none() {
-                        return .None
-                    }
-                }
-            }
+            pos_idx = pos_idx + 1
         }
-    }
-    if p.kind() == .Comma {
-        p.invalid("VB2106", "too many arguments to Err.Raise", start)
-        return .None
+        if !p.eat(.Comma) {
+            break
+        }
     }
     if has_paren && !p.eat(.RParen) {
         p.expected("')'")
         return .None
     }
-    p.add_stmt(.ErrRaise { number, source, description, help_file, help_context }, start)
+    let .Some(num) = number else {
+        p.invalid("VB2105", "Err.Raise requires 'Number'", start)
+        return .None
+    }
+    p.add_stmt(.ErrRaise { number: num, source, description, help_file, help_context }, start)
 }
 
 fn Parser.parse_redim(mut p: Parser) -> Option<u32> {
@@ -1489,7 +1505,33 @@ fn Parser.parse_redim(mut p: Parser) -> Option<u32> {
     let items: Vec<RedimItem> = []
     loop {
         let span = p.span()
-        let .Some(name) = p.parse_name("an array name") else { return .None }
+        let name: str = ""
+        let target: Option<u32> = .None
+        if p.kind() == .Dot || (p.kind() == .Ident && p.kind_at(1) == .Dot) {
+            let base: Option<u32> = if p.kind() == .Dot {
+                p.module.uses_objects = true
+                p.add_expr(.WithTarget, span, 0u32)
+            } else if p.eat_word("me") {
+                p.module.uses_objects = true
+                p.add_expr(.Me, span, 0u32)
+            } else {
+                let .Some(root_name) = p.parse_name("an array name") else { return .None }
+                p.add_expr(.Name { name: move root_name }, span, 0u32)
+            }
+            let .Some(cur) = base else { return .None }
+            let member_name = ""
+            while p.eat(.Dot) {
+                let .Some(seg) = p.parse_name("a member name") else { return .None }
+                member_name = seg.clone()
+                let .Some(next) = p.add_expr(.Member { object: cur, name: move seg, args: [] }, p.span_from(span), p.height_of(cur) + 1u32) else { return .None }
+                cur = next
+            }
+            name = move member_name
+            target = .Some(cur)
+        } else {
+            let .Some(plain_name) = p.parse_name("an array name") else { return .None }
+            name = move plain_name
+        }
         if !p.eat(.LParen) {
             p.expected("'('")
             return .None
@@ -1502,7 +1544,7 @@ fn Parser.parse_redim(mut p: Parser) -> Option<u32> {
                 return .None
             }
         }
-        items.push(RedimItem { name: move name, ty: move ty, dims: move dims, span })
+        items.push(RedimItem { name: move name, ty: move ty, dims: move dims, span, target })
         if !p.eat(.Comma) {
             break
         }
@@ -1516,6 +1558,10 @@ fn Parser.parse_erase(mut p: Parser) -> Option<u32> {
     let names: Vec<str> = []
     loop {
         let .Some(name) = p.parse_name("an array name") else { return .None }
+        if p.eat(.LParen) && !p.eat(.RParen) {
+            p.expected("')'")
+            return .None
+        }
         names.push(move name)
         if !p.eat(.Comma) {
             break
@@ -2616,8 +2662,6 @@ fn Parser.parse_option(mut p: Parser) {
     if p.eat_word("explicit") {
         if p.has_procedures() {
             p.invalid("VB2006", "'Option Explicit' must come before the first procedure", start)
-        } else if p.module.option_explicit {
-            p.invalid("VB2006", "duplicate 'Option Explicit'", start)
         }
         p.module.option_explicit = true
         return
