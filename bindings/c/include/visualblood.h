@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 /* Changes when a function, a structure or the meaning of a status changes incompatibly. */
-#define VB_ABI_VERSION 2u
+#define VB_ABI_VERSION 1u
 
 /* Status of a result. The `vb` program uses the same numbers as exit codes. */
 #define VB_STATUS_OK 0u          /* Success. */
@@ -209,7 +209,7 @@ typedef uint32_t (*vb_host_invoke_named_fn)(void *user_data,
                                             vb_host_value *out_value,
                                             vb_host_error *out_error);
 
-/* Optional configuration extending vb_host without changing vb_host's ABI v2 layout. */
+/* Optional configuration extending vb_host (alpha ABI v1). */
 typedef struct vb_host_options {
     uint32_t typelibs;                    /* Bitwise OR of VB_TYPELIB_*. */
     uint32_t reserved;                    /* Set to 0. */

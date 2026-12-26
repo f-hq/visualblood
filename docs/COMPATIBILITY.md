@@ -2,7 +2,7 @@
 
 ## TL;DR
 
-Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 193 test cases and 12 VBA quirk probes it gives the same results as Microsoft Excel, on 29 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
+Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 205 test cases and 12 VBA quirk probes it gives the same results as Microsoft Excel, on 29 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
 Those results cover 64-bit VBA 7.1 and VBScript only. For 32-bit VBA, VBA 6 and VB6 no Microsoft product was at hand, so their rules follow the documentation.
 A real macro often uses something that is missing. It then stops before it runs, with exit code 6 and the name of the feature. The engine knows [every name of the VBA library](#names-of-the-library), also those that it cannot run.
 
@@ -21,7 +21,7 @@ A measured feature matches in the cases that were tried. Other uses of it can st
 
 | Reference | Version | Recorded results |
 |---|---|---|
-| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [193 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 VBA quirk probes](../tests/probes/observations/vba71-win64-excel-en-SG.json), [letters](../tests/fixtures/letters/pairs.json) |
+| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [205 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 VBA quirk probes](../tests/probes/observations/vba71-win64-excel-en-SG.json), [letters](../tests/fixtures/letters/pairs.json) |
 | Windows Script Host, 64 bits | VBScript 10.0.26100.8457 | [29 scripts](../tests/conformance/observations/vbscript-win64-en-SG.json) |
 | Microsoft Word, 64 bits | 16.0.20729.20116 | [35 scenarios](../tests/host/observations/word-win64-en-SG.json) |
 
@@ -51,7 +51,7 @@ One engine runs all dialects. `--dialect` and `--target` select the profile. The
 | `#If`, `LongLong`, `LongPtr` and its size | Measured, 2 | Prediction only | Prediction only | Prediction only | Not in the language |
 | `Byte`, `Currency`, `Date`, `Enum`, `Type` (UDT), `Option Compare`, `Then:` | Measured, 18 cases | Prediction only | Prediction only | Prediction only | Measured for `Byte`, `Currency`, `Date` |
 | `Implements`, default class instances (`VB_PredeclaredId = True`), `ParamArray`, `Option Private Module`, `Mid` / `Mid$` statement, type-declaration suffixes, named arguments on library functions, UserForm and `ThisDocument` predeclared class loading | Measured, 16 cases | Prediction only | Prediction only | Prediction only | Measured (3 scripts) |
-| `TimeValue`, `DateValue`, fixed-length `String * N`, standard `Vb*` enums, `End`, `Stop`, `GoSub`, `DoEvents`, `Beep`, `ErrObject`, `WordBasic.[...]`, comment line continuation, iterative `ElseIf`, `Friend`, `MonthName`, `WeekdayName`, `FormatNumber`/`Currency`/`Percent`/`DateTime`, `Choose`, `Switch`, `Len(udt)`, `Err.LastDllError` | Measured (193-case suite) | Prediction only | Prediction only | Prediction only | Prediction only |
+| `TimeValue`, `DateValue`, fixed-length `String * N`, standard `Vb*` enums, `End`, `Stop`, `GoSub`, `DoEvents`, `Beep`, `ErrObject`, `WordBasic.[...]`, comment line continuation, iterative `ElseIf`, `Friend`, `MonthName`, `WeekdayName`, `FormatNumber`/`Currency`/`Percent`/`DateTime`, `Choose`, `Switch`, `Len(udt)`, `LenB`, `Error`/`Error$`, `Err.LastDllError`, `DefType`, `CallByName`, 12 financial functions, `CDec` (`Decimal`), `$` aliases, UDT arrays | Measured (205-case suite) | Prediction only | Prediction only | Prediction only | Prediction only |
 | `Declare` | Prediction only. The call is denied | The same | The same | The same | Not in the language |
 | `GoTo` and line labels | Prediction only | Prediction only | Prediction only | Prediction only | Not in the language |
 | Code outside of procedures, `WScript.Echo` | Not in the language | Not in the language | Not in the language | Not in the language | Measured |
@@ -63,9 +63,9 @@ For `vba71` win32, `vba6` and `vb6`, ten [fixtures](../tests/fixtures/profiles/e
 
 ### Unsupported in every dialect that has it
 
-- Type `Decimal`, date literals, and full UserForm visual layouts (UserForm code modules load as predeclared classes).
-- `GoSub`, `LSet`, and `DefInt`.
-- `AddressOf`, and forms and controls of any kind.
+- Full UserForm visual layouts (UserForm code modules load as predeclared classes with MS-OFORMS control names, and OOXML ActiveX controls bind on document/sheet modules).
+- `LSet` and `RSet` on user-defined types.
+- OS/file statements (`Open`, `Close`, `Print #`, `Dir`, `Shell`, `Kill`, `Environ`, `GetObject`, etc.) and `AddressOf`/`VarPtr`/`StrPtr`/`ObjPtr` compile cleanly and report required capabilities in `ProgramInfo` (`vb check --info`), stopping with uncatchable `VB4001` in capability-free execution.
 - In VBScript: `Execute`, `Eval`, `CreateObject` for OS objects, and every member of `WScript` except `Echo`. (`Scripting.Dictionary` and `VBScript.RegExp` are available in memory through the host layer.)
 - VB5 and earlier, VB.NET and QuickBASIC are not planned for this engine.
 
@@ -113,8 +113,8 @@ A host gives a program objects such as `ActiveDocument`.
 
 | Host | What works | Label |
 |---|---|---|
-| Standalone, as in `vb run` | `Debug.Print`, and `WScript.Echo` in scripts; `--host word` and `--host excel` attach official Office/COM type libraries (`Word`, `Excel`, `Office`, `Scripting`, `VBScript_RegExp_55`, `VBIDE`, `MSForms`, `MSXML2`, `WinHttp`) for checking, running, and building | Measured for `WScript.Echo`, prediction only for `Debug.Print` |
-| Hosted Office embedding (C ABI v2 / Rust crate) | `HostValue::Array`, `For Each` over host collections via COM `_NewEnum`, `InputBox`, `MsgBox`, `Load`, `Unload`, `Date`/`Now`/`Time`/`Timer` routed to root `"VBA"`, `open_office_with_host` / `run_office_with_host` | Tested via C11 (ASan/UBSan/LSan) and Rust integration suites |
+| Standalone, as in `vb run` | `Debug.Print`, and `WScript.Echo` in scripts; `--host word` and `--host excel` attach 16 official Microsoft Office/COM type libraries (`Word`, `Excel`, `Office`, `VBIDE`, `MSForms`, `Scripting`, `VBScript_RegExp_55`, `MSXML2`, `ADODB`, `CDO`, `WinHttp`, `Shell32`, `SHDocVw`, `IWshRuntimeLibrary`, `stdole`, `MSHTML`) for checking, running, and building | Measured for `WScript.Echo`, prediction only for `Debug.Print` |
+| Hosted Office embedding (C ABI v1 / Rust crate) | `HostValue::Array`, `HostValue::Missing`, `For Each` over host collections via COM `_NewEnum`, host event dispatch (`raise_event`, `has_listener`), derived `ProgramInfo`, `Session::cancel`, `InputBox`, `MsgBox`, `Load`, `Unload`, `Date`/`Now`/`Time`/`Timer` routed to root `"VBA"`, `open_office_with_host` / `run_office_with_host` | Tested via C11 (ASan/UBSan/LSan) and Rust integration suites |
 | Word document in memory, `MockWordHost` | `ActiveDocument.Range`, `Range.Text`, `Font.Bold`, `Close` | Measured: 34 of 35 scenarios are [as in Word](HOSTS.md#what-word-did). The other one differs on purpose |
 | Pure in-memory automation objects (`AutomationHost`) | `Scripting.Dictionary` and `VBScript.RegExp` (`MatchCollection`, `Match`, `SubMatches`) | Prediction only, verified against clean-room `cscript.exe` probes. OS objects (`WScript.Shell`, `FileSystemObject`) remain denied |
 | Other objects of Word | | Unsupported |
@@ -332,8 +332,8 @@ The other builds and checks:
 | Build | One procedure | Projects with classes | Sessions | Host objects | Dialects |
 |---|---|---|---|---|---|
 | `vb` program | Yes | Yes | No | No | All |
-| C library, ABI version 2 | Yes | Yes | Yes | Yes (`vb_host`) | 64-bit VBA 7.1 |
-| Rust crate 0.2.0 | Yes | Yes | Yes | Yes (`trait Host`) | 64-bit VBA 7.1 |
+| C library, ABI version 1 | Yes | Yes | Yes | Yes (`vb_host`) | 64-bit VBA 7.1 |
+| Rust crate 0.3.0 | Yes | Yes | Yes | Yes (`trait Host`) | 64-bit VBA 7.1 |
 | WebAssembly module, interface 5 | Yes | Yes | Yes | No | 64-bit VBA 7.1 |
 | Desktop, `vb98.wasm` or [a native program](#the-desktop-without-a-browser) | Yes | No | For its games | No | 64-bit VBA 7.1 |
 

@@ -14,7 +14,7 @@ use std::{
 };
 
 /// `VB_ABI_VERSION` of the header that this file follows.
-const ABI_VERSION: u32 = 2;
+const ABI_VERSION: u32 = 1;
 
 /// The opaque `vb_result`.
 #[repr(C)]

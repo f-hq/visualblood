@@ -285,10 +285,10 @@ async function welcome() {
     ["CInt(2.5) and CInt(3.5)", "2 and 4", "MATCH"], ["CInt(True)", "-1", "MATCH"], ["Null + 1", "<Null>", "MATCH"],
     ["ByRef and (x)", "11 and 10", "MATCH"], ["2000 * 365", "Error 6", "MATCH"], [`UCase("\u00e9")`, "\u00c9", "MATCH"],
   ]);
-  await page.reads("193/193 Excel");
+  await page.reads("205/205 Excel");
   await page.shot("welcome-quirks");
   await tab(page, "Sandbox", [
-    ["Call Windows (Declare)", "VB4001"], ["Start a program (Shell)", "VB2920"], ["Loop forever", "VB5002"], ["Fill the memory", "VB5004"],
+    ["Call Windows (Declare)", "VB4001"], ["Start a program (Shell)", "VB4001"], ["Loop forever", "VB5002"], ["Fill the memory", "VB5004"],
   ]);
   await page.shot("welcome-sandbox");
   await tab(page, "X-Ray", [["Hello", "Hello, Visual Blood"], ["Banker's Round", "2 and 4"], ["Fibonacci(10)", "55"]]);

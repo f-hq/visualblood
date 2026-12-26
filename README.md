@@ -71,7 +71,7 @@ For a native GPU desktop executable on Windows or Linux, run `tools/build-vb98-n
 | Target | Entry point | Check |
 |---|---|---|
 | Blood library | `pkg/engine/engine.blood` | `make check` |
-| C ABI (v2, `vb_host` + Office runners) | `bindings/c/include/visualblood.h` | `sh tools/check-c-abi.sh` |
+| C ABI (v1, `vb_host`, events, `ProgramInfo`, Office runners) | `bindings/c/include/visualblood.h` | `sh tools/check-c-abi.sh` |
 | Rust crate ([crates.io](https://crates.io/crates/visualblood): `Host`, `open_office_with_host`, `run_office_with_host`) | `bindings/rust/` | `cargo test --manifest-path bindings/rust/Cargo.toml` |
 | WebAssembly (0 imports, [npm](https://www.npmjs.com/package/visualblood)) | `bindings/wasm/visualblood.mjs` | `sh tools/check-wasm.sh` |
 

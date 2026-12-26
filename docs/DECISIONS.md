@@ -76,7 +76,7 @@ When asking, show the exact proposed name or signature, say whether a Microsoft 
 
 ### 7. Alpha mode and in-place ABI cutovers (2026-12-26)
 
-- **Alpha mode (`0.x`):** Visual Blood is in alpha. Do not increment `VB_ABI_VERSION` or accumulate legacy compatibility shims (`*_with_host` / `*_with_host_options` sprawl) until the ABI is declared stable.
+- **Alpha mode (`0.x`):** Visual Blood is in alpha. Hold `VB_ABI_VERSION = 1` and do not accumulate legacy compatibility shims (`*_with_host` / `*_with_host_options` sprawl) until the ABI is declared stable.
 - **Cut over cleanly in place:** evolve `visualblood.h`, `bindings/c`, and `bindings/rust` directly to the cleanest long-term shape (e.g., `struct_size`, `max_host_requests`, cancel flag, `VB_HOST_VAL_MISSING`, structured diagnostics) and ship matched headers, libraries, and crates together per release.
 - **View-locked VBA projects (`CMG`/`DPB`) match Word and Excel:** allow compiling and running view-locked (`CMG`/`DPB`) projects without a password (suppressing source snippets in diagnostics), while keeping source inspection/export (`vb inspect`) gated by the VBA project password (verifying a provided password against `DPB`). Encrypted Office files (document open password) remain unreadable without the document password.
 
