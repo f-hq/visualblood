@@ -129,7 +129,8 @@ fn Compiler.find_udt(c: Compiler, name: str) -> Option<u16> {
     .None
 }
 
-/// Resolves a `TypeRef` across primitives, `Enum`s (as Long), `Type` UDTs, and classes.
+/// Resolves a `TypeRef` across primitives, `Enum`s (as Long), `Type` UDTs, classes,
+/// and loaded `TypeLibrary` descriptors.
 fn Compiler.resolve_type(mut c: Compiler, ty: TypeRef, span: Span) -> Option<(VbaArrayElemKind, u16)> {
     if ty.class_name.is_empty() {
         return .Some((ty.kind, NO_CLASS))
@@ -140,6 +141,12 @@ fn Compiler.resolve_type(mut c: Compiler, ty: TypeRef, span: Span) -> Option<(Vb
         }
         if c.find_udt(ty.class_name) is .Some(udt_id) {
             return .Some((.Udt, udt_id))
+        }
+        let has_user_class = c.module_ids.lookup(ascii_lower(ty.class_name)) is .Some(module) && c.scopes[module.to_u64()].class != NO_CLASS
+        if !has_user_class && !ascii_eq_ignore_case(ty.class_name, "collection") {
+            if c.profile.resolve_typelib_type(ty.class_name) is .Some(kind) {
+                return .Some((kind, NO_CLASS))
+            }
         }
     }
     let .Some(class) = c.class_named(ty.class_name, span) else { return .None }
@@ -264,15 +271,25 @@ fn Compiler.const_value(c: Compiler, m: Module, id: u32) -> Result<VbaValue, Con
         .Paren { inner } => c.const_value(m, inner),
         .Name { name } => c.named_const(ascii_lower(name)) ?? .Err(.NotConstant),
         .Member { object, name, args } => {
-            if m.exprs[object.to_u64()].kind is .Name { name: owner } && args.is_empty() {
-                if c.find_enum(owner) is .Some(eid) {
-                    if c.enums[eid.to_u64()].members.lookup(ascii_lower(name)) is .Some(val) {
+            if args.is_empty() {
+                if m.exprs[object.to_u64()].kind is .Name { name: owner } {
+                    if c.find_enum(owner) is .Some(eid) {
+                        if c.enums[eid.to_u64()].members.lookup(ascii_lower(name)) is .Some(val) {
+                            return .Ok(.Long(val))
+                        }
+                    }
+                    if c.find_module(owner) is .Some(module) {
+                        if c.module_symbol(module, name) is .Some(Symbol { kind: .Const { index }, .. }) {
+                            return .Ok(c.consts[index.to_u64()].value.clone())
+                        }
+                    } else if c.profile.find_typelib_enum_const(owner, name) is .Some(val) {
                         return .Ok(.Long(val))
                     }
-                }
-                if c.find_module(owner) is .Some(module) {
-                    if c.module_symbol(module, name) is .Some(Symbol { kind: .Const { index }, .. }) {
-                        return .Ok(c.consts[index.to_u64()].value.clone())
+                } else if m.exprs[object.to_u64()].kind is .Member { object: inner, name: enum_name, args: inner_args } {
+                    if inner_args.is_empty() && m.exprs[inner.to_u64()].kind is .Name { name: lib_name } {
+                        if c.find_module(lib_name).is_none() && c.profile.find_typelib_lib_enum_const(lib_name, enum_name, name) is .Some(val) {
+                            return .Ok(.Long(val))
+                        }
                     }
                 }
             }
@@ -338,7 +355,13 @@ fn Compiler.named_const(c: Compiler, key: str) -> Option<Result<VbaValue, ConstF
             .Some(if slot.state == .Done { .Ok(slot.value.clone()) } else { .Err(.NotConstant) })
         },
         .Some(_) => .None,
-        .None => if find_library_constant(key, c.profile) is .Some(v) { .Some(.Ok(v)) } else { .None },
+        .None => if find_library_constant(key, c.profile) is .Some(v) {
+            .Some(.Ok(v))
+        } else if c.profile.find_typelib_const(key) is .Some(val) {
+            .Some(.Ok(.Long(val)))
+        } else {
+            .None
+        },
     }
 }
 

@@ -380,6 +380,20 @@ fn Parser.parse_class_type(mut p: Parser, is_new: bool) -> Option<TypeRef> {
     }
     let .Some(class_name) = p.parse_name("a type name") else { return .None }
     if p.kind() == .Dot {
+        if !p.profile.type_libraries.is_empty() && p.kind_at(1) == .Ident {
+            let member = p.toks[p.index_at(1)].lexeme.clone()
+            let qualified = "$class_name.$member"
+            let known = if is_new {
+                p.profile.has_typelib_creatable(qualified)
+            } else {
+                p.profile.resolve_typelib_type(qualified).is_some()
+            }
+            if known {
+                p.advance()
+                p.advance()
+                return .Some(TypeRef { kind: .Object, class_name: move qualified, is_new })
+            }
+        }
         p.unsupported("VB2901", "types of other libraries are not supported yet", span)
         return .None
     }
@@ -682,7 +696,7 @@ fn Parser.parse_word_operand(mut p: Parser) -> Option<u32> {
     if word == "nothing" || word == "me" || word == "new" || word == "typeof" {
         return p.parse_object_operand(word)
     }
-    if word_in(" addressof date ", word) || (word == "string" && p.kind_at(1) != .LParen) {
+    if word == "addressof" || (word == "string" && p.kind_at(1) != .LParen) {
         let shown = p.toks[p.pos].lexeme.clone()
         p.unsupported("VB2906", "'$shown' in an expression is not supported yet", start)
         return .None
@@ -824,7 +838,9 @@ priv fn is_ident_type_suffix_end(name: str) -> bool {
 
 /// Like `parse_name`, but accepts the `$` of a library function such as `Left$(`.
 fn Parser.parse_function_name(mut p: Parser) -> Option<str> {
-    if p.kind_at(1) == .LParen && (p.toks[p.pos].lexeme.ends_with("$") || p.is_word("string")) {
+    let word = p.word_lower()
+    if word == "date" || word == "date$" || word == "time$" ||
+        (p.kind_at(1) == .LParen && (p.toks[p.pos].lexeme.ends_with("$") || p.is_word("string"))) {
         let name = p.toks[p.pos].lexeme.clone()
         p.advance()
         return .Some(move name)

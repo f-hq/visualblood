@@ -78,6 +78,18 @@ pub enum Builtin {
     MidAssign,
 }
 
+/// Host-routed library calls that require clock or UI services (`caps: []` engine).
+@derive(Copy, Eq, Show)
+pub enum HostBuiltin {
+    Date,
+    DateStr,
+    Now,
+    Time,
+    TimeStr,
+    Timer,
+    MsgBox,
+}
+
 /// What a library name stands for.
 @derive(Copy, Eq, Show)
 pub enum LibraryName {
@@ -90,7 +102,42 @@ pub enum LibraryName {
     MakeArray,
     /// `CreateObject(progId[, server])`, routed through the embedding `Host`.
     CreateObject,
+    /// Clock and dialog calls (`Date`, `Now`, `Time`, `Timer`, `MsgBox`) routed through `Host`.
+    HostCall { id: HostBuiltin },
     Function { id: Builtin, result: VbaArrayElemKind },
+}
+
+pub fn host_builtin_member(id: HostBuiltin) -> str {
+    match id {
+        .Date => "Date",
+        .DateStr => "Date$",
+        .Now => "Now",
+        .Time => "Time",
+        .TimeStr => "Time$",
+        .Timer => "Timer",
+        .MsgBox => "MsgBox",
+    }
+}
+
+pub fn host_builtin_arity(id: HostBuiltin) -> (u64, u64) {
+    match id {
+        .MsgBox => (1, 5),
+        _ => (0, 0),
+    }
+}
+
+pub fn host_builtin_param_names(id: HostBuiltin) -> Vec<str> {
+    match id {
+        .MsgBox => ["Prompt", "Buttons", "Title", "HelpFile", "Context"],
+        _ => [],
+    }
+}
+
+pub fn host_builtin_result_type(id: HostBuiltin) -> VbaArrayElemKind {
+    match id {
+        .DateStr | .TimeStr => .Str,
+        _ => .Variant,
+    }
 }
 
 /// Fewest and most arguments a function takes.
@@ -225,6 +272,12 @@ pub fn builtin_result_type(id: Builtin, arg: VbaArrayElemKind, declared: VbaArra
 /// Looks up a lowercased function name. The result type is the declared one from
 /// the VBA type library: `Left` returns a Variant and `Left$` a String.
 pub fn find_library_name(key: str) -> Option<LibraryName> {
+    if key == "date$" {
+        return .Some(.HostCall { id: .DateStr })
+    }
+    if key == "time$" {
+        return .Some(.HostCall { id: .TimeStr })
+    }
     if key.ends_with("$") {
         return match find_library_name(key[0..key.len() - 1].clone()) {
             .Some(.Function { id, result: .Variant }) => match id {
@@ -302,6 +355,13 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         "csng" => .Some(.Convert { to: .Single }),
         "array" => .Some(.MakeArray),
         "createobject" => .Some(.CreateObject),
+        "date" => .Some(.HostCall { id: .Date }),
+        "date$" => .Some(.HostCall { id: .DateStr }),
+        "now" => .Some(.HostCall { id: .Now }),
+        "time" => .Some(.HostCall { id: .Time }),
+        "time$" => .Some(.HostCall { id: .TimeStr }),
+        "timer" => .Some(.HostCall { id: .Timer }),
+        "msgbox" => .Some(.HostCall { id: .MsgBox }),
         "ismissing" => function_name(.IsMissing, .Bool),
         "iif" => function_name(.IIf, .Variant),
         "chr" => function_name(.Chr, .Variant),

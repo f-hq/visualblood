@@ -1,0 +1,286 @@
+/// Tests for data-driven `TypeLibrary`, `Host.invoke_named`, and host-routed
+/// clock/dialog calls (`Date`, `Date$`, `Now`, `Time`, `Time$`, `Timer`, `MsgBox`).
+namespace host
+
+priv struct NamedLogHost {
+    session_id: u64,
+    offers_vba: bool,
+    calls: Vec<str>,
+    released: u64,
+}
+
+priv fn NamedLogHost.new(offers_vba: bool) -> NamedLogHost {
+    NamedLogHost { session_id: 77u64, offers_vba, calls: [], released: 0u64 }
+}
+
+priv fn format_hv(v: engine.HostValue) -> str {
+    match v {
+        .Empty => "Empty",
+        .Null => "Null",
+        .Bool(b) => if b { "Bool(True)" } else { "Bool(False)" },
+        .Byte(b) => "Byte($b)",
+        .Integer(n) => "Int($n)",
+        .Long(n) => "Long($n)",
+        .Currency(c) => "Cur($c)",
+        .Date(d) => "Date($d)",
+        .Double(x) => "Dbl($x)",
+        .Str(s) => "Str($s)",
+        .Obj(h) => "Obj(${h.object_id})",
+        .Nothing => "Nothing",
+    }
+}
+
+priv fn format_hv_slice(vals: [engine.HostValue]) -> str {
+    let parts: Vec<str> = []
+    for v in vals {
+        parts.push(format_hv(v))
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn format_named_slice(vals: [engine.HostNamedArg]) -> str {
+    let parts: Vec<str> = []
+    for n in vals {
+        parts.push("${n.name}:=${format_hv(n.value)}")
+    }
+    std.text.join(parts, ",")
+}
+
+impl engine.Host for NamedLogHost {
+    fn host_session_id(h: NamedLogHost) -> u64 {
+        h.session_id
+    }
+
+    fn host_roots(h: NamedLogHost) -> Vec<str> {
+        if h.offers_vba {
+            ["ActiveDocument", "Selection", "Application", "Documents", "Scripting.Dictionary", "VBA"]
+        } else {
+            ["ActiveDocument", "Selection", "Application", "Documents", "Scripting.Dictionary"]
+        }
+    }
+
+    fn resolve_root(mut h: NamedLogHost, name: str) -> Result<engine.HostHandle, engine.HostError> {
+        if ascii_eq_ci(name, "ActiveDocument") {
+            return .Ok(engine.HostHandle { session_id: h.session_id, object_id: 1u32, generation: 1u32 })
+        }
+        if ascii_eq_ci(name, "Selection") {
+            return .Ok(engine.HostHandle { session_id: h.session_id, object_id: 2u32, generation: 1u32 })
+        }
+        if ascii_eq_ci(name, "Application") {
+            return .Ok(engine.HostHandle { session_id: h.session_id, object_id: 3u32, generation: 1u32 })
+        }
+        if ascii_eq_ci(name, "Documents") {
+            return .Ok(engine.HostHandle { session_id: h.session_id, object_id: 4u32, generation: 1u32 })
+        }
+        if ascii_eq_ci(name, "Scripting.Dictionary") {
+            return .Ok(engine.HostHandle { session_id: h.session_id, object_id: 5u32, generation: 1u32 })
+        }
+        if h.offers_vba && ascii_eq_ci(name, "VBA") {
+            return .Ok(engine.HostHandle { session_id: h.session_id, object_id: 9u32, generation: 1u32 })
+        }
+        .Err(.UnknownRoot { name: name.clone() })
+    }
+
+    fn invoke(
+        mut h: NamedLogHost,
+        receiver: engine.HostHandle,
+        member: str,
+        call_kind: engine.InvokeKind,
+        args: [engine.HostValue],
+    ) -> Result<engine.HostValue, engine.HostError> {
+        h.calls.push("invoke(${receiver.object_id},$member,$call_kind,[${format_hv_slice(args)}])")
+        if receiver.object_id == 9u32 {
+            if ascii_eq_ci(member, "Date") {
+                return .Ok(.Date(46023.0))
+            }
+            if ascii_eq_ci(member, "Date$") {
+                return .Ok(.Str("01-01-2026"))
+            }
+            if ascii_eq_ci(member, "Now") {
+                return .Ok(.Date(46023.5))
+            }
+            if ascii_eq_ci(member, "Time") {
+                return .Ok(.Date(0.5))
+            }
+            if ascii_eq_ci(member, "Time$") {
+                return .Ok(.Str("12:00:00"))
+            }
+            if ascii_eq_ci(member, "Timer") {
+                return .Ok(.Double(43200.25))
+            }
+            if ascii_eq_ci(member, "MsgBox") {
+                return .Ok(.Long(6i32))
+            }
+            return .Err(.UnknownMember { name: member.clone() })
+        }
+        if receiver.object_id == 2u32 && ascii_eq_ci(member, "Find") {
+            return .Ok(.Obj(engine.HostHandle { session_id: h.session_id, object_id: 20u32, generation: 1u32 }))
+        }
+        if receiver.object_id == 5u32 && ascii_eq_ci(member, "Count") {
+            return .Ok(.Long(0i32))
+        }
+        if receiver.object_id == 1u32 && ascii_eq_ci(member, "Name") {
+            return .Ok(.Str("doc.docx"))
+        }
+        .Ok(.Empty)
+    }
+
+    fn invoke_named(
+        mut h: NamedLogHost,
+        receiver: engine.HostHandle,
+        member: str,
+        call_kind: engine.InvokeKind,
+        positional: [engine.HostValue],
+        named: [engine.HostNamedArg],
+    ) -> Result<engine.HostValue, engine.HostError> {
+        h.calls.push("invoke_named(${receiver.object_id},$member,$call_kind,[${format_hv_slice(positional)}],[${format_named_slice(named)}])")
+        if receiver.object_id == 20u32 && ascii_eq_ci(member, "Execute") {
+            return .Ok(.Bool(true))
+        }
+        .Ok(.Long(42i32))
+    }
+
+    fn release(mut h: NamedLogHost, _handle: engine.HostHandle) {
+        h.released = h.released + 1u64
+    }
+}
+
+priv fn mock_typelibs() -> Vec<engine.TypeLibrary> {
+    let word = engine.TypeLibrary.from_compact(engine.TypeLibSpec {
+        name: "Word",
+        types: "Document,Range,Selection,ContentControl,Application,Documents,Find",
+        globals: "ActiveDocument:Document,Selection:Selection,Application:Application,Documents:Documents",
+        enums: "WdStyleType:wdStyleTypeParagraph=1,wdStyleTypeCharacter=2;WdSaveFormat:wdFormatXMLDocument=12,wdNeg=-3",
+    })
+    let office = engine.TypeLibrary.from_compact(engine.TypeLibSpec {
+        name: "Office",
+        types: "IRibbonControl",
+        enums: "MsoTriState:msoTrue=-1,msoFalse=0",
+    })
+    let scripting = engine.TypeLibrary.from_compact(engine.TypeLibSpec {
+        name: "Scripting",
+        types: "Dictionary",
+    })
+    [move word, move office, move scripting]
+}
+
+priv fn run_with_log_host(src: str, profile: engine.Profile, offers_vba: bool) -> (engine.RunOutcome, Vec<str>) {
+    let mod_src = engine.ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(src) }
+    let host = NamedLogHost.new(offers_vba)
+    let roots = host.host_roots()
+    let vp = match engine.compile_project_for_host([move mod_src], roots.view_of(), profile, engine.Limits.default()) {
+        .Ok(p) => move p,
+        .Err(diags) => {
+            return (.Failed { diagnostics: move diags }, [])
+        },
+    }
+    let session = match engine.Session.open_with_host(move vp, engine.Limits.default(), move host) {
+        .Ok(s) => move s,
+        .Err(diag) => return (.Failed { diagnostics: [move diag] }, []),
+    }
+    let outcome = session.call_entry("Main", [])
+    let (_, done_host) = session.close()
+    (move outcome, done_host.calls.clone())
+}
+
+test "generic TypeLibrary resolves types, enums, globals, shadowing, and New Lib.Type" {
+    let profile = engine.Profile { type_libraries: mock_typelibs(), ..engine.Profile.default() }
+    let src = "Option Explicit\nSub Main()\nDim d As Word.Document\nDim d2 As Document\nDim cc As ContentControl\nDim st As WdStyleType\nDim st2 As Word.WdStyleType\nDim dict As Scripting.Dictionary\nSet d = ActiveDocument\nSet d2 = d\nSet dict = New Scripting.Dictionary\nst = WdStyleType.wdStyleTypeParagraph\nst2 = Word.WdSaveFormat.wdFormatXMLDocument\nDebug.Print d2.Name & \"|\" & dict.Count & \"|\" & st & \"|\" & st2 & \"|\" & wdStyleTypeCharacter & \"|\" & wdNeg & \"|\" & msoTrue & \"|\" & Helper(Nothing)\nEnd Sub\nFunction Helper(ByVal c As Office.IRibbonControl) As Long\nHelper = 7\nEnd Function\n"
+    let (outcome, _calls) = run_with_log_host(src, profile, false)
+    match outcome {
+        .Completed { output, .. } => assert output == "doc.docx|0|1|12|2|-3|-1|7\n",
+        .Failed { diagnostics } => {
+            assert diagnostics[0].format() == ""
+        },
+    }
+
+    // Shadowing: local variable, Const, and user Enum override TypeLibrary constants.
+    let shadow_src = "Option Explicit\nConst wdStyleTypeCharacter = 99\nSub Main()\nDim wdStyleTypeParagraph As Long\nwdStyleTypeParagraph = 55\nDebug.Print wdStyleTypeParagraph & \"|\" & wdStyleTypeCharacter & \"|\" & WdStyleType.wdStyleTypeParagraph\nEnd Sub\n"
+    let (s_out, _) = run_with_log_host(shadow_src, profile, false)
+    match s_out {
+        .Completed { output, .. } => assert output == "55|99|1\n",
+        .Failed { diagnostics } => assert diagnostics[0].format() == "",
+    }
+
+    // Empty type_libraries preserves existing VB2901 / VB2124 / VB2103 diagnostics.
+    let empty_prof = engine.Profile.default()
+    let m1 = engine.ModuleSource { label: "M.bas", kind: .Standard, bytes: std.bytes.of_str("Sub Main()\nDim d As Word.Document\nEnd Sub\n") }
+    assert engine.compile_project([move m1], empty_prof, engine.Limits.default()) is .Err(d1) && d1[0].code == "VB2901"
+    let m2 = engine.ModuleSource { label: "M.bas", kind: .Standard, bytes: std.bytes.of_str("Sub Main()\nDim d As Missing\nEnd Sub\n") }
+    assert engine.compile_project([move m2], empty_prof, engine.Limits.default()) is .Err(d2) && d2[0].code == "VB2124"
+    let m3 = engine.ModuleSource { label: "M.bas", kind: .Standard, bytes: std.bytes.of_str("Option Explicit\nSub Main()\nDebug.Print ActiveDocument.Name\nEnd Sub\n") }
+    assert engine.compile_project([move m3], empty_prof, engine.Limits.default()) is .Err(d3) && d3[0].code == "VB2103"
+}
+
+test "Host.invoke_named delivers mixed positional and named args verbatim" {
+    let profile = engine.Profile { type_libraries: mock_typelibs(), ..engine.Profile.default() }
+    let src = "Option Explicit\nSub Main()\nDim ok As Boolean, r As Long\nr = ActiveDocument.SaveAs2(\"flag\", FileName:=\"a.docx\", FileFormat:=wdFormatXMLDocument)\nok = Selection.Find.Execute(FindText:=\"x\", ReplaceWith:=\"y\")\nDebug.Print r & \"|\" & ok\nEnd Sub\n"
+    let (outcome, calls) = run_with_log_host(src, profile, false)
+    match outcome {
+        .Completed { output, .. } => assert output == "42|True\n",
+        .Failed { diagnostics } => assert diagnostics[0].format() == "",
+    }
+    assert calls.len() == 3
+    assert calls[0] == "invoke_named(1,SaveAs2,InvokeKind.PropertyGet,[Str(flag)],[FileName:=Str(a.docx),FileFormat:=Long(12)])"
+    assert calls[1] == "invoke(2,Find,InvokeKind.PropertyGet,[])"
+    assert calls[2] == "invoke_named(20,Execute,InvokeKind.PropertyGet,[],[FindText:=Str(x),ReplaceWith:=Str(y)])"
+}
+
+test "Date, Now, Time, Timer, and MsgBox deny with VB4001 without host even under On Error Resume Next" {
+    for expr in ["Date", "Date$", "Now", "Time", "Time$", "Timer", "MsgBox(\"hi\")", "MsgBox(Prompt:=\"hi\", Title:=\"T\")"] {
+        let src = "Option Explicit\nSub Main()\nOn Error Resume Next\nDim x\nx = $expr\nDebug.Print \"escaped\"\nEnd Sub\n"
+        let vp = match engine.compile_buffer("Main.bas", std.bytes.of_str(src), engine.Profile.default(), engine.Limits.default()) {
+            .Ok(p) => move p,
+            .Err(diags) => {
+                assert diags[0].format() == ""
+                return
+            },
+        }
+        match engine.run_main(vp, engine.Limits.default()) {
+            .Failed { diagnostics } => assert diagnostics[0].code == "VB4001",
+            .Completed { .. } => assert false,
+        }
+    }
+
+    // Host without VBA root also stops with VB4001 even inside On Error Resume Next.
+    let (no_vba_out, _) = run_with_log_host("Sub Main()\nOn Error Resume Next\nDebug.Print Date\nEnd Sub\n", engine.Profile.default(), false)
+    match no_vba_out {
+        .Failed { diagnostics } => assert diagnostics[0].code == "VB4001",
+        .Completed { .. } => assert false,
+    }
+}
+
+test "host offering VBA answers Date, Date$, Now, Time, Time$, Timer, and MsgBox" {
+    let src = "Option Explicit\nSub Main()\nDim d As Date\nd = Date\nDebug.Print VarType(d) & \"|\" & Date$ & \"|\" & VarType(Now) & \"|\" & VarType(Time) & \"|\" & Time$ & \"|\" & Timer & \"|\" & MsgBox(Prompt:=\"ok\", Title:=\"T\")\nEnd Sub\n"
+    let (outcome, calls) = run_with_log_host(src, engine.Profile.default(), true)
+    match outcome {
+        .Completed { output, .. } => assert output == "7|01-01-2026|7|7|12:00:00|43200.25|6\n",
+        .Failed { diagnostics } => assert diagnostics[0].format() == "",
+    }
+    assert calls.len() == 7
+    assert calls[6] == "invoke(9,MsgBox,InvokeKind.PropertyGet,[Str(ok),Long(0),Str(T)])"
+
+    // VBScript profile supports Date, Now, Time, Timer, MsgBox too.
+    let vbs_src = "Option Explicit\nDim x\nx = MsgBox(Prompt:=\"hi\", Buttons:=4)\nWScript.Echo VarType(Date), VarType(Now), VarType(Time), Timer, x\n"
+    let vbs_prof = engine.Profile { dialect: .VbScript, target: .Win64, ..engine.Profile.default() }
+    let mod_src = engine.ModuleSource { label: "test.vbs", kind: .Standard, bytes: std.bytes.of_str(vbs_src) }
+    let vp = match engine.compile_project_for_host([move mod_src], ["VBA"], vbs_prof, engine.Limits.default()) {
+        .Ok(p) => move p,
+        .Err(diags) => {
+            assert diags[0].format() == ""
+            return
+        },
+    }
+    let session = match engine.Session.open_with_host(move vp, engine.Limits.default(), NamedLogHost.new(true)) {
+        .Ok(s) => move s,
+        .Err(diag) => {
+            assert diag.format() == ""
+            return
+        },
+    }
+    match session.call_entry("(script)", []) {
+        .Completed { output, .. } => assert output == "7 7 7 43200.25 6\n",
+        .Failed { diagnostics } => assert diagnostics[0].format() == "",
+    }
+    let (_, _) = session.close()
+}

@@ -87,6 +87,68 @@ fn Compiler.bind_library_call(
         },
         .MakeArray => c.bind_make_array(m, args, want),
         .CreateObject => c.bind_create_object(m, name, args, want, span),
+        .HostCall { id } => c.bind_host_library_call(m, id, name, args, want, span),
+    }
+}
+
+/// Binds host-routed library calls (`Date`, `Date$`, `Now`, `Time`, `Time$`, `Timer`, `MsgBox`).
+/// Resolves root `"VBA"` via `CreateObject` and invokes the member on that handle.
+priv fn Compiler.bind_host_library_call(
+    mut c: Compiler,
+    m: Module,
+    id: HostBuiltin,
+    name: str,
+    args: [u32],
+    want: Option<Value>,
+    span: Span,
+) -> Option<Value> {
+    let pnames = host_builtin_param_names(id)
+    let ordered = c.order_named_args(m, pnames.view_of(), name, args, span)?
+    let arity = host_builtin_arity(id)
+    if !c.check_arg_count(name, ordered.len(), arity.0, arity.1, span) {
+        return .None
+    }
+    let regs: Vec<u16> = []
+    for i in 0..ordered.len() {
+        let aid = ordered[i]
+        let arg_val: Value = if aid == MISSING_ARG_SENTINEL || m.exprs[aid.to_u64()].kind is .Missing {
+            if id == .MsgBox && i == 1 {
+                c.emit_whole(0i32, false, .None)
+            } else {
+                let empty_reg = c.temp(.Var)
+                c.emit(.ConstEmpty { dst: empty_reg })
+                Value { ty: .Variant, reg: empty_reg }
+            }
+        } else {
+            let .Some(v) = c.bind_expr(m, aid, .None) else { return .None }
+            c.plain(m, aid, v, .Operand)
+        }
+        regs.push(c.late_temp(arg_val))
+    }
+    let arg_start = c.call_arg_regs.len().to_u32()
+    for reg in regs {
+        c.call_arg_regs.push(reg)
+    }
+    let vba_str = c.emit_str("VBA", .None)
+    let root = c.temp(.Var)
+    c.emit(.CreateObject { dst: root, prog_id: vba_str.reg, has_server: false, server: 0u16 })
+    let dst = c.temp(.Var)
+    let member = c.member_name(host_builtin_member(id))
+    c.emit(.CallMember {
+        obj: root,
+        name: member,
+        mode: .Get,
+        arg_count: regs.len().to_u8(),
+        dst,
+        arg_start,
+        iface: NO_CLASS,
+        named_start: NO_ARG_NAMES,
+    })
+    let out = Value { ty: .Variant, reg: dst }
+    if host_builtin_result_type(id) == .Str {
+        .Some(c.convert(out, .Str, want))
+    } else {
+        .Some(out)
     }
 }
 
@@ -126,6 +188,18 @@ priv fn Compiler.order_library_args(
     args: [u32],
     span: Span,
 ) -> Option<Vec<u32>> {
+    let names = builtin_param_names(id)
+    c.order_named_args(m, names.view_of(), name, args, span)
+}
+
+priv fn Compiler.order_named_args(
+    mut c: Compiler,
+    m: Module,
+    names: [str],
+    name: str,
+    args: [u32],
+    span: Span,
+) -> Option<Vec<u32>> {
     let has_named = for arg in args {
         if m.exprs[arg.to_u64()].kind is .NamedArg { .. } {
             break true
@@ -136,8 +210,7 @@ priv fn Compiler.order_library_args(
     if !has_named {
         return .Some(args.to_vec())
     }
-    let names = builtin_param_names(id)
-    if names.is_empty() {
+    if names.len == 0 {
         c.unsupported("VB2907", "named arguments are not supported on '$name'", span)
         return .None
     }
@@ -147,13 +220,13 @@ priv fn Compiler.order_library_args(
         let expr = m.exprs[arg.to_u64()]
         if expr.kind is .NamedArg { name: wanted, value } {
             saw_name = true
-            let at = names.len()
-            for i in 0..names.len() {
+            let at = names.len
+            for i in 0..names.len {
                 if ascii_eq_ignore_case(names[i], wanted) {
                     at = i
                 }
             }
-            if at == names.len() || (at < slots.len() && slots[at].is_some()) {
+            if at == names.len || (at < slots.len() && slots[at].is_some()) {
                 c.invalid("VB2105", "'$name' has no free argument '$wanted'", expr.span)
                 return .None
             }
@@ -207,6 +280,7 @@ priv fn Compiler.bind_make_array(mut c: Compiler, m: Module, args: [u32], want: 
 priv fn takes_nothing(target: LibraryName) -> bool {
     match target {
         .MakeArray => true,
+        .HostCall { id } => host_builtin_arity(id).0 == 0,
         .Function { id, .. } => builtin_arity(id).0 == 0,
         _ => false,
     }

@@ -58,6 +58,13 @@ pub enum HostError {
     VbaError { number: i32, message: str },
 }
 
+/// A named argument crossing the host boundary.
+@derive(Eq, Show)
+pub struct HostNamedArg {
+    pub name: str,
+    pub value: HostValue,
+}
+
 /// What an application implements to offer objects to VBA. Names come in the spelling
 /// of the program, and VBA does not tell upper from lower case.
 pub trait Host {
@@ -70,6 +77,8 @@ pub trait Host {
     /// Runs a member. An empty name is the default member. The new value of a
     /// `PropertyLet` or `PropertySet` is the last argument.
     fn invoke(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, args: [HostValue]) -> Result<HostValue, HostError>
+    /// Runs a member with named arguments. Calls without named arguments keep using `invoke`.
+    fn invoke_named(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, positional: [HostValue], named: [HostNamedArg]) -> Result<HostValue, HostError>
     /// The program holds this handle no longer.
     fn release(mut b: Self, handle: HostHandle)
 }
@@ -83,6 +92,7 @@ pub fn handles_same_object(a: HostHandle, b: HostHandle) -> bool {
 pub enum HostRequest {
     Root { name: str },
     Invoke { receiver: HostHandle, member: str, call_kind: InvokeKind, args: Vec<HostValue> },
+    InvokeNamed { receiver: HostHandle, member: str, call_kind: InvokeKind, positional: Vec<HostValue>, named: Vec<HostNamedArg> },
 }
 
 /// Codes of the stops at the boundary: denied, stale handle, and not supported.
@@ -109,7 +119,7 @@ priv fn host_fault(e: HostError) -> Fault {
 fn request_name(r: HostRequest) -> str {
     match r {
         .Root { name } => name.clone(),
-        .Invoke { member, .. } => member.clone(),
+        .Invoke { member, .. } | .InvokeNamed { member, .. } => member.clone(),
     }
 }
 
@@ -183,6 +193,39 @@ fn Vm.call_host(mut vm: Vm, object: u64, member: str, mode: MemberMode, args: [u
     }
     let receiver = vm.objects[object].handle
     vm.ask_host(.Invoke { receiver, member: member.clone(), call_kind, args: move values }, dst)
+}
+
+/// Asks for a member of the host object `object` with named arguments.
+/// For `PropertyLet` and `PropertySet`, the RHS value is appended to `positional`.
+fn Vm.call_host_named(mut vm: Vm, prog: Program, object: u64, member: str, mode: MemberMode, args: [u16], named_start: u32, dst: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let is_put = mode == .Let || mode == .Set
+    let given = if is_put && args.len > 0 { args.len - 1 } else { args.len }
+    let positional: Vec<HostValue> = []
+    let named: Vec<HostNamedArg> = []
+    let nbase = named_start.to_u64()
+    for i in 0..given {
+        let v = vm.load_ref(vm.refs[b.refs + args[i].to_u64()])?
+        let hv = vm.host_value(v)?
+        let name_id = prog.arg_names[nbase + i]
+        if name_id == POSITIONAL_ARG {
+            positional.push(move hv)
+        } else {
+            named.push(HostNamedArg { name: prog.member_names[name_id.to_u64()].clone(), value: move hv })
+        }
+    }
+    if is_put && args.len > 0 {
+        let v = vm.load_ref(vm.refs[b.refs + args[given].to_u64()])?
+        positional.push(vm.host_value(v)?)
+    }
+    let call_kind: InvokeKind = match mode {
+        .Get => .PropertyGet,
+        .Call => .Method,
+        .Let => .PropertyLet,
+        .Set => .PropertySet,
+    }
+    let receiver = vm.objects[object].handle
+    vm.ask_host(.InvokeNamed { receiver, member: member.clone(), call_kind, positional: move positional, named: move named }, dst)
 }
 
 fn Vm.host_value(vm: Vm, v: VbaValue) -> Result<HostValue, Fault> {

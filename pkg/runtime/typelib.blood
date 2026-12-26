@@ -1,0 +1,329 @@
+/// Generic, data-driven type library descriptors attached to a `Profile`.
+///
+/// The engine never hardcodes host object models such as Word or Excel. Embedding hosts
+/// describe their global roots, object types, and enum constants through `TypeLibrary`.
+namespace engine
+
+@derive(Eq, Show)
+pub struct TypeLibConst {
+    pub name: str,
+    pub value: i32,
+}
+
+@derive(Eq, Show)
+pub struct TypeLibEnum {
+    pub name: str,
+    pub members: Vec<TypeLibConst>,
+}
+
+@derive(Eq, Show)
+pub struct TypeLibGlobal {
+    pub name: str,
+    pub type_name: str,
+}
+
+@derive(Eq, Show)
+pub struct TypeLibrary {
+    pub name: str,
+    pub globals: Vec<TypeLibGlobal>,
+    pub types: Vec<str>,
+    pub enums: Vec<TypeLibEnum>,
+}
+
+priv fn trim_ascii_slice(s: str, start: u64, end: u64) -> str {
+    let a = start
+    let b = end
+    while a < b && is_trim_ws(s.byte(a)) {
+        a = a + 1
+    }
+    while b > a && is_trim_ws(s.byte(b - 1)) {
+        b = b - 1
+    }
+    if a >= b { "" } else { s[a..b].clone() }
+}
+
+priv fn is_trim_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x0Au8
+}
+
+priv fn parse_i32_exact(s: str) -> Option<i32> {
+    if s.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    let neg = false
+    let first = s.byte(0)
+    if first == 0x2Du8 {
+        neg = true
+        i = 1
+    } else if first == 0x2Bu8 {
+        i = 1
+    }
+    if i >= s.len() {
+        return .None
+    }
+    let acc: i64 = 0
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch < 0x30u8 || ch > 0x39u8 {
+            return .None
+        }
+        acc = acc * 10 + (ch - 0x30u8).to_i64()
+        i = i + 1
+    }
+    let signed: i64 = if neg { 0 - acc } else { acc }
+    if signed < -2147483648 || signed > 2147483647 {
+        return .None
+    }
+    .Some(signed.to_i32())
+}
+
+priv fn find_byte_between(s: str, start: u64, end: u64, needle: u8) -> Option<u64> {
+    let i = start
+    while i < end {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn split_dot_once(name: str) -> Option<(str, str)> {
+    let .Some(dot) = find_byte_between(name, 0, name.len(), 0x2Eu8) else { return .None }
+    let left = trim_ascii_slice(name, 0, dot)
+    let right = trim_ascii_slice(name, dot + 1, name.len())
+    if left.is_empty() || right.is_empty() {
+        return .None
+    }
+    .Some((move left, move right))
+}
+
+/// Compact delimited description of a `TypeLibrary`:
+/// - `types`: `"Document,Range,Selection"`
+/// - `globals`: `"ActiveDocument:Document,Selection:Selection"` (also accepts `=`)
+/// - `enums`: `"WdStyleType:wdStyleTypeParagraph=1,wdStyleTypeCharacter=2;..."`
+///   (entries separated by `;` or newline)
+@derive(Eq, Show)
+pub struct TypeLibSpec {
+    pub name: str,
+    pub types: str = "",
+    pub globals: str = "",
+    pub enums: str = "",
+}
+
+/// Builds a `TypeLibrary` from a compact `TypeLibSpec` so large host libraries
+/// avoid huge struct literals.
+pub fn TypeLibrary.from_compact(spec: TypeLibSpec) -> TypeLibrary {
+    let types_csv = spec.types
+    let globals_csv = spec.globals
+    let enums_spec = spec.enums
+    let name = spec.name
+    let types: Vec<str> = []
+    let t_start: u64 = 0
+    for i in 0..types_csv.len() + 1 {
+        let is_end = i == types_csv.len()
+        if is_end || types_csv.byte(i) == 0x2Cu8 || types_csv.byte(i) == 0x0Au8 {
+            let item = trim_ascii_slice(types_csv, t_start, i)
+            if !item.is_empty() {
+                types.push(move item)
+            }
+            t_start = i + 1
+        }
+    }
+
+    let globals: Vec<TypeLibGlobal> = []
+    let g_start: u64 = 0
+    for i in 0..globals_csv.len() + 1 {
+        let is_end = i == globals_csv.len()
+        if is_end || globals_csv.byte(i) == 0x2Cu8 || globals_csv.byte(i) == 0x0Au8 {
+            let entry = trim_ascii_slice(globals_csv, g_start, i)
+            if !entry.is_empty() {
+                let sep: Option<u64> = match find_byte_between(entry, 0, entry.len(), 0x3Au8) {
+                    .Some(pos) => .Some(pos),
+                    .None => find_byte_between(entry, 0, entry.len(), 0x3Du8),
+                }
+                match sep {
+                    .Some(pos) => {
+                        let gname = trim_ascii_slice(entry, 0, pos)
+                        let gtype = trim_ascii_slice(entry, pos + 1, entry.len())
+                        if !gname.is_empty() {
+                            globals.push(TypeLibGlobal { name: move gname, type_name: move gtype })
+                        }
+                    },
+                    .None => globals.push(TypeLibGlobal { name: move entry, type_name: "" }),
+                }
+            }
+            g_start = i + 1
+        }
+    }
+
+    let enums: Vec<TypeLibEnum> = []
+    let e_start: u64 = 0
+    for i in 0..enums_spec.len() + 1 {
+        let is_end = i == enums_spec.len()
+        if is_end || enums_spec.byte(i) == 0x3Bu8 || enums_spec.byte(i) == 0x0Au8 {
+            let block = trim_ascii_slice(enums_spec, e_start, i)
+            if !block.is_empty() {
+                if find_byte_between(block, 0, block.len(), 0x3Au8) is .Some(colon) {
+                    let ename = trim_ascii_slice(block, 0, colon)
+                    let members: Vec<TypeLibConst> = []
+                    let m_start = colon + 1
+                    for j in m_start..block.len() + 1 {
+                        let m_end = j == block.len()
+                        if m_end || block.byte(j) == 0x2Cu8 {
+                            let pair = trim_ascii_slice(block, m_start, j)
+                            if find_byte_between(pair, 0, pair.len(), 0x3Du8) is .Some(eq) {
+                                let mname = trim_ascii_slice(pair, 0, eq)
+                                let mval = trim_ascii_slice(pair, eq + 1, pair.len())
+                                if !mname.is_empty() && parse_i32_exact(mval) is .Some(val) {
+                                    members.push(TypeLibConst { name: move mname, value: val })
+                                }
+                            }
+                            m_start = j + 1
+                        }
+                    }
+                    if !ename.is_empty() {
+                        enums.push(TypeLibEnum { name: move ename, members: move members })
+                    }
+                }
+            }
+            e_start = i + 1
+        }
+    }
+
+    TypeLibrary { name: name.clone(), globals: move globals, types: move types, enums: move enums }
+}
+
+pub fn TypeLibrary.has_type(lib: TypeLibrary, name: str) -> bool {
+    for t in lib.types {
+        if ascii_eq_ignore_case(t, name) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn TypeLibrary.has_enum(lib: TypeLibrary, name: str) -> bool {
+    for e in lib.enums {
+        if ascii_eq_ignore_case(e.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn TypeLibrary.find_global(lib: TypeLibrary, name: str) -> Option<str> {
+    for g in lib.globals {
+        if ascii_eq_ignore_case(g.name, name) {
+            return .Some(g.type_name.clone())
+        }
+    }
+    .None
+}
+
+pub fn TypeLibrary.find_enum_const_in(lib: TypeLibrary, enum_name: str, member_name: str) -> Option<i32> {
+    for e in lib.enums {
+        if ascii_eq_ignore_case(e.name, enum_name) {
+            for m in e.members {
+                if ascii_eq_ignore_case(m.name, member_name) {
+                    return .Some(m.value)
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn TypeLibrary.find_enum_const(lib: TypeLibrary, member_name: str) -> Option<i32> {
+    for e in lib.enums {
+        for m in e.members {
+            if ascii_eq_ignore_case(m.name, member_name) {
+                return .Some(m.value)
+            }
+        }
+    }
+    .None
+}
+
+pub fn Profile.find_typelib(p: Profile, lib_name: str) -> Option<u64> {
+    for i in 0..p.type_libraries.len() {
+        if ascii_eq_ignore_case(p.type_libraries[i].name, lib_name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Resolves a qualified (`Lib.Type`) or unqualified (`Type`) type name against loaded
+/// type libraries. Returns `.Long` for enums and `.Object` for object types.
+pub fn Profile.resolve_typelib_type(p: Profile, raw_name: str) -> Option<VbaArrayElemKind> {
+    if p.type_libraries.is_empty() || raw_name.is_empty() {
+        return .None
+    }
+    if split_dot_once(raw_name) is .Some((lib_name, item_name)) {
+        let .Some(idx) = p.find_typelib(lib_name) else { return .None }
+        let lib = p.type_libraries[idx]
+        if lib.has_enum(item_name) {
+            return .Some(.Long)
+        }
+        if lib.has_type(item_name) {
+            return .Some(.Object)
+        }
+        return .None
+    }
+    for lib in p.type_libraries {
+        if lib.has_enum(raw_name) {
+            return .Some(.Long)
+        }
+    }
+    for lib in p.type_libraries {
+        if lib.has_type(raw_name) {
+            return .Some(.Object)
+        }
+    }
+    .None
+}
+
+/// Whether `qualified_name` is `Lib.Type` referring to an object type in a loaded library.
+pub fn Profile.has_typelib_creatable(p: Profile, qualified_name: str) -> bool {
+    if p.type_libraries.is_empty() {
+        return false
+    }
+    let .Some((lib_name, item_name)) = split_dot_once(qualified_name) else { return false }
+    let .Some(idx) = p.find_typelib(lib_name) else { return false }
+    p.type_libraries[idx].has_type(item_name)
+}
+
+pub fn Profile.find_typelib_global(p: Profile, name: str) -> Option<str> {
+    for lib in p.type_libraries {
+        if lib.find_global(name) is .Some(type_name) {
+            return .Some(move type_name)
+        }
+    }
+    .None
+}
+
+pub fn Profile.find_typelib_const(p: Profile, name: str) -> Option<i32> {
+    for lib in p.type_libraries {
+        if lib.find_enum_const(name) is .Some(val) {
+            return .Some(val)
+        }
+    }
+    .None
+}
+
+pub fn Profile.find_typelib_enum_const(p: Profile, enum_name: str, member_name: str) -> Option<i32> {
+    for lib in p.type_libraries {
+        if lib.find_enum_const_in(enum_name, member_name) is .Some(val) {
+            return .Some(val)
+        }
+    }
+    .None
+}
+
+pub fn Profile.find_typelib_lib_enum_const(p: Profile, lib_name: str, enum_name: str, member_name: str) -> Option<i32> {
+    let .Some(idx) = p.find_typelib(lib_name) else { return .None }
+    p.type_libraries[idx].find_enum_const_in(enum_name, member_name)
+}

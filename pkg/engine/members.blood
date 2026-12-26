@@ -242,7 +242,8 @@ fn Compiler.plain(mut c: Compiler, m: Module, id: u32, v: Value, how: PlainUse) 
 
 /// Whether a name that the program does not declare belongs to the host.
 fn Compiler.is_host_root(c: Compiler, key: str) -> bool {
-    c.has_host && (word_in(OUTWARD_NAMES, key) || has_name(c.host_roots.view_of(), key))
+    (c.has_host && (word_in(OUTWARD_NAMES, key) || has_name(c.host_roots.view_of(), key))) ||
+        c.profile.find_typelib_global(key).is_some()
 }
 
 fn Compiler.bind_host_root(mut c: Compiler, name: str) -> Value {
@@ -303,6 +304,12 @@ fn Compiler.emit_new(mut c: Compiler, class: u16, dst: u16) {
 }
 
 fn Compiler.bind_new(mut c: Compiler, class_name: str, span: Span) -> Option<Value> {
+    if c.profile.has_typelib_creatable(class_name) {
+        let prog_id = c.emit_str(class_name, .None)
+        let dst = c.temp(.Var)
+        c.emit(.CreateObject { dst, prog_id: prog_id.reg, has_server: false, server: 0u16 })
+        return .Some(Value { ty: .Object, reg: dst, class: NO_CLASS })
+    }
     let .Some(class) = c.class_named(class_name, span) else { return .None }
     let dst = c.temp(.Var)
     c.emit_new(class, dst)
@@ -508,6 +515,18 @@ fn Compiler.bind_member(
         if c.find_variable(owner).is_none() {
             if c.find_enum(owner) is .Some(eid) {
                 if c.enums[eid.to_u64()].members.lookup(ascii_lower(name)) is .Some(val) {
+                    return c.emit_const(.Long(val), want)
+                }
+            }
+            if c.find_module(owner).is_none() && c.profile.find_typelib_enum_const(owner, name) is .Some(val) {
+                return c.emit_const(.Long(val), want)
+            }
+        }
+    }
+    if needs_value && args.is_empty() && m.exprs[object.to_u64()].kind is .Member { object: inner, name: enum_name, args: inner_args } {
+        if inner_args.is_empty() && m.exprs[inner.to_u64()].kind is .Name { name: lib_name } {
+            if c.find_variable(lib_name).is_none() && c.find_module(lib_name).is_none() {
+                if c.profile.find_typelib_lib_enum_const(lib_name, enum_name, name) is .Some(val) {
                     return c.emit_const(.Long(val), want)
                 }
             }
