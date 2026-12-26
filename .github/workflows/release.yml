@@ -99,6 +99,45 @@ jobs:
           if [ "${BUILD_WASM}" = "true" ]; then
             blood build bindings/wasm --target wasm32-unknown --emit cdylib --opt 3 --lto thin -o dist/visualblood.wasm
           fi
+      - name: Smoke test staged CLI, C library, and optional WASM
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          BUILD_WASM: ${{ matrix.build_wasm }}
+        run: |
+          set -euo pipefail
+          SMOKE="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE"' EXIT
+          mkdir -p "$SMOKE/vb" "$SMOKE/lib"
+          tar -C "$SMOKE/vb" -xzf "dist/vb-${VERSION}-${TARGET}.tar.gz"
+          tar -C "$SMOKE/lib" -xzf "dist/libvisualblood-${VERSION}-${TARGET}.tar.gz"
+          "$SMOKE/vb/bin/vb" --version
+          OUT="$("$SMOKE/vb/bin/vb" run tests/examples/hello.bas)"
+          test "$OUT" = "Hello, Visual Blood"
+          "$SMOKE/vb/bin/vb" build tests/examples/hello.bas -o "$SMOKE/hello"
+          OUT_AOT="$("$SMOKE/hello")"
+          test "$OUT_AOT" = "Hello, Visual Blood"
+          cat >"$SMOKE/smoke.c" <<'EOF'
+          #include <stdio.h>
+          #include <string.h>
+          #include "visualblood.h"
+          int main(void) {
+              const char *src = "Sub Main()\nDebug.Print 40 + 2\nEnd Sub\n";
+              if (vb_abi_version() != VB_ABI_VERSION) return 1;
+              vb_result *r = vb_run_utf8((const uint8_t *)"s.bas", 5, (const uint8_t *)src, strlen(src), NULL);
+              int ok = r && vb_result_status(r) == VB_STATUS_OK &&
+                       vb_result_output_len(r) == 3 &&
+                       memcmp(vb_result_output_ptr(r), "42\n", 3) == 0;
+              vb_result_free(&r);
+              return ok ? 0 : 2;
+          }
+          EOF
+          cc -std=c11 -Wall -Wextra -I"$SMOKE/lib/include" "$SMOKE/smoke.c" \
+            -L"$SMOKE/lib/lib" -Wl,-rpath,"$SMOKE/lib/lib" -lvisualblood -o "$SMOKE/smoke"
+          "$SMOKE/smoke"
+          if [ "${BUILD_WASM}" = "true" ]; then
+            node bindings/wasm/test_wasm.mjs dist/visualblood.wasm
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
@@ -135,6 +174,40 @@ jobs:
           cp bindings/c/include/visualblood.h stage/lib/include/
           cp LICENSE stage/lib/
           tar -C stage/lib -czf "dist/libvisualblood-${VERSION}-macos-arm64.tar.gz" .
+      - name: Smoke test staged CLI and C library
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          SMOKE="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE"' EXIT
+          mkdir -p "$SMOKE/vb" "$SMOKE/lib"
+          tar -C "$SMOKE/vb" -xzf "dist/vb-${VERSION}-macos-arm64.tar.gz"
+          tar -C "$SMOKE/lib" -xzf "dist/libvisualblood-${VERSION}-macos-arm64.tar.gz"
+          "$SMOKE/vb/bin/vb" --version
+          OUT="$("$SMOKE/vb/bin/vb" run tests/examples/hello.bas)"
+          test "$OUT" = "Hello, Visual Blood"
+          "$SMOKE/vb/bin/vb" build tests/examples/hello.bas -o "$SMOKE/hello"
+          OUT_AOT="$("$SMOKE/hello")"
+          test "$OUT_AOT" = "Hello, Visual Blood"
+          cat >"$SMOKE/smoke.c" <<'EOF'
+          #include <stdio.h>
+          #include <string.h>
+          #include "visualblood.h"
+          int main(void) {
+              const char *src = "Sub Main()\nDebug.Print 40 + 2\nEnd Sub\n";
+              if (vb_abi_version() != VB_ABI_VERSION) return 1;
+              vb_result *r = vb_run_utf8((const uint8_t *)"s.bas", 5, (const uint8_t *)src, strlen(src), NULL);
+              int ok = r && vb_result_status(r) == VB_STATUS_OK &&
+                       vb_result_output_len(r) == 3 &&
+                       memcmp(vb_result_output_ptr(r), "42\n", 3) == 0;
+              vb_result_free(&r);
+              return ok ? 0 : 2;
+          }
+          EOF
+          cc -std=c11 -Wall -Wextra -I"$SMOKE/lib/include" "$SMOKE/smoke.c" \
+            -L"$SMOKE/lib/lib" -Wl,-rpath,"$SMOKE/lib/lib" -lvisualblood -o "$SMOKE/smoke"
+          "$SMOKE/smoke"
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-arm64
@@ -191,6 +264,39 @@ jobs:
           Copy-Item bindings\c\include\visualblood.h stage\lib\include\
           Copy-Item LICENSE stage\lib\
           Compress-Archive -Path stage\lib\* -DestinationPath "dist\libvisualblood-$env:VERSION-windows-x86_64.zip" -Force
+      - name: Smoke test staged CLI and DLL
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $smoke = Join-Path $env:RUNNER_TEMP "vb-smoke"
+          if (Test-Path -LiteralPath $smoke) { Remove-Item -Recurse -Force -LiteralPath $smoke }
+          New-Item -ItemType Directory -Force -Path "$smoke\vb", "$smoke\lib" | Out-Null
+          Expand-Archive -LiteralPath "dist\vb-$env:VERSION-windows-x86_64.zip" -DestinationPath "$smoke\vb" -Force
+          Expand-Archive -LiteralPath "dist\libvisualblood-$env:VERSION-windows-x86_64.zip" -DestinationPath "$smoke\lib" -Force
+          & "$smoke\vb\bin\vb.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "vb --version failed" }
+          $out = (& "$smoke\vb\bin\vb.exe" run tests\examples\hello.bas) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $out.Trim() -ne 'Hello, Visual Blood') { throw "vb run failed: $out" }
+          & "$smoke\vb\bin\vb.exe" build tests\examples\hello.bas -o "$smoke\hello.exe"
+          if ($LASTEXITCODE -ne 0) { throw "vb build failed" }
+          $aot = (& "$smoke\hello.exe") -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $aot.Trim() -ne 'Hello, Visual Blood') { throw "aot run failed: $aot" }
+          $dll = Join-Path $smoke 'lib\lib\visualblood.dll'
+          if (-not (Test-Path -LiteralPath $dll)) { throw "visualblood.dll missing" }
+          $code = @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class VbSmoke {
+              [DllImport(@"$($dll.Replace('"', '""'))", CallingConvention = CallingConvention.Cdecl)]
+              public static extern uint vb_abi_version();
+          }
+          "@
+          Add-Type -TypeDefinition $code
+          $abi = [VbSmoke]::vb_abi_version()
+          if ($abi -ne 2) { throw "unexpected visualblood.dll ABI version: $abi" }
+          Remove-Item -Recurse -Force -LiteralPath $smoke
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows-x86_64

@@ -790,12 +790,17 @@ priv fn make_match(
 
 /// Runs `Execute` and returns all matches (or just the first when `global` is false).
 pub fn RegExp.execute(re: RegExp, text: str) -> Result<Vec<RegExpMatch>, engine.HostError> {
+    re.execute_with_limit(text, RE_MAX_MATCHES)
+}
+
+/// Runs `Execute` with an explicit match-count bound, returning an error if more matches exist.
+pub fn RegExp.execute_with_limit(re: RegExp, text: str, max_matches: u64) -> Result<Vec<RegExpMatch>, engine.HostError> {
     let prog = compile_pattern(re.pattern, re.ignore_case, re.multi_line)?
     let (chars, byte_offs, utf16_offs) = index_input(text)
     let matches: Vec<RegExpMatch> = []
     let pos: u64 = 0
     let steps: u64 = 0
-    while pos <= chars.len() && matches.len() < RE_MAX_MATCHES {
+    while pos <= chars.len() && matches.len() < max_matches {
         let found = pike_match_at(prog, chars.view_of(), pos, mut steps)?
         match found {
             .Some(saves) => {
@@ -807,6 +812,14 @@ pub fn RegExp.execute(re: RegExp, text: str) -> Result<Vec<RegExpMatch>, engine.
                 pos = if end_pos > pos { end_pos } else { pos + 1 }
             },
             .None => pos += 1,
+        }
+    }
+    if re.global && matches.len() >= max_matches {
+        while pos <= chars.len() {
+            if pike_match_at(prog, chars.view_of(), pos, mut steps)?.is_some() {
+                return .Err(.VbaError { number: 5017i32, message: "RegExp match count exceeds limit of $max_matches" })
+            }
+            pos += 1
         }
     }
     .Ok(move matches)

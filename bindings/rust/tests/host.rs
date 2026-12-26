@@ -929,3 +929,171 @@ End Sub\n";
         assert_eq!(out_sess.printed, "55\n");
     }
 }
+
+#[derive(Default)]
+struct PanicHost {
+    session_id: u64,
+    panic_invoke: bool,
+    panic_named: bool,
+    panic_release: bool,
+    released: usize,
+}
+
+impl Host for PanicHost {
+    fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    fn roots(&self) -> &[&str] {
+        &["Obj"]
+    }
+
+    fn get_root(&mut self, name: &str) -> Result<HostHandle, HostError> {
+        if name.eq_ignore_ascii_case("Obj") {
+            return Ok(HostHandle {
+                session_id: self.session_id,
+                object_id: 1,
+                generation: 1,
+            });
+        }
+        Err(HostError::UnknownRoot(name.to_owned()))
+    }
+
+    fn invoke(
+        &mut self,
+        _receiver: HostHandle,
+        member: &str,
+        _kind: InvokeKind,
+        _args: &[HostValue],
+    ) -> Result<HostValue, HostError> {
+        assert!(!self.panic_invoke, "panic in invoke: {member}");
+        if member.eq_ignore_ascii_case("DeepArray") {
+            let mut val = HostValue::Long(1);
+            for _ in 0..20 {
+                val = HostValue::Array(vec![val]);
+            }
+            return Ok(val);
+        }
+        Ok(HostValue::Empty)
+    }
+
+    fn invoke_named(
+        &mut self,
+        _receiver: HostHandle,
+        member: &str,
+        _kind: InvokeKind,
+        _positional: &[HostValue],
+        _named: &[NamedArg<'_>],
+    ) -> Result<HostValue, HostError> {
+        assert!(!self.panic_named, "panic in invoke_named: {member}");
+        Ok(HostValue::Empty)
+    }
+
+    fn release_handle(&mut self, _handle: HostHandle) {
+        self.released += 1;
+        assert!(!self.panic_release, "panic in release_handle");
+    }
+}
+
+#[test]
+fn combined_typelibs_preserve_word_and_excel_globals_across_engine_methods() {
+    let both_globals = b"Option Explicit\n\
+Sub Main()\n\
+    Dim d As Word.Document\n\
+    Dim ws As Excel.Worksheet\n\
+    Set d = ActiveDocument\n\
+    Set ws = ActiveSheet\n\
+End Sub\n";
+    let eng = Engine::default()
+        .with_type_library(TypeLibrary::Word)
+        .with_type_library(TypeLibrary::Excel);
+    eng.check("both.bas", both_globals).unwrap();
+
+    let both_types = b"Option Explicit\n\
+Public Sub Main()\n\
+    Dim d As Word.Document\n\
+    Dim ws As Excel.Worksheet\n\
+    Debug.Print wdFormatXMLDocument & \",\" & xlUp\n\
+End Sub\n";
+    assert!(Engine::default().run("both.bas", both_types).is_err());
+    assert_eq!(eng.run("both.bas", both_types).unwrap(), "12,-4162\n");
+    assert_eq!(
+        eng.run_entry(both_types, "Main").unwrap().printed,
+        "12,-4162\n"
+    );
+    let mut sess = eng.open_session(both_types).unwrap();
+    assert_eq!(sess.call("Main", &[]).unwrap().printed, "12,-4162\n");
+    drop(sess);
+    let mut proj = eng
+        .open_project(&[ModuleSource::standard("Main.bas", both_types)])
+        .unwrap();
+    assert_eq!(proj.call("Main", &[]).unwrap().printed, "12,-4162\n");
+}
+
+#[test]
+fn callback_panics_in_invoke_named_and_release_are_contained() {
+    let call_src = b"Public Sub Main()\nObj.Ping\nEnd Sub\n";
+    let mut h_inv = PanicHost {
+        session_id: 501,
+        panic_invoke: true,
+        ..PanicHost::default()
+    };
+    let err = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", call_src)],
+            "Main",
+            &mut h_inv,
+        )
+        .unwrap_err();
+    assert_eq!(err.status, Status::Limit);
+    assert!(err.to_string().contains("panicked"), "{err}");
+    assert_eq!(h_inv.released, 1);
+
+    let named_src = b"Public Sub Main()\nObj.Ping Foo:=1\nEnd Sub\n";
+    let mut h_named = PanicHost {
+        session_id: 502,
+        panic_named: true,
+        ..PanicHost::default()
+    };
+    let err = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", named_src)],
+            "Main",
+            &mut h_named,
+        )
+        .unwrap_err();
+    assert_eq!(err.status, Status::Limit);
+    assert!(err.to_string().contains("panicked"), "{err}");
+    assert_eq!(h_named.released, 1);
+
+    let mut h_rel = PanicHost {
+        session_id: 503,
+        panic_release: true,
+        ..PanicHost::default()
+    };
+    let out = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", call_src)],
+            "Main",
+            &mut h_rel,
+        )
+        .unwrap();
+    assert_eq!(out.printed, "");
+    assert_eq!(h_rel.released, 1);
+
+    let deep_src = b"Public Sub Main()\nDim v\nOn Error Resume Next\nv = Obj.DeepArray\nDebug.Print Err.Number\nEnd Sub\n";
+    let mut h_deep = PanicHost {
+        session_id: 504,
+        ..PanicHost::default()
+    };
+    let err = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", deep_src)],
+            "Main",
+            &mut h_deep,
+        )
+        .unwrap_err();
+    assert_eq!(err.status, Status::Unsupported);
+    assert!(err.to_string().contains("VB4003"), "{err}");
+    assert_eq!(h_deep.released, 1);
+}

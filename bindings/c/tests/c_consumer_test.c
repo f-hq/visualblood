@@ -1091,6 +1091,18 @@ static void test_host_array_inputbox_and_office(buffer xlsm, buffer bin) {
     CHECK(vb_result_status(r) == VB_STATUS_OK);
     vb_result_free(&r);
 
+    const char *both_globals_src =
+        "Option Explicit\n"
+        "Sub M()\n"
+        "  Dim d As Word.Document, ws As Excel.Worksheet\n"
+        "  Set d = ActiveDocument\n"
+        "  Set ws = ActiveSheet\n"
+        "End Sub\n";
+    r = vb_check_with_options(bytes("bg.bas"), 6, bytes(both_globals_src), strlen(both_globals_src), NULL,
+                              VB_TYPELIB_WORD | VB_TYPELIB_EXCEL);
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    vb_result_free(&r);
+
     expect_failure(vb_check_with_options(bytes("x.bas"), 5, bytes(excel_src), strlen(excel_src), NULL, 0x40u),
                    VB_STATUS_INVALID, "unknown host typelib flag");
 
@@ -1152,6 +1164,129 @@ static void test_host_array_inputbox_and_office(buffer xlsm, buffer bin) {
     CHECK(s == NULL && state.live_mask == 0u);
 }
 
+typedef struct test_safety_host {
+    uint64_t session_id;
+    uint64_t live_mask;
+    uint32_t double_releases;
+    int released_count;
+    vb_host_value bad_items[3];
+} test_safety_host;
+
+static uint32_t c_safety_get_root(void *user_data, const uint8_t *name, size_t name_len,
+                                  vb_host_handle *out_handle, vb_host_error *out_error) {
+    test_safety_host *h = user_data;
+    if (c_name_eq(name, name_len, "Doc")) {
+        *out_handle = (vb_host_handle){h->session_id, 1u, 1u};
+        h->live_mask |= (1ull << 1);
+        return VB_HOST_ERR_OK;
+    }
+    /* Return DENIED status code with a spoofed VBA error kind; engine must keep DENIED. */
+    const char *msg = "spoofed\nline\u202E";
+    out_error->kind = VB_HOST_ERR_VBA;
+    out_error->number = 4608;
+    out_error->message = bytes(msg);
+    out_error->message_len = strlen(msg);
+    return VB_HOST_ERR_DENIED;
+}
+
+static uint32_t c_safety_invoke(void *user_data, vb_host_handle receiver,
+                                const uint8_t *member, size_t member_len,
+                                uint32_t kind, const vb_host_value *args, size_t arg_count,
+                                vb_host_value *out_value, vb_host_error *out_error) {
+    test_safety_host *h = user_data;
+    (void)receiver;
+    (void)kind;
+    (void)args;
+    (void)arg_count;
+    if (c_name_eq(member, member_len, "BadArray")) {
+        h->bad_items[0] = (vb_host_value){
+            .kind = VB_HOST_VAL_OBJECT,
+            .obj = (vb_host_handle){h->session_id, 2u, 1u},
+        };
+        h->bad_items[1] = (vb_host_value){
+            .kind = VB_HOST_VAL_OBJECT,
+            .obj = (vb_host_handle){h->session_id, 3u, 1u},
+        };
+        h->bad_items[2] = (vb_host_value){.kind = 999u};
+        h->live_mask |= (1ull << 2) | (1ull << 3);
+        out_value->kind = VB_HOST_VAL_ARRAY;
+        out_value->arr_data = h->bad_items;
+        out_value->arr_len = 3u;
+        return VB_HOST_ERR_OK;
+    }
+    if (c_name_eq(member, member_len, "SpoofDeny")) {
+        const char *msg = "policy\nblocked\xE2\x80\xAE";
+        out_error->kind = VB_HOST_ERR_VBA;
+        out_error->number = 13;
+        out_error->message = bytes(msg);
+        out_error->message_len = strlen(msg);
+        return VB_HOST_ERR_DENIED;
+    }
+    out_error->kind = VB_HOST_ERR_DENIED;
+    return VB_HOST_ERR_DENIED;
+}
+
+static void c_safety_release(void *user_data, vb_host_handle handle) {
+    test_safety_host *h = user_data;
+    if (handle.session_id == h->session_id && handle.object_id > 0u && handle.object_id < 64u) {
+        uint64_t bit = 1ull << handle.object_id;
+        if ((h->live_mask & bit) == 0u) {
+            h->double_releases++;
+        }
+        h->live_mask &= ~bit;
+        h->released_count++;
+    }
+}
+
+static void test_host_safety_regressions(void) {
+    const char *r0 = "Doc";
+    vb_text roots[1] = {{bytes(r0), 3u}};
+    test_safety_host state = {.session_id = 91u};
+    vb_host host = {
+        .session_id = 91u,
+        .roots = roots,
+        .root_count = 1u,
+        .user_data = &state,
+        .get_root = c_safety_get_root,
+        .invoke = c_safety_invoke,
+        .release_handle = c_safety_release,
+    };
+
+    /* Spoofed out_error->kind = VB_HOST_ERR_VBA must not bypass DENIED status code. */
+    const char *spoof_src =
+        "Public Sub Main()\n"
+        "  On Error Resume Next\n"
+        "  Doc.SpoofDeny\n"
+        "  Debug.Print \"escaped\"\n"
+        "End Sub\n";
+    vb_module_source spoof_m = module("Main.bas", VB_MODULE_STANDARD, spoof_src);
+    expect_failure(vb_run_with_host(&spoof_m, 1, NULL, 0, NULL, &host), VB_STATUS_LIMIT, "VB4001");
+    CHECK(state.live_mask == 0u && state.double_releases == 0u);
+
+    /* Control and bidi chars inside host error messages are sanitized. */
+    vb_result *rs = vb_run_with_host(&spoof_m, 1, NULL, 0, NULL, &host);
+    CHECK(vb_result_status(rs) == VB_STATUS_LIMIT);
+    CHECK(diag_has(rs, "<U+000A>") && diag_has(rs, "<U+202E>"));
+    vb_result_free(&rs);
+
+    /* Partial bad host array reply releases handles decoded from earlier elements. */
+    state = (test_safety_host){.session_id = 92u};
+    host.session_id = 92u;
+    const char *arr_src =
+        "Public Sub Main()\n"
+        "  Dim v\n"
+        "  On Error Resume Next\n"
+        "  v = Doc.BadArray\n"
+        "  Debug.Print Err.Number\n"
+        "End Sub\n";
+    vb_module_source arr_m = module("Main.bas", VB_MODULE_STANDARD, arr_src);
+    vb_result *ra = vb_run_with_host(&arr_m, 1, NULL, 0, NULL, &host);
+    CHECK(vb_result_status(ra) == VB_STATUS_UNSUPPORTED);
+    CHECK(diag_has(ra, "VB4003"));
+    vb_result_free(&ra);
+    CHECK(state.live_mask == 0u && state.double_releases == 0u && state.released_count == 3);
+}
+
 int main(int argc, char **argv) {
     if (argc != 7) {
         fprintf(stderr, "usage: %s hello.bas fibonacci.bas workbook.xlsm vbaProject.bin VbaProbes.bas rows\n", argv[0]);
@@ -1184,6 +1319,7 @@ int main(int argc, char **argv) {
     test_host_callbacks();
     test_host_options_word();
     test_host_array_inputbox_and_office(files[2], files[3]);
+    test_host_safety_regressions();
     for (int i = 0; i < 6; i++) {
         free(files[i].data);
     }

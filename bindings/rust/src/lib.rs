@@ -369,6 +369,34 @@ pub struct Engine {
     typelibs: u32,
 }
 
+struct DenyAllHost;
+
+impl Host for DenyAllHost {
+    fn session_id(&self) -> u64 {
+        0
+    }
+
+    fn roots(&self) -> &[&str] {
+        &[]
+    }
+
+    fn get_root(&mut self, name: &str) -> Result<HostHandle, HostError> {
+        Err(HostError::Denied(format!("host root denied: {name}")))
+    }
+
+    fn invoke(
+        &mut self,
+        _receiver: HostHandle,
+        member: &str,
+        _kind: InvokeKind,
+        _args: &[HostValue],
+    ) -> Result<HostValue, HostError> {
+        Err(HostError::Denied(format!("host call denied: {member}")))
+    }
+
+    fn release_handle(&mut self, _handle: HostHandle) {}
+}
+
 impl Engine {
     /// An engine with these limits. `Engine::default()` has the default limits.
     #[must_use]
@@ -379,7 +407,7 @@ impl Engine {
         }
     }
 
-    /// Attaches a host [`TypeLibrary`] for subsequent `*_with_host` calls.
+    /// Attaches a host [`TypeLibrary`] for subsequent calls on this engine.
     #[must_use]
     pub fn with_type_library(mut self, lib: TypeLibrary) -> Self {
         self.typelibs |= lib.bit();
@@ -396,38 +424,76 @@ impl Engine {
     }
 
     /// Checks one VBA module, runs its public `Sub Main`, and returns what it printed.
+    /// Honors any [`TypeLibrary`] attached via [`Engine::with_type_library`].
     ///
     /// # Errors
     /// Fails as [`Engine::check`] does, and when the program stops on a VBA error or reaches a
     /// limit.
     pub fn run(&self, name: &str, source: &[u8]) -> Result<String, Failure> {
-        Handle::run(name, source, &self.limits).map(|r| r.run_output().printed)
+        if self.typelibs == 0 {
+            return Handle::run(name, source, &self.limits).map(|r| r.run_output().printed);
+        }
+        Handle::run_with_host(
+            &[ModuleSource::standard(name, source)],
+            "Main",
+            &self.limits,
+            self.typelibs,
+            &mut DenyAllHost,
+        )
+        .map(|r| r.run_output().printed)
     }
 
     /// Checks one VBA module and runs one public procedure without parameters in fresh state.
     /// `entry` is `Proc` or `Module.Proc`.
+    /// Honors any [`TypeLibrary`] attached via [`Engine::with_type_library`].
     ///
     /// # Errors
     /// Fails as [`Engine::run`] does, and when there is no such procedure.
     pub fn run_entry(&self, source: &[u8], entry: &str) -> Result<Output, Failure> {
-        Handle::run_entry(source, entry, &self.limits).map(|r| r.run_output())
+        if self.typelibs == 0 {
+            return Handle::run_entry(source, entry, &self.limits).map(|r| r.run_output());
+        }
+        Handle::run_with_host(
+            &[ModuleSource::standard("module", source)],
+            entry,
+            &self.limits,
+            self.typelibs,
+            &mut DenyAllHost,
+        )
+        .map(|r| r.run_output())
     }
 
     /// Compiles one standard module and opens a session with it. No program text runs yet.
+    /// Honors any [`TypeLibrary`] attached via [`Engine::with_type_library`].
     ///
     /// # Errors
     /// Fails as [`Engine::check`] does.
     pub fn open_session(&self, source: &[u8]) -> Result<Session, Failure> {
-        SessionHandle::open(source, &self.limits).map(|handle| Session { handle })
+        if self.typelibs == 0 {
+            return SessionHandle::open(source, &self.limits).map(|handle| Session { handle });
+        }
+        SessionHandle::open_with_host(
+            &[ModuleSource::standard("module", source)],
+            &self.limits,
+            self.typelibs,
+            DenyAllHost,
+        )
+        .map(|handle| Session { handle })
     }
 
     /// Compiles a project of standard and class modules and opens a session with it. The source
     /// limit holds for all modules together.
+    /// Honors any [`TypeLibrary`] attached via [`Engine::with_type_library`].
     ///
     /// # Errors
     /// Fails as [`Engine::check`] does, and when the project has no modules.
     pub fn open_project(&self, modules: &[ModuleSource<'_>]) -> Result<Session, Failure> {
-        SessionHandle::open_project(modules, &self.limits).map(|handle| Session { handle })
+        if self.typelibs == 0 {
+            return SessionHandle::open_project(modules, &self.limits)
+                .map(|handle| Session { handle });
+        }
+        SessionHandle::open_with_host(modules, &self.limits, self.typelibs, DenyAllHost)
+            .map(|handle| Session { handle })
     }
 
     /// Compiles a project against `host` and opens a session that retains ownership of `host`

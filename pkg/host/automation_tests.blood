@@ -201,6 +201,33 @@ test "MatchCollection _NewEnum marks returned Array Match handles exposed so the
     assert a.live_handles() == 0u64
 }
 
+test "RegExp execute errors instead of silently truncating past match limit" {
+    let re = RegExp { pattern: "a", global: true, ignore_case: false, multi_line: false }
+    let exact = re.execute_with_limit("aaa", 3u64)
+    assert exact is .Ok(_)
+    if exact is .Ok(found) {
+        assert found.len() == 3u64
+    }
+    assert re.execute_with_limit("aaaa", 3u64) is .Err(.VbaError { number: 5017i32, .. })
+}
+
+test "MatchCollection Item re-exposes retained Match handle after release" {
+    let a = AutomationHost.new(13u64)
+    let re = expect_handle(engine.Host.resolve_root(mut a, "VBScript.RegExp"))
+    assert engine.Host.invoke(mut a, re, "Pattern", .PropertyLet, [.Str("[a-z]+")]) == .Ok(.Empty)
+    assert engine.Host.invoke(mut a, re, "Global", .PropertyLet, [.Bool(true)]) == .Ok(.Empty)
+    let coll = expect_obj(engine.Host.invoke(mut a, re, "Execute", .Method, [.Str("alpha beta")]))
+    let m0 = expect_obj(engine.Host.invoke(mut a, coll, "Item", .PropertyGet, [.Long(0i32)]))
+    assert engine.Host.invoke(mut a, m0, "Value", .PropertyGet, []) == .Ok(.Str("alpha"))
+    engine.Host.release(mut a, m0)
+    let m0_again = expect_obj(engine.Host.invoke(mut a, coll, "Item", .PropertyGet, [.Long(0i32)]))
+    assert engine.Host.invoke(mut a, m0_again, "Value", .PropertyGet, []) == .Ok(.Str("alpha"))
+    engine.Host.release(mut a, m0_again)
+    engine.Host.release(mut a, coll)
+    engine.Host.release(mut a, re)
+    assert a.live_handles() == 0u64
+}
+
 test "VBA and VBScript CreateObject route through AutomationHost and deny WScript.Shell" {
     let vba_src = "Option Explicit\nSub Main()\nDim d, re\nSet d = CreateObject(\"Scripting.Dictionary\")\nd.CompareMode = 1\nd.Add \"Key1\", \"hello\"\nSet re = CreateObject(\"VBScript.RegExp\")\nre.Pattern = \"([a-z]+)(\\d+)\"\nre.Global = True\nDebug.Print d(\"key1\") & \"|\" & d.Count & \"|\" & re.Replace(\"x ab12 y\", \"$1:$2\")\nEnd Sub\n"
     let mod_vba = engine.ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(vba_src) }

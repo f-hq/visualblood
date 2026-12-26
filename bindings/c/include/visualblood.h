@@ -7,7 +7,8 @@
  *
  * Calling convention
  *   Every function uses the platform C calling convention. The interface needs a 64-bit target.
- *   No function unwinds, calls back or exits the process. Call vb_abi_version() once and compare
+ *   No function unwinds or exits the process. Hosted functions invoke caller-supplied vb_host
+ *   callbacks synchronously during open/run/call. Call vb_abi_version() once and compare
  *   it with VB_ABI_VERSION before you use anything else.
  *
  * Ownership

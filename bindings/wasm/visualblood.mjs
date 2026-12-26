@@ -14,13 +14,51 @@ export const STATUS = Object.freeze({
 });
 
 const VERSION = 5;
+const MAX_INPUT_BYTES = 64 * 1024 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
+function checkBudget(maxInstructions) {
+  if (typeof maxInstructions === "bigint") {
+    if (maxInstructions < 0n || maxInstructions > 0xFFFFFFFFFFFFFFFFn) {
+      throw new RangeError("maxInstructions must be an unsigned 64-bit integer");
+    }
+    return maxInstructions;
+  }
+  if (typeof maxInstructions !== "number" || !Number.isInteger(maxInstructions) || maxInstructions < 0 || !Number.isSafeInteger(maxInstructions)) {
+    throw new RangeError("maxInstructions must be a non-negative integer");
+  }
+  return BigInt(maxInstructions);
+}
+
+function toBytes(input) {
+  if (typeof input === "string") {
+    if (input.length > MAX_INPUT_BYTES) {
+      throw new RangeError(`input exceeds maximum size of ${MAX_INPUT_BYTES} bytes`);
+    }
+    const bytes = encoder.encode(input);
+    if (bytes.length > MAX_INPUT_BYTES) {
+      throw new RangeError(`input exceeds maximum size of ${MAX_INPUT_BYTES} bytes`);
+    }
+    return bytes;
+  }
+  if (input instanceof Uint8Array) {
+    if (input.byteLength > MAX_INPUT_BYTES) {
+      throw new RangeError(`input exceeds maximum size of ${MAX_INPUT_BYTES} bytes`);
+    }
+    return input;
+  }
+  throw new TypeError("input must be a string or Uint8Array");
+}
+
 /** Each argument as its length in four bytes, the lowest first, and then its UTF-8 text. */
 function packArgs(args) {
-  const texts = args.map((arg) => (arg instanceof Uint8Array ? arg : encoder.encode(String(arg))));
-  const packed = new Uint8Array(texts.reduce((size, text) => size + 4 + text.length, 0));
+  const texts = args.map((arg) => (arg instanceof Uint8Array ? toBytes(arg) : toBytes(String(arg))));
+  const total = texts.reduce((size, text) => size + 4 + text.length, 0);
+  if (total > MAX_INPUT_BYTES) {
+    throw new RangeError(`packed arguments exceed maximum size of ${MAX_INPUT_BYTES} bytes`);
+  }
+  const packed = new Uint8Array(total);
   const view = new DataView(packed.buffer);
   let at = 0;
   for (const text of texts) {
@@ -37,9 +75,13 @@ const MODULE_KINDS = Object.freeze({ standard: 0, class: 1 });
 function packModules(modules) {
   const parts = modules.map(({ name = "", kind = "standard", source }) => {
     if (!Object.hasOwn(MODULE_KINDS, kind)) throw new TypeError(`unknown module kind "${kind}"`);
-    return { kind: MODULE_KINDS[kind], name: encoder.encode(name), source: typeof source === "string" ? encoder.encode(source) : source };
+    return { kind: MODULE_KINDS[kind], name: toBytes(name), source: toBytes(source) };
   });
-  const packed = new Uint8Array(parts.reduce((size, { name, source }) => size + 12 + name.length + source.length, 0));
+  const total = parts.reduce((size, { name, source }) => size + 12 + name.length + source.length, 0);
+  if (total > MAX_INPUT_BYTES) {
+    throw new RangeError(`packed modules exceed maximum size of ${MAX_INPUT_BYTES} bytes`);
+  }
+  const packed = new Uint8Array(total);
   const view = new DataView(packed.buffer);
   let at = 0;
   for (const { kind, name, source } of parts) {
@@ -82,6 +124,7 @@ export class Session {
 
 export class VisualBlood {
   #exports;
+  #dead = false;
 
   /** Takes wasm bytes or a compiled `WebAssembly.Module`. The engine needs no imports. */
   static async create(source) {
@@ -99,14 +142,26 @@ export class VisualBlood {
     this.#exports = exports;
   }
 
+  #assertAlive() {
+    if (this.#dead) {
+      throw new Error("VisualBlood instance trapped and can no longer be used; create a new instance");
+    }
+  }
+
   /** Bytes of linear memory that the instance holds now. Memory grows but never shrinks. */
   get memoryBytes() {
+    this.#assertAlive();
     return this.#exports.memory.buffer.byteLength;
+  }
+
+  /** Whether this instance has been poisoned by an uncaught WebAssembly trap. */
+  get isDead() {
+    return this.#dead;
   }
 
   /** Checks a module without running it. */
   check(source, maxInstructions = 0) {
-    return this.#call([source], this.#exports.vb_wasm_check, BigInt(maxInstructions));
+    return this.#call([source], this.#exports.vb_wasm_check, checkBudget(maxInstructions));
   }
 
   /**
@@ -117,10 +172,11 @@ export class VisualBlood {
    * Function follows the program's own text in `output`.
    */
   run(source, options = {}) {
-    const { maxInstructions = 0, entry = "" } = typeof options === "object" ? options : { maxInstructions: options };
+    const { maxInstructions = 0, entry = "" } = typeof options === "object" && options !== null ? options : { maxInstructions: options };
+    const budget = checkBudget(maxInstructions);
     return entry.length === 0
-      ? this.#call([source], this.#exports.vb_wasm_run, BigInt(maxInstructions))
-      : this.#call([source, entry], this.#exports.vb_wasm_run_entry, BigInt(maxInstructions));
+      ? this.#call([source], this.#exports.vb_wasm_run, budget)
+      : this.#call([source, entry], this.#exports.vb_wasm_run_entry, budget);
   }
 
   /**
@@ -131,7 +187,7 @@ export class VisualBlood {
    * the instance, where JavaScript cannot collect it.
    */
   openSession(source, { maxInstructions = 0 } = {}) {
-    return this.#open(this.#call([source], this.#exports.vb_wasm_session_open, BigInt(maxInstructions)));
+    return this.#open(this.#call([source], this.#exports.vb_wasm_session_open, checkBudget(maxInstructions)));
   }
 
   /**
@@ -140,14 +196,28 @@ export class VisualBlood {
    * called what its `Attribute VB_Name` says, or else `name` without folder and extension.
    */
   openProject(modules, { maxInstructions = 0 } = {}) {
-    return this.#open(this.#call([packModules(modules)], this.#exports.vb_wasm_session_open_project, BigInt(maxInstructions)));
+    return this.#open(this.#call([packModules(modules)], this.#exports.vb_wasm_session_open_project, checkBudget(maxInstructions)));
   }
 
   #open(result) {
     if (result.status !== STATUS.OK) return { ...result, session: null };
-    const handle = this.#exports.vb_wasm_session_handle();
+    let handle;
+    try {
+      handle = this.#exports.vb_wasm_session_handle();
+    } catch (err) {
+      this.#dead = true;
+      throw err;
+    }
     const call = (entry, args) => this.#call([entry, packArgs(args)], (...inputs) => this.#exports.vb_wasm_session_call(handle, ...inputs));
-    const close = () => this.#exports.vb_wasm_session_close(handle) === 1;
+    const close = () => {
+      this.#assertAlive();
+      try {
+        return this.#exports.vb_wasm_session_close(handle) === 1;
+      } catch (err) {
+        this.#dead = true;
+        throw err;
+      }
+    };
     return { ...result, session: new Session(call, close) };
   }
 
@@ -160,29 +230,39 @@ export class VisualBlood {
     return len === 0 ? "" : decoder.decode(this.#view(ptr >>> 0, len >>> 0));
   }
 
-  // If a call traps, the exception passes through and the instance must not be used again.
+  // If a call traps, poison the instance so subsequent calls fail cleanly instead of reading corrupt state.
   #call(inputs, fn, ...rest) {
+    this.#assertAlive();
+    const encoded = inputs.map((input) => toBytes(input));
+    const total = encoded.reduce((sum, bytes) => sum + bytes.length, 0);
+    if (total > MAX_INPUT_BYTES) {
+      throw new RangeError(`combined inputs exceed maximum size of ${MAX_INPUT_BYTES} bytes`);
+    }
     const e = this.#exports;
     const blocks = []; // Pointer and length of each input, as `fn` takes them.
     const release = () => {
       for (let i = 0; i < blocks.length; i += 2) e.vb_free(blocks[i], blocks[i + 1]);
     };
-    for (const input of inputs) {
-      const bytes = typeof input === "string" ? encoder.encode(input) : input;
-      const ptr = e.vb_alloc(bytes.length) >>> 0;
-      if (ptr === 0) {
-        release();
-        return { status: STATUS.INTERNAL, output: "", diagnostics: "out of WebAssembly memory\n" };
+    try {
+      for (const bytes of encoded) {
+        const ptr = e.vb_alloc(bytes.length) >>> 0;
+        if (ptr === 0) {
+          release();
+          return { status: STATUS.INTERNAL, output: "", diagnostics: "out of WebAssembly memory\n" };
+        }
+        this.#view(ptr, bytes.length).set(bytes);
+        blocks.push(ptr, bytes.length);
       }
-      this.#view(ptr, bytes.length).set(bytes);
-      blocks.push(ptr, bytes.length);
+      const status = fn(...blocks, ...rest) >>> 0;
+      release();
+      return {
+        status,
+        output: this.#text(e.vb_wasm_out_ptr(), e.vb_wasm_out_len()),
+        diagnostics: this.#text(e.vb_wasm_diag_ptr(), e.vb_wasm_diag_len()),
+      };
+    } catch (err) {
+      this.#dead = true;
+      throw err;
     }
-    const status = fn(...blocks, ...rest) >>> 0;
-    release();
-    return {
-      status,
-      output: this.#text(e.vb_wasm_out_ptr(), e.vb_wasm_out_len()),
-      diagnostics: this.#text(e.vb_wasm_diag_ptr(), e.vb_wasm_diag_len()),
-    };
   }
 }

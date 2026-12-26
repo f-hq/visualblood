@@ -236,9 +236,161 @@ struct CHostState {
     get_root: u64,
     invoke: u64,
     invoke_named: u64,
-    typelibs: u32,
     release_handle: u64,
     max_text: u64,
+    tracker_ptr: u64,
+}
+
+/// Outer handle stored in `std.hot` so a trap inside `vb_session_call` never strands the handle
+/// table slot `TAKEN` and never hides the C-heap `HostTracker` from `vb_session_close`.
+@derive(Copy)
+struct SessionRef {
+    live_box: u64,
+    tracker_ptr: u64,
+    state: u32,
+}
+
+priv const SESSION_IDLE: u32 = 0u32
+priv const SESSION_BUSY: u32 = 1u32
+priv const SESSION_POISONED: u32 = 2u32
+
+priv const TRACKER_HEADER_BYTES: u64 = 48u64
+priv const HOST_HANDLE_BYTES: u64 = 16u64
+
+/// Makes untrusted names safe to emit in diagnostics: control and bidi formatting characters
+/// become `<U+XXXX>` so they cannot forge diagnostic lines.
+priv fn printable(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for c in name.chars() {
+        let is_control = c < 0x20u32 || (c >= 0x7Fu32 && c < 0xA0u32) || c == 0x2028u32 || c == 0x2029u32
+        let is_direction = (c >= 0x200Eu32 && c <= 0x200Fu32) || (c >= 0x202Au32 && c <= 0x202Eu32) ||
+            (c >= 0x2066u32 && c <= 0x2069u32)
+        if is_control || is_direction {
+            out.push_str("<U+")
+            for shift in [12u32, 8u32, 4u32, 0u32] {
+                let digit = ((c >> shift) & 0xFu32).to_u8()
+                out.push_byte(if digit < 10u8 { 0x30u8 + digit } else { 0x37u8 + digit })
+            }
+            out.push_str(">")
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn tracker_new(user_data: u64, release_handle: u64, session_id: u64) -> u64 needs { CMemory, std.Unsafe } {
+    let .Some(raw) = CMemory.alloc(TRACKER_HEADER_BYTES) else { return 0u64 }
+    let base = raw.raw()
+    std.ffi.MutPtr.from_raw<u64>(base).write(user_data)
+    std.ffi.MutPtr.from_raw<u64>(base + 8).write(release_handle)
+    std.ffi.MutPtr.from_raw<u64>(base + 16).write(session_id)
+    std.ffi.MutPtr.from_raw<u64>(base + 24).write(0u64)
+    std.ffi.MutPtr.from_raw<u64>(base + 32).write(0u64)
+    std.ffi.MutPtr.from_raw<u64>(base + 40).write(0u64)
+    base
+}
+
+priv fn tracker_free_only(tracker_ptr: u64) needs { CMemory, std.Unsafe } {
+    if tracker_ptr == 0u64 { return }
+    let buf = std.ffi.Ptr.from_raw<u64>(tracker_ptr + 40).read()
+    if buf != 0u64 {
+        CMemory.free_bytes(std.ffi.MutPtr.from_raw<u8>(buf))
+    }
+    CMemory.free_bytes(std.ffi.MutPtr.from_raw<u8>(tracker_ptr))
+}
+
+priv fn tracker_add(tracker_ptr: u64, h: CHostHandle) needs { CMemory, std.Unsafe } {
+    if tracker_ptr == 0u64 { return }
+    let cap = std.ffi.Ptr.from_raw<u64>(tracker_ptr + 24).read()
+    let len = std.ffi.Ptr.from_raw<u64>(tracker_ptr + 32).read()
+    let buf = std.ffi.Ptr.from_raw<u64>(tracker_ptr + 40).read()
+    if len == cap {
+        let new_cap = if cap == 0u64 { 16u64 } else { cap * 2u64 }
+        let .Some(next) = CMemory.alloc(new_cap * HOST_HANDLE_BYTES) else { return }
+        let dst = std.ffi.MutPtr.from_raw<CHostHandle>(next.raw())
+        if buf != 0u64 {
+            let src = std.ffi.Ptr.from_raw<CHostHandle>(buf)
+            for i: u64 in 0u64..len {
+                dst.write_at(i, src.read_at(i))
+            }
+            CMemory.free_bytes(std.ffi.MutPtr.from_raw<u8>(buf))
+        }
+        buf = next.raw()
+        std.ffi.MutPtr.from_raw<u64>(tracker_ptr + 24).write(new_cap)
+        std.ffi.MutPtr.from_raw<u64>(tracker_ptr + 40).write(buf)
+    }
+    std.ffi.MutPtr.from_raw<CHostHandle>(buf).write_at(len, h)
+    std.ffi.MutPtr.from_raw<u64>(tracker_ptr + 32).write(len + 1u64)
+}
+
+priv fn tracker_remove(tracker_ptr: u64, h: engine.HostHandle) needs { std.Unsafe } {
+    if tracker_ptr == 0u64 { return }
+    let len = std.ffi.Ptr.from_raw<u64>(tracker_ptr + 32).read()
+    let buf = std.ffi.Ptr.from_raw<u64>(tracker_ptr + 40).read()
+    if buf == 0u64 || len == 0u64 { return }
+    let arr = std.ffi.MutPtr.from_raw<CHostHandle>(buf)
+    let ro = std.ffi.Ptr.from_raw<CHostHandle>(buf)
+    for i: u64 in 0u64..len {
+        let cur = ro.read_at(i)
+        if cur.session_id == h.session_id && cur.object_id == h.object_id && cur.generation == h.generation {
+            let last = len - 1u64
+            if i != last {
+                arr.write_at(i, ro.read_at(last))
+            }
+            std.ffi.MutPtr.from_raw<u64>(tracker_ptr + 32).write(last)
+            return
+        }
+    }
+}
+
+priv fn tracker_track_value(tracker_ptr: u64, v: engine.HostValue) needs { CMemory, std.Unsafe } {
+    if tracker_ptr == 0u64 { return }
+    match v {
+        .Obj(h) => tracker_add(tracker_ptr, to_c_handle(h)),
+        .Array(items) => {
+            for item in items {
+                tracker_track_value(tracker_ptr, item)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn tracker_release_all_and_free(tracker_ptr: u64) needs { CMemory, CHostCalls, std.Unsafe } {
+    if tracker_ptr == 0u64 { return }
+    let user_data = std.ffi.Ptr.from_raw<u64>(tracker_ptr).read()
+    let release_fp = std.ffi.Ptr.from_raw<u64>(tracker_ptr + 8).read()
+    let len = std.ffi.Ptr.from_raw<u64>(tracker_ptr + 32).read()
+    let buf = std.ffi.Ptr.from_raw<u64>(tracker_ptr + 40).read()
+    if buf != 0u64 && release_fp != 0u64 {
+        let ro = std.ffi.Ptr.from_raw<CHostHandle>(buf)
+        for i: u64 in 0u64..len {
+            let h = ro.read_at(i)
+            CHostCalls.release_handle(release_fp, user_data, h)
+        }
+    }
+    tracker_free_only(tracker_ptr)
+}
+
+priv fn release_value_handles(host: Option<CHostState>, v: engine.HostValue) needs { CHostCalls } {
+    let .Some(hs) = host else { return }
+    match v {
+        .Obj(h) => release_c_handle(hs, h),
+        .Array(items) => {
+            for item in items {
+                release_value_handles(host, item)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn release_value_list_handles(host: Option<CHostState>, items: [engine.HostValue]) needs { CHostCalls } {
+    if host.is_none() { return }
+    for item in items {
+        release_value_handles(host, item)
+    }
 }
 
 /// What a session handle holds.
@@ -419,7 +571,7 @@ priv fn read_limits(limits: Option<std.ffi.Ptr<RunLimits>>) -> engine.Limits nee
 priv fn failed(diagnostics: [engine.Diagnostic]) -> Report {
     let lines = ""
     for d in diagnostics {
-        lines.push(d.format())
+        lines.push(printable(d.format()))
         lines.push("\n")
     }
     Report {
@@ -556,12 +708,14 @@ priv fn read_host_text(
 }
 
 priv fn read_host_error(code: u32, err: CHostError) -> engine.HostError needs { CMemory } {
-    let kind = if err.kind != HOST_ERR_OK { err.kind } else { code }
+    // `code` is authoritative when non-zero so a mismatched `err.kind` cannot relabel a policy
+    // denial (Denied / StaleHandle) as a catchable VBA error.
+    let kind = if code != HOST_ERR_OK { code } else { err.kind }
     let msg = if err.message_len == 0 || err.message.is_null() {
         ""
     } else {
         match read_host_text(err.message, std.num.min(err.message_len, MAX_HOST_ERR_BYTES), MAX_HOST_ERR_BYTES) {
-            .Ok(s) => move s,
+            .Ok(s) => printable(s),
             .Err(_) => "invalid host error message",
         }
     }
@@ -581,7 +735,8 @@ priv fn read_c_value_at(
     session_id: u64,
     max_text: u64,
     depth: u64,
-) -> Result<engine.HostValue, engine.HostError> needs { CMemory, std.Unsafe } {
+    release_host: Option<CHostState>,
+) -> Result<engine.HostValue, engine.HostError> needs { CMemory, CHostCalls, std.Unsafe } {
     let kind = std.ffi.Ptr.from_raw<u32>(addr).read()
     match kind {
         HOST_VAL_EMPTY => .Ok(.Empty),
@@ -643,7 +798,13 @@ priv fn read_c_value_at(
             }
             let items: Vec<engine.HostValue> = Vec.with_capacity(arr_len)
             for i: u64 in 0u64..arr_len {
-                items.push(read_c_value_at(arr_ptr + i * HOST_VALUE_SIZE, session_id, max_text, depth + 1)?)
+                match read_c_value_at(arr_ptr + i * HOST_VALUE_SIZE, session_id, max_text, depth + 1, release_host) {
+                    .Ok(v) => items.push(move v),
+                    .Err(e) => {
+                        release_value_list_handles(release_host, items.view_of())
+                        return .Err(move e)
+                    },
+                }
             }
             .Ok(.Array(move items))
         },
@@ -768,15 +929,19 @@ priv fn answer_c_request(
             let out_h = zero_handle()
             let code = CHostCalls.get_root(host.get_root, host.user_data, non_null(name_ptr), name_len, mut out_h, out_e_ptr)
             let out_e = out_e_ptr.read()
+            let decoded: Result<engine.HostValue, engine.HostError> = if code != HOST_ERR_OK {
+                .Err(read_host_error(code, out_e))
+            } else if out_h.session_id != host.session_id {
+                .Err(.StaleHandle)
+            } else {
+                .Ok(.Obj(from_c_handle(out_h)))
+            }
             CMemory.free_bytes(err_raw)
             free_pinned_all(move allocs)
-            if code != HOST_ERR_OK {
-                return .Err(read_host_error(code, out_e))
+            if decoded is .Ok(v) {
+                tracker_track_value(host.tracker_ptr, v)
             }
-            if out_h.session_id != host.session_id {
-                return .Err(.StaleHandle)
-            }
-            .Ok(.Obj(from_c_handle(out_h)))
+            decoded
         },
         .InvokeNamed { receiver, member, call_kind, positional, named } => {
             if receiver.session_id != host.session_id {
@@ -888,7 +1053,7 @@ priv fn answer_c_request(
             )
             let out_e = out_e_ptr.read()
             let decoded = if code == HOST_ERR_OK {
-                read_c_value_at(val_raw.raw(), host.session_id, host.max_text, 0u64)
+                read_c_value_at(val_raw.raw(), host.session_id, host.max_text, 0u64, .Some(host))
             } else {
                 .Err(read_host_error(code, out_e))
             }
@@ -901,6 +1066,9 @@ priv fn answer_c_request(
                 CMemory.free_bytes(b)
             }
             free_pinned_all(move allocs)
+            if decoded is .Ok(v) {
+                tracker_track_value(host.tracker_ptr, v)
+            }
             decoded
         },
         .Invoke { receiver, member, call_kind, args } => {
@@ -963,7 +1131,7 @@ priv fn answer_c_request(
             )
             let out_e = out_e_ptr.read()
             let decoded = if code == HOST_ERR_OK {
-                read_c_value_at(val_raw.raw(), host.session_id, host.max_text, 0u64)
+                read_c_value_at(val_raw.raw(), host.session_id, host.max_text, 0u64, .Some(host))
             } else {
                 .Err(read_host_error(code, out_e))
             }
@@ -973,6 +1141,9 @@ priv fn answer_c_request(
                 CMemory.free_bytes(b)
             }
             free_pinned_all(move allocs)
+            if decoded is .Ok(v) {
+                tracker_track_value(host.tracker_ptr, v)
+            }
             decoded
         },
     }
@@ -991,6 +1162,7 @@ priv fn call_hosted(
         match session.step_host_call() {
             .Request { request, freed } => {
                 for h in freed {
+                    tracker_remove(host.tracker_ptr, h)
                     release_c_handle(host, h)
                 }
                 let reply = answer_c_request(host, move request)
@@ -998,6 +1170,7 @@ priv fn call_hosted(
             },
             .Finished { outcome, freed, .. } => {
                 for h in freed {
+                    tracker_remove(host.tracker_ptr, h)
                     release_c_handle(host, h)
                 }
                 return report_of(move outcome)
@@ -1015,13 +1188,16 @@ priv fn load_type_libraries(mask: u32) -> Vec<engine.TypeLibrary> {
     }
     if (mask & TYPELIB_EXCEL) != 0u32 {
         for lib in host.excel_type_libraries() {
-            let dup = false
-            for existing in out {
-                if existing.name == lib.name {
-                    dup = true
+            let found = false
+            for i: u64 in 0u64..out.len() {
+                if out[i].name == lib.name {
+                    found = true
+                    if lib.globals.len() > out[i].globals.len() {
+                        out[i] = lib.clone()
+                    }
                 }
             }
-            if !dup {
+            if !found {
                 out.push(lib.clone())
             }
         }
@@ -1089,7 +1265,7 @@ priv fn extract_office_modules(data: [u8]) -> Result<Vec<engine.ModuleSource>, R
             continue
         }
         let .Some(raw_text) = m.text else {
-            return .Err(refuse(STATUS_UNSUPPORTED, "source of '${m.name}' uses code page ${project.code_page}, which cannot be decoded yet"))
+            return .Err(refuse(STATUS_UNSUPPORTED, "source of '${printable(m.name)}' uses code page ${project.code_page}, which cannot be decoded yet"))
         }
         if is_document && !has_office_code(raw_text) {
             continue
@@ -1125,7 +1301,7 @@ priv fn read_host_vtable(
     host_ptr: Option<std.ffi.Ptr<CHostVtable>>,
     options_ptr: Option<std.ffi.Ptr<CHostOptions>>,
     limits: engine.Limits,
-) -> Result<(CHostState, Vec<str>), Report> needs { CMemory, std.Unsafe } {
+) -> Result<(CHostState, Vec<str>, u32), Report> needs { CMemory, std.Unsafe } {
     let .Some(hp) = host_ptr else {
         return .Err(refuse(STATUS_INVALID, "host pointer is NULL"))
     }
@@ -1164,11 +1340,11 @@ priv fn read_host_vtable(
         get_root: h.get_root,
         invoke: h.invoke,
         invoke_named,
-        typelibs,
         release_handle: h.release_handle,
         max_text: limits.max_storage_bytes,
+        tracker_ptr: 0u64,
     }
-    .Ok((state, move roots))
+    .Ok((state, move roots, typelibs))
 }
 
 priv fn open_hosted_live(
@@ -1176,18 +1352,28 @@ priv fn open_hosted_live(
     limits: engine.Limits,
     host_state: CHostState,
     roots: [str],
-) -> Result<LiveSession, Report> {
-    let profile = engine.Profile { type_libraries: load_type_libraries(host_state.typelibs), ..engine.Profile.default() }
+    typelibs: u32,
+    track_handles: bool,
+) -> Result<LiveSession, Report> needs { CMemory, std.Unsafe } {
+    let profile = engine.Profile { type_libraries: load_type_libraries(typelibs), ..engine.Profile.default() }
     let program = match engine.compile_project_for_host(modules, roots, profile, limits) {
         .Ok(p) => move p,
         .Err(diagnostics) => return .Err(failed(diagnostics)),
     }
     match engine.Session.open_hosted(move program, limits, roots) {
-        .Ok(session) => .Ok(LiveSession {
-            session: move session,
-            host: .Some(host_state),
-            max_text: limits.max_storage_bytes,
-        }),
+        .Ok(session) => {
+            let tracker_ptr = if track_handles {
+                tracker_new(host_state.user_data, host_state.release_handle, host_state.session_id)
+            } else {
+                0u64
+            }
+            let tracked = CHostState { tracker_ptr, ..host_state }
+            .Ok(LiveSession {
+                session: move session,
+                host: .Some(tracked),
+                max_text: limits.max_storage_bytes,
+            })
+        },
         .Err(diagnostic) => .Err(failed([move diagnostic])),
     }
 }
@@ -1216,7 +1402,8 @@ fn inspect_office(data: [u8]) -> Report {
     }
     let notes = ""
     for d in project.diagnostics {
-        notes.push("$d\n")
+        notes.push(printable("$d"))
+        notes.push("\n")
     }
     Report {
         status: STATUS_OK,
@@ -1359,17 +1546,36 @@ priv fn publish_session(
         .Ok(l) => move l,
         .Err(r) => return publish(r),
     }
+    let tracker_ptr = match live.host {
+        .Some(hs) => hs.tracker_ptr,
+        .None => 0u64,
+    }
     match std.hot.try_box_new_shared<LiveSession>(move live) {
-        .Ok(handle) => {
-            let result = publish(Report { status: STATUS_OK })
-            if result.is_none() {
-                let _ = std.hot.try_box_drop<LiveSession>(handle)
-            } else {
-                slot.write(std.ffi.MutPtr.from_raw(handle))
+        .Ok(live_box) => {
+            let sref = SessionRef { live_box, tracker_ptr, state: SESSION_IDLE }
+            match std.hot.try_box_new_shared<SessionRef>(sref) {
+                .Ok(handle) => {
+                    let result = publish(Report { status: STATUS_OK })
+                    if result.is_none() {
+                        let _ = std.hot.try_box_drop<SessionRef>(handle)
+                        let _ = std.hot.try_box_drop<LiveSession>(live_box)
+                        tracker_free_only(tracker_ptr)
+                    } else {
+                        slot.write(std.ffi.MutPtr.from_raw(handle))
+                    }
+                    result
+                },
+                .Err(_) => {
+                    let _ = std.hot.try_box_drop<LiveSession>(live_box)
+                    tracker_free_only(tracker_ptr)
+                    publish(refuse(STATUS_POLICY, "too many sessions are open"))
+                },
             }
-            result
         },
-        .Err(_) => publish(refuse(STATUS_POLICY, "too many sessions are open")),
+        .Err(_) => {
+            tracker_free_only(tracker_ptr)
+            publish(refuse(STATUS_POLICY, "too many sessions are open"))
+        },
     }
 }
 
@@ -1439,12 +1645,12 @@ pub fn vb_session_open_with_host_options(
         }
         slot.write(std.ffi.MutPtr.null())
         let bounds = read_limits(limits)
-        let (host_state, roots) = match read_host_vtable(host, options, bounds) {
-            .Ok(pair) => move pair,
+        let (host_state, roots, typelibs) = match read_host_vtable(host, options, bounds) {
+            .Ok(triple) => move triple,
             .Err(r) => return publish(r),
         }
         publish_session(slot, match read_modules(modules, module_count, bounds) {
-            .Ok(sources) => open_hosted_live(sources, bounds, host_state, roots.view_of()),
+            .Ok(sources) => open_hosted_live(sources, bounds, host_state, roots.view_of(), typelibs, true),
             .Err(r) => .Err(move r),
         })
     }
@@ -1479,15 +1685,15 @@ pub fn vb_run_with_host_options(
                 .Ok(p) => move p,
                 .Err(r) => return publish(r),
             }
-            let (host_state, roots) = match read_host_vtable(host, options, bounds) {
-                .Ok(pair) => move pair,
+            let (host_state, roots, typelibs) = match read_host_vtable(host, options, bounds) {
+                .Ok(triple) => move triple,
                 .Err(r) => return publish(r),
             }
             let sources = match read_modules(modules, module_count, bounds) {
                 .Ok(s) => move s,
                 .Err(r) => return publish(r),
             }
-            let live = match open_hosted_live(sources, bounds, host_state, roots.view_of()) {
+            let live = match open_hosted_live(sources, bounds, host_state, roots.view_of(), typelibs, false) {
                 .Ok(l) => move l,
                 .Err(r) => return publish(r),
             }
@@ -1526,8 +1732,8 @@ pub fn vb_session_open_office_with_host(
         }
         slot.write(std.ffi.MutPtr.null())
         let bounds = read_limits(limits)
-        let (host_state, roots) = match read_host_vtable(host, options, bounds) {
-            .Ok(pair) => move pair,
+        let (host_state, roots, typelibs) = match read_host_vtable(host, options, bounds) {
+            .Ok(triple) => move triple,
             .Err(r) => return publish(r),
         }
         let max_bytes = ovba.Limits {}.max_input_bytes
@@ -1536,7 +1742,7 @@ pub fn vb_session_open_office_with_host(
             .Err(r) => return publish(r),
         }
         publish_session(slot, match extract_office_modules(raw.view_of()) {
-            .Ok(sources) => open_hosted_live(sources.view_of(), bounds, host_state, roots.view_of()),
+            .Ok(sources) => open_hosted_live(sources.view_of(), bounds, host_state, roots.view_of(), typelibs, true),
             .Err(r) => .Err(move r),
         })
     }
@@ -1559,8 +1765,8 @@ pub fn vb_run_office_with_host(
                 .Ok(p) => move p,
                 .Err(r) => return publish(r),
             }
-            let (host_state, roots) = match read_host_vtable(host, options, bounds) {
-                .Ok(pair) => move pair,
+            let (host_state, roots, typelibs) = match read_host_vtable(host, options, bounds) {
+                .Ok(triple) => move triple,
                 .Err(r) => return publish(r),
             }
             let max_bytes = ovba.Limits {}.max_input_bytes
@@ -1572,7 +1778,7 @@ pub fn vb_run_office_with_host(
                 .Ok(s) => move s,
                 .Err(r) => return publish(r),
             }
-            let live = match open_hosted_live(sources.view_of(), bounds, host_state, roots.view_of()) {
+            let live = match open_hosted_live(sources.view_of(), bounds, host_state, roots.view_of(), typelibs, false) {
                 .Ok(l) => move l,
                 .Err(r) => return publish(r),
             }
@@ -1617,6 +1823,19 @@ priv fn call_live(
     }
 }
 
+priv fn set_session_state(raw: u64, next_state: u32) {
+    loop {
+        match std.hot.try_box_claim<SessionRef>(raw) {
+            .Claimed { value: cur } => {
+                std.hot.box_put<SessionRef>(raw, SessionRef { state: next_state, ..cur })
+                return
+            },
+            .Busy => {},
+            .Invalid => return,
+        }
+    }
+}
+
 @export("vb_session_call")
 pub fn vb_session_call(
     session: Option<std.ffi.MutPtr<SessionTag>>,
@@ -1630,15 +1849,34 @@ pub fn vb_session_call(
             let .Some(s) = session else {
                 return publish(refuse(STATUS_INVALID, "session is NULL"))
             }
-            match std.hot.try_box_claim<LiveSession>(s.raw()) {
+            let sref = match std.hot.try_box_claim<SessionRef>(s.raw()) {
+                .Claimed { value } => {
+                    if value.state == SESSION_BUSY {
+                        std.hot.box_put<SessionRef>(s.raw(), value)
+                        return publish(refuse(STATUS_INVALID, "session is in use by another call"))
+                    }
+                    if value.state == SESSION_POISONED {
+                        std.hot.box_put<SessionRef>(s.raw(), value)
+                        return publish(refuse(STATUS_INTERNAL, "session ended after an internal error"))
+                    }
+                    std.hot.box_put<SessionRef>(s.raw(), SessionRef { state: SESSION_BUSY, ..value })
+                    value
+                },
+                .Busy => return publish(refuse(STATUS_INVALID, "session is in use by another call")),
+                .Invalid => return publish(refuse(STATUS_INVALID, "session is closed or was never open")),
+            }
+            match std.hot.try_box_claim<LiveSession>(sref.live_box) {
                 .Claimed { value } => {
                     let live = move value
                     let report = call_live(mut live, entry, entry_len, args, arg_count)
-                    std.hot.box_put<LiveSession>(s.raw(), move live)
+                    std.hot.box_put<LiveSession>(sref.live_box, move live)
+                    set_session_state(s.raw(), SESSION_IDLE)
                     publish(report)
                 },
-                .Busy => publish(refuse(STATUS_INVALID, "session is in use by another call")),
-                .Invalid => publish(refuse(STATUS_INVALID, "session is closed or was never open")),
+                .Busy | .Invalid => {
+                    set_session_state(s.raw(), SESSION_POISONED)
+                    publish(refuse(STATUS_INTERNAL, "session ended after an internal error"))
+                },
             }
         }
     }
@@ -1647,21 +1885,29 @@ pub fn vb_session_call(
 /// Ends the session in `*slot` and stores null there, so a second call does nothing.
 @export("vb_session_close")
 pub fn vb_session_close(session: Option<std.ffi.MutPtr<std.ffi.MutPtr<SessionTag>>>) {
-    provide { std.Unsafe } {
+    provide { CMemory, std.Unsafe } {
         provide { CHostCalls } {
             if session is .Some(slot) {
                 let s = slot.read()
                 if !s.is_null() {
                     slot.write(std.ffi.MutPtr.null())
                     // A stale handle is no error here: that session has ended already.
-                    if std.hot.try_box_into_inner<LiveSession>(s.raw()) is .Some(live) {
-                        if live.host is .Some(hs) {
-                            let handles = live.session.drain_host_handles()
-                            for h in handles {
-                                release_c_handle(hs, h)
+                    if std.hot.try_box_into_inner<SessionRef>(s.raw()) is .Some(sref) {
+                        if std.hot.try_box_into_inner<LiveSession>(sref.live_box) is .Some(live) {
+                            if live.host is .Some(hs) {
+                                let handles = live.session.drain_host_handles()
+                                for h in handles {
+                                    tracker_remove(hs.tracker_ptr, h)
+                                    release_c_handle(hs, h)
+                                }
                             }
+                            let _ = live.session.close()
+                            tracker_free_only(sref.tracker_ptr)
+                        } else {
+                            // A trap bypassed `box_put` during `vb_session_call`; release every
+                            // live host handle recorded in the C-heap sidecar tracker.
+                            tracker_release_all_and_free(sref.tracker_ptr)
                         }
-                        let _ = live.session.close()
                     }
                 }
             }

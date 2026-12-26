@@ -407,3 +407,39 @@ test("thousands of frames and sessions do not grow the memory", async () => {
   for (let i = 0; i < 200; i++) play(2);
   assert.equal(fresh.memoryBytes, settled);
 });
+
+test("preflight rejects invalid types, bad limits, and oversized buffers", () => {
+  assert.equal(vb.isDead, false);
+  assert.throws(() => vb.check(123), TypeError);
+  assert.throws(() => vb.run("Sub Main()\nEnd Sub\n", { entry: 42 }), TypeError);
+  assert.throws(() => vb.run("Sub Main()\nEnd Sub\n", { maxInstructions: -1 }), RangeError);
+  assert.throws(() => vb.run("Sub Main()\nEnd Sub\n", { maxInstructions: 1.5 }), RangeError);
+  assert.throws(() => vb.run("Sub Main()\nEnd Sub\n", { maxInstructions: -1n }), RangeError);
+  assert.throws(() => vb.run(new Uint8Array(64 * 1024 * 1024 + 1)), RangeError);
+  const { session } = vb.openSession("Sub Main()\nEnd Sub\n");
+  assert.throws(() => session.call(99), TypeError);
+  session.close();
+  assert.equal(vb.isDead, false, "preflight errors must not poison the instance");
+});
+
+test("a WebAssembly trap poisons the instance and refuses later calls", async () => {
+  const real = raw();
+  const wrapped = {
+    ...real,
+    vb_wasm_run: () => {
+      throw new WebAssembly.RuntimeError("unreachable");
+    },
+  };
+  const fresh = new VisualBlood(wrapped);
+  const { session } = fresh.openSession(COUNTER);
+  assert.equal(session.call("Add", 2).output, "2\n");
+  assert.throws(() => fresh.run("Sub Main()\nEnd Sub\n"), WebAssembly.RuntimeError);
+  assert.equal(fresh.isDead, true);
+  wrapped.vb_wasm_run = real.vb_wasm_run;
+  assert.throws(() => fresh.check("Sub Main()\nEnd Sub\n"), /trapped/i);
+  assert.throws(() => fresh.run("Sub Main()\nEnd Sub\n"), /trapped/i);
+  assert.throws(() => fresh.openSession(COUNTER), /trapped/i);
+  assert.throws(() => fresh.openProject([{ source: COUNTER }]), /trapped/i);
+  assert.throws(() => session.call("Add", 1), /trapped/i);
+  assert.throws(() => session.close(), /trapped/i);
+});
