@@ -29,7 +29,7 @@ priv fn file_text(source: str, path: str) -> str {
 
 /// The procedures of a module without a name of its own.
 priv fn code_of(source: str) -> str {
-    file_text(source, "vba_prog/m_m_module.blood")
+    file_text(source, "vba_prog/m_0_m_module.blood")
 }
 
 /// Depth of the braces at the end of a source, or -1 when one closes too much.
@@ -71,13 +71,13 @@ priv const NUMBERS: str = "Function Sum(ByVal n As Long) As Long\nDim i As Long\
 
 test "a procedure on numbers is a function on Blood variables" {
     let code = code_of(NUMBERS)
-    assert code.contains("fn vba_Sum(mut rt: engine.Native, n0: i32) -> i32 {")
+    assert code.contains("fn vba_Sum_0(mut rt: engine.Native, n0: i32) -> i32 {")
     assert code.contains("loop {")
     assert code.contains("let t1 = n1.to_i64() + n2.to_i64()")
     assert code.contains("// 4: Sum = Sum + i")
     // It has no frame, and the caller says what it takes.
-    assert !code[0..code.find("fn vba_Main")?].contains("rt.leave()")
-    assert code.contains("let t1 = vba_Sum(mut rt, n0)")
+    assert !code[0..code.find("fn vba_Main_1")?].contains("rt.leave()")
+    assert code.contains("let t1 = vba_Sum_0(mut rt, n0)")
 }
 
 test "the program has no capabilities and no code of the compiler" {
@@ -152,8 +152,8 @@ test "a long procedure becomes several functions" {
     }
     source.push("Debug.Print n\nEnd Sub\n")
     let code = code_of(source)
-    assert code.contains("struct vba_Main_numbers {")
-    assert code.contains("fn vba_Main_part1(")
+    assert code.contains("struct vba_Main_0_numbers {")
+    assert code.contains("fn vba_Main_0_part1(")
     assert final_depth(code) == 0
 }
 
@@ -167,17 +167,36 @@ test "names and texts cannot break out of the source" {
     assert final_depth(code) == 0
 }
 
-test "procedures with the same name get different functions" {
+test "procedures with the same name, numeric suffixes, or Unicode names never collide" {
     let modules: [engine.ModuleSource] = [
-        engine.ModuleSource { label: "a.bas", kind: .Standard, bytes: std.bytes.of_str("Private Function F() As Long\nF = 1\nEnd Function\nSub Main()\nDebug.Print F\nOther\nEnd Sub\n") },
-        engine.ModuleSource { label: "b.bas", kind: .Standard, bytes: std.bytes.of_str("Private Function F() As Long\nF = 2\nEnd Function\nSub Other()\nDebug.Print F\nEnd Sub\n") },
+        engine.ModuleSource { label: "x.bas", kind: .Standard, bytes: std.bytes.of_str("Private Function F() As Long\nF = 1\nEnd Function\nPrivate Function F_3() As Long\nF_3 = 3\nEnd Function\nSub Main()\nDebug.Print F & \",\" & F_3 & \",\" & G\nEnd Sub\n") },
+        engine.ModuleSource { label: "B.bas", kind: .Standard, bytes: std.bytes.of_str("Private Function F() As Long\nF = 2\nEnd Function\nPublic Function G() As Long\nG = F\nEnd Function\n") },
+        engine.ModuleSource { label: "\u{03B1}.bas", kind: .Standard, bytes: std.bytes.of_str("Public Function Val1() As Long\nVal1 = 10\nEnd Function\n") },
+        engine.ModuleSource { label: "\u{03B2}.bas", kind: .Standard, bytes: std.bytes.of_str("Public Function Val1() As Long\nVal1 = 20\nEnd Function\n") },
+    ]
+    let sources: [Source] = [
+        Source { label: "x.bas", text: "" },
+        Source { label: "B.bas", text: "" },
+        Source { label: "\u{03B1}.bas", text: "" },
+        Source { label: "\u{03B2}.bas", text: "" },
     ]
     match engine.compile_project(modules, engine.Profile.default(), engine.Limits.default()) {
         .Ok(vp) => {
-            let facts = study(vp.program())
+            let prog = vp.program()
+            let facts = study(prog)
+            assert facts.len() == 7
             for i in 0..facts.len() {
                 for k in 0..i {
                     assert facts[i].name != facts[k].name
+                }
+            }
+            let options = Options { entry: .None, limits: engine.Limits.default(), toolchain: "0.0.23" }
+            let .Ok(files) = generate(vp, sources, options) else { assert false; return }
+            let paths = Set.new<str>()
+            for file in files {
+                assert paths.insert(file.path.clone())
+                if file.path.ends_with(".blood") {
+                    assert final_depth(file.text) == 0
                 }
             }
         },

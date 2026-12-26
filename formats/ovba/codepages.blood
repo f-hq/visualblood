@@ -261,16 +261,52 @@ priv fn has_high_byte(bytes: [u8]) -> bool {
     false
 }
 
-priv fn decode_dbcs(bytes: [u8], code_page: u16) -> Option<str> {
-    if !has_high_byte(bytes) {
-        return try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+/// Lazily decoded DBCS lookup table reused across every field and module of one project.
+priv struct DbcsCache {
+    code_page: u16,
+    table: Vec<u16>,
+    loaded: bool,
+}
+
+fn DbcsCache.new(code_page: u16) -> DbcsCache {
+    DbcsCache { code_page, table: [], loaded: false }
+}
+
+fn DbcsCache.ensure(mut c: DbcsCache) -> bool {
+    if c.loaded {
+        return !c.table.is_empty()
     }
-    let table: Vec<u16> = match code_page {
+    c.loaded = true
+    c.table = match c.code_page {
         932 => decode_b64_rle_u16(CP932_DBCS_RLE, 11400),
         936 => decode_b64_rle_u16(CP936_DBCS_RLE, 23940),
         950 => decode_b64_rle_u16(CP950_DBCS_RLE, 23940),
-        _ => return .None,
+        _ => [],
     }
+    !c.table.is_empty()
+}
+
+priv fn decode_dbcs_cached(bytes: [u8], code_page: u16, mut cache: DbcsCache) -> Option<str> {
+    if !has_high_byte(bytes) {
+        return try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+    }
+    if cache.code_page != code_page {
+        cache.code_page = code_page
+        cache.table = []
+        cache.loaded = false
+    }
+    if !cache.ensure() {
+        return .None
+    }
+    decode_dbcs_with_table(bytes, code_page, cache.table.view_of())
+}
+
+priv fn decode_dbcs(bytes: [u8], code_page: u16) -> Option<str> {
+    let cache = DbcsCache.new(code_page)
+    decode_dbcs_cached(bytes, code_page, mut cache)
+}
+
+priv fn decode_dbcs_with_table(bytes: [u8], code_page: u16, table: [u16]) -> Option<str> {
     let out = std.bytes.Bytes.with_capacity(bytes.len)
     let i: u64 = 0
     while i < bytes.len {

@@ -438,3 +438,55 @@ test "source files decode Windows-1252 and UTF-16 LE/BE BOM" {
         assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("VB0003")
     }
 }
+
+test "emit-blood directory safety uses sentinel marker and canonical path checks" {
+    assert normalize_path_text("./a/b/../m.bas") == "a/m.bas"
+    assert normalize_path_text("dir\\sub\\.\\m.bas") == "dir/sub/m.bas"
+    assert normalize_path_text("/tmp/x/../out") == "/tmp/out"
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("eng/runtime")?
+        std.sys.Fs.make_dir_all("spoof/vba_prog")?
+        std.sys.write_text("spoof/vba_prog/tables.blood", "not visual blood")?
+        std.sys.write_text("m.bas", HELLO)?
+
+        assert same_path("./m.bas", "m.bas")
+        assert same_path("spoof/../m.bas", "m.bas")
+
+        // Spoofed folder with vba_prog/tables.blood but no sentinel marker is refused.
+        assert !can_write_emit_dir("spoof", "eng/runtime", ["m.bas"])
+        // Engine dir and input file are refused.
+        assert !can_write_emit_dir("eng/runtime", "eng/runtime", ["m.bas"])
+        assert !can_write_emit_dir("m.bas", "eng/runtime", ["m.bas"])
+        // Missing dir is allowed.
+        assert can_write_emit_dir("fresh", "eng/runtime", ["m.bas"])
+        // Non-empty dir with the sentinel marker is allowed.
+        std.sys.Fs.make_dir_all("owned")?
+        std.sys.write_text("owned/$EMIT_MARKER", EMIT_MARKER_TEXT)?
+        assert can_write_emit_dir("owned", "eng/runtime", ["m.bas"])
+    }
+}
+
+test "vb6 deduplicates repeated module paths and enforces cumulative source limit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("dup")?
+        std.sys.write_text("dup/M.bas", "Sub Main()\nDebug.Print \"once\"\nEnd Sub\n")?
+        std.sys.write_text("dup/app.vbp", "Type=Exe\nModule=M1; M.bas\nModule=M2; ./M.bas\n")?
+        let loaded = load_vb6("dup/app.vbp")
+        match loaded {
+            .Ok(prog) => assert prog.modules.len() == 1,
+            .Err(_) => assert false,
+        }
+    }
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("big")?
+        let chunk = std.text.repeat("'", 600_000)
+        std.sys.write_text("big/A.bas", chunk)?
+        std.sys.write_text("big/B.bas", chunk)?
+        std.sys.write_text("big/app.vbp", "Type=Exe\nModule=A; A.bas\nModule=B; B.bas\n")?
+        let loaded = load_vb6("big/app.vbp")
+        assert loaded is .Err(5u8)
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("exceeds limit")
+    }
+}

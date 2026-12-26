@@ -132,18 +132,34 @@ priv fn load_vb6(path: str) -> Result<Vb6Program, u8> needs { std.sys.Fs, std.sy
         }
     }
     let folder = folder_of(path)
+    let max_total = engine.Limits.default().max_source_bytes
+    let remaining = max_total
+    let seen = Set.new<str>()
     let modules: Vec<engine.ModuleSource> = []
     for m in project.modules {
+        if !seen.insert(m.path.clone()) {
+            continue
+        }
         let file = "$folder${m.path}"
         if has_link(folder, m.path) {
             std.sys.Stdio.eprintln("vb: $path: '${printable(m.path)}' is reached through a symbolic link, which is refused")
             return .Err(EXIT_INVALID)
         }
-        let raw = read_file(file, engine.Limits.default().max_source_bytes)?
+        let raw = read_file(file, remaining)?
+        if raw.len() > remaining {
+            std.sys.Stdio.eprintln("vb: $path: project source exceeds limit of $max_total bytes")
+            return .Err(EXIT_LIMIT)
+        }
+        let bytes = std.bytes.of_str(vbp.decode_text(raw.view_of()))
+        if bytes.len() > remaining {
+            std.sys.Stdio.eprintln("vb: $path: project source exceeds limit of $max_total bytes")
+            return .Err(EXIT_LIMIT)
+        }
+        remaining = remaining - bytes.len()
         modules.push(engine.ModuleSource {
             label: move file,
             kind: if m.kind == .Class { .Class } else { .Standard },
-            bytes: std.bytes.of_str(vbp.decode_text(raw.view_of())),
+            bytes: move bytes,
         })
     }
     if modules.is_empty() {

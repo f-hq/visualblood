@@ -727,6 +727,117 @@ test "PROJECTwm and deferred unicode dir records handle DBCS module names" {
     assert listed[0].kind == .Standard
 }
 
+test "PROJECTCONSTANTS records decode MBCS and prefer Unicode" {
+    let dir: Vec<u8> = []
+    let page: Vec<u8> = []
+    page.push_u16_le(1252u16)
+    record(mut dir, 0x0003, page)
+    record(mut dir, 0x0004, text_bytes("Demo"))
+    record(mut dir, 0x000C, text_bytes("OldFlag = 1 : Foo = 2"))
+    let count: Vec<u8> = []
+    count.push_u16_le(0u16)
+    record(mut dir, 0x000F, count)
+    record(mut dir, 0x0010, [])
+    let mbcs_decl = parse_dir(dir.view_of())?
+    assert mbcs_decl.constants == [CondConst { name: "OldFlag", value: 1i32 }, CondConst { name: "Foo", value: 2i32 }]
+
+    let with_wide: Vec<u8> = []
+    record(mut with_wide, 0x0003, page)
+    record(mut with_wide, 0x0004, text_bytes("Demo"))
+    record(mut with_wide, 0x000C, text_bytes("OldFlag = 1"))
+    let wide_const: Vec<u8> = []
+    for u in std.utf16.utf8_to_utf16("Feature = 1 : Foo = -1") {
+        wide_const.push_u16_le(u)
+    }
+    record(mut with_wide, 0x003C, wide_const)
+    record(mut with_wide, 0x000F, count)
+    record(mut with_wide, 0x0010, [])
+    let wide_decl = parse_dir(with_wide.view_of())?
+    assert wide_decl.constants == [CondConst { name: "Feature", value: 1i32 }, CondConst { name: "Foo", value: -1i32 }]
+
+    // Verify end-to-end extraction surfaces constants on ExtractedProject.
+    let bin = build_cfb(text_bytes("Module=A\r\n"), [
+        TestStream { name: "dir", data: literal_container(with_wide_with_mod(wide_const.view_of()).view_of()) },
+        TestStream { name: "A", data: literal_container(text_bytes("Sub Main()\r\nEnd Sub\r\n").view_of()) },
+    ])
+    let extracted = extract_vba_project(bin.view_of(), Limits {})?
+    assert extracted.constants == [CondConst { name: "Feature", value: 1i32 }, CondConst { name: "Foo", value: -1i32 }]
+}
+
+priv fn with_wide_with_mod(wide_const: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let page: Vec<u8> = []
+    page.push_u16_le(1252u16)
+    record(mut out, 0x0003, page)
+    record(mut out, 0x0004, text_bytes("Demo"))
+    record(mut out, 0x003C, wide_const)
+    let count: Vec<u8> = []
+    count.push_u16_le(1u16)
+    record(mut out, 0x000F, count)
+    record(mut out, 0x0019, text_bytes("A"))
+    record(mut out, 0x001A, text_bytes("A"))
+    let off: Vec<u8> = []
+    off.push_u32_le(0u32)
+    record(mut out, 0x0031, off)
+    record(mut out, 0x0021, [])
+    record(mut out, 0x002B, [])
+    record(mut out, 0x0010, [])
+    out
+}
+
+test "dir rejects reference bombs above MAX_REFERENCES and PROJECT module bombs" {
+    let dir: Vec<u8> = []
+    let page: Vec<u8> = []
+    page.push_u16_le(1252u16)
+    record(mut dir, 0x0003, page)
+    record(mut dir, 0x0004, text_bytes("Demo"))
+    for _ in 0u64..(MAX_REFERENCES + 1) {
+        record(mut dir, 0x000D, text_bytes("x"))
+    }
+    let count: Vec<u8> = []
+    count.push_u16_le(0u16)
+    record(mut dir, 0x000F, count)
+    record(mut dir, 0x0010, [])
+    let bad_dir = try parse_dir(dir.view_of())
+    assert bad_dir is .Err(.TooManyReferences { limit }) && limit == MAX_REFERENCES
+
+    let proj = ""
+    for i in 0u64..70u64 {
+        proj.push("Module=M$i\r\n")
+    }
+    let cache = DbcsCache.new(1252u16)
+    let r = try parse_project_stream_limited(text_bytes(proj).view_of(), 1252u16, [], 65u64, mut cache)
+    assert r is .Err(.TooManyModules { limit }) && limit == 65u64
+}
+
+test "PROJECTwm binary search finds unsorted entries and DbcsCache loads once" {
+    let wm: Vec<u8> = []
+    // Insert "zz" before "aa" to verify sorting + binary search.
+    wm.push_bytes(text_bytes("zz"))
+    wm.push(0u8)
+    wm.push_u16_le(0x005Au16)
+    wm.push_u16_le(0u16)
+    wm.push_bytes(text_bytes("aa"))
+    wm.push(0u8)
+    wm.push_u16_le(0x0041u16)
+    wm.push_u16_le(0u16)
+    wm.push_u16_le(0u16)
+    let table = parse_projectwm(wm.view_of())
+    assert lookup_projectwm(table.view_of(), text_bytes("aa").view_of()) == .Some("A")
+    assert lookup_projectwm(table.view_of(), text_bytes("zz").view_of()) == .Some("Z")
+    assert lookup_projectwm(table.view_of(), text_bytes("mm").view_of()) == .None
+
+    let cache = DbcsCache.new(936u16)
+    assert !cache.loaded
+    let gbk: Vec<u8> = [0xB1u8, 0xEDu8, 0x31u8]
+    assert decode_text_cached(gbk.view_of(), 936u16, mut cache) == .Some("\u{8868}1")
+    assert cache.loaded
+    let len_after_first = cache.table.len()
+    assert len_after_first > 0
+    assert decode_text_cached(gbk.view_of(), 936u16, mut cache) == .Some("\u{8868}1")
+    assert cache.table.len() == len_after_first
+}
+
 // ---- Random damage ----
 
 test "property: random damage to a project never traps" (seed: u64, mut t: std.Tape) {

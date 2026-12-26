@@ -50,14 +50,13 @@ pub fn generate(vp: engine.VerifiedProgram, sources: [Source], options: Options)
         File { path: "vba_prog/program.blood", text: program_file(u, used.view_of(), entry, options.entry) },
         File { path: "vba_prog/tables.blood", text: tables_file(u) },
     ]
-    let names = Map.new<str, u64>()
+    let grouped = procs_by_module(u.prog)
     for m in 0..u.prog.modules.len() {
-        if module_file(u, m, used.view_of()) is .Some(text) {
-            // The end of the name keeps it from meaning a test or a system.
-            let base = "${engine.ascii_lower(plain_name(u.prog.modules[m].name))}_module"
-            let name = if names.contains(base) { "${plain_name("$m")}_$base" } else { move base }
-            names.insert(name.clone(), m)
-            files.push(File { path: "vba_prog/m_$name.blood", text: text.clone() })
+        if module_file(u, m, grouped[m].view_of(), used.view_of()) is .Some(text) {
+            // The module index keeps distinct Unicode or normalized names apart; the suffix
+            // keeps it from meaning a test or a system.
+            let base = engine.ascii_lower(plain_name(u.prog.modules[m].name))
+            files.push(File { path: "vba_prog/m_${m}_${base}_module.blood", text: text.clone() })
         }
     }
     .Ok(move files)
@@ -72,19 +71,39 @@ priv fn main_with_texts(vp: engine.VerifiedProgram) -> Option<u32> {
 
 /// Lines of each module of the program, or none for one without a source.
 priv fn lines_by_module(prog: engine.Program, sources: [Source]) -> Vec<Vec<str>> {
-    let all: Vec<Vec<str>> = []
+    let by_label = Map.new<str, u64>()
+    for i in 0..sources.len {
+        let label = sources[i].label
+        if !by_label.contains(label) {
+            by_label.insert(label.clone(), i)
+        }
+    }
+    let all: Vec<Vec<str>> = Vec.with_capacity(prog.modules.len())
     for m in prog.modules {
         let lines: Vec<str> = []
-        for source in sources {
-            if source.label == m.label && lines.is_empty() {
-                for line in source.text.lines() {
-                    lines.push(line.clone())
-                }
+        if by_label.lookup(m.label) is .Some(idx) {
+            for line in sources[idx].text.lines() {
+                lines.push(line.clone())
             }
         }
         all.push(move lines)
     }
     all
+}
+
+/// Groups procedure IDs by their owning module index in one pass.
+priv fn procs_by_module(prog: engine.Program) -> Vec<Vec<u64>> {
+    let grouped: Vec<Vec<u64>> = Vec.with_capacity(prog.modules.len())
+    for _ in 0..prog.modules.len() {
+        grouped.push([])
+    }
+    for id in 0..prog.procs.len() {
+        let m = prog.procs[id].module.to_u64()
+        if m < grouped.len() {
+            grouped[m].push(id)
+        }
+    }
+    grouped
 }
 
 // ---- Functions ----------------------------------------------------------
@@ -308,13 +327,13 @@ priv fn start_value(kind: engine.RegKind) -> str {
 }
 
 /// File with the procedures of a module that the program can reach.
-priv fn module_file(u: Unit, module: u64, used: [bool]) -> Option<str> {
+priv fn module_file(u: Unit, module: u64, procs: [u64], used: [bool]) -> Option<str> {
     let out = Writer.new()
     out.line("/// Procedures of ${comment_text(u.prog.modules[module].label)}.")
     out.line("namespace vba_prog")
     let has_any = false
-    for id in 0..u.prog.procs.len() {
-        if u.prog.procs[id].module.to_u64() == module && used[id] {
+    for id in procs {
+        if used[id] {
             write_function(mut out, u, id)
             has_any = true
         }
