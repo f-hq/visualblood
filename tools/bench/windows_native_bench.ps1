@@ -179,7 +179,7 @@ try {
 
   # Ensure Blood + LLVM are on PATH for vb.exe build; VB_ENGINE_DIR points at the staged engine.
   $root = Join-Path $env:LOCALAPPDATA 'visualblood-ref'
-  $env:PATH = "$root\blood-0.0.21\bin;$env:ProgramFiles\LLVM\bin;$env:PATH"
+  $env:PATH = "$root\blood-0.0.23\bin;$env:ProgramFiles\LLVM\bin;$env:PATH"
   $env:VB_ENGINE_DIR = $config.engine_dir
 
   # Compile all native executables before starting Excel so build load never disturbs timings.

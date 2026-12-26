@@ -11,7 +11,14 @@ set -eu
 
 export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/blood"
+CACHE=""
+for base in "${BLOOD_CACHE_DIR:-}" "${XDG_CACHE_HOME:-$HOME/.cache}/blood" "/tmp/blood-cache-$(id -u)"; do
+    [ -n "$base" ] || continue
+    if [ -d "$base/v1/pkgs" ]; then
+        CACHE="$base"
+        break
+    fi
+done
 cd "$REPO_ROOT"
 
 for tool in blood clang wasm-ld git tar python3; do
@@ -27,9 +34,9 @@ digest() {
 
 # build SOURCE_FOLDER OUTPUT_FOLDER STORE CACHE_FOLDER
 build() (
-    mkdir -p "$2" "$4/blood"
+    mkdir -p "$2" "$4/blood/v1"
     # The pinned packages are inputs. They are verified by the hashes in package.lock.
-    cp -R "$CACHE/pkgs" "$4/blood/"
+    cp -R "$CACHE/v1/pkgs" "$4/blood/v1/"
     export XDG_CACHE_HOME="$4"
     cd "$1"
     blood build cli.main --db "$3" -o "$2/vb" >/dev/null
@@ -38,6 +45,16 @@ build() (
 )
 
 blood pkg fetch >/dev/null
+if [ -z "$CACHE" ]; then
+    for base in "${BLOOD_CACHE_DIR:-}" "${XDG_CACHE_HOME:-$HOME/.cache}/blood" "/tmp/blood-cache-$(id -u)"; do
+        [ -n "$base" ] || continue
+        if [ -d "$base/v1/pkgs" ]; then
+            CACHE="$base"
+            break
+        fi
+    done
+fi
+[ -n "$CACHE" ] && [ -d "$CACHE/v1/pkgs" ] || { echo "Blood cache v1/pkgs not found" >&2; exit 1; }
 COPY="$TMP/another/folder/with a longer name"
 mkdir -p "$COPY"
 git ls-files -z --cached --others --exclude-standard | tar --null -T - -cf - | tar -xf - -C "$COPY"

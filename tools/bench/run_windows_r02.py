@@ -184,7 +184,7 @@ def build_vb(host: Host) -> str:
         script = f"""
 $ErrorActionPreference = 'Continue'
 $root = '{host.windows_base}'
-$env:PATH = "$root\\blood-0.0.21\\bin;$env:ProgramFiles\\LLVM\\bin;$env:PATH"
+$env:PATH = "$root\\blood-0.0.23\\bin;$env:ProgramFiles\\LLVM\\bin;$env:PATH"
 Set-Location "$root\\{folder.replace('/', chr(92))}"
 blood pkg fetch
 if ($LASTEXITCODE -eq 0) {{ blood build cli.main --opt 3 --lto thin -o vb.exe }}

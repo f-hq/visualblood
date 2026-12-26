@@ -46,7 +46,7 @@ cp -R bindings/rust/{Cargo.toml,Cargo.lock,LICENSE,README.md,build.rs,src,tests,
 cp package.lock "$SPACE/package.lock"
 cat > "$SPACE/workspace.blood" <<'WORKSPACE'
 Workspace {
-    toolchain: "0.0.21"
+    toolchain: "0.0.23"
     members: ["bindings/c", "formats/ovba", "pkg/engine", "pkg/host", "pkg/runtime"]
 }
 WORKSPACE
@@ -71,7 +71,7 @@ cat >> "$SPACE/check.ps1" <<'PS'
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 $root = Join-Path $env:LOCALAPPDATA 'visualblood-ref'
-$env:PATH = "$root\blood-0.0.21\bin;$env:ProgramFiles\LLVM\bin;$env:PATH"
+$env:PATH = "$root\blood-0.0.23\bin;$env:ProgramFiles\LLVM\bin;$env:PATH"
 Set-Location $PSScriptRoot
 
 function Step([string]$Name, [scriptblock]$Body) {
@@ -87,7 +87,7 @@ Step 'clang' { clang --version | Select-Object -First 1 }
 Write-Output '== Blood package'
 Step 'fetch' { blood pkg fetch }
 Step 'tests' { blood test vb_cabi }
-# Blood 0.0.21 builds no static library for Windows, so C and Rust both use the DLL.
+# Blood 0.0.23 builds no static library for Windows, so C and Rust both use the DLL.
 New-Item -ItemType Directory -Force dll | Out-Null
 Step 'DLL' { blood build bindings/c --emit cdylib --rt-prefix vb_rt --emit-header dll/visualblood_generated.h -o dll/visualblood.dll }
 Get-ChildItem dll -File | ForEach-Object { "{0}: {1} bytes" -f $_.Name, $_.Length }

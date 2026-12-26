@@ -3,8 +3,8 @@
 #
 # Usage: VB_REF_HOST=<ssh-alias> tools/check-native-windows.sh
 #
-# Reaches the Windows host over SSH into WSL. Expects the pinned Blood 0.0.21 toolchain under
-# %LOCALAPPDATA%\visualblood-ref\blood-0.0.21 and LLVM under %ProgramFiles%\LLVM\bin.
+# Reaches the Windows host over SSH into WSL. Expects the pinned Blood 0.0.23 toolchain under
+# %LOCALAPPDATA%\visualblood-ref\blood-0.0.23 and LLVM under %ProgramFiles%\LLVM\bin.
 # Stages everything into a fresh run directory under %LOCALAPPDATA%\visualblood-ref\runs\
 # and removes that directory on exit.
 set -euo pipefail
@@ -37,7 +37,7 @@ cat > "$SPACE/check_native.ps1" <<'PS'
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 $root = Join-Path $env:LOCALAPPDATA 'visualblood-ref'
-$env:PATH = "$root\blood-0.0.21\bin;$env:ProgramFiles\LLVM\bin;$env:PATH"
+$env:PATH = "$root\blood-0.0.23\bin;$env:ProgramFiles\LLVM\bin;$env:PATH"
 Set-Location $PSScriptRoot
 
 $failures = New-Object System.Collections.Generic.List[string]

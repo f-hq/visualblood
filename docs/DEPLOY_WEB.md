@@ -7,7 +7,7 @@ Never commit `target/web/`, `.wasm` files, or generated `.png` previews to Git.
 
 ## Assemble the site
 
-Run from the repository root with Blood 0.0.21, `wasm-ld`, and Python 3 on `PATH`:
+Run from the repository root with Blood 0.0.23, `wasm-ld`, and Python 3 on `PATH`:
 
 ```sh
 sh demo/web/serve.sh --assemble-only

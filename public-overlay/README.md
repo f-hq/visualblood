@@ -12,7 +12,7 @@ Try the live browser desktop (one zero-import WebAssembly module) at **[vb.f-off
 
 ## Build from source
 
-Install [Blood](https://blood-lang.org/) `0.0.21` and `clang`.
+Install [Blood](https://blood-lang.org/) `0.0.23` and `clang`.
 Then fetch the pinned packages and build `vb`:
 
 ```sh

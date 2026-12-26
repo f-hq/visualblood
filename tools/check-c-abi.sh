@@ -31,7 +31,7 @@ else
     cp "$REPO_ROOT/package.lock" "$WS/package.lock"
     cat > "$WS/workspace.blood" <<'WSEOF'
 Workspace {
-    toolchain: "0.0.21"
+    toolchain: "0.0.23"
     members: ["bindings/c", "formats/ovba", "pkg/engine", "pkg/host", "pkg/runtime"]
 }
 WSEOF

@@ -3,7 +3,7 @@
 # replay the recorded Excel and VBScript observations.
 set -eu
 
-PINNED_VERSION="0.0.21"
+PINNED_VERSION="0.0.23"
 export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
 
 command -v blood >/dev/null 2>&1 || {

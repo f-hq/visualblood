@@ -169,7 +169,7 @@ Blood builds for processors of about the last ten years: Intel Haswell or AMD Ze
 
 | Tool | Version | Needed for |
 |---|---|---|
-| [Blood](https://github.com/anomalyco/blood) | 0.0.21 exactly. The build refuses another version | Everything |
+| [Blood](https://github.com/anomalyco/blood) | 0.0.23 exactly. The build refuses another version | Everything |
 | Clang and LLD | 23.1.8 here, 21.1.8 on GitHub, 23.1.7 on Windows. Blood itself asks for Clang 16 or newer | Everything. `wasm-ld` for WebAssembly |
 | Python | 3.12. The code needs 3.11 or newer | Checks |
 | Rust | 1.99 here. The crate asks for 1.85 or newer | The Rust crate |
@@ -180,7 +180,7 @@ Blood builds for processors of about the last ten years: Intel Haswell or AMD Ze
 
 ## Commands
 
-Set up a fresh clone. Blood 0.0.21, Clang and LLD must be installed.
+Set up a fresh clone. Blood 0.0.23, Clang and LLD must be installed.
 
 ```sh
 blood pkg fetch
@@ -364,7 +364,7 @@ target/vb98-native
 
 ## Reproducible builds
 
-`make check-reproducible` builds `vb` and `visualblood.wasm` twice: in two folders, each with an empty compiler cache, and in two time zones. With Blood 0.0.21 and clang and LLD 23.1.8 on Linux arm64, both files were bit for bit the same.
+`make check-reproducible` builds `vb` and `visualblood.wasm` twice: in two folders, each with an empty compiler cache, and in two time zones. With Blood 0.0.23 and clang and LLD 23.1.8 on Linux arm64, both files were bit for bit the same.
 
 **The compiler's store must be empty.** Blood keeps a store of earlier versions of the source in `.blood`. The order of the functions in the output depends on it. Two checkouts with the same source gave files of the same size but with other bytes, because one had been edited for a while. The code in them is the same. Pass an empty folder to get the reproducible file:
 
@@ -390,4 +390,4 @@ What a release has to carry is in [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICEN
 - Nothing confirms the profiles `vba71` win32, `vba6` and `vb6`.
 - Excel and Word were measured in one build and one locale.
 - The four builds have not been compared on x86-64, and nothing has run on macOS.
-- For Windows there is only the DLL. Blood 0.0.21 builds no static library there, so a program in C or Rust has to bring `visualblood.dll` along.
+- For Windows there is only the DLL. Blood 0.0.23 builds no static library there, so a program in C or Rust has to bring `visualblood.dll` along.

@@ -21,7 +21,7 @@ done
 cp "$REPO_ROOT/apps/vb98/package.lock" "$SPACE/package.lock"
 cat > "$SPACE/workspace.blood" <<'WORKSPACE'
 Workspace {
-    toolchain: "0.0.21"
+    toolchain: "0.0.23"
     members: ["apps/vb98", "pkg/engine", "pkg/runtime"]
 }
 WORKSPACE
@@ -34,8 +34,15 @@ blood build apps/vb98 --target wasm32-unknown --emit cdylib --opt 3 --lto thin -
 # The files in the cache are read-only, hence -f here and in serve.sh.
 # The build has put the pinned packages into Blood's cache, each in a folder named after its hash.
 HASH="$(sed -n '/name: "ui.web"/,/hash:/s/.*hash: "blake3:\([0-9a-f]*\)".*/\1/p' package.lock)"
-PACKAGE="${XDG_CACHE_HOME:-$HOME/.cache}/blood/pkgs/$HASH/js"
-[ -n "$HASH" ] && [ -f "$PACKAGE/host.js" ] || { echo "Blood's cache has no ui.web package $HASH" >&2; exit 1; }
+PACKAGE=""
+for base in "${BLOOD_CACHE_DIR:-}" "${XDG_CACHE_HOME:-$HOME/.cache}/blood" "/tmp/blood-cache-$(id -u)"; do
+    [ -n "$base" ] || continue
+    if [ -f "$base/v1/pkgs/$HASH/js/host.js" ]; then
+        PACKAGE="$base/v1/pkgs/$HASH/js"
+        break
+    fi
+done
+[ -n "$HASH" ] && [ -n "$PACKAGE" ] && [ -f "$PACKAGE/host.js" ] || { echo "Blood's cache has no ui.web package $HASH" >&2; exit 1; }
 for name in abi editor host render trap window; do
     cp -f "$PACKAGE/$name.js" "$HOST/$name.js"
 done

@@ -30,7 +30,7 @@ stage() {
     cp apps/vb98-native/package.lock "$1/package.lock"
     cat > "$1/workspace.blood" <<'WORKSPACE'
 Workspace {
-    toolchain: "0.0.21"
+    toolchain: "0.0.23"
     members: ["apps/vb98", "apps/vb98-native", "pkg/engine", "pkg/runtime"]
 }
 WORKSPACE
@@ -44,7 +44,7 @@ on_windows() {
     cat > "$SPACE/build.ps1" <<'PS'
 $ErrorActionPreference = 'Continue'
 $root = Join-Path $env:LOCALAPPDATA 'visualblood-ref'
-$env:PATH = "$root\blood-0.0.21\bin;$env:ProgramFiles\LLVM\bin;$env:PATH"
+$env:PATH = "$root\blood-0.0.23\bin;$env:ProgramFiles\LLVM\bin;$env:PATH"
 Set-Location $PSScriptRoot
 blood pkg fetch
 if ($LASTEXITCODE -ne 0) { exit 1 }

@@ -2,18 +2,18 @@
 
 ## TL;DR
 
-Visual Blood is under the [MIT license](LICENSE). The files that it builds also contain code from Blood 0.0.21, which is under the MIT license, and small parts that Blood took from other projects.
+Visual Blood is under the [MIT license](LICENSE). The files that it builds also contain code from Blood 0.0.23, which is under the MIT license, and small parts that Blood took from other projects.
 No other library is built in. The Rust crate has no dependencies, and the Python and JavaScript code uses only what comes with the language.
 **A binary may only be passed on together with the files listed under [What a release must carry](#what-a-release-must-carry).** No release exists yet.
 
 ## What the built files contain
 
-This comes from the symbols of files built from revision `23e6e67` with `--symbols`, compared with the notices of Blood 0.0.21.
+This comes from the symbols of files built from revision `23e6e67` with `--symbols`, compared with the notices of Blood 0.0.23.
 
 | Component | License | `vb` | `libvisualblood` | `visualblood.wasm` | `vb98.wasm` |
 |---|---|---|---|---|---|
 | Visual Blood | MIT, Copyright (c) 2026 Onur Solmaz | Yes | Yes | Yes | Yes |
-| Blood runtime and standard library 0.0.21 | MIT, Copyright (c) 2026 Anomaly | Yes | Yes | Yes | Yes |
+| Blood runtime and standard library 0.0.23 | MIT, Copyright (c) 2026 Anomaly | Yes | Yes | Yes | Yes |
 | Blood packages `zip` and `xml` 0.1.0 | MIT, Copyright (c) 2026 Anomaly | Yes | Yes | No | No |
 | Blood packages `abi`, `ui`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens` and `ui.web` 0.1.0 | MIT, Copyright (c) 2026 Anomaly | No | No | No | Yes |
 | Żmij, number formatting in Blood's `std/text` | MIT, Copyright (c) 2025 Victor Zverovich | Yes | Yes | Yes | Yes |
@@ -52,7 +52,7 @@ No fonts, images or scripts are loaded from other sites.
 
 ## Pinned packages
 
-These come from [Blood's repository](https://github.com/anomalyco/blood), tag `v0.0.21`, commit `37743b769c9addf5c6ed0357caede6d6e8979992`. The hashes are in [package.lock](package.lock), [apps/vb98/package.lock](apps/vb98/package.lock) and [apps/vb98-native/package.lock](apps/vb98-native/package.lock).
+These come from [Blood's repository](https://github.com/anomalyco/blood), tag `v0.0.23`, commit `f3fc22cb0beab5bef698feaf274a7d472deb61af`. The hashes are in [package.lock](package.lock), [apps/vb98/package.lock](apps/vb98/package.lock) and [apps/vb98-native/package.lock](apps/vb98-native/package.lock).
 
 | Package | Used by |
 |---|---|
@@ -60,7 +60,7 @@ These come from [Blood's repository](https://github.com/anomalyco/blood), tag `v
 | `ui`, `ui.web`, and through them `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens` | [apps/vb98](apps/vb98/package.blood) |
 | `ui.app` | [apps/vb98-native](apps/vb98-native/package.blood) |
 
-The packages have no license file of their own. The MIT license is the one that the release archive of Blood 0.0.21 carries.
+The packages have no license file of their own. The MIT license is the one that the release archive of Blood 0.0.23 carries.
 `ui` also has files of the Wayland project (MIT) for its Linux windows. They are not in `vb98.wasm` and `vb98.exe`. A `vb98-native` for Linux has them when it is built with the Wayland headers.
 
 ## Tools
@@ -69,7 +69,7 @@ These build or check the project. Their code does not end up in our files, excep
 
 | Tool | License | Used for |
 |---|---|---|
-| Blood 0.0.21 | MIT | Compiler |
+| Blood 0.0.23 | MIT | Compiler |
 | Clang and LLD | Apache-2.0 WITH LLVM-exception | Code generation and linking |
 | Sanitizers of compiler-rt | Apache-2.0 WITH LLVM-exception | In the test programs of `make check-c-abi` only |
 | Rust, Cargo, rustfmt and Clippy | MIT OR Apache-2.0 | The Rust crate |
@@ -90,12 +90,12 @@ The log of the `vbgrep` test is made by our own script. Its lines are the same a
 
 - [LICENSE](LICENSE) of Visual Blood
 - this file
-- three files from the archive of Blood 0.0.21, which hold the full texts of the MIT, Apache-2.0, LLVM-exception and Unicode licenses:
+- three files from the archive of Blood 0.0.23, which hold the full texts of the MIT, Apache-2.0, LLVM-exception and Unicode licenses:
 
 | File | SHA-256 |
 |---|---|
 | `LICENSE` | `b1fe69afe2f6fe0884efc8936dab69bbdf3a319b3828a965ee1304fbd6a60021` |
-| `THIRD-PARTY-NOTICES.md` | `c1034ffac4c6c1a9bc11f2fa3f1dde89cc6ab7ffb516014e1257919e4c916266` |
+| `THIRD-PARTY-NOTICES.md` | `59fc3a9fb2e773e1105cba26c02b9eb810f6aa316faae8fb948c393e9da29cab` |
 | `UNICODE-LICENSE.txt` | `e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96` |
 
 `make check-rc1` compares these hashes with the installed Blood, and the packages with the two lock files.
