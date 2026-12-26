@@ -65,6 +65,14 @@ class TypeLibSnapshotTests(unittest.TestCase):
             for tname in types:
                 self.assertTrue(tname and not tname.startswith("_"), f"{filename}: unexpected type {tname!r}")
 
+            creatable = data["creatable"]
+            self.assertIsInstance(creatable, list)
+            self.assertEqual(creatable, sorted(creatable, key=str.lower))
+            self.assertEqual(len(creatable), len({c.lower() for c in creatable}))
+            type_set_lower = {t.lower() for t in types}
+            for cname in creatable:
+                self.assertIn(cname.lower(), type_set_lower, f"{filename}: creatable {cname!r} missing from types")
+
             aliases = data.get("aliases", {})
             self.assertIsInstance(aliases, dict)
             anames = list(aliases.keys())
@@ -84,6 +92,12 @@ class TypeLibSnapshotTests(unittest.TestCase):
                 self.assertIn(g["kind"], ("method", "property"))
                 self.assertIsInstance(g["return_type"], str)
                 self.assertTrue(g["return_type"])
+                if "accessors" in g:
+                    acc = g["accessors"]
+                    self.assertIsInstance(acc, list)
+                    self.assertEqual(acc, sorted(set(acc)))
+                    for a in acc:
+                        self.assertIn(a, ("get", "put", "putref"))
 
             enums = data["enums"]
             self.assertIsInstance(enums, dict)
@@ -199,6 +213,24 @@ class TypeLibSnapshotTests(unittest.TestCase):
 
         winhttp = _load_no_duplicate_keys(TYPELIBS_DIR / "winhttp.json")
         self.assertIn("WinHttpRequest", winhttp["types"])
+
+    def test_creatable_coclasses_and_global_accessors(self) -> None:
+        w = _load_no_duplicate_keys(TYPELIBS_DIR / "word16.json")
+        self.assertIn("Application", w["creatable"])
+        self.assertNotIn("Range", w["creatable"])
+        w_globals = {g["name"]: g for g in w["globals"]}
+        self.assertEqual(w_globals["ActiveDocument"]["accessors"], ["get"])
+        self.assertEqual(w_globals["CustomizationContext"]["accessors"], ["get", "put"])
+        self.assertEqual(w_globals["StatusBar"]["accessors"], ["put"])
+
+        s = _load_no_duplicate_keys(TYPELIBS_DIR / "scripting.json")
+        self.assertIn("Dictionary", s["creatable"])
+
+        excel = _load_no_duplicate_keys(TYPELIBS_DIR / "excel16.json")
+        self.assertIn("Application", excel["creatable"])
+
+        msxml = _load_no_duplicate_keys(TYPELIBS_DIR / "msxml2.json")
+        self.assertIn("DOMDocument60", msxml["creatable"])
 
 
 if __name__ == "__main__":

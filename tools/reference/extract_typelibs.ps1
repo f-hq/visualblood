@@ -37,6 +37,7 @@ public sealed class TypeLibGlobal {
     public string Name;
     public string Kind;
     public string ReturnType;
+    public List<string> Accessors = new List<string>();
 }
 
 public sealed class TypeLibDump {
@@ -45,6 +46,7 @@ public sealed class TypeLibDump {
     public int MinorVersion;
     public string ProductVersion;
     public List<string> Types = new List<string>();
+    public List<string> Creatable = new List<string>();
     public SortedDictionary<string, string> Aliases = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     public List<TypeLibGlobal> Globals = new List<TypeLibGlobal>();
     public List<TypeLibEnum> Enums = new List<TypeLibEnum>();
@@ -171,15 +173,24 @@ public static class TypeLibExtractor {
                     string mName = GetName(iface, fd.memid);
                     if (string.IsNullOrEmpty(mName) || mName.StartsWith("_")) continue;
                     string kind = (fd.invkind == ComTypes.INVOKEKIND.INVOKE_FUNC) ? "method" : "property";
+                    string accessor = null;
+                    if (fd.invkind == ComTypes.INVOKEKIND.INVOKE_PROPERTYGET) accessor = "get";
+                    else if (fd.invkind == ComTypes.INVOKEKIND.INVOKE_PROPERTYPUT) accessor = "put";
+                    else if (fd.invkind == ComTypes.INVOKEKIND.INVOKE_PROPERTYPUTREF) accessor = "putref";
                     string retType = FormatVarType(iface, fd.elemdescFunc.tdesc);
                     if (fd.invkind == ComTypes.INVOKEKIND.INVOKE_PROPERTYPUT || fd.invkind == ComTypes.INVOKEKIND.INVOKE_PROPERTYPUTREF) {
-                        if (globals.ContainsKey(mName)) continue;
                         retType = "Void";
                     }
                     TypeLibGlobal existing;
-                    if (!globals.TryGetValue(mName, out existing) ||
-                        (fd.invkind == ComTypes.INVOKEKIND.INVOKE_PROPERTYGET && existing.ReturnType == "Void")) {
-                        globals[mName] = new TypeLibGlobal { Name = mName, Kind = kind, ReturnType = retType };
+                    if (!globals.TryGetValue(mName, out existing)) {
+                        existing = new TypeLibGlobal { Name = mName, Kind = kind, ReturnType = retType };
+                        globals[mName] = existing;
+                    } else if (fd.invkind == ComTypes.INVOKEKIND.INVOKE_PROPERTYGET && existing.ReturnType == "Void") {
+                        existing.ReturnType = retType;
+                        existing.Kind = kind;
+                    }
+                    if (accessor != null && !existing.Accessors.Contains(accessor)) {
+                        existing.Accessors.Add(accessor);
                     }
                 } finally {
                     iface.ReleaseFuncDesc(pFd);
@@ -212,6 +223,7 @@ public static class TypeLibExtractor {
             }
 
             var typeNames = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            var creatableNames = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
             var globals = new Dictionary<string, TypeLibGlobal>(StringComparer.OrdinalIgnoreCase);
             var enums = new SortedDictionary<string, SortedDictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
 
@@ -261,6 +273,10 @@ public static class TypeLibExtractor {
                             bool restricted = (attr.wTypeFlags & ComTypes.TYPEFLAGS.TYPEFLAG_FRESTRICTED) != 0;
                             if (!name.StartsWith("_") && !restricted) {
                                 typeNames.Add(name);
+                                if (attr.typekind == ComTypes.TYPEKIND.TKIND_COCLASS &&
+                                    (attr.wTypeFlags & ComTypes.TYPEFLAGS.TYPEFLAG_FCANCREATE) != 0) {
+                                    creatableNames.Add(name);
+                                }
                             }
                             bool isAppObj = attr.typekind == ComTypes.TYPEKIND.TKIND_COCLASS &&
                                             (attr.wTypeFlags & ComTypes.TYPEFLAGS.TYPEFLAG_FAPPOBJECT) != 0;
@@ -289,10 +305,14 @@ public static class TypeLibExtractor {
             }
 
             foreach (string t in typeNames) dump.Types.Add(t);
+            foreach (string c in creatableNames) dump.Creatable.Add(c);
 
             var sortedGlobalKeys = new List<string>(globals.Keys);
             sortedGlobalKeys.Sort(StringComparer.OrdinalIgnoreCase);
-            foreach (string k in sortedGlobalKeys) dump.Globals.Add(globals[k]);
+            foreach (string k in sortedGlobalKeys) {
+                globals[k].Accessors.Sort(StringComparer.Ordinal);
+                dump.Globals.Add(globals[k]);
+            }
 
             foreach (var kv in enums) {
                 var e = new TypeLibEnum { Name = kv.Key };
@@ -331,11 +351,15 @@ function Export-Dump([string]$LoadPath, [string]$VersionFilePath, [string]$OutFi
   }
   $globalsList = @()
   foreach ($g in $dump.Globals) {
-    $globalsList += , ([ordered]@{
+    $gEntry = [ordered]@{
       name = $g.Name
       kind = $g.Kind
       return_type = $g.ReturnType
-    })
+    }
+    if ($g.Accessors.Count -gt 0) {
+      $gEntry["accessors"] = @($g.Accessors)
+    }
+    $globalsList += , $gEntry
   }
   $aliasesObj = [ordered]@{}
   foreach ($kv in $dump.Aliases.GetEnumerator()) {
@@ -350,6 +374,7 @@ function Export-Dump([string]$LoadPath, [string]$VersionFilePath, [string]$OutFi
       product_version = $dump.ProductVersion
     }
     types = @($dump.Types)
+    creatable = @($dump.Creatable)
     aliases = $aliasesObj
     globals = $globalsList
     enums = $enumsObj

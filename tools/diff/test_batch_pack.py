@@ -221,6 +221,11 @@ EXPECTED_CASES = {
     "strings.format-helpers",
     "strings.monthname-weekdayname",
     "types.len-udt",
+    "const.typed-numeric-and-date",
+    "types.udt-arrays",
+    "strings.format-large-and-wide-decimals",
+    "types.datediff-wide-and-overflow",
+    "controlflow.then-colon-single-line",
 }
 
 
