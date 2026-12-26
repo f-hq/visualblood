@@ -86,6 +86,22 @@ pub enum Builtin {
     FormatDateTime,
     Choose,
     Switch,
+    CallByName,
+    ErrSetHelp,
+    ErrGetHelpFile,
+    ErrGetHelpContext,
+    SLN,
+    SYD,
+    DDB,
+    PV,
+    FV,
+    PMT,
+    NPer,
+    IPmt,
+    PPmt,
+    NPV,
+    Rate,
+    IRR,
     /// Internal target for the `Mid(target, start[, len]) = repl` statement.
     MidAssign,
 }
@@ -185,6 +201,17 @@ pub fn builtin_arity(id: Builtin) -> (u64, u64) {
         .WeekdayName => (1, 3),
         .FormatNumber | .FormatCurrency | .FormatPercent => (1, 5),
         .Choose | .Switch => (2, 254),
+        .CallByName => (3, 254),
+        .ErrSetHelp => (2, 2),
+        .ErrGetHelpFile | .ErrGetHelpContext => (0, 0),
+        .SLN => (3, 3),
+        .SYD => (4, 4),
+        .DDB => (4, 5),
+        .PV | .FV | .PMT | .NPer => (3, 5),
+        .IPmt | .PPmt => (4, 6),
+        .NPV => (2, 2),
+        .Rate => (3, 6),
+        .IRR => (1, 2),
         .Rnd | .Randomize => (0, 1),
         .DoEvents | .Beep => (0, 0),
         .MidAssign => (3, 4),
@@ -228,6 +255,18 @@ pub fn builtin_param_names(id: Builtin) -> Vec<str> {
         .WeekdayName => ["Weekday", "Abbreviate", "FirstDayOfWeek"],
         .FormatNumber | .FormatCurrency | .FormatPercent => ["Expression", "NumDigitsAfterDecimal", "IncludeLeadingDigit", "UseParensForNegativeNumbers", "GroupDigits"],
         .FormatDateTime => ["Date", "NamedFormat"],
+        .SLN => ["Cost", "Salvage", "Life"],
+        .SYD => ["Cost", "Salvage", "Life", "Period"],
+        .DDB => ["Cost", "Salvage", "Life", "Period", "Factor"],
+        .PV => ["Rate", "NPer", "Pmt", "FV", "Due"],
+        .FV => ["Rate", "NPer", "Pmt", "PV", "Due"],
+        .PMT => ["Rate", "NPer", "PV", "FV", "Due"],
+        .NPer => ["Rate", "Pmt", "PV", "FV", "Due"],
+        .IPmt => ["Rate", "Per", "NPer", "PV", "FV", "Due"],
+        .PPmt => ["Rate", "Per", "NPer", "PV", "FV", "Due"],
+        .NPV => ["Rate", "Values"],
+        .Rate => ["NPer", "Pmt", "PV", "FV", "Due", "Guess"],
+        .IRR => ["Values", "Guess"],
         _ => [],
     }
 }
@@ -272,6 +311,17 @@ pub fn builtin_default(id: Builtin, i: u64) -> Option<VbaValue> {
             .None
         },
         .FormatDateTime => if i == 1 { .Some(.Integer(0i16)) } else { .None },
+        .DDB => if i == 4 { .Some(.Double(2.0)) } else { .None },
+        .PV | .FV | .PMT | .NPer => if i == 3 || i == 4 { .Some(.Double(0.0)) } else { .None },
+        .IPmt | .PPmt => if i == 4 || i == 5 { .Some(.Double(0.0)) } else { .None },
+        .Rate => if i == 3 || i == 4 {
+            .Some(.Double(0.0))
+        } else if i == 5 {
+            .Some(.Double(0.1))
+        } else {
+            .None
+        },
+        .IRR => if i == 1 { .Some(.Double(0.1)) } else { .None },
         _ => .None,
     }
 }
@@ -309,6 +359,9 @@ pub fn builtin_result_type(id: Builtin, arg: VbaArrayElemKind, declared: VbaArra
         .Val => .Double,
         .DateSerial | .TimeSerial | .TimeValue | .DateValue => .Date,
         .DoEvents => .Integer,
+        .ErrGetHelpFile => .Str,
+        .ErrGetHelpContext => .Long,
+        .SLN | .SYD | .DDB | .PV | .FV | .PMT | .NPer | .IPmt | .PPmt | .NPV | .Rate | .IRR => .Double,
         .MidAssign | .MonthName | .WeekdayName | .FormatNumber | .FormatCurrency | .FormatPercent | .FormatDateTime => .Str,
         .Int | .Fix | .Abs => match arg {
             .Byte => .Byte,
@@ -434,6 +487,19 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         "formatdatetime" => function_name(.FormatDateTime, .Str),
         "choose" => function_name(.Choose, .Variant),
         "switch" => function_name(.Switch, .Variant),
+        "callbyname" => function_name(.CallByName, .Variant),
+        "sln" => function_name(.SLN, .Double),
+        "syd" => function_name(.SYD, .Double),
+        "ddb" => function_name(.DDB, .Double),
+        "pv" => function_name(.PV, .Double),
+        "fv" => function_name(.FV, .Double),
+        "pmt" => function_name(.PMT, .Double),
+        "nper" => function_name(.NPer, .Double),
+        "ipmt" => function_name(.IPmt, .Double),
+        "ppmt" => function_name(.PPmt, .Double),
+        "npv" => function_name(.NPV, .Double),
+        "rate" => function_name(.Rate, .Double),
+        "irr" => function_name(.IRR, .Double),
         "ismissing" => function_name(.IsMissing, .Bool),
         "iif" => function_name(.IIf, .Variant),
         "chr" => function_name(.Chr, .Variant),
@@ -466,7 +532,7 @@ pub fn asks_type(id: Builtin) -> bool {
 
 /// Whether a function passes on what it gets, so that an object stays an object.
 pub fn keeps_objects(id: Builtin) -> bool {
-    id == .IsObject || id == .IIf
+    id == .IsObject || id == .IIf || id == .CallByName
 }
 
 /// Whether argument `i` of a function with `count` arguments is a Long.
@@ -703,6 +769,53 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark:
         },
         .Choose => return vba_choose(args)?,
         .Switch => return vba_switch(args)?,
+        .SLN => return .Double(vba_fin_sln(vba_cdbl(first)?, vba_cdbl(args[1])?, vba_cdbl(args[2])?)?),
+        .SYD => return .Double(vba_fin_syd(vba_cdbl(first)?, vba_cdbl(args[1])?, vba_cdbl(args[2])?, vba_cdbl(args[3])?)?),
+        .DDB => {
+            let factor = if args.len > 4 { vba_cdbl(args[4])? } else { 2.0 }
+            return .Double(vba_fin_ddb(vba_cdbl(first)?, vba_cdbl(args[1])?, vba_cdbl(args[2])?, vba_cdbl(args[3])?, factor)?)
+        },
+        .PV => {
+            let fv = if args.len > 3 { vba_cdbl(args[3])? } else { 0.0 }
+            let due = fin_due(if args.len > 4 { .Some(args[4].clone()) } else { .None })?
+            return .Double(vba_fin_pv(vba_cdbl(first)?, vba_cdbl(args[1])?, vba_cdbl(args[2])?, fv, due)?)
+        },
+        .FV => {
+            let pv = if args.len > 3 { vba_cdbl(args[3])? } else { 0.0 }
+            let due = fin_due(if args.len > 4 { .Some(args[4].clone()) } else { .None })?
+            return .Double(vba_fin_fv(vba_cdbl(first)?, vba_cdbl(args[1])?, vba_cdbl(args[2])?, pv, due)?)
+        },
+        .PMT => {
+            let fv = if args.len > 3 { vba_cdbl(args[3])? } else { 0.0 }
+            let due = fin_due(if args.len > 4 { .Some(args[4].clone()) } else { .None })?
+            return .Double(vba_fin_pmt(vba_cdbl(first)?, vba_cdbl(args[1])?, vba_cdbl(args[2])?, fv, due)?)
+        },
+        .NPer => {
+            let fv = if args.len > 3 { vba_cdbl(args[3])? } else { 0.0 }
+            let due = fin_due(if args.len > 4 { .Some(args[4].clone()) } else { .None })?
+            return .Double(vba_fin_nper(vba_cdbl(first)?, vba_cdbl(args[1])?, vba_cdbl(args[2])?, fv, due)?)
+        },
+        .IPmt => {
+            let fv = if args.len > 4 { vba_cdbl(args[4])? } else { 0.0 }
+            let due = fin_due(if args.len > 5 { .Some(args[5].clone()) } else { .None })?
+            return .Double(vba_fin_ipmt(vba_cdbl(first)?, vba_cdbl(args[1])?, vba_cdbl(args[2])?, vba_cdbl(args[3])?, fv, due)?)
+        },
+        .PPmt => {
+            let fv = if args.len > 4 { vba_cdbl(args[4])? } else { 0.0 }
+            let due = fin_due(if args.len > 5 { .Some(args[5].clone()) } else { .None })?
+            return .Double(vba_fin_ppmt(vba_cdbl(first)?, vba_cdbl(args[1])?, vba_cdbl(args[2])?, vba_cdbl(args[3])?, fv, due)?)
+        },
+        .NPV => return .Double(vba_fin_npv(vba_cdbl(first)?, args[1])?),
+        .Rate => {
+            let fv = if args.len > 3 { vba_cdbl(args[3])? } else { 0.0 }
+            let due = fin_due(if args.len > 4 { .Some(args[4].clone()) } else { .None })?
+            let guess = if args.len > 5 { vba_cdbl(args[5])? } else { 0.1 }
+            return .Double(vba_fin_rate(vba_cdbl(first)?, vba_cdbl(args[1])?, vba_cdbl(args[2])?, fv, due, guess)?)
+        },
+        .IRR => {
+            let guess = if args.len > 1 { vba_cdbl(args[1])? } else { 0.1 }
+            return .Double(vba_fin_irr(first, guess)?)
+        },
         .MidAssign => {
             let t_made = made_text(first)?
             let start = vba_clng(args[1])?

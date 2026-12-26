@@ -307,6 +307,34 @@ fn Compiler.bind_library_function_ordered(
     args: [u32],
     want: Option<Value>,
 ) -> Option<Value> {
+    if id == .CallByName {
+        // Ensure all class public member names and any literal procName exist in member_names.
+        for cls in c.classes {
+            for mem in cls.members {
+                // Already interned when the class was finished.
+                let _ = mem.name
+            }
+        }
+        if args.len > 1 && m.exprs[args[1].to_u64()].kind is .StrLit { val } {
+            let _ = c.member_name(val)
+        }
+        if args.len > 0 {
+            let regs: Vec<u16> = []
+            for i in 0..args.len {
+                let .Some(v) = c.bind_library_arg(m, id, args, i) else { return .None }
+                let held = c.hold(v, m, args[i + 1..args.len])
+                regs.push(c.convert(held, .Variant, .None).reg)
+            }
+            let start = c.call_arg_regs.len().to_u32()
+            for reg in regs {
+                c.call_arg_regs.push(reg)
+            }
+            let raw = c.dest(.Var, want)
+            let banks: [TextBank; 3] = [.Variant, .Variant, .Variant]
+            c.emit(.CallBuiltin { call: BuiltinCall { id, is_text: false, dst: raw, arg_start: start, arg_count: args.len.to_u8(), banks, text_compare: c.option_compare_text } })
+            return .Some(Value { ty: .Variant, reg: raw })
+        }
+    }
     if id == .Len && args.len == 1 {
         if c.udt_id_of(m, args[0]) is .Some(udt_id) {
             return c.emit_const(.Integer(c.udt_byte_size(udt_id, 0u32).to_i16()), want)

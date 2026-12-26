@@ -64,6 +64,16 @@ priv fn show_expr(m: Module, id: u32) -> str {
         .Paren { inner } => "[${show_expr(m, inner)}]",
         .Unary { op, operand } => "(${op_name("$op")} ${show_expr(m, operand)})",
         .Binary { op, lhs, rhs } => "(${show_expr(m, lhs)} ${op_name("$op")} ${show_expr(m, rhs)})",
+        .Chain { op, items } => {
+            if items.is_empty() {
+                return ""
+            }
+            let acc = show_expr(m, items[0])
+            for i in 1..items.len() {
+                acc = "($acc ${op_name("$op")} ${show_expr(m, items[i])})"
+            }
+            acc
+        },
         .Call { name, args } => {
             let parts: Vec<str> = []
             for a in args {
@@ -258,8 +268,8 @@ test "nesting past the limit is a policy stop" {
     let limits = Limits { max_parser_depth: 6u32, ..Limits.default() }
     assert parse_codes_at(in_sub("x = ((1))"), limits) == ""
     assert parse_codes_at(in_sub("x = ((((((1))))))"), limits) == "VB0004@2:10"
-    // A flat chain nests in the tree even though its source does not.
-    assert parse_codes_at(in_sub("x = 1+1+1+1+1+1+1+1"), limits) == "VB0004@2:5"
+    // A truly nested arithmetic chain still stops at the parser depth limit.
+    assert parse_codes_at(in_sub("x = 1-1-1-1-1-1-1-1"), limits) == "VB0004@2:5"
     assert parse_codes_at(in_sub("If a Then\nIf a Then\nIf a Then\nIf a Then\nIf a Then\nIf a Then\nEnd If"), limits) == "VB0004@7:4"
 
     let out = parse_source(0u32, "t.bas", in_sub("x = ((((((1))))))"), limits)
@@ -277,6 +287,12 @@ test "hostile nesting stops without exhausting the stack" {
         chain.push("+1")
     }
     assert parse_codes(in_sub(chain)) == "VB0004@2:5"
+    // A 140-item concatenation chain compiles flat without hitting VB0004 (depth 128).
+    let long_cat = "x = \"a\""
+    for _ in 0..140u64 {
+        long_cat.push(" & \"b\"")
+    }
+    assert parse_codes(in_sub(long_cat)) == ""
 }
 
 test "diagnostics are capped and keep the first error" {

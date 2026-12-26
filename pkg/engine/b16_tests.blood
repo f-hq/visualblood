@@ -1,0 +1,155 @@
+/// Tests for Lane B16 engine/runtime upgrades and hostile/property suites.
+namespace engine
+
+priv fn b16_compile(src: str) -> Result<VerifiedProgram, Vec<Diagnostic>> {
+    compile_project([ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(src) }], Profile.default(), Limits.default())
+}
+
+priv fn b16_run(src: str) -> str {
+    match b16_compile(src) {
+        .Err(diags) => diags[0].code.clone(),
+        .Ok(vp) => match run_main(vp, Limits.default()) {
+            .Completed { output, .. } => output,
+            .Failed { diagnostics } => diagnostics[0].code.clone(),
+        },
+    }
+}
+
+test "b16: Form controls and empty document modules bind as host roots" {
+    let form_src = "Attribute VB_Name = \"UserForm1\"\nAttribute VB_PredeclaredId = True\nOption Explicit\nPublic Sub Go()\n  Dim s As Variant\n  s = ComboBox1.Text\n  CheckBox1 = True\nEnd Sub\n"
+    let sheet_src = ""
+    let main_src = "Option Explicit\nSub Main()\n  Dim w As Object\n  Set w = Sheet1\n  w.Range\nEnd Sub\n"
+    let mods = [
+        ModuleSource { label: "UserForm1.frm", kind: .Class, bytes: std.bytes.of_str(form_src), is_form: true, controls: ["ComboBox1", "CheckBox1"] },
+        ModuleSource { label: "Sheet1.cls", kind: .Class, bytes: std.bytes.of_str(sheet_src), is_empty_document: true },
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main_src) },
+    ]
+    let .Ok(vp) = compile_project(mods, Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    assert vp.program.host_roots.len() >= 2
+}
+
+test "b16: cooperative cancellation stops session with VB5004" {
+    let src = "Sub Main()\n  Dim i As Long\n  For i = 1 To 100\n  Next i\nEnd Sub\n"
+    let .Ok(vp) = b16_compile(src) else {
+        assert false
+        return
+    }
+    let .Ok(s) = Session.open(move vp, Limits.default()) else {
+        assert false
+        return
+    }
+    s.cancel()
+    s.reset_cancel()
+    assert s.call_entry("Main", []) is .Completed { .. }
+    s.cancel()
+    match s.call_entry("Main", []) {
+        .Failed { diagnostics } => {
+            assert diagnostics[0].kind == .PolicyStop
+            assert diagnostics[0].code == "VB5004"
+        },
+        .Completed { .. } => assert false,
+    }
+}
+
+test "b16: DefType directives apply to untyped declarations, params, functions, and implicit vars" {
+    let src = "DefInt I-N\nDefStr S\nDefCur C\nDefDbl D\nFunction Calc(x, n)\n  Calc = n + 1\nEnd Function\nSub Main()\n  Dim i, s, c, d, explicit As Long, suffixed%\n  i = 3: s = \"ok\": c = 1.5: d = 2.5\n  Debug.Print TypeName(i); \"|\"; TypeName(s); \"|\"; TypeName(c); \"|\"; TypeName(d); \"|\"; TypeName(explicit); \"|\"; TypeName(suffixed); \"|\"; TypeName(Calc(1, 2)); \"|\"; TypeName(k)\nEnd Sub\n"
+    assert b16_run(src) == "Integer|String|Currency|Double|Long|Integer|Currency|Integer\n"
+}
+
+test "b16: CallByName dispatches on VBA classes, Collections, and ErrObj" {
+    let cls = "Public Value As Long\nPublic Function Add(ByVal n As Long) As Long\n  Value = Value + n\n  Add = Value\nEnd Function\n"
+    let main = "Option Explicit\nSub Main()\n  Dim c As New Counter\n  CallByName c, \"Value\", vbLet, 10\n  Debug.Print CallByName(c, \"Add\", vbMethod, 5); \",\"; CallByName(c, \"Value\", vbGet)\n  Dim col As New Collection\n  CallByName col, \"Add\", vbMethod, \"hi\"\n  Debug.Print CallByName(col, \"Count\", vbGet); \",\"; CallByName(col, \"Item\", vbGet, 1)\n  On Error Resume Next\n  Err.Clear\n  CallByName c, \"NoSuchMember\", vbMethod\n  Debug.Print Err.Number\nEnd Sub\n"
+    let mods = [
+        ModuleSource { label: "Counter.cls", kind: .Class, bytes: std.bytes.of_str(cls) },
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main) },
+    ]
+    let .Ok(vp) = compile_project(mods, Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => assert output == "15,15\n1,hi\n438\n",
+        .Failed { .. } => assert false,
+    }
+}
+
+test "b16: Err.Raise 5 arguments evaluate side effects once and set HelpFile/HelpContext" {
+    let src = "Option Explicit\nDim hits As Long\nFunction Bump(v)\n  hits = hits + 1\n  Bump = v\nEnd Function\nSub Main()\n  On Error Resume Next\n  Err.Raise Bump(1005), Bump(\"MySrc\"), Bump(\"MyDesc\"), Bump(\"help.chm\"), Bump(42)\n  Debug.Print Err.Number; \"|\"; Err.Source; \"|\"; Err.Description; \"|\"; Err.HelpFile; \"|\"; Err.HelpContext; \"|\"; hits\n  Err.Clear\n  Debug.Print \"[\" & Err.HelpFile & \"]|\"; Err.HelpContext\nEnd Sub\n"
+    assert b16_run(src) == "1005|MySrc|MyDesc|help.chm|42|5\n[]|0\n"
+}
+
+test "b16: 140-item concatenation chain compiles and evaluates left-to-right without VB0004" {
+    let expr = "\"0\""
+    let expected = "0"
+    for i in 1..140 {
+        let ch = if i % 2 == 0 { "a" } else { "b" }
+        expr.push(" & \"$ch\"")
+        expected.push(ch)
+    }
+    let src = "Sub Main()\n  Debug.Print $expr\nEnd Sub\n"
+    assert b16_run(src) == "$expected\n"
+}
+
+test "b16: standard VBA financial functions" {
+    let src = "Option Explicit\nSub Main()\n  Debug.Print Round(SLN(30000, 7500, 10), 2)\n  Debug.Print Round(SYD(30000, 7500, 10, 1), 2)\n  Debug.Print Round(DDB(2400, 300, 10, 1), 2)\n  Debug.Print Round(DDB(-100, 10, 5, 1), 2)\n  Debug.Print Round(PMT(0.08 / 12, 10, 10000), 2)\n  Debug.Print Round(FV(0.06 / 12, 12, -100, -1000), 2)\n  Debug.Print Round(PV(0.05 / 12, 60, -100), 2)\n  Debug.Print Round(NPer(0.01, -100, 1000), 2)\n  Debug.Print Round(IPmt(0.1 / 12, 1, 36, 8000), 2)\n  Debug.Print Round(PPmt(0.1 / 12, 1, 36, 8000), 2)\n  Dim cfs(0 To 3) As Double\n  cfs(0) = -10000: cfs(1) = 3000: cfs(2) = 4200: cfs(3) = 6800\n  Debug.Print Round(NPV(0.1, cfs), 2)\n  Dim icf(0 To 3) As Double\n  icf(0) = -100: icf(1) = 50: icf(2) = 60: icf(3) = 70\n  Debug.Print Round(IRR(icf, 0.1), 4)\n  Debug.Print Round(Rate(48, -200, 8000), 6)\n  On Error Resume Next\n  Dim z As Double\n  Err.Clear: z = PV(-1, 10, -50): Debug.Print \"PV=\" & Err.Number\n  Err.Clear: z = SLN(30000, 7500, 0): Debug.Print \"SLN=\" & Err.Number\nEnd Sub\n"
+    let .Ok(vp) = b16_compile(src) else {
+        assert false
+        return
+    }
+    match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => {
+            assert output.contains("2250\n")
+            assert output.contains("4090.91\n")
+            assert output.contains("480\n")
+            assert output.contains("0\n")
+            assert output.contains("-1037.03\n")
+            assert output.contains("2295.23\n")
+            assert output.contains("5299.07\n")
+            assert output.contains("10.59\n")
+            assert output.contains("-66.67\n")
+            assert output.contains("-191.47\n")
+            assert output.contains("1188.44\n")
+            assert output.contains("0.3387\n")
+            assert output.contains("0.007701\n")
+            assert output.contains("PV=11\n")
+            assert output.contains("SLN=5\n")
+        },
+        .Failed { .. } => assert false,
+    }
+}
+
+test "b16: property table comparing constant expressions against runtime expressions" {
+    let cases: [(str, str)] = [
+        ("1 + 2", "3"),
+        ("1.5@ + 1", "2.5"),
+        ("-2.75@", "-2.75"),
+        ("-1.5!", "-1.5"),
+        ("19.99@ * 2", "39.98"),
+        ("5 \\ 2", "2"),
+        ("7 Mod 3", "1"),
+        ("\"a\" & \"b\"", "ab"),
+        ("Not True", "False"),
+        ("5 Xor 3", "6"),
+    ]
+    for (expr, expected) in cases {
+        let src = "Const K = $expr\nSub Main()\n  Dim r\n  r = $expr\n  Debug.Print K; \"=\"; r\nEnd Sub\n"
+        assert b16_run(src) == "$expected=$expected\n"
+    }
+}
+
+test "b16: UDT array matrix and hostile stress suite" {
+    let udt_matrix = "Option Explicit\nType Inner\n  x As Long\n  s As String\nEnd Type\nType Outer\n  n As Long\n  sub1 As Inner\n  nums(1 To 2) As Long\nEnd Type\nPrivate mod_arr(1 To 2) As Outer\nSub Bump(a() As Outer)\n  a(1).n = a(1).n + 10\nEnd Sub\nSub Main()\n  Dim loc(1 To 2) As Outer\n  loc(1).n = 1\n  loc(1).sub1.x = 2\n  loc(1).sub1.s = \"hi\"\n  loc(1).nums(2) = 3\n  mod_arr(2).n = 4\n  Dim dyn() As Outer\n  ReDim dyn(1 To 2)\n  dyn(1).n = 5\n  ReDim Preserve dyn(1 To 4)\n  dyn(4).n = 6\n  Bump dyn\n  Debug.Print loc(1).n; \",\"; loc(1).sub1.x; \",\"; loc(1).sub1.s; \",\"; loc(1).nums(2); \",\"; mod_arr(2).n; \",\"; dyn(1).n; \",\"; dyn(4).n\nEnd Sub\n"
+    assert b16_run(udt_matrix) == "1,2,hi,3,4,15,6\n"
+
+    // Hostile Erase loop terminates cleanly without leaks or traps.
+    let erase_loop = "Sub Main()\n  Dim a() As Long, i As Long\n  For i = 1 To 50\n    ReDim a(1 To 100)\n    a(50) = i\n    Erase a\n  Next i\n  Debug.Print \"ok\"\nEnd Sub\n"
+    assert b16_run(erase_loop) == "ok\n"
+
+    // HostValue.Missing maps MISSING_CODE while non-Missing ErrVal is still rejected.
+    let vm = new_vm(Limits.default())
+    assert vm.host_value(.ErrVal(MISSING_CODE)) is .Ok(.Missing)
+    assert vm.host_value(.ErrVal(13i32)) is .Err(_)
+}

@@ -20,6 +20,7 @@ priv fn child_exprs(m: Module, id: u32) -> Vec<u32> {
         .Paren { inner } => [inner],
         .Unary { operand, .. } | .TypeOf { operand, .. } => [operand],
         .Binary { lhs, rhs, .. } => [lhs, rhs],
+        .Chain { items, .. } => items.clone(),
         .Call { args, .. } => args.clone(),
         .Member { object, args, .. } => {
             let all: Vec<u32> = [object]
@@ -107,6 +108,20 @@ fn Compiler.static_type(c: Compiler, m: Module, id: u32) -> VbaArrayElemKind {
             }
             binary_type(op, a, b)
         },
+        .Chain { op, items } => {
+            if op == .Concat {
+                return .Str
+            }
+            if items.is_empty() {
+                return .Variant
+            }
+            let acc = c.static_type(m, items[0])
+            for i in 1..items.len() {
+                let b = c.static_type(m, items[i])
+                acc = chain_step_type(op, acc, b)
+            }
+            acc
+        },
         .Name { name } => c.static_call_type(m, id, name, []),
         .Call { name, args } => c.static_call_type(m, id, name, args.view_of()),
         .Member { object, name, args } => {
@@ -178,6 +193,16 @@ priv fn is_float_op(op: BinaryOp, a: VbaArrayElemKind, b: VbaArrayElemKind) -> b
     }
 }
 
+priv fn chain_step_type(op: BinaryOp, a: VbaArrayElemKind, b: VbaArrayElemKind) -> VbaArrayElemKind {
+    if is_open_type(a) || is_open_type(b) {
+        return .Variant
+    }
+    if a == .Single || b == .Single {
+        return if op == .Concat { .Str } else if is_float_op(op, a, b) { .Double } else { .Long }
+    }
+    binary_type(op, a, b)
+}
+
 /// Whether an expression has a call that runs early: right of a floating-point operator, or
 /// in an argument that is not the last one.
 priv fn Compiler.needs_order(c: Compiler, m: Module, id: u32) -> bool {
@@ -185,6 +210,18 @@ priv fn Compiler.needs_order(c: Compiler, m: Module, id: u32) -> bool {
         .Binary { op, lhs, rhs } => {
             if c.has_effect(m, rhs) && is_float_op(op, c.static_type(m, lhs), c.static_type(m, rhs)) {
                 return true
+            }
+        },
+        .Chain { op, items } => {
+            if !items.is_empty() {
+                let acc_ty = c.static_type(m, items[0])
+                for i in 1..items.len() {
+                    let rhs_ty = c.static_type(m, items[i])
+                    if c.has_effect(m, items[i]) && is_float_op(op, acc_ty, rhs_ty) {
+                        return true
+                    }
+                    acc_ty = chain_step_type(op, acc_ty, rhs_ty)
+                }
             }
         },
         .Call { args, .. } | .Member { args, .. } => {
@@ -233,6 +270,18 @@ priv fn Compiler.walk_early(mut c: Compiler, m: Module, id: u32, is_early: bool)
             let is_float = is_float_op(op, c.static_type(m, lhs), c.static_type(m, rhs))
             c.walk_early(m, lhs, is_early)
             c.walk_early(m, rhs, is_early || is_float)
+        },
+        .Chain { op, items } => {
+            if !items.is_empty() {
+                let acc_ty = c.static_type(m, items[0])
+                c.walk_early(m, items[0], is_early)
+                for i in 1..items.len() {
+                    let rhs_ty = c.static_type(m, items[i])
+                    let is_float = is_float_op(op, acc_ty, rhs_ty)
+                    c.walk_early(m, items[i], is_early || is_float)
+                    acc_ty = chain_step_type(op, acc_ty, rhs_ty)
+                }
+            }
         },
         .Name { .. } => if is_early {
             c.bind_early(m, id)

@@ -1253,3 +1253,265 @@ pub fn vba_switch(args: [VbaValue]) -> Result<VbaValue, VbaRuntimeErr> {
     }
     .Ok(.Null)
 }
+
+// ---- Standard VBA Financial Functions -----------------------------------
+
+priv fn fin_due(v: Option<VbaValue>) -> Result<f64, VbaRuntimeErr> {
+    let d = match v {
+        .Some(x) => vba_cdbl(x)?,
+        .None => 0.0,
+    }
+    if d != 0.0 && d != 1.0 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    .Ok(d)
+}
+
+priv fn fin_cashflows(v: VbaValue) -> Result<Vec<f64>, VbaRuntimeErr> {
+    let .Arr(arr) = v else {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    let count = arr.item_len()
+    let out: Vec<f64> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(vba_cdbl(arr.get_item(i))?)
+    }
+    .Ok(move out)
+}
+
+/// `SLN(cost, salvage, life)`.
+pub fn vba_fin_sln(cost: f64, salvage: f64, life: f64) -> Result<f64, VbaRuntimeErr> {
+    if life == 0.0 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    .Ok((cost - salvage) / life)
+}
+
+/// `SYD(cost, salvage, life, period)`.
+pub fn vba_fin_syd(cost: f64, salvage: f64, life: f64, period: f64) -> Result<f64, VbaRuntimeErr> {
+    if life == 0.0 || period <= 0.0 || period > life {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    .Ok((cost - salvage) * (life - period + 1.0) * 2.0 / (life * (life + 1.0)))
+}
+
+/// `DDB(cost, salvage, life, period[, factor=2])`.
+pub fn vba_fin_ddb(cost: f64, salvage: f64, life: f64, period: f64, factor: f64) -> Result<f64, VbaRuntimeErr> {
+    if life <= 0.0 || period < 1.0 || period > life || factor <= 0.0 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    if cost <= 0.0 || cost <= salvage {
+        return .Ok(0.0)
+    }
+    let book = cost
+    let rem = period
+    let dep: f64 = 0.0
+    while rem > 0.0 {
+        let frac = if rem >= 1.0 { 1.0 } else { rem }
+        let step = (book * factor / life) * frac
+        if book - step < salvage {
+            dep = if book > salvage { book - salvage } else { 0.0 }
+            book = if book > salvage { salvage } else { book }
+        } else {
+            dep = step
+            book = book - step
+        }
+        rem = rem - frac
+    }
+    .Ok(dep)
+}
+
+/// `PV(rate, nper, pmt[, fv=0][, due=0])`.
+pub fn vba_fin_pv(rate: f64, nper: f64, pmt: f64, fv: f64, due: f64) -> Result<f64, VbaRuntimeErr> {
+    if rate == 0.0 {
+        return .Ok(0.0 - (fv + pmt * nper))
+    }
+    if 1.0 + rate <= 0.0 && nper != std.f64.floor(nper) {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let f = std.f64.pow(1.0 + rate, nper)
+    if f == 0.0 {
+        return .Err(VbaRuntimeErr.division_by_zero())
+    }
+    .Ok(0.0 - (fv + pmt * (1.0 + rate * due) * (f - 1.0) / rate) / f)
+}
+
+/// `FV(rate, nper, pmt[, pv=0][, due=0])`.
+pub fn vba_fin_fv(rate: f64, nper: f64, pmt: f64, pv: f64, due: f64) -> Result<f64, VbaRuntimeErr> {
+    if rate == 0.0 {
+        return .Ok(0.0 - (pv + pmt * nper))
+    }
+    if 1.0 + rate <= 0.0 && nper != std.f64.floor(nper) {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let f = std.f64.pow(1.0 + rate, nper)
+    .Ok(0.0 - (pv * f + pmt * (1.0 + rate * due) * (f - 1.0) / rate))
+}
+
+/// `PMT(rate, nper, pv[, fv=0][, due=0])`.
+pub fn vba_fin_pmt(rate: f64, nper: f64, pv: f64, fv: f64, due: f64) -> Result<f64, VbaRuntimeErr> {
+    if nper == 0.0 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    if rate == 0.0 {
+        return .Ok(0.0 - (pv + fv) / nper)
+    }
+    let f = std.f64.pow(1.0 + rate, nper)
+    let denom = (1.0 + rate * due) * (f - 1.0)
+    if denom == 0.0 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    .Ok(0.0 - (pv * f + fv) * rate / denom)
+}
+
+/// `NPer(rate, pmt, pv[, fv=0][, due=0])`.
+pub fn vba_fin_nper(rate: f64, pmt: f64, pv: f64, fv: f64, due: f64) -> Result<f64, VbaRuntimeErr> {
+    if rate == 0.0 {
+        if pmt == 0.0 {
+            return .Err(VbaRuntimeErr.invalid_procedure_call())
+        }
+        return .Ok(0.0 - (pv + fv) / pmt)
+    }
+    let z = pmt * (1.0 + rate * due) / rate
+    let num = z - fv
+    let den = z + pv
+    if den == 0.0 || 1.0 + rate <= 0.0 || num / den <= 0.0 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    .Ok(std.f64.ln(num / den) / std.f64.ln(1.0 + rate))
+}
+
+/// `IPmt(rate, per, nper, pv[, fv=0][, due=0])`.
+pub fn vba_fin_ipmt(rate: f64, per: f64, nper: f64, pv: f64, fv: f64, due: f64) -> Result<f64, VbaRuntimeErr> {
+    if per < 1.0 || per > nper {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    if due == 1.0 && per == 1.0 {
+        return .Ok(0.0)
+    }
+    let pmt = vba_fin_pmt(rate, nper, pv, fv, due)?
+    let bal = if due == 1.0 {
+        vba_fin_fv(rate, per - 1.0, pmt, pv, 1.0)? / (1.0 + rate)
+    } else {
+        vba_fin_fv(rate, per - 1.0, pmt, pv, 0.0)?
+    }
+    .Ok(bal * rate)
+}
+
+/// `PPmt(rate, per, nper, pv[, fv=0][, due=0])`.
+pub fn vba_fin_ppmt(rate: f64, per: f64, nper: f64, pv: f64, fv: f64, due: f64) -> Result<f64, VbaRuntimeErr> {
+    let pmt = vba_fin_pmt(rate, nper, pv, fv, due)?
+    let ipmt = vba_fin_ipmt(rate, per, nper, pv, fv, due)?
+    .Ok(pmt - ipmt)
+}
+
+/// `NPV(rate, values())`.
+pub fn vba_fin_npv(rate: f64, values_val: VbaValue) -> Result<f64, VbaRuntimeErr> {
+    if rate == -1.0 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let values = fin_cashflows(values_val)?
+    if values.is_empty() {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let total: f64 = 0.0
+    let factor: f64 = 1.0 + rate
+    let denom = factor
+    for v in values {
+        total = total + v / denom
+        denom = denom * factor
+    }
+    .Ok(total)
+}
+
+priv fn fin_rate_fn(r: f64, nper: f64, pmt: f64, pv: f64, fv: f64, due: f64) -> f64 {
+    if std.f64.abs(r) < 1.0e-12 {
+        return pv + pmt * nper + fv
+    }
+    let f = std.f64.pow(1.0 + r, nper)
+    pv * f + pmt * (1.0 + r * due) * (f - 1.0) / r + fv
+}
+
+/// `Rate(nper, pmt, pv[, fv=0][, due=0][, guess=0.1])`.
+pub fn vba_fin_rate(nper: f64, pmt: f64, pv: f64, fv: f64, due: f64, guess: f64) -> Result<f64, VbaRuntimeErr> {
+    if nper <= 0.0 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let r = guess
+    let h = 1.0e-6
+    for _ in 0..100 {
+        if r <= -1.0 {
+            r = -0.99
+        }
+        let y = fin_rate_fn(r, nper, pmt, pv, fv, due)
+        if std.f64.abs(y) < 1.0e-12 {
+            return .Ok(r)
+        }
+        let yp = (fin_rate_fn(r + h, nper, pmt, pv, fv, due) - fin_rate_fn(r - h, nper, pmt, pv, fv, due)) / (2.0 * h)
+        if yp == 0.0 || std.f64.is_nan(yp) || std.f64.is_infinite(yp) {
+            return .Err(VbaRuntimeErr.invalid_procedure_call())
+        }
+        let next = r - y / yp
+        if std.f64.is_nan(next) || std.f64.is_infinite(next) {
+            return .Err(VbaRuntimeErr.invalid_procedure_call())
+        }
+        if std.f64.abs(next - r) < 1.0e-12 {
+            return .Ok(next)
+        }
+        r = next
+    }
+    .Err(VbaRuntimeErr.invalid_procedure_call())
+}
+
+/// `IRR(values()[, guess=0.1])`.
+pub fn vba_fin_irr(values_val: VbaValue, guess: f64) -> Result<f64, VbaRuntimeErr> {
+    let values = fin_cashflows(values_val)?
+    if values.len() < 2 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let has_pos = false
+    let has_neg = false
+    for v in values {
+        if v > 0.0 {
+            has_pos = true
+        } else if v < 0.0 {
+            has_neg = true
+        }
+    }
+    if !has_pos || !has_neg {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let r = guess
+    for _ in 0..100 {
+        if r <= -1.0 {
+            return .Err(VbaRuntimeErr.invalid_procedure_call())
+        }
+        let f: f64 = 0.0
+        let df: f64 = 0.0
+        let base = 1.0 + r
+        let p = 1.0
+        for i in 0..values.len() {
+            let cf = values[i]
+            f = f + cf / p
+            if i > 0 {
+                df = df - (i.to_f64() * cf) / (p * base)
+            }
+            p = p * base
+        }
+        if std.f64.abs(f) < 1.0e-12 {
+            return .Ok(r)
+        }
+        if df == 0.0 || std.f64.is_nan(df) || std.f64.is_infinite(df) {
+            return .Err(VbaRuntimeErr.invalid_procedure_call())
+        }
+        let next = r - f / df
+        if std.f64.is_nan(next) || std.f64.is_infinite(next) {
+            return .Err(VbaRuntimeErr.invalid_procedure_call())
+        }
+        if std.f64.abs(next - r) < 1.0e-12 {
+            return .Ok(next)
+        }
+        r = next
+    }
+    .Err(VbaRuntimeErr.invalid_procedure_call())
+}

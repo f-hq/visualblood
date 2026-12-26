@@ -173,6 +173,7 @@ struct Compiler {
     option_explicit: bool,
     option_base: i32,
     option_compare_text: bool,
+    def_types: [u8; 26],
     sigs: Vec<ProcSig>,
     scopes: Vec<ModuleScope>,
     enums: Vec<EnumTable>,
@@ -676,8 +677,19 @@ fn Compiler.find_or_declare(mut c: Compiler, name: str) -> Option<Variable> {
     if c.option_explicit || c.find_symbol(key).is_some() || c.is_missing_name(key) || c.library_name(key).is_some() || c.is_host_root(key) {
         return .None
     }
-    let place: Place = if c.is_static || c.in_script_body() { c.module_slot(.Variant) } else { .Reg { reg: c.new_slot(.Var) } }
-    let v = Variable { ty: .Variant, place }
+    let def_ty: VbaArrayElemKind = if name.is_empty() {
+        .Variant
+    } else {
+        let ch = ascii_lower_byte(name.byte(0))
+        if ch >= 0x61u8 && ch <= 0x7Au8 {
+            def_tag_type(c.def_types[(ch - 0x61u8).to_u64()])
+        } else {
+            .Variant
+        }
+    }
+    let final_ty: VbaArrayElemKind = if def_ty == .Object { .Variant } else { def_ty }
+    let place: Place = if c.is_static || c.in_script_body() { c.module_slot(final_ty) } else { .Reg { reg: c.new_slot(bank_of(final_ty)) } }
+    let v = Variable { ty: final_ty, place }
     c.vars.insert(move key, v)
     c.locals.push(v)
     .Some(v)
@@ -888,6 +900,45 @@ priv fn Compiler.bind_typed(mut c: Compiler, m: Module, id: u32, want: Option<Va
         .Name { name } => c.bind_name(m, name, want, expr.span),
         .Call { name, args } => c.bind_call_expr(m, name, args.view_of(), want, expr.span),
         .Unary { op, operand } => c.bind_unary(m, op, operand, want),
+        .Chain { op, items } => {
+            if items.is_empty() {
+                return .None
+            }
+            let acc: Option<Value> = .None
+            let i: u64 = 0
+            let n = items.len()
+            while i < n {
+                let start_i = i
+                let held_prev: Option<Value> = if acc is .Some(prev) {
+                    .Some(c.hold(prev, m, items[start_i..n]))
+                } else {
+                    .None
+                }
+                let next_val: Value = if op == .Concat && i + 1 < n {
+                    if c.surrogate_pair(m, items[i], items[i + 1]) is .Some(pair) {
+                        i = i + 2
+                        c.emit_str(pair.text, .None)
+                    } else {
+                        let .Some(v) = c.bind_expr(m, items[i], .None) else { return .None }
+                        let out = c.plain(m, items[i], v, .Operand)
+                        i = i + 1
+                        out
+                    }
+                } else {
+                    let .Some(v) = c.bind_expr(m, items[i], .None) else { return .None }
+                    let out = c.plain(m, items[i], v, .Operand)
+                    i = i + 1
+                    out
+                }
+                if held_prev is .Some(prev) {
+                    let left = c.plain(m, items[start_i - 1], c.read_late(m, items[start_i - 1], prev, items[start_i..n]), .Operand)
+                    acc = .Some(c.apply_binary(op, left, next_val, if i == n { want } else { .None }))
+                } else {
+                    acc = .Some(next_val)
+                }
+            }
+            acc
+        },
         .Binary { op, lhs, rhs } => {
             if op == .Is {
                 return c.bind_is(m, lhs, rhs, want)
@@ -938,6 +989,18 @@ fn Compiler.bind_err_field(mut c: Compiler, field: ErrField, want: Option<Value>
     }
     if field == .LastDllError {
         return c.emit_whole(0i32, false, want)
+    }
+    if field == .HelpFile {
+        let dst = c.dest(.Str, want)
+        let banks: [TextBank; 3] = [.Variant, .Variant, .Variant]
+        c.emit(.CallBuiltin { call: BuiltinCall { id: .ErrGetHelpFile, is_text: true, dst, arg_start: 0u32, arg_count: 0u8, banks, text_compare: false } })
+        return Value { ty: .Str, reg: dst }
+    }
+    if field == .HelpContext {
+        let raw = c.temp(.Var)
+        let banks: [TextBank; 3] = [.Variant, .Variant, .Variant]
+        c.emit(.CallBuiltin { call: BuiltinCall { id: .ErrGetHelpContext, is_text: false, dst: raw, arg_start: 0u32, arg_count: 0u8, banks, text_compare: false } })
+        return c.convert(Value { ty: .Variant, reg: raw }, .Long, want)
     }
     let dst = c.dest(.Str, want)
     c.emit(.ErrText { dst, is_source: field == .Source })
@@ -1015,11 +1078,20 @@ fn Compiler.bind_name(mut c: Compiler, m: Module, name: str, want: Option<Value>
         }
         return c.bind_library_value(m, target, name, [], want, span)
     }
+    if c.is_form_control(name) {
+        let form_name = c.scopes[c.module.to_u64()].name
+        return c.bind_late(m, .Value { v: c.bind_host_root(form_name) }, name, [], .Get, .None)
+    }
     if c.find_or_declare(name) is .Some(v) {
         return c.read_variable(v, name, want, span)
     }
     c.report_unknown(name, false, span)
     .None
+}
+
+fn Compiler.is_form_control(c: Compiler, name: str) -> bool {
+    let scope = c.scopes[c.module.to_u64()]
+    scope.is_form && has_name(scope.controls.view_of(), name)
 }
 
 /// Binds `name(args)`: an array element, a function call or a library call.
@@ -1044,6 +1116,10 @@ fn Compiler.bind_call_expr(
             }
             return c.bind_library_value(m, target, name, args, want, span)
         }
+    }
+    if c.is_form_control(name) {
+        let form_name = c.scopes[c.module.to_u64()].name
+        return c.bind_late(m, .Value { v: c.bind_host_root(form_name) }, name, args, .Get, .None)
     }
     c.bind_function_call(m, name, args, want, span)
 }
@@ -1739,7 +1815,7 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
             .Label { label } => c.emit_label_jump(.ResumeLabel { target: 0u32 }, label, span),
         },
         .ErrClear => c.emit(.ErrClear),
-        .ErrRaise { number, source, description } => c.bind_err_raise(m, number, source, description),
+        .ErrRaise { number, source, description, help_file, help_context } => c.bind_err_raise(m, number, source, description, help_file, help_context),
         .Call { name, args } => c.bind_call_stmt(m, name, args.view_of(), span),
     }
 }
@@ -1832,6 +1908,11 @@ fn Compiler.bind_assign(mut c: Compiler, m: Module, name: str, value: u32, span:
         c.bind_property_put(m, .Some(symbol), name, .Own, [], NewValue { id: value }, false, span)
         return
     }
+    if c.find_variable(name).is_none() && c.is_form_control(name) {
+        let form_name = c.scopes[c.module.to_u64()].name
+        let _ = c.bind_late(m, .Value { v: c.bind_host_root(form_name) }, name, [], .Let, .Some(NewValue { id: value }))
+        return
+    }
     if c.find_variable(name).is_none() && c.is_host_root(key) {
         c.bind_default_put(m, .Value { v: c.bind_host_root(name) }, [], NewValue { id: value }, false, span)
         return
@@ -1881,6 +1962,11 @@ fn Compiler.bind_elem_assign(mut c: Compiler, m: Module, name: str, index: u32, 
         c.bind_property_put(m, .Some(symbol), name, .Own, [index], NewValue { id: value }, false, span)
         return
     }
+    if c.is_form_control(name) {
+        let form_name = c.scopes[c.module.to_u64()].name
+        let _ = c.bind_late(m, .Value { v: c.bind_host_root(form_name) }, name, [index], .Let, .Some(NewValue { id: value }))
+        return
+    }
     if c.is_host_root(ascii_lower(name)) {
         c.bind_default_put(m, .Value { v: c.bind_host_root(name) }, [index], NewValue { id: value }, false, span)
         return
@@ -1899,7 +1985,15 @@ fn Compiler.bind_let_element(mut c: Compiler, m: Module, v: Variable, name: str,
     }
 }
 
-fn Compiler.bind_err_raise(mut c: Compiler, m: Module, number: u32, source: Option<u32>, description: Option<u32>) {
+fn Compiler.bind_err_raise(
+    mut c: Compiler,
+    m: Module,
+    number: u32,
+    source: Option<u32>,
+    description: Option<u32>,
+    help_file: Option<u32>,
+    help_context: Option<u32>,
+) {
     let n = c.temp_of(.Long)
     c.bind_into(m, number, n)
     let texts: [u16; 2] = [0u16, 0u16]
@@ -1912,6 +2006,26 @@ fn Compiler.bind_err_raise(mut c: Compiler, m: Module, number: u32, source: Opti
             let _ = c.emit_str("", .Some(text))
         }
         texts[i] = text.reg
+    }
+    if help_file.is_some() || help_context.is_some() {
+        let hf_reg = if help_file is .Some(id) {
+            let v = c.bind_expr(m, id, .None) ?? c.emit_str("", .None)
+            c.convert(v, .Variant, .None).reg
+        } else {
+            c.convert(c.emit_str("", .None), .Variant, .None).reg
+        }
+        let hc_reg = if help_context is .Some(id) {
+            let v = c.bind_expr(m, id, .None) ?? c.emit_whole(0i32, false, .None)
+            c.convert(v, .Variant, .None).reg
+        } else {
+            c.convert(c.emit_whole(0i32, false, .None), .Variant, .None).reg
+        }
+        let start = c.call_arg_regs.len().to_u32()
+        c.call_arg_regs.push(hf_reg)
+        c.call_arg_regs.push(hc_reg)
+        let sink = c.temp(.Var)
+        let banks: [TextBank; 3] = [.Variant, .Variant, .Variant]
+        c.emit(.CallBuiltin { call: BuiltinCall { id: .ErrSetHelp, is_text: false, dst: sink, arg_start: start, arg_count: 2u8, banks, text_compare: false } })
     }
     c.emit(.ErrRaise { number: n.reg, source: texts[0], description: texts[1] })
 }
@@ -2876,6 +2990,8 @@ pub struct ProjectModule {
     pub is_class: bool,
     pub is_form: bool = false,
     pub is_document: bool = false,
+    pub is_empty_document: bool = false,
+    pub controls: Vec<str> = [],
 }
 
 priv fn new_compiler() -> Compiler {
@@ -2884,6 +3000,10 @@ priv fn new_compiler() -> Compiler {
         option_explicit: false,
         option_base: 0i32,
         option_compare_text: false,
+        def_types: [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ],
         sigs: [],
         scopes: [],
         enums: [],
@@ -2976,6 +3096,26 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
     for i in 0..modules.len {
         let info = infos[i]
         let class = NO_CLASS
+        if info.is_empty_document {
+            c.host_roots.push(info.name.clone())
+            c.has_host = true
+            c.has_objects = true
+            c.scopes.push(ModuleScope {
+                name: info.name.clone(),
+                label: info.label.clone(),
+                option_explicit: false,
+                option_base: 0i32,
+                option_compare_text: false,
+                class: NO_CLASS,
+                names: Map.new(),
+                events: [],
+                default_member: "",
+                enum_ids: Map.new(),
+                udt_ids: Map.new(),
+                is_empty_document: true,
+            })
+            continue
+        }
         if info.is_class {
             class = c.classes.len().to_u16()
             c.class_modules.push(i.to_u32())
@@ -3002,6 +3142,7 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
             udt_ids: Map.new(),
             is_form: info.is_form,
             is_document: info.is_document,
+            controls: info.controls.clone(),
         })
         c.has_objects = c.has_objects || modules[i].uses_objects
         c.select_module(i.to_u32())
@@ -3019,7 +3160,11 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
     let mains: u64 = 0
     let entry_name = if c.is_script { SCRIPT_MAIN } else { "main" }
     for i in 0..modules.len {
+        if infos[i].is_empty_document {
+            continue
+        }
         c.select_module(i.to_u32())
+        c.def_types = modules[i].def_types
         for proc in modules[i].procs {
             let id = procs.len().to_u32()
             procs.push(c.compile_proc(modules[i], proc, id))

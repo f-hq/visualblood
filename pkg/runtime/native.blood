@@ -950,15 +950,24 @@ pub fn Native.library_mode(mut rt: Native, at: u32, id: Builtin, dst: u16, flags
     let is_text = (flags & 1u8) != 0u8
     let text_compare = (flags & 2u8) != 0u8
     let banks: [TextBank; 3] = [.Variant, .Variant, .Variant]
-    let regs: [u16; 6] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
-    for i in 0..args.len {
-        if i < banks.len {
-            banks[i] = args[i].bank
-        }
-        regs[i] = args[i].reg
+    for i in 0..std.num.min(args.len, banks.len) {
+        banks[i] = args[i].bank
     }
     rt.begin(at)
-    let r = rt.run_library(BuiltinCall { id, is_text, arg_count: args.len.to_u8(), banks, dst, arg_start: 0u32, text_compare }, regs[0..args.len])
+    let call = BuiltinCall { id, is_text, arg_count: args.len.to_u8(), banks, dst, arg_start: 0u32, text_compare }
+    let r = if args.len <= 6 {
+        let regs: [u16; 6] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        for i in 0..args.len {
+            regs[i] = args[i].reg
+        }
+        rt.run_library(call, regs[0..args.len])
+    } else {
+        let wide: Vec<u16> = Vec.with_capacity(args.len)
+        for a in args {
+            wide.push(a.reg)
+        }
+        rt.run_library(call, wide.view_of())
+    }
     rt.done(at, move r)
 }
 
@@ -966,7 +975,7 @@ priv fn Native.run_library(mut rt: Native, call: BuiltinCall, regs: [u16]) -> Re
     if !rt.vm.loans.is_empty() {
         rt.vm.own_arguments(call, regs, rt.lent)?
     }
-    rt.vm.library(call, regs)
+    rt.vm.library(rt.vp.program, rt.vp.linked, call, regs)
 }
 
 @inline(never)

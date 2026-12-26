@@ -48,6 +48,10 @@ pub struct ModuleSource {
     pub is_form: bool = false,
     /// True for a host document module (`ThisDocument`, `ThisWorkbook`).
     pub is_document: bool = false,
+    /// Control names declared on a UserForm (exposed as host properties even under `Option Explicit`).
+    pub controls: Vec<str> = [],
+    /// True for an empty document/sheet module bound directly as a host root.
+    pub is_empty_document: bool = false,
 }
 
 /// Compiles the modules of a project into a verified program without running it. The
@@ -68,14 +72,16 @@ pub fn compile_project_for_host(
     let labels: Vec<str> = []
     let sources: Vec<[u8]> = []
     let kinds: Vec<ModuleKind> = []
-    let flags: Vec<(bool, bool)> = []
+    let flags: Vec<(bool, bool, bool)> = []
+    let controls_list: Vec<Vec<str>> = []
     for module in modules {
         labels.push(module.label.clone())
         sources.push(module.bytes.view_of())
         kinds.push(module.kind)
-        flags.push((module.is_form, module.is_document))
+        flags.push((module.is_form, module.is_document, module.is_empty_document))
+        controls_list.push(module.controls.clone())
     }
-    compile_sources_with_flags(labels.view_of(), sources.view_of(), kinds.view_of(), flags.view_of(), roots, profile, limits)
+    compile_sources_with_flags(labels.view_of(), sources.view_of(), kinds.view_of(), flags.view_of(), controls_list.view_of(), roots, profile, limits)
 }
 
 /// Compiles one standard module.
@@ -85,7 +91,7 @@ pub fn compile_buffer(
     profile: Profile,
     limits: Limits,
 ) -> Result<VerifiedProgram, Vec<Diagnostic>> {
-    compile_sources_with_flags([module_name.clone()], [raw], [.Standard], [(false, false)], [], profile, limits)
+    compile_sources_with_flags([module_name.clone()], [raw], [.Standard], [(false, false, false)], [[]], [], profile, limits)
 }
 
 /// The limit on source bytes holds for all modules together.
@@ -93,7 +99,8 @@ priv fn compile_sources_with_flags(
     labels: [str],
     sources: [[u8]],
     kinds: [ModuleKind],
-    flags: [(bool, bool)],
+    flags: [(bool, bool, bool)],
+    controls_list: [Vec<str>],
     roots: [str],
     profile: Profile,
     limits: Limits,
@@ -127,6 +134,8 @@ priv fn compile_sources_with_flags(
             is_class,
             is_form: if i < flags.len { flags[i].0 } else { false },
             is_document: if i < flags.len { flags[i].1 } else { false },
+            is_empty_document: if i < flags.len { flags[i].2 } else { false },
+            controls: if i < controls_list.len { controls_list[i].clone() } else { [] },
         })
         parsed.push(move module)
         for class in move classes {

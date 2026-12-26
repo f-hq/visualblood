@@ -291,15 +291,160 @@ priv fn Vm.put_value(mut vm: Vm, place: TextPlace, move v: VbaValue) {
     }
 }
 
+/// Dispatches `CallByName(obj, procName, callType, args...)` on VBA classes, Collections,
+/// ErrObj, and Host objects, reusing `call_member_on` and `ask_host`.
+priv fn Vm.call_by_name(mut vm: Vm, prog: Program, linked: Linked, call: BuiltinCall, regs: [u16]) -> Result<(), Fault> {
+    if regs.len < 3 {
+        return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+    }
+    let b = vm.frames[vm.top].bases
+    let obj_val = vm.vars[b.vars + regs[0].to_u64()].clone()
+    let obj_ref = match obj_val {
+        .Obj(r) if !r.is_nothing() => r,
+        .Obj(_) => return .Err(numbered_fault(91i32)),
+        _ => return .Err(numbered_fault(424i32)),
+    }
+    let proc_val = vm.vars[b.vars + regs[1].to_u64()].clone()
+    let proc_name = match vba_cstr(proc_val) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(vba_fault(e)),
+    }
+    let mode_val = vm.vars[b.vars + regs[2].to_u64()].clone()
+    let call_type = match vba_clng(mode_val) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(vba_fault(e)),
+    }
+    let mode: MemberMode = match call_type {
+        1i32 => .Call,
+        2i32 | 3i32 => .Get,
+        4i32 => .Let,
+        8i32 => .Set,
+        _ => return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call())),
+    }
+    let obj_idx = obj_ref.index.to_u64()
+    if obj_idx >= vm.objects.len() || !vm.objects[obj_idx].is_alive || vm.objects[obj_idx].generation != obj_ref.generation {
+        return .Err(numbered_fault(424i32))
+    }
+    if vm.objects[obj_idx].kind == .Host {
+        let hargs: Vec<HostValue> = Vec.with_capacity(regs.len - 3)
+        for i in 3..regs.len {
+            let v = vm.vars[b.vars + regs[i].to_u64()].clone()
+            hargs.push(vm.host_value(v)?)
+        }
+        let call_kind: InvokeKind = match mode {
+            .Get => .PropertyGet,
+            .Call => .Method,
+            .Let => .PropertyLet,
+            .Set => .PropertySet,
+        }
+        return vm.ask_host(.Invoke { receiver: vm.objects[obj_idx].handle, member: proc_name, call_kind, args: move hargs }, call.dst)
+    }
+    let member_id: Option<u16> = .None
+    for i in 0..prog.member_names.len() {
+        if ascii_eq_ignore_case(prog.member_names[i], proc_name) {
+            member_id = .Some(i.to_u16())
+            break
+        }
+    }
+    let .Some(mid) = member_id else {
+        return .Err(numbered_fault(438i32))
+    }
+    let start = b.refs + prog.procs[vm.frames[vm.top].proc_id.to_u64()].num_ref_regs.to_u64()
+    let arg_count = regs.len - 3
+    if start - b.refs + arg_count > 65_535 {
+        return .Err(host_stop(.PolicyStop, "VB0005", "procedure needs too many registers"))
+    }
+    let need = start + arg_count
+    if vm.refs.len() < need {
+        vm.refs.reserve(need - vm.refs.len())
+        while vm.refs.len() < need {
+            vm.refs.push(NO_REF)
+        }
+    }
+    let arg_refs: Vec<u16> = Vec.with_capacity(arg_count)
+    for i in 0..arg_count {
+        let loc = RefLocation.local(vm.top.to_u32(), vm.frames[vm.top].generation, regs[3 + i])
+        vm.refs[start + i] = VarRef { loc, ty: .Variant, object: NOTHING }
+        arg_refs.push((start + i - b.refs).to_u16())
+    }
+    // In expression position, CallByName(..., vbMethod, ...) still returns a Function's value.
+    let dispatch_mode: MemberMode = if mode == .Call { .Get } else { mode }
+    vm.call_member_on(prog, linked, regs[0], mid, dispatch_mode, arg_refs.view_of(), call.dst, NO_CLASS, NO_ARG_NAMES)
+}
+
 /// Runs a library function. Its arguments move out of their places and back, so that none
 /// is copied. `regs` has the register of each argument.
-fn Vm.library(mut vm: Vm, call: BuiltinCall, regs: [u16]) -> Result<(), Fault> {
+fn Vm.library(mut vm: Vm, prog: Program, linked: Linked, call: BuiltinCall, regs: [u16]) -> Result<(), Fault> {
     let b = vm.frames[vm.top].bases
     if call.id == .Rnd || call.id == .Randomize {
         return vm.random(call, regs)
     }
+    if call.id == .ErrSetHelp {
+        let hf_val = vm.vars[b.vars + regs[0].to_u64()].clone()
+        let hc_val = vm.vars[b.vars + regs[1].to_u64()].clone()
+        let hf = match vba_cstr(hf_val) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(vba_fault(e)),
+        }
+        let hc = match vba_clng(hc_val) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(vba_fault(e)),
+        }
+        vm.pending_help_file = move hf
+        vm.pending_help_context = hc
+        return vm.store_var(b.vars + call.dst.to_u64(), .Empty)
+    }
+    if call.id == .ErrGetHelpFile {
+        return vm.store_str(b.strs + call.dst.to_u64(), vm.err.help_file.clone())
+    }
+    if call.id == .ErrGetHelpContext {
+        return vm.store_var(b.vars + call.dst.to_u64(), .Long(vm.err.help_context))
+    }
+    if call.id == .CallByName {
+        return vm.call_by_name(prog, linked, call, regs)
+    }
     let count = regs.len
-    // No function takes more than 6 arguments (`Replace`), so nothing here needs the heap.
+    if count > 6 {
+        let wide_args: Vec<VbaValue> = Vec.with_capacity(count)
+        let wide_read: u64 = 0
+        for i in 0..count {
+            let v = vm.vars[b.vars + regs[i].to_u64()].clone()
+            wide_read = wide_read + value_text_bytes(v)
+            wide_args.push(move v)
+        }
+        let limits = Allowance {
+            room: if vm.live_bytes >= vm.limits.max_storage_bytes { 0 } else { vm.limits.max_storage_bytes - vm.live_bytes },
+            work: if vm.steps >= vm.limits.max_instructions { 0 } else { (vm.limits.max_instructions - vm.steps) * BYTES_PER_STEP },
+            is_script: vm.is_script,
+            text_compare: call.text_compare,
+        }
+        let mark = TextMark.start()
+        let result = run_builtin(call.id, wide_args.view_of(), limits, mut mark)
+        vm.charge_bytes(wide_read)
+        return match move result {
+            .Ok(v) => if call.is_text {
+                if move v is .Str(text) {
+                    vm.store_str(b.strs + call.dst.to_u64(), move text)
+                } else {
+                    .Err(vba_fault(VbaRuntimeErr.invalid_use_of_null()))
+                }
+            } else {
+                vm.store_var(b.vars + call.dst.to_u64(), move v)
+            },
+            .Err(.Raised { err }) => .Err(vba_fault(err)),
+            .Err(.TooLong) => .Err(vm.storage_stop()),
+            .Err(.TooMuchWork) => {
+                vm.steps = vm.limits.max_instructions
+                .Ok(())
+            },
+            .Err(.HalfCharacter) => .Err(.Stop {
+                kind: .UnsupportedFeature,
+                code: "VB4005",
+                message: "one half of a surrogate pair is not supported yet",
+            }),
+        }
+    }
+    // No common function takes more than 6 arguments (`Replace`), so keep the stack fast path.
     let places: [Option<TextPlace>; 6] = [.None, .None, .None, .None, .None, .None]
     for i in 0..count {
         places[i] = vm.place_of(TextSource { bank: call.bank(i), reg: regs[i] })?

@@ -161,6 +161,11 @@ struct Vm {
     err: ErrObject,
     /// `Err.Source` for the error being raised.
     raised_source: str,
+    /// Staged `HelpFile` / `HelpContext` for the next `Err.Raise`.
+    pending_help_file: str,
+    pending_help_context: i32,
+    /// Cooperative cancellation flag checked between steps.
+    cancelled: bool,
     /// `frames[0]` holds the module-level variables and stays for the whole session.
     /// The current frame is `frames[top]`, its caller is below it, and slots above
     /// it are spare. No procedure runs while `top` is 0. A call fills the next slot in place and a return only lowers
@@ -1050,7 +1055,7 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             vm.keep_order(b.bools + dst.to_u64(), compare_bytes_mode(op, vm.strs[b.strs + lhs.to_u64()], prog.string_consts[const_id.to_u64()], text_compare))
         },
         .StrToLong { dst, src } => vm.longs[b.longs + dst.to_u64()] = vm.text_to_long(src)?,
-        .CallBuiltin { call } => return vm.library(call, prog.args_of(vm.frames[vm.top].proc_id, call.arg_start, call.arg_count.to_u64())),
+        .CallBuiltin { call } => return vm.library(prog, linked, call, prog.args_of(vm.frames[vm.top].proc_id, call.arg_start, call.arg_count.to_u64())),
         .MathDouble { function, dst, src } => {
             match vba_math(function, vm.doubles[b.doubles + src.to_u64()]) {
                 .Ok(x) => vm.doubles[b.doubles + dst.to_u64()] = x,
@@ -1178,6 +1183,9 @@ fn new_vm(limits: Limits) -> Vm {
         output: "",
         err: ErrObject.new(),
         raised_source: "",
+        pending_help_file: "",
+        pending_help_context: 0i32,
+        cancelled: false,
         top: 0,
         frames: [],
         plain_calls: 0,

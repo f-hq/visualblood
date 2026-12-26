@@ -468,9 +468,11 @@ fn Parser.parse_var_decl(mut p: Parser) -> Option<VarDecl> {
             return .None
         }
         TypeRef { kind }
-    } else {
+    } else if p.is_word("as") {
         let .Some(t) = p.parse_as_type() else { return .None }
         t
+    } else {
+        TypeRef { kind: p.def_type_for(name) }
     }
     .Some(VarDecl { name: move name, ty, shape, span })
 }
@@ -577,6 +579,35 @@ fn Parser.climb(mut p: Parser, min_prec: u32) -> Option<u32> {
         let .Some(info) = p.binary_op() else { return .Some(lhs) }
         if info.prec < min_prec {
             return .Some(lhs)
+        }
+        if info.op == .Concat || info.op == .Add {
+            let chain_op = info.op
+            let items: Vec<u32> = [lhs]
+            let max_h = p.height_of(lhs)
+            let max_chain: u64 = std.num.max(512u64, p.max_depth.to_u64() * 64u64)
+            loop {
+                let .Some(next_info) = p.binary_op() else { break }
+                if next_info.op != chain_op {
+                    break
+                }
+                if items.len() >= max_chain {
+                    p.stop_too_deep(start)
+                    return .None
+                }
+                p.advance()
+                let .Some(rhs) = p.parse_expr_from(next_info.prec + 1u32) else { return .None }
+                max_h = std.num.max(max_h, p.height_of(rhs))
+                items.push(rhs)
+            }
+            let span = p.span_from(start)
+            if items.len() == 2 {
+                let .Some(id) = p.add_expr(.Binary { op: chain_op, lhs: items[0], rhs: items[1] }, span, max_h) else { return .None }
+                lhs = id
+            } else {
+                let .Some(id) = p.add_expr(.Chain { op: chain_op, items: move items }, span, max_h) else { return .None }
+                lhs = id
+            }
+            continue
         }
         p.advance()
         let .Some(rhs) = p.parse_expr_from(info.prec + 1u32) else { return .None }
@@ -871,7 +902,7 @@ fn Parser.parse_function_name(mut p: Parser) -> Option<str> {
     p.parse_name("an expression")
 }
 
-/// Parses `Err.Number`, `Err.Description`, `Err.Source` or `Err.LastDllError`.
+/// Parses `Err.Number`, `Err.Description`, `Err.Source`, `Err.LastDllError`, `Err.HelpFile` or `Err.HelpContext`.
 fn Parser.parse_err_field(mut p: Parser) -> Option<u32> {
     let start = p.span()
     p.advance()
@@ -885,6 +916,10 @@ fn Parser.parse_err_field(mut p: Parser) -> Option<u32> {
         .Source
     } else if word == "lastdllerror" {
         .LastDllError
+    } else if word == "helpfile" {
+        .HelpFile
+    } else if word == "helpcontext" {
+        .HelpContext
     } else {
         p.unsupported("VB2905", "this member of Err is not supported yet", start)
         return .None
@@ -1344,6 +1379,8 @@ fn Parser.parse_err_stmt(mut p: Parser, in_call: bool) -> Option<u32> {
         let number: Option<u32> = .None
         let source: Option<u32> = .None
         let description: Option<u32> = .None
+        let help_file: Option<u32> = .None
+        let help_context: Option<u32> = .None
         loop {
             let nspan = p.span()
             if p.kind() != .Ident || p.kind_at(1) != .ColonEq {
@@ -1360,6 +1397,10 @@ fn Parser.parse_err_stmt(mut p: Parser, in_call: bool) -> Option<u32> {
                 source = .Some(val)
             } else if arg_name == "description" {
                 description = .Some(val)
+            } else if arg_name == "helpfile" {
+                help_file = .Some(val)
+            } else if arg_name == "helpcontext" {
+                help_context = .Some(val)
             } else {
                 p.unsupported("VB2907", "argument '$arg_name' of Err.Raise is not supported yet", nspan)
                 return .None
@@ -1376,11 +1417,13 @@ fn Parser.parse_err_stmt(mut p: Parser, in_call: bool) -> Option<u32> {
             p.invalid("VB2105", "Err.Raise requires 'Number'", start)
             return .None
         }
-        return p.add_stmt(.ErrRaise { number: num, source, description }, start)
+        return p.add_stmt(.ErrRaise { number: num, source, description, help_file, help_context }, start)
     }
     let .Some(number) = p.parse_expr() else { return .None }
     let source: Option<u32> = .None
     let description: Option<u32> = .None
+    let help_file: Option<u32> = .None
+    let help_context: Option<u32> = .None
     if p.eat(.Comma) {
         if p.kind() != .Comma {
             source = p.parse_expr()
@@ -1389,21 +1432,37 @@ fn Parser.parse_err_stmt(mut p: Parser, in_call: bool) -> Option<u32> {
             }
         }
         if p.eat(.Comma) {
-            description = p.parse_expr()
-            if description.is_none() {
-                return .None
+            if p.kind() != .Comma {
+                description = p.parse_expr()
+                if description.is_none() {
+                    return .None
+                }
+            }
+            if p.eat(.Comma) {
+                if p.kind() != .Comma {
+                    help_file = p.parse_expr()
+                    if help_file.is_none() {
+                        return .None
+                    }
+                }
+                if p.eat(.Comma) {
+                    help_context = p.parse_expr()
+                    if help_context.is_none() {
+                        return .None
+                    }
+                }
             }
         }
     }
     if p.kind() == .Comma {
-        p.unsupported("VB2907", "help arguments of Err.Raise are not supported yet", start)
+        p.invalid("VB2106", "too many arguments to Err.Raise", start)
         return .None
     }
     if has_paren && !p.eat(.RParen) {
         p.expected("')'")
         return .None
     }
-    p.add_stmt(.ErrRaise { number, source, description }, start)
+    p.add_stmt(.ErrRaise { number, source, description, help_file, help_context }, start)
 }
 
 fn Parser.parse_redim(mut p: Parser) -> Option<u32> {
@@ -2332,9 +2391,11 @@ priv fn Parser.parse_param_list(mut p: Parser, mut params: Vec<ParamDecl>) -> bo
                 return false
             }
             TypeRef { kind }
-        } else {
+        } else if p.is_word("as") {
             let .Some(t) = p.parse_param_type() else { return false }
             t
+        } else {
+            TypeRef { kind: p.def_type_for(name) }
         }
         if is_param_array && ty.kind != .Variant {
             p.invalid("VB2012", "ParamArray parameter '$name' must be Variant", name_span)
@@ -2410,8 +2471,10 @@ fn Parser.parse_proc(mut p: Parser, is_public: bool, start: Span) {
                 } else {
                     return_type = .Some(TypeRef { kind })
                 }
-            } else {
+            } else if p.is_word("as") {
                 return_type = p.parse_as_type()
+            } else {
+                return_type = .Some(TypeRef { kind: p.def_type_for(name) })
             }
             if return_type is .Some(found) && p.kind() == .LParen && p.kind_at(1) == .RParen {
                 p.advance()
@@ -2584,12 +2647,120 @@ fn Parser.parse_module_item(mut p: Parser) {
         p.finish_stmt()
         return
     }
-    if first == "version" || word_in(DEF_TYPE_WORDS, word) {
+    if word_in(DEF_TYPE_WORDS, word) {
+        p.parse_def_type(word, start)
+        return
+    }
+    if first == "version" {
         p.unsupported("VB2915", "'${p.toks[p.pos].lexeme}' at module level is not supported yet", start)
     } else {
         p.expected("a declaration")
     }
     p.skip_line()
+}
+
+priv fn def_type_tag(kind: VbaArrayElemKind) -> u8 {
+    match kind {
+        .Byte => 1u8,
+        .Bool => 2u8,
+        .Integer => 3u8,
+        .Long => 4u8,
+        .LongLong => 5u8,
+        .Single => 6u8,
+        .Double => 7u8,
+        .Currency => 8u8,
+        .Date => 9u8,
+        .Str => 10u8,
+        .Object => 11u8,
+        _ => 0u8,
+    }
+}
+
+priv fn def_tag_type(tag: u8) -> VbaArrayElemKind {
+    match tag {
+        1u8 => .Byte,
+        2u8 => .Bool,
+        3u8 => .Integer,
+        4u8 => .Long,
+        5u8 => .LongLong,
+        6u8 => .Single,
+        7u8 => .Double,
+        8u8 => .Currency,
+        9u8 => .Date,
+        10u8 => .Str,
+        11u8 => .Object,
+        _ => .Variant,
+    }
+}
+
+priv fn Parser.def_type_for(p: Parser, name: str) -> VbaArrayElemKind {
+    if name.is_empty() {
+        return .Variant
+    }
+    let ch = ascii_lower_byte(name.byte(0))
+    if ch >= 0x61u8 && ch <= 0x7Au8 {
+        return def_tag_type(p.module.def_types[(ch - 0x61u8).to_u64()])
+    }
+    .Variant
+}
+
+priv fn Parser.parse_def_type(mut p: Parser, word: str, start: Span) {
+    if p.has_procedures() {
+        p.invalid("VB2006", "'${p.toks[p.pos].lexeme}' must come before the first procedure", start)
+    }
+    let kind: VbaArrayElemKind = match word {
+        "defbool" => .Bool,
+        "defbyte" => .Byte,
+        "defcur" => .Currency,
+        "defdate" => .Date,
+        "defdbl" => .Double,
+        "defint" => .Integer,
+        "deflng" => .Long,
+        "deflnglng" => .LongLong,
+        "deflngptr" => p.profile.pointer_type(),
+        "defobj" => .Object,
+        "defsng" => .Single,
+        "defstr" => .Str,
+        _ => .Variant,
+    }
+    let tag = def_type_tag(kind)
+    p.advance()
+    loop {
+        if p.kind() != .Ident || p.toks[p.pos].lexeme.len() != 1 {
+            p.expected("a letter or letter range")
+            p.skip_line()
+            return
+        }
+        let first_b = ascii_lower_byte(p.toks[p.pos].lexeme.byte(0))
+        if first_b < 0x61u8 || first_b > 0x7Au8 {
+            p.expected("an ASCII letter A-Z")
+            p.skip_line()
+            return
+        }
+        p.advance()
+        let last_b = first_b
+        if p.eat(.Minus) {
+            if p.kind() != .Ident || p.toks[p.pos].lexeme.len() != 1 {
+                p.expected("a letter")
+                p.skip_line()
+                return
+            }
+            last_b = ascii_lower_byte(p.toks[p.pos].lexeme.byte(0))
+            if last_b < first_b || last_b > 0x7Au8 {
+                p.invalid("VB2001", "invalid letter range in DefType statement", start)
+                p.skip_line()
+                return
+            }
+            p.advance()
+        }
+        for b in first_b..last_b + 1u8 {
+            p.module.def_types[(b - 0x61u8).to_u64()] = tag
+        }
+        if !p.eat(.Comma) {
+            break
+        }
+    }
+    p.finish_stmt()
 }
 
 /// Parses `Declare [PtrSafe] Sub|Function name Lib "file" [Alias "name"] [(params)] [As type]`.

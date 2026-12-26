@@ -42,6 +42,10 @@ struct ModuleScope {
     is_form: bool = false,
     /// True for a host document module (`ThisDocument`, `ThisWorkbook`).
     is_document: bool = false,
+    /// Declared control names for a UserForm module.
+    controls: Vec<str> = [],
+    /// True for an empty document/sheet module bound directly as a host root.
+    is_empty_document: bool = false,
 }
 
 struct EnumTable {
@@ -336,39 +340,54 @@ fn Compiler.const_value(c: Compiler, m: Module, id: u32) -> Result<VbaValue, Con
         .Binary { op, lhs, rhs } => {
             let a = c.const_value(m, lhs)?
             let b = c.const_value(m, rhs)?
-            if op == .Is {
+            c.const_binary(op, a, b)
+        },
+        .Chain { op, items } => {
+            if items.is_empty() {
                 return .Err(.NotConstant)
             }
-            if op == .Like {
-                return const_result(call_builtin(.Like, [a, b]))
+            let acc = c.const_value(m, items[0])?
+            for i in 1..items.len() {
+                let b = c.const_value(m, items[i])?
+                acc = c.const_binary(op, acc, b)?
             }
-            let ka = kind_of_value(a)
-            let kb = kind_of_value(b)
-            if is_comparison(op) {
-                let mode: CompareMode = if ka == .Str && kb == .Str { .Text } else { .Strict }
-                return const_result(vba_variant_compare(op, mode, a, b))
-            }
-            if op == .Concat || (op == .Add && ka == .Str && kb == .Str) {
-                let sa = match vba_cstr(a) {
-                    .Ok(s) => s,
-                    .Err(e) => return .Err(.Failed { err: e }),
-                }
-                let sb = match vba_cstr(b) {
-                    .Ok(s) => s,
-                    .Err(e) => return .Err(.Failed { err: e }),
-                }
-                if sa.len() > MAX_CONST_STR_BYTES || sb.len() > MAX_CONST_STR_BYTES - sa.len() {
-                    return .Err(.Failed { err: VbaRuntimeErr.numbered(14i32) })
-                }
-            }
-            let res = const_result(typed_const(binary_type(op, ka, kb), vba_variant_binary(op, a, b)))
-            if res is .Ok(.Str(s)) && s.len() > MAX_CONST_STR_BYTES {
-                return .Err(.Failed { err: VbaRuntimeErr.numbered(14i32) })
-            }
-            res
+            .Ok(acc)
         },
         _ => .Err(.NotConstant),
     }
+}
+
+priv fn Compiler.const_binary(_c: Compiler, op: BinaryOp, a: VbaValue, b: VbaValue) -> Result<VbaValue, ConstFault> {
+    if op == .Is {
+        return .Err(.NotConstant)
+    }
+    if op == .Like {
+        return const_result(call_builtin(.Like, [a.clone(), b.clone()]))
+    }
+    let ka = kind_of_value(a)
+    let kb = kind_of_value(b)
+    if is_comparison(op) {
+        let mode: CompareMode = if ka == .Str && kb == .Str { .Text } else { .Strict }
+        return const_result(vba_variant_compare(op, mode, a, b))
+    }
+    if op == .Concat || (op == .Add && ka == .Str && kb == .Str) {
+        let sa = match vba_cstr(a) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(.Failed { err: e }),
+        }
+        let sb = match vba_cstr(b) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(.Failed { err: e }),
+        }
+        if sa.len() > MAX_CONST_STR_BYTES || sb.len() > MAX_CONST_STR_BYTES - sa.len() {
+            return .Err(.Failed { err: VbaRuntimeErr.numbered(14i32) })
+        }
+    }
+    let res = const_result(typed_const(binary_type(op, ka, kb), vba_variant_binary(op, a, b)))
+    if res is .Ok(.Str(s)) && s.len() > MAX_CONST_STR_BYTES {
+        return .Err(.Failed { err: VbaRuntimeErr.numbered(14i32) })
+    }
+    res
 }
 
 /// Gives a result the declared type of its operator, which raises Overflow where a
@@ -503,6 +522,11 @@ priv fn Compiler.collect_consts(c: Compiler, m: Module, id: u32, mut used: Vec<u
         .Binary { lhs, rhs, .. } => {
             c.collect_consts(m, lhs, mut used)
             c.collect_consts(m, rhs, mut used)
+        },
+        .Chain { items, .. } => {
+            for item in items {
+                c.collect_consts(m, item, mut used)
+            }
         },
         _ => {},
     }
