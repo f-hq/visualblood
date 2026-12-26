@@ -38,6 +38,10 @@ struct ModuleScope {
     enum_ids: Map<str, u32>,
     /// User-defined types declared in this module (lowercased name -> index in `Compiler.udts`).
     udt_ids: Map<str, u16>,
+    /// True for a UserForm module whose unresolved members route to the host.
+    is_form: bool = false,
+    /// True for a host document module (`ThisDocument`, `ThisWorkbook`).
+    is_document: bool = false,
 }
 
 struct EnumTable {
@@ -152,6 +156,13 @@ fn Compiler.resolve_type(mut c: Compiler, ty: TypeRef, span: Span) -> Option<(Vb
         if !has_user_class && !ascii_eq_ignore_case(ty.class_name, "collection") {
             if c.profile.resolve_typelib_type(ty.class_name) is .Some(kind) {
                 return .Some((kind, NO_CLASS))
+            }
+        }
+    } else {
+        let has_user_class = c.module_ids.lookup(ascii_lower(ty.class_name)) is .Some(module) && c.scopes[module.to_u64()].class != NO_CLASS
+        if !has_user_class && !ascii_eq_ignore_case(ty.class_name, "collection") {
+            if c.profile.resolve_typelib_creatable(ty.class_name).is_some() {
+                return .Some((.Object, NO_CLASS))
             }
         }
     }
@@ -274,6 +285,7 @@ fn Compiler.const_value(c: Compiler, m: Module, id: u32) -> Result<VbaValue, Con
         .BigLit { val } => .Ok(.LongLong(val)),
         .StrLit { val } => .Ok(.Str(val.clone())),
         .BoolLit { val } => .Ok(.Bool(val)),
+        .NothingLit => .Ok(.Obj(NOTHING)),
         .Paren { inner } => c.const_value(m, inner),
         .Name { name } => c.named_const(ascii_lower(name)) ?? .Err(.NotConstant),
         .Member { object, name, args } => {
@@ -287,6 +299,10 @@ fn Compiler.const_value(c: Compiler, m: Module, id: u32) -> Result<VbaValue, Con
                     if c.find_module(owner) is .Some(module) {
                         if c.module_symbol(module, name) is .Some(Symbol { kind: .Const { index }, .. }) {
                             return .Ok(c.consts[index.to_u64()].value.clone())
+                        }
+                    } else if ascii_eq_ignore_case(owner, "vba") && !c.is_script {
+                        if find_library_constant(ascii_lower(name), c.profile) is .Some(v) {
+                            return .Ok(v)
                         }
                     } else if c.profile.find_typelib_enum_const(owner, name) is .Some(val) {
                         return .Ok(.Long(val))
@@ -590,12 +606,17 @@ fn Compiler.module_variable(mut c: Compiler, m: Module, d: VarDecl, ty: VbaArray
     let dims: Vec<Bounds> = []
     if d.shape is .Scalar {
         let place = c.module_slot(ty)
+        let new_prog_id = NO_PROG_ID
         if ty == .Udt && place is .Global { slot } {
             c.global_udts.push((slot, class))
         } else if ty == .Str && d.ty.fixed_len > 0u32 && place is .Global { slot } {
             c.global_fixed_strs.push((slot, d.ty.fixed_len))
+        } else if d.ty.is_new && class == NO_CLASS {
+            if c.profile.resolve_typelib_creatable(d.ty.class_name) is .Some(qualified) {
+                new_prog_id = c.string_const(qualified)
+            }
         }
-        return .Some(Variable { ty, place, class, is_new: d.ty.is_new, fixed_len: d.ty.fixed_len })
+        return .Some(Variable { ty, place, class, is_new: d.ty.is_new, fixed_len: d.ty.fixed_len, new_prog_id })
     }
     if d.shape is .FixedArray { dims: wanted } {
         let .Some(bounds) = c.array_bounds(m, d, wanted.view_of()) else { return .None }
@@ -719,11 +740,11 @@ priv fn Compiler.add_handlers(mut c: Compiler, m: Module) {
     }
 }
 
-/// Default of an Optional parameter, in the type of the parameter.
-priv fn Compiler.param_default(mut c: Compiler, m: Module, param: ParamDecl) -> Option<VbaValue> {
+/// Default of an Optional parameter, in the resolved type of the parameter.
+priv fn Compiler.param_default(mut c: Compiler, m: Module, param: ParamDecl, resolved_ty: VbaArrayElemKind) -> Option<VbaValue> {
     let .Some(id) = param.default else { return .None }
     match c.const_value(m, id) {
-        .Ok(v) => match convert_elem_value(param.ty.kind, v) {
+        .Ok(v) => match convert_elem_value(resolved_ty, v) {
             .Ok(x) => return .Some(x),
             .Err(e) => c.invalid("VB2121", "the default of '${param.name}' has no value: ${e.message}", param.span),
         },
@@ -742,8 +763,9 @@ priv fn Compiler.add_procedure(mut c: Compiler, m: Module, proc: ProcDecl) {
         result_class = rc
     }
     let infos: Vec<ParamInfo> = []
-    for param in proc.params {
-        infos.push(ParamInfo { name: param.name.clone(), default: c.param_default(m, param) })
+    for i in 0..proc.params.len() {
+        let param = proc.params[i]
+        infos.push(ParamInfo { name: param.name.clone(), default: c.param_default(m, param, params[i].ty) })
     }
     let id = c.sigs.len().to_u32()
     c.sigs.push(ProcSig {

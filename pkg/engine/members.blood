@@ -288,6 +288,11 @@ fn Compiler.to_object(mut c: Compiler, v: Value, class: u16, span: Span) -> Opti
 }
 
 fn Compiler.bind_object(mut c: Compiler, m: Module, id: u32, class: u16) -> Option<Value> {
+    if m.exprs[id.to_u64()].kind is .Name { name } && ascii_eq_ignore_case(name, "err") && class == NO_CLASS && !c.is_script {
+        let dst = c.temp(.Var)
+        c.emit(.ErrObject { dst })
+        return .Some(Value { ty: .Object, reg: dst, class: NO_CLASS })
+    }
     let .Some(v) = c.bind_expr(m, id, .None) else { return .None }
     c.to_object(v, class, m.exprs[id.to_u64()].span)
 }
@@ -326,7 +331,13 @@ fn Compiler.emit_auto_new(mut c: Compiler, v: Variable, held: u16) -> u16 {
     c.emit(.IsNothing { dst: missing, src: held })
     let skip = c.emit_jump_if_false(missing)
     let fresh = c.temp(.Var)
-    c.emit_new(v.class, fresh)
+    if v.class == NO_CLASS && v.new_prog_id != NO_PROG_ID {
+        let prog_reg = c.temp(.Str)
+        c.emit(.ConstStr { dst: prog_reg, const_id: v.new_prog_id })
+        c.emit(.CreateObject { dst: fresh, prog_id: prog_reg, has_server: false, server: 0u16 })
+    } else {
+        c.emit_new(v.class, fresh)
+    }
     c.emit(.MoveVar { dst: held, src: fresh })
     c.store_place(v, Value { ty: .Object, reg: held, class: v.class })
     c.patch(skip)
@@ -353,6 +364,15 @@ fn Compiler.bind_is(mut c: Compiler, m: Module, lhs: u32, rhs: u32, want: Option
 
 fn Compiler.bind_type_of(mut c: Compiler, m: Module, operand: u32, class_name: str, want: Option<Value>, span: Span) -> Option<Value> {
     let .Some(v) = c.bind_object(m, operand, NO_CLASS) else { return .None }
+    let has_user_class = c.module_ids.lookup(ascii_lower(class_name)) is .Some(module) && c.scopes[module.to_u64()].class != NO_CLASS
+    if !has_user_class && !ascii_eq_ignore_case(class_name, "collection") {
+        if c.profile.resolve_typelib_type(class_name) is .Some(.Object) {
+            let dst = c.dest(.Bool, want)
+            c.emit(.RequireObject { src: v.reg })
+            c.emit(.ConstBool { dst, val: false })
+            return .Some(Value { ty: .Bool, reg: dst })
+        }
+    }
     let .Some(class) = c.class_named(class_name, span) else { return .None }
     let dst = c.dest(.Bool, want)
     if class == NO_CLASS {
@@ -620,7 +640,8 @@ fn Compiler.bind_member_of(
     let .Some(symbol) = c.class_symbol(class, name) else {
         let cname = c.classes[class.to_u64()].name
         let ckey = ascii_lower(cname)
-        if c.profile.find_typelib_global(ckey).is_some() || has_name(c.host_roots.view_of(), ckey) {
+        let is_form = class.to_u64() < c.class_modules.len() && c.scopes[c.class_modules[class.to_u64()].to_u64()].is_form
+        if is_form || c.profile.find_typelib_global(ckey).is_some() || has_name(c.host_roots.view_of(), ckey) {
             let root = c.bind_host_root(cname)
             return c.bind_late(m, .Value { v: root }, name, args, if needs_value { .Get } else { .Call }, .None)
         }
@@ -718,7 +739,13 @@ priv fn Compiler.emit_auto_new_field(mut c: Compiler, class: u16, owner: u16, v:
     c.emit(.IsNothing { dst: missing, src: held })
     let skip = c.emit_jump_if_false(missing)
     let fresh = c.temp(.Var)
-    c.emit_new(v.class, fresh)
+    if v.class == NO_CLASS && v.new_prog_id != NO_PROG_ID {
+        let prog_reg = c.temp(.Str)
+        c.emit(.ConstStr { dst: prog_reg, const_id: v.new_prog_id })
+        c.emit(.CreateObject { dst: fresh, prog_id: prog_reg, has_server: false, server: 0u16 })
+    } else {
+        c.emit_new(v.class, fresh)
+    }
     c.emit(.MoveVar { dst: held, src: fresh })
     c.emit(.StoreField { obj: owner, class, field, src: held, ty: .Object })
     c.patch(skip)
@@ -1070,6 +1097,16 @@ priv fn Compiler.bind_member_put(mut c: Compiler, m: Module, target: u32, class:
         if class != NO_CLASS && c.classes[class.to_u64()].is_interface {
             let _ = c.bind_late_iface(m, whole(object), name, args.view_of(), if is_set { .Set } else { .Let }, .Some(new), class)
             return
+        }
+        if symbol.is_none() && class.to_u64() < c.class_modules.len() {
+            let cname = c.classes[class.to_u64()].name
+            let ckey = ascii_lower(cname)
+            let is_form = c.scopes[c.class_modules[class.to_u64()].to_u64()].is_form
+            if is_form || c.profile.find_typelib_global(ckey).is_some() || has_name(c.host_roots.view_of(), ckey) {
+                let root = c.bind_host_root(cname)
+                let _ = c.bind_late(m, .Value { v: root }, name, args.view_of(), if is_set { .Set } else { .Let }, .Some(new))
+                return
+            }
         }
         c.bind_property_put(m, symbol, name, whole(object), args.view_of(), new, is_set, span)
     }

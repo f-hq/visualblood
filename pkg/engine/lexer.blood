@@ -174,7 +174,57 @@ priv fn bracketed_name_end(text: str, pos: u64, n: u64) -> u64 {
             }
         }
     }
+    if saw_non_space && end < n && is_ident_type_suffix(text.byte(end)) {
+        end = end + 1
+    }
     if saw_non_space && end < n && text.byte(end) == 0x5Du8 { end + 1 } else { pos }
+}
+
+/// Skips a `'` or `Rem` comment starting at `pos`. Per MS-VBAL 3.2.2, a comment line
+/// ending with `<whitespace>_` continues the comment onto the next physical line.
+priv fn skip_comment(text: str, start: u64, n: u64) -> u64 {
+    let pos = start
+    loop {
+        let line_start = pos
+        while pos < n && !is_line_break(text.byte(pos)) {
+            pos = pos + 1
+        }
+        // Scan backwards past optional trailing horizontal whitespace before EOL.
+        let back = pos
+        while back > line_start {
+            let ws_len: u64 = if is_horiz_space(text.byte(back - 1)) {
+                1
+            } else if back >= line_start + 2 && text.byte(back - 2) == 0xC2u8 && text.byte(back - 1) == 0xA0u8 {
+                2
+            } else {
+                0
+            }
+            if ws_len == 0 {
+                break
+            }
+            back = back - ws_len
+        }
+        let continues = false
+        if back > line_start && text.byte(back - 1) == 0x5Fu8 {
+            let before = back - 1
+            if before > line_start {
+                if is_horiz_space(text.byte(before - 1)) {
+                    continues = true
+                } else if before >= line_start + 2 && text.byte(before - 2) == 0xC2u8 && text.byte(before - 1) == 0xA0u8 {
+                    continues = true
+                }
+            }
+        }
+        if continues && pos < n {
+            if text.byte(pos) == 0x0Du8 && pos + 1 < n && text.byte(pos + 1) == 0x0Au8 {
+                pos = pos + 2
+            } else {
+                pos = pos + 1
+            }
+            continue
+        }
+        return pos
+    }
 }
 
 priv fn push_diag(
@@ -358,12 +408,9 @@ pub fn lex_module(module_id: u32, module_name: str, text: str, profile: Profile)
             continue
         }
 
-        // Apostrophe comment to end of line (leaving the line break token intact)
+        // Apostrophe comment to end of line (leaving the line break token intact; supports `_` continuation)
         if b == 0x27u8 {
-            pos = pos + 1
-            while pos < n && !is_line_break(sf.text.byte(pos)) {
-                pos = pos + 1
-            }
+            pos = skip_comment(sf.text, pos + 1, n)
             continue
         }
 
@@ -421,9 +468,7 @@ pub fn lex_module(module_id: u32, module_name: str, text: str, profile: Profile)
                 }
             }
             if is_rem_comment {
-                while pos < n && !is_line_break(sf.text.byte(pos)) {
-                    pos = pos + 1
-                }
+                pos = skip_comment(sf.text, pos, n)
                 continue
             }
 

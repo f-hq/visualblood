@@ -794,7 +794,13 @@ fn Parser.parse_members(mut p: Parser, base: u32, start: Span, in_statement: boo
             if in_statement && object != base && p.toks[p.pos].has_leading_space {
                 break
             }
-            if p.kind_at(1) != .Ident || is_ident_type_suffix_end(p.toks[p.index_at(1)].lexeme) {
+            if p.kind_at(1) != .Ident {
+                p.advance()
+                p.expected("a member name")
+                return .None
+            }
+            let next_lex = p.toks[p.index_at(1)].lexeme
+            if is_ident_type_suffix_end(next_lex) && !next_lex.ends_with("$") {
                 p.advance()
                 p.expected("a member name")
                 return .None
@@ -1898,9 +1904,30 @@ fn Parser.parse_if(mut p: Parser) -> Option<u32> {
         saw_colon = true
     }
     if !p.at_line_end() {
-        let body = p.parse_inline_block()
-        let else_body: Vec<u32> = if p.eat_word("else") { p.parse_inline_block() } else { [] }
-        let arms: Vec<IfArm> = [IfArm { cond, body: move body }]
+        let arms: Vec<IfArm> = []
+        let cur_cond = cond
+        let else_body: Vec<u32> = []
+        loop {
+            let body = p.parse_inline_block()
+            arms.push(IfArm { cond: cur_cond, body: move body })
+            if !p.eat_word("else") {
+                break
+            }
+            if p.eat_word("if") {
+                cur_cond = p.header_expr()
+                if !p.eat_word("then") {
+                    p.expected("'Then'")
+                    p.skip_line()
+                }
+                while p.eat(.Colon) {}
+                if p.at_line_end() {
+                    break
+                }
+                continue
+            }
+            else_body = p.parse_inline_block()
+            break
+        }
         return p.add_stmt(.If { arms: move arms, else_body: move else_body }, start)
     }
     if saw_colon {
@@ -2680,11 +2707,30 @@ fn Parser.parse_type_decl(mut p: Parser, is_public: bool, start: Span) {
             break
         }
         let fspan = p.span()
-        let .Some(decl) = p.parse_var_decl() else {
+        if p.kind() != .Ident {
+            p.expected("a field name")
             p.skip_stmt()
             continue
         }
-        fields.push(UdtField { name: move decl.name, ty: move decl.ty, shape: move decl.shape, span: fspan })
+        let raw_fname = p.toks[p.pos].lexeme.clone()
+        p.advance()
+        let fshape: DeclShape = .Scalar
+        if p.eat(.LParen) {
+            if p.eat(.RParen) {
+                fshape = .DynamicArray
+            } else {
+                let .Some(dims) = p.parse_bounds() else {
+                    p.skip_stmt()
+                    continue
+                }
+                fshape = .FixedArray { dims: move dims }
+            }
+        }
+        let .Some(fty) = p.parse_as_type() else {
+            p.skip_stmt()
+            continue
+        }
+        fields.push(UdtField { name: move raw_fname, ty: move fty, shape: move fshape, span: fspan })
         p.finish_stmt()
     }
     p.module.udts.push(UdtDecl { name: move name, is_public, fields: move fields, span: start })

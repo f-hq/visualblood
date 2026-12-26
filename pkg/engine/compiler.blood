@@ -58,7 +58,11 @@ struct Variable {
     is_param_array: bool = false,
     /// Fixed-length string width (`String * N`), or `0` for variable-length strings.
     fixed_len: u32 = 0u32,
+    /// Interned `string_consts` ID for `As New <TypeLibClass>`, or `NO_PROG_ID`.
+    new_prog_id: u32 = NO_PROG_ID,
 }
+
+const NO_PROG_ID: u32 = 0xFFFF_FFFFu32
 
 /// Whether arguments behind the variable go to the default member of its object.
 /// Register allocator for one bank. Registers below `base` belong to variables
@@ -1733,7 +1737,13 @@ fn Compiler.declare_local(mut c: Compiler, m: Module, d: VarDecl, is_static: boo
             } else if ty == .Str && d.ty.fixed_len > 0u32 {
                 c.fixed_str_regs.push((reg, d.ty.fixed_len))
             }
-            Variable { ty, place: .Reg { reg }, class, is_new: d.ty.is_new, fixed_len: d.ty.fixed_len }
+            let new_prog_id = NO_PROG_ID
+            if d.ty.is_new && class == NO_CLASS {
+                if c.profile.resolve_typelib_creatable(d.ty.class_name) is .Some(qualified) {
+                    new_prog_id = c.string_const(qualified)
+                }
+            }
+            Variable { ty, place: .Reg { reg }, class, is_new: d.ty.is_new, fixed_len: d.ty.fixed_len, new_prog_id }
         },
         .DynamicArray => Variable { is_new: d.ty.is_new, ..c.add_array(ty, class, []) },
         .FixedArray { dims } => {
@@ -2791,6 +2801,8 @@ pub struct ProjectModule {
     /// Name that other modules use.
     pub name: str,
     pub is_class: bool,
+    pub is_form: bool = false,
+    pub is_document: bool = false,
 }
 
 priv fn new_compiler() -> Compiler {
@@ -2913,6 +2925,8 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
             default_member: modules[i].default_member.clone(),
             enum_ids: Map.new(),
             udt_ids: Map.new(),
+            is_form: info.is_form,
+            is_document: info.is_document,
         })
         c.has_objects = c.has_objects || modules[i].uses_objects
         c.select_module(i.to_u32())
@@ -2937,6 +2951,43 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
             if is_plain_sub && proc.is_public && !infos[i].is_class && ascii_eq_ignore_case(proc.name, entry_name) {
                 entry_proc = .Some(id)
                 mains = mains + 1
+            } else if is_plain_sub && proc.is_public && infos[i].is_document {
+                // Emit a standard-style entry thunk calling the predeclared document instance.
+                let doc_class = c.scopes[i].class
+                if doc_class != NO_CLASS && c.predeclared.lookup(ascii_lower(infos[i].name)) is .Some(pre) {
+                    if pre.place is .Global { slot } {
+                        let thunk_code: Vec<Instr> = [
+                            .LoadGlobal { dst: 0u16, slot, ty: .Object },
+                            .IsNothing { dst: 0u16, src: 0u16 },
+                            .JumpIfFalse { cond: 0u16, target: 5u32 },
+                            .NewObject { dst: 0u16, class: doc_class },
+                            .StoreGlobal { slot, src: 0u16, ty: .Object },
+                            .Call { proc_id: id, arg_start: 0u32, arg_count: 1u16, has_dst: false, dst: 0u16 },
+                            .ReturnVoid,
+                        ]
+                        let thunk_lines: Vec<u32> = [proc.span.line, proc.span.line, proc.span.line, proc.span.line, proc.span.line, proc.span.line, proc.span.line]
+                        let thunk_id = procs.len().to_u32()
+                        procs.push(ProcCode {
+                            name: proc.name.clone(),
+                            param_kinds: [],
+                            return_kind: .Void,
+                            num_long_regs: 0u16,
+                            num_bool_regs: 1u16,
+                            num_str_regs: 0u16,
+                            num_var_regs: 1u16,
+                            code: move thunk_code,
+                            stmt_lines: move thunk_lines,
+                            call_arg_regs: [0u16],
+                            is_public: true,
+                            module: i.to_u32(),
+                            class: NO_CLASS,
+                        })
+                        if ascii_eq_ignore_case(proc.name, entry_name) {
+                            entry_proc = .Some(thunk_id)
+                            mains = mains + 1
+                        }
+                    }
+                }
             }
         }
     }
@@ -2952,7 +3003,7 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
     }
     let module_infos: Vec<ModuleInfo> = []
     for info in infos {
-        module_infos.push(ModuleInfo { name: info.name.clone(), label: info.label.clone(), is_class: info.is_class })
+        module_infos.push(ModuleInfo { name: info.name.clone(), label: info.label.clone(), is_class: info.is_class && !info.is_document })
     }
     let globals = ProcCode {
         name: "module",

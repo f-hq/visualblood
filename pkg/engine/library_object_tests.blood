@@ -132,3 +132,61 @@ test "an error in a default member belongs to the statement that reads it" {
     let main = "Sub Main()\nDim b As New Bad, o As Object, n As Long\nOn Error Resume Next\nn = 1\nn = b + 1\nDebug.Print n & Err.Number\nErr.Clear\nSet o = b\nn = o + 1\nDebug.Print n & Err.Number\nEnd Sub"
     assert run_all([("Main.bas", main), ("Bad.cls", bad)]) == "11000\n11000\n"
 }
+
+test "UserForm host-backed classes, Load/Unload, document modules, New Lib.Type, TypeOf, and Optional defaults" {
+    let form_src = "Attribute VB_Name = \"MyForm\"\nAttribute VB_PredeclaredId = True\nOption Explicit\nPublic Function UserVal() As Long\nUserVal = 19\nEnd Function\nPublic Sub TouchControl()\nMe.TextBox1.Text = \"hi\"\nEnd Sub\n"
+    let main_src = "Option Explicit\nSub Main()\nDebug.Print MyForm.UserVal()\nEnd Sub\n"
+    let mods = [
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main_src) },
+        ModuleSource { label: "MyForm.frm", kind: .Class, bytes: std.bytes.of_str(form_src), is_form: true },
+    ]
+    let .Ok(vp) = compile_project(mods, Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    assert run_main(vp, Limits.default()) is .Completed { output: "19\n", .. }
+
+    // Unresolved form member and Load/Unload route to Host and deny with VB4001 standalone.
+    for body in ["MyForm.Show vbModeless", "MyForm.Hide", "Load MyForm", "Unload MyForm"] {
+        let m = [
+            ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str("Option Explicit\nSub Main()\nOn Error Resume Next\n$body\nDebug.Print \"escaped\"\nEnd Sub\n") },
+            ModuleSource { label: "MyForm.frm", kind: .Class, bytes: std.bytes.of_str(form_src), is_form: true },
+        ]
+        let .Ok(p) = compile_project(m, Profile.default(), Limits.default()) else {
+            assert false
+            return
+        }
+        match run_main(p, Limits.default()) {
+            .Failed { diagnostics } => assert diagnostics[0].code == "VB4001",
+            .Completed { .. } => assert false,
+        }
+    }
+
+    // Dim/Public As New Lib.Type, TypeOf Is Lib.Type, Optional enum/Nothing defaults, and WithEvents document module.
+    let word = TypeLibrary.from_compact(TypeLibSpec {
+        name: "Word",
+        types: "Document,Application",
+        globals: "ThisDocument:Document,Application:Application",
+        enums: "WdSplit:wdSplitDef=3",
+    })
+    let scripting = TypeLibrary.from_compact(TypeLibSpec {
+        name: "Scripting",
+        types: "Dictionary,FileSystemObject",
+    })
+    let msforms = TypeLibrary.from_compact(TypeLibSpec {
+        name: "MSForms",
+        types: "OptionButton",
+    })
+    let profile = Profile { type_libraries: [move word, move scripting, move msforms], ..Profile.default() }
+    let doc_src = "Attribute VB_Name = \"ThisDocument\"\nAttribute VB_PredeclaredId = True\nOption Explicit\nPrivate WithEvents App As Word.Application\nPublic Dict As New Scripting.Dictionary\nPublic Function F(Optional ByVal sp As WdSplit = wdSplitDef, Optional ByVal d As Word.Document = Nothing) As Long\nIf d Is Nothing Then F = sp\nEnd Function\nPublic Sub CheckObj(ByVal o As Object)\nDim b As Boolean\nb = (TypeOf o Is MSForms.OptionButton)\nEnd Sub\nPublic Sub AccessHost()\nDim x As Variant\nx = ThisDocument.Bookmarks\nThisDocument.Saved = True\nEnd Sub\n"
+    let caller = "Option Explicit\nSub Main()\nDim fso As New FileSystemObject\nDebug.Print ThisDocument.F()\nEnd Sub\n"
+    let dmods = [
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(caller) },
+        ModuleSource { label: "ThisDocument.cls", kind: .Class, bytes: std.bytes.of_str(doc_src), is_document: true },
+    ]
+    let .Ok(dvp) = compile_project(dmods, profile, Limits.default()) else {
+        assert false
+        return
+    }
+    assert run_main(dvp, Limits.default()) is .Completed { output: "3\n", .. }
+}

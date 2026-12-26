@@ -126,6 +126,7 @@ fn Vm.plain_value(mut vm: Vm, prog: Program, linked: Linked, dst: u16, src: u16,
     match vm.objects[object].kind {
         .Collection => .Err(numbered_fault(450i32)),
         .Enumerator => .Err(numbered_fault(438i32)),
+        .ErrObj => vm.store_var(to, .Long(vm.err.number)),
         .Host => vm.call_host(object, "", .Get, [], dst),
         .Instance => {
             let class = prog.classes[vm.objects[object].class.to_u64()]
@@ -205,6 +206,51 @@ fn Vm.call_member_on(
             return vm.call_host(object, member, mode, args, dst)
         },
         .Enumerator => return .Err(numbered_fault(438i32)),
+        .ErrObj => {
+            let member = if wanted_name == DEFAULT_NAME { "number" } else { ascii_lower(prog.member_names[name.to_u64()]) }
+            let out_at = b.vars + dst.to_u64()
+            if member == "number" {
+                if mode == .Let {
+                    if args.len == 1 {
+                        let v = vm.load_ref(vm.refs[b.refs + args[0].to_u64()])?
+                        vm.err.number = match vba_clng(v) {
+                            .Ok(n) => n,
+                            .Err(e) => return .Err(vba_fault(e)),
+                        }
+                        return .Ok(())
+                    }
+                    return .Err(numbered_fault(450i32))
+                }
+                return vm.store_var(out_at, .Long(vm.err.number))
+            }
+            if member == "description" {
+                if mode == .Let && args.len == 1 {
+                    let v = vm.load_ref(vm.refs[b.refs + args[0].to_u64()])?
+                    vm.err.description = match vba_cstr(v) {
+                        .Ok(s) => s,
+                        .Err(e) => return .Err(vba_fault(e)),
+                    }
+                    return .Ok(())
+                }
+                return vm.store_var(out_at, .Str(vm.err.description.clone()))
+            }
+            if member == "source" {
+                if mode == .Let && args.len == 1 {
+                    let v = vm.load_ref(vm.refs[b.refs + args[0].to_u64()])?
+                    vm.err.source = match vba_cstr(v) {
+                        .Ok(s) => s,
+                        .Err(e) => return .Err(vba_fault(e)),
+                    }
+                    return .Ok(())
+                }
+                return vm.store_var(out_at, .Str(vm.err.source.clone()))
+            }
+            if member == "clear" {
+                vm.err.clear()
+                return if mode == .Get { vm.store_var(out_at, .Empty) } else { .Ok(()) }
+            }
+            return .Err(numbered_fault(438i32))
+        },
         .Instance => {},
     }
     let class = prog.classes[vm.objects[object].class.to_u64()]
