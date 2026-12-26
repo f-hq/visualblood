@@ -1,0 +1,187 @@
+/// Bounded OOXML ActiveX control name extractor for Word and Excel macro-enabled packages.
+///
+/// Scans `word/document.xml` for `<w:control w:name="...">` / `<ax:ocx name="...">` and
+/// `xl/worksheets/sheet*.xml` for `<sheetPr codeName="..."/>` + `<control name="..."/>`,
+/// attaching discovered names to the matching document module's `controls`. Missing or
+/// unusual XML parts are skipped without failing extraction of the VBA project.
+namespace ovba
+
+priv const MAX_ACTIVEX_CONTROLS: u64 = 1_024
+priv const MAX_ACTIVEX_XML_BYTES: u64 = 4_194_304
+priv const MAX_WORKSHEET_PARTS: u64 = 256
+
+priv fn bytes_eq_ascii(bytes: [u8], text: str) -> bool {
+    if bytes.len != text.len() {
+        return false
+    }
+    for i in 0..bytes.len {
+        if bytes[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn control_name_attr(token: xml.Token, buf: [u8]) -> str {
+    if token.attr(buf, "name") is .Some(a) {
+        a.value(buf)
+    } else {
+        ""
+    }
+}
+
+priv fn append_unique_controls(mut module: ExtractedModule, names: [str]) {
+    let seen = Set.new<str>()
+    for existing in module.controls {
+        let _ = seen.insert(fold_name(existing.name))
+    }
+    for name in names {
+        if module.controls.len() >= MAX_ACTIVEX_CONTROLS {
+            break
+        }
+        let trimmed = name.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if seen.insert(fold_name(trimmed)) {
+            module.controls.push(FormControl { name: trimmed.clone(), class_name: "Control" })
+        }
+    }
+}
+
+priv fn attach_controls_to_doc(mut project: ExtractedProject, doc_name: str, names: [str]) {
+    if names.is_empty() {
+        return
+    }
+    let want = fold_name(doc_name)
+    for i in 0..project.modules.len() {
+        if project.modules[i].kind == .Document && fold_name(project.modules[i].name) == want {
+            append_unique_controls(mut project.modules[i], names)
+            return
+        }
+    }
+}
+
+/// Extracts ActiveX control names from a Word `document.xml` byte slice.
+priv fn scan_word_activex_controls(part: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let scanner = xml.Scanner.new()
+    let ok = try {
+        scanner.try_push(part)?
+        scanner.finish()
+        loop {
+            match scanner.next()? {
+                .Token { token } => {
+                    if !(token.kind is .StartTag | .EmptyTag) {
+                        continue
+                    }
+                    let buf = scanner.buffer()
+                    let local = token.local(buf)
+                    if bytes_eq_ascii(local, "control") || bytes_eq_ascii(local, "ocx") {
+                        let name = control_name_attr(token, buf)
+                        let trimmed = name.trim()
+                        if !trimmed.is_empty() && out.len() < MAX_ACTIVEX_CONTROLS && seen.insert(fold_name(trimmed)) {
+                            out.push(trimmed.clone())
+                        }
+                    }
+                },
+                .NeedMore | .Eof => break,
+            }
+        }
+        true
+    }
+    if ok is .Ok(_) { out } else { [] }
+}
+
+/// Extracts `(codeName, control_names)` from an Excel `sheet*.xml` byte slice.
+priv fn scan_excel_sheet_controls(part: [u8]) -> (str, Vec<str>) {
+    let code_name = ""
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let scanner = xml.Scanner.new()
+    let ok = try {
+        scanner.try_push(part)?
+        scanner.finish()
+        loop {
+            match scanner.next()? {
+                .Token { token } => {
+                    if !(token.kind is .StartTag | .EmptyTag) {
+                        continue
+                    }
+                    let buf = scanner.buffer()
+                    let local = token.local(buf)
+                    if bytes_eq_ascii(local, "sheetPr") && code_name.is_empty() {
+                        if token.attr(buf, "codeName") is .Some(a) {
+                            code_name = a.value(buf)
+                        }
+                    } else if bytes_eq_ascii(local, "control") {
+                        let name = control_name_attr(token, buf)
+                        let trimmed = name.trim()
+                        if !trimmed.is_empty() && out.len() < MAX_ACTIVEX_CONTROLS && seen.insert(fold_name(trimmed)) {
+                            out.push(trimmed.clone())
+                        }
+                    }
+                },
+                .NeedMore | .Eof => break,
+            }
+        }
+        true
+    }
+    if ok is .Ok(_) { (code_name, out) } else { ("", []) }
+}
+
+/// Reads an optional OOXML XML part within both `MAX_ACTIVEX_XML_BYTES` and `budget`.
+priv fn read_optional_xml(archive: zip.Archive, path: str, mut budget: Budget) -> Option<Vec<u8>> {
+    let cap = std.num.min(budget.expanded_left, MAX_ACTIVEX_XML_BYTES)
+    if cap == 0 {
+        return .None
+    }
+    let options = zip_options(budget.limits)
+    options.max_entry_bytes = cap
+    options.max_inflate_bytes = cap
+    let part = try archive.bytes(path, options)
+    match part {
+        .Ok(bytes) => {
+            budget.expanded_left = budget.expanded_left - bytes.len()
+            .Some(move bytes)
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn is_excel_sheet_part(path: str) -> bool {
+    let folded = fold_name(path)
+    folded.starts_with("XL/WORKSHEETS/SHEET") && folded.ends_with(".XML")
+}
+
+/// Attaches OOXML ActiveX control names from Word `document.xml` or Excel `sheet*.xml`
+/// parts onto the matching document modules of `project`.
+priv fn attach_ooxml_activex_controls(archive: zip.Archive, main_part: str, mut project: ExtractedProject, mut budget: Budget) {
+    let main_folded = fold_name(main_part)
+    if main_folded.starts_with("WORD/") {
+        if read_optional_xml(archive, main_part, mut budget) is .Some(doc_xml) {
+            let names = scan_word_activex_controls(doc_xml.view_of())
+            attach_controls_to_doc(mut project, "ThisDocument", names.view_of())
+        }
+        return
+    }
+    if main_folded.starts_with("XL/") {
+        let sheets: Vec<str> = []
+        for entry in archive.entries() {
+            if is_excel_sheet_part(entry.path) && sheets.len() < MAX_WORKSHEET_PARTS {
+                sheets.push(entry.path.clone())
+            }
+        }
+        sheets.sort()
+        for sheet_path in sheets {
+            if read_optional_xml(archive, sheet_path, mut budget) is .Some(sheet_xml) {
+                let (code_name, names) = scan_excel_sheet_controls(sheet_xml.view_of())
+                if !names.is_empty() {
+                    let target = if code_name.is_empty() { "Sheet1" } else { code_name }
+                    attach_controls_to_doc(mut project, target, names.view_of())
+                }
+            }
+        }
+    }
+}
