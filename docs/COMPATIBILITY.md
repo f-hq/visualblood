@@ -2,7 +2,7 @@
 
 ## TL;DR
 
-Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 187 test cases and 12 VBA quirk probes it gives the same results as Microsoft Excel, on 29 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
+Visual Blood runs a part of VBA 7.1, VBA 6, Visual Basic 6 and VBScript. On 193 test cases and 12 VBA quirk probes it gives the same results as Microsoft Excel, on 29 scripts the same as Microsoft's `cscript.exe`, and on 34 of 35 editing scenarios the same as Microsoft Word.
 Those results cover 64-bit VBA 7.1 and VBScript only. For 32-bit VBA, VBA 6 and VB6 no Microsoft product was at hand, so their rules follow the documentation.
 A real macro often uses something that is missing. It then stops before it runs, with exit code 6 and the name of the feature. The engine knows [every name of the VBA library](#names-of-the-library), also those that it cannot run.
 
@@ -21,7 +21,7 @@ A measured feature matches in the cases that were tried. Other uses of it can st
 
 | Reference | Version | Recorded results |
 |---|---|---|
-| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [187 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 VBA quirk probes](../tests/probes/observations/vba71-win64-excel-en-SG.json), [letters](../tests/fixtures/letters/pairs.json) |
+| Microsoft Excel, 64 bits | 16.0.20729.20116, VBA 7.01.1164 | [193 cases](../tests/conformance/observations/vba71-win64-excel-en-SG.json), [12 VBA quirk probes](../tests/probes/observations/vba71-win64-excel-en-SG.json), [letters](../tests/fixtures/letters/pairs.json) |
 | Windows Script Host, 64 bits | VBScript 10.0.26100.8457 | [29 scripts](../tests/conformance/observations/vbscript-win64-en-SG.json) |
 | Microsoft Word, 64 bits | 16.0.20729.20116 | [35 scenarios](../tests/host/observations/word-win64-en-SG.json) |
 
@@ -51,7 +51,7 @@ One engine runs all dialects. `--dialect` and `--target` select the profile. The
 | `#If`, `LongLong`, `LongPtr` and its size | Measured, 2 | Prediction only | Prediction only | Prediction only | Not in the language |
 | `Byte`, `Currency`, `Date`, `Enum`, `Type` (UDT), `Option Compare`, `Then:` | Measured, 18 cases | Prediction only | Prediction only | Prediction only | Measured for `Byte`, `Currency`, `Date` |
 | `Implements`, default class instances (`VB_PredeclaredId = True`), `ParamArray`, `Option Private Module`, `Mid` / `Mid$` statement, type-declaration suffixes, named arguments on library functions, UserForm and `ThisDocument` predeclared class loading | Measured, 16 cases | Prediction only | Prediction only | Prediction only | Measured (3 scripts) |
-| `TimeValue`, `DateValue`, fixed-length `String * N`, standard `Vb*` enums, `End`, `Stop`, `GoSub`, `DoEvents`, `Beep`, `ErrObject`, `WordBasic.[...]`, comment line continuation, iterative `ElseIf` | Measured (187-case suite) | Prediction only | Prediction only | Prediction only | Prediction only |
+| `TimeValue`, `DateValue`, fixed-length `String * N`, standard `Vb*` enums, `End`, `Stop`, `GoSub`, `DoEvents`, `Beep`, `ErrObject`, `WordBasic.[...]`, comment line continuation, iterative `ElseIf`, `Friend`, `MonthName`, `WeekdayName`, `FormatNumber`/`Currency`/`Percent`/`DateTime`, `Choose`, `Switch`, `Len(udt)`, `Err.LastDllError` | Measured (193-case suite) | Prediction only | Prediction only | Prediction only | Prediction only |
 | `Declare` | Prediction only. The call is denied | The same | The same | The same | Not in the language |
 | `GoTo` and line labels | Prediction only | Prediction only | Prediction only | Prediction only | Not in the language |
 | Code outside of procedures, `WScript.Echo` | Not in the language | Not in the language | Not in the language | Not in the language | Measured |
