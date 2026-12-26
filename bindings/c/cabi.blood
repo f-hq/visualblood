@@ -1578,6 +1578,51 @@ priv fn call_hosted(
     }
 }
 
+priv fn raise_hosted_event(
+    mut session: engine.Session,
+    host: CHostState,
+    source: engine.HostHandle,
+    event_name: str,
+    move args: Vec<engine.HostValue>,
+    session_box: u64,
+) -> engine.EventResult needs { CMemory, CHostCalls, std.Unsafe } {
+    let state = match session.begin_host_event(source, event_name, move args) {
+        .Ok(st) => move st,
+        .Err(done) => return done,
+    }
+    loop {
+        if take_session_cancelled(session_box) {
+            session.cancel()
+        }
+        match session.step_host_call() {
+            .Request { request, freed } => {
+                for h in freed {
+                    tracker_remove(host.tracker_ptr, h)
+                    release_c_handle(host, h)
+                }
+                if take_session_cancelled(session_box) {
+                    session.cancel()
+                }
+                let reply = answer_c_request(host, move request)
+                session.supply_host_reply(move reply)
+            },
+            .Finished { outcome, freed, .. } => {
+                for h in freed {
+                    tracker_remove(host.tracker_ptr, h)
+                    release_c_handle(host, h)
+                }
+                session.reset_cancel()
+                match session.next_host_event(move state, move outcome) {
+                    .Ok(next_st) => {
+                        state = move next_st
+                    },
+                    .Err(done) => return done,
+                }
+            },
+        }
+    }
+}
+
 priv fn load_type_libraries(mask: u32) -> Vec<engine.TypeLibrary> {
     let out: Vec<engine.TypeLibrary> = []
     if (mask & TYPELIB_WORD) != 0u32 {
@@ -2562,10 +2607,12 @@ pub fn vb_session_raise_event(
                         set_session_state(s.raw(), SESSION_IDLE)
                         return publish(r)
                     }
-                    if live.host is .Some(hs) {
+                    let ev = if live.host is .Some(hs) {
                         ensure_c_doc_hosts(mut live, hs)
+                        raise_hosted_event(mut live.session, hs, from_c_handle(source), ev_name, move decoded, s.raw())
+                    } else {
+                        live.session.raise_event(from_c_handle(source), ev_name, move decoded)
                     }
-                    let ev = live.session.raise_event(from_c_handle(source), ev_name, move decoded)
                     let report = report_of(move ev.outcome)
                     report.event_args = move ev.updated_args
                     std.hot.box_put<LiveSession>(sref.live_box, move live)
