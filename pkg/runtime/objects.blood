@@ -47,6 +47,10 @@ struct Object {
     items: CollectionData,
     cursor: Enumerator,
     handle: HostHandle,
+    /// True when an `.Instance` carries an underlying host object handle (unified document identity).
+    has_host: bool = false,
+    /// True when this object owns its `handle` and must release it on free/drain.
+    owns_handle: bool = false,
 }
 
 /// An object without fields and without references.
@@ -66,6 +70,8 @@ fn Object.new(class: u16, kind: ObjectKind) -> Object {
         items: CollectionData.new(),
         cursor: Enumerator { source: .Ended, next: 0 },
         handle: HostHandle { session_id: 0, object_id: 0u32, generation: 0u32 },
+        has_host: false,
+        owns_handle: false,
     }
 }
 
@@ -268,6 +274,10 @@ fn Vm.free_object(mut vm: Vm, index: u64) {
             for field in vm.objects[index].event_fields.clone() {
                 let held = vm.objects[index].fields[field.to_u64()].clone()
                 vm.move_listener(index, field.to_u64(), held, .Empty)
+            }
+            if vm.objects[index].has_host && vm.objects[index].owns_handle {
+                vm.freed_handles.push(vm.objects[index].handle)
+                vm.objects[index].owns_handle = false
             }
         },
     }

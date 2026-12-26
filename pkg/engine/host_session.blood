@@ -98,12 +98,89 @@ priv fn has_name(names: [str], wanted: str) -> bool {
     false
 }
 
-/// `Session.call_entry` with a host. Handles that the program lets go of are released
-/// at the next request or at the end of the call, whatever ends it.
-pub fn HostSession.call_entry<H: Host>(mut s: HostSession<H>, entry: str, move args: Vec<VbaValue>) -> RunOutcome {
-    if s.session.begin_host_call(entry, move args) is .Err(outcome) {
-        return outcome.clone()
+/// Ensures every document/sheet/form singleton in the program has its host handle attached.
+priv fn HostSession.ensure_doc_hosts<H: Host>(mut s: HostSession<H>) {
+    let prog = s.session.program.program
+    for ci in 0..prog.classes.len() {
+        let info = prog.classes[ci]
+        if info.host_slot == NO_FIELD || info.host_root.is_empty() {
+            continue
+        }
+        let slot = info.host_slot.to_u64()
+        let already = match s.session.vm.vars[slot] {
+            .Obj(r) if !r.is_nothing() => s.session.vm.objects[r.index.to_u64()].has_host,
+            _ => false,
+        }
+        if already {
+            continue
+        }
+        if s.host.resolve_root(info.host_root) is .Ok(handle) {
+            let _ = s.session.attach_host_object(info.host_root, handle, true)
+        }
     }
+}
+
+/// Reports whether any alive listener handles `event_name` on `source`.
+pub fn HostSession.has_listener<H: Host>(mut s: HostSession<H>, source: HostHandle, event_name: str) -> bool {
+    s.ensure_doc_hosts()
+    s.session.has_listener(source, event_name)
+}
+
+/// Dispatches `event_name` on `source` across matching listeners with host handle attachment
+/// and drives any host requests made by the handlers.
+pub fn HostSession.raise_event<H: Host>(mut s: HostSession<H>, source: HostHandle, event_name: str, move args: Vec<HostValue>) -> EventResult {
+    s.ensure_doc_hosts()
+    let listeners = s.session.collect_host_listeners(source, event_name)
+    if listeners.is_empty() {
+        return EventResult {
+            outcome: .Completed { output: "", value: .None },
+            updated_args: move args,
+            handlers_run: 0,
+        }
+    }
+    if s.session.has_ended {
+        return EventResult {
+            outcome: project_failure(s.session.program.program, .PolicyStop, .Run, "VB5005", "the session has ended after an earlier stop"),
+            updated_args: move args,
+            handlers_run: 0,
+        }
+    }
+    let cell_opt = s.session.open_event_cells(args.view_of())
+    let cell_ref = match cell_opt {
+        .Ok(r) => r,
+        .Err(outcome) => return EventResult { outcome, updated_args: move args, handlers_run: 0 },
+    }
+    let cell_idx = cell_ref.index.to_u64()
+    let handlers_run: u64 = 0
+    let all_output = ""
+    let failed: Option<RunOutcome> = .None
+    for (listener_ref, proc_id) in listeners {
+        if s.session.begin_event_handler(listener_ref, proc_id, cell_ref) is .Err(outcome) {
+            failed = .Some(move outcome)
+            break
+        }
+        let outcome = s.drive_host_loop()
+        handlers_run = handlers_run + 1
+        match outcome {
+            .Completed { output, .. } => all_output.push(output),
+            .Failed { .. } => {
+                failed = .Some(move outcome)
+                break
+            },
+        }
+    }
+    let updated = s.session.close_event_cells(cell_idx)
+    match failed {
+        .Some(outcome) => EventResult { outcome, updated_args: move updated, handlers_run },
+        .None => EventResult {
+            outcome: .Completed { output: move all_output, value: .None },
+            updated_args: move updated,
+            handlers_run,
+        },
+    }
+}
+
+priv fn HostSession.drive_host_loop<H: Host>(mut s: HostSession<H>) -> RunOutcome {
     loop {
         match s.session.step_host_call() {
             .Request { request, freed } => {
@@ -121,6 +198,16 @@ pub fn HostSession.call_entry<H: Host>(mut s: HostSession<H>, entry: str, move a
             },
         }
     }
+}
+
+/// `Session.call_entry` with a host. Handles that the program lets go of are released
+/// at the next request or at the end of the call, whatever ends it.
+pub fn HostSession.call_entry<H: Host>(mut s: HostSession<H>, entry: str, move args: Vec<VbaValue>) -> RunOutcome {
+    s.ensure_doc_hosts()
+    if s.session.begin_host_call(entry, move args) is .Err(outcome) {
+        return outcome.clone()
+    }
+    s.drive_host_loop()
 }
 
 /// Asks the host for what the VM waits for.

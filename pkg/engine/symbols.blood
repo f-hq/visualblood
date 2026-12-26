@@ -46,6 +46,8 @@ struct ModuleScope {
     controls: Vec<str> = [],
     /// True for an empty document/sheet module bound directly as a host root.
     is_empty_document: bool = false,
+    /// Host COM type name for document/sheet/form modules (e.g. `"Word.Document"`).
+    host_type: str = "",
 }
 
 struct EnumTable {
@@ -710,12 +712,12 @@ priv fn Compiler.add_module_var(mut c: Compiler, m: Module, v: ModuleVar) {
     let .Some(variable) = c.module_variable(m, d, ty, class) else { return }
     if v.with_events && variable.place is .Field { field } {
         let is_typelib_obj = class == NO_CLASS && c.profile.resolve_typelib_type(d.ty.class_name) is .Some(.Object)
-        if !is_typelib_obj {
-            if class.to_u64() >= c.class_modules.len() || class == c.class || modules_events(c, class) == 0 {
-                c.invalid("VB2136", "'${d.name}' needs another class with events", d.span)
-            } else {
-                c.classes[c.class.to_u64()].event_fields.push(field)
-            }
+        if is_typelib_obj {
+            c.classes[c.class.to_u64()].event_fields.push(field)
+        } else if class.to_u64() >= c.class_modules.len() || class == c.class || modules_events(c, class) == 0 {
+            c.invalid("VB2136", "'${d.name}' needs another class with events", d.span)
+        } else {
+            c.classes[c.class.to_u64()].event_fields.push(field)
         }
     }
     c.add_symbol(d.name, v.is_public, .Var { var: variable }, "VB2104", "declaration of variable", d.span)
@@ -766,19 +768,78 @@ priv fn Compiler.add_events(mut c: Compiler, m: Module) {
     }
 }
 
-/// Finds the procedures `variable_Event` of the current class.
+/// Bare type name after the last `.` (e.g. `"Document"` from `"Word.Document"`).
+priv fn bare_host_type_prefix(host_type: str) -> str {
+    let dot: Option<u64> = .None
+    for i in 0..host_type.len() {
+        if host_type.byte(i) == 0x2Eu8 {
+            dot = .Some(i)
+        }
+    }
+    if dot is .Some(at) && at + 1 < host_type.len() {
+        return ascii_lower(host_type[at + 1..host_type.len()].clone())
+    }
+    ascii_lower(host_type)
+}
+
+/// Finds the procedures `variable_Event` (and `<host_prefix>_Event`) of the current class.
 priv fn Compiler.add_handlers(mut c: Compiler, m: Module) {
+    let scope_idx = c.module.to_u64()
+    let host_prefix = bare_host_type_prefix(c.scopes[scope_idx].host_type)
+    if !host_prefix.is_empty() {
+        let pfx = "${host_prefix}_"
+        for proc in m.procs {
+            if proc.is_function || proc.property.is_some() {
+                continue
+            }
+            let pname = ascii_lower(proc.name)
+            if pname.starts_with(pfx) && pname.len() > pfx.len() {
+                if c.scopes[scope_idx].names.lookup(pname) is .Some(handler) {
+                    if c.symbols[handler.to_u64()].kind is .Proc { proc_id } {
+                        let ev_name = proc.name[pfx.len()..proc.name.len()].clone()
+                        c.classes[c.class.to_u64()].host_handlers.push(HostEventHandler {
+                            field: NO_FIELD,
+                            event_name: move ev_name,
+                            proc_id,
+                        })
+                    }
+                }
+            }
+        }
+    }
     for v in m.vars {
         let key = ascii_lower(v.decl.name)
-        let .Some(id) = c.scopes[c.module.to_u64()].names.lookup(key) else { continue }
+        let .Some(id) = c.scopes[scope_idx].names.lookup(key) else { continue }
         let .Var { var: Variable { place: .Field { field }, class: source, .. } } = c.symbols[id.to_u64()].kind else { continue }
         if !c.classes[c.class.to_u64()].event_fields.contains(field) {
+            continue
+        }
+        if source == NO_CLASS {
+            let pfx = "${key}_"
+            for proc in m.procs {
+                if proc.is_function || proc.property.is_some() {
+                    continue
+                }
+                let pname = ascii_lower(proc.name)
+                if pname.starts_with(pfx) && pname.len() > pfx.len() {
+                    if c.scopes[scope_idx].names.lookup(pname) is .Some(handler) {
+                        if c.symbols[handler.to_u64()].kind is .Proc { proc_id } {
+                            let ev_name = proc.name[pfx.len()..proc.name.len()].clone()
+                            c.classes[c.class.to_u64()].host_handlers.push(HostEventHandler {
+                                field,
+                                event_name: move ev_name,
+                                proc_id,
+                            })
+                        }
+                    }
+                }
+            }
             continue
         }
         let from = c.class_modules[source.to_u64()].to_u64()
         for event in 0..c.scopes[from].events.len() {
             let name = "${key}_${ascii_lower(c.scopes[from].events[event].name)}"
-            let .Some(handler) = c.scopes[c.module.to_u64()].names.lookup(name) else { continue }
+            let .Some(handler) = c.scopes[scope_idx].names.lookup(name) else { continue }
             let is_match = false
             if c.symbols[handler.to_u64()].kind is .Proc { proc_id } {
                 let sig = c.sigs[proc_id.to_u64()]

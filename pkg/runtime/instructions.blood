@@ -245,6 +245,15 @@ fn Vm.is_same_object(vm: Vm, prog: Program, lhs: u16, rhs: u16) -> Result<bool, 
     let r = vm.vars[at + rhs.to_u64()].clone()
     vm.check_object(prog, l, NO_CLASS)?
     vm.check_object(prog, r, NO_CLASS)?
+    if l is .Obj(lr) && r is .Obj(rr) && !lr.is_nothing() && !rr.is_nothing() {
+        let lo = vm.objects[lr.index.to_u64()]
+        let ro = vm.objects[rr.index.to_u64()]
+        let l_has = lo.kind == .Host || lo.has_host
+        let r_has = ro.kind == .Host || ro.has_host
+        if l_has && r_has {
+            return .Ok(handles_same_object(lo.handle, ro.handle))
+        }
+    }
     .Ok(l == r)
 }
 
@@ -254,6 +263,37 @@ fn Vm.has_class(vm: Vm, prog: Program, src: u16, class: u16) -> Result<bool, Fau
 }
 
 // ---- Errors -------------------------------------------------------------
+
+/// Executes a Stage 1 `FileCall` instruction.
+/// `FreeFile`, `Reset`, and bare `Close` succeed without OS access; every other
+/// file/OS operation stops with uncatchable `VB4001`.
+fn Vm.exec_file_call(mut vm: Vm, op: FileOp, dst: u16, args: [u16]) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    match op {
+        .FreeFile => {
+            let range: i32 = if args.len == 0 {
+                0i32
+            } else if args.len == 1 {
+                match vba_clng(vm.vars[b.vars + args[0].to_u64()].clone()) {
+                    .Ok(n) => n,
+                    .Err(e) => return .Err(vba_fault(e)),
+                }
+            } else {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            if range == 0i32 {
+                return vm.store_var(b.vars + dst.to_u64(), .Long(1i32))
+            }
+            if range == 1i32 {
+                return vm.store_var(b.vars + dst.to_u64(), .Long(256i32))
+            }
+            .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+        },
+        .Reset => .Ok(()),
+        .Close if args.len == 0 => .Ok(()),
+        _ => .Err(.Stop { kind: .PolicyStop, code: "VB4001", message: "file/OS access is denied by sandbox" }),
+    }
+}
 
 /// The error that `Err.Raise` asks for. As in Excel, what the call leaves out keeps the
 /// value that `Err` still has.

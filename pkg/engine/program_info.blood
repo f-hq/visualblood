@@ -1,0 +1,198 @@
+/// Derived summary of a verified program's capabilities, event handlers, and entry macros.
+///
+/// Computed in a single pass directly from `VerifiedProgram` and never stored inside the
+/// compiled artifact. Runtime policy remains authoritative.
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub enum CapabilityKind {
+    Clock,
+    Dialogs,
+    FileSystem,
+    Process,
+    Environment,
+    Settings,
+    ComActivation,
+    NativeCode,
+}
+
+/// First observed use of a capability (or distinct detail) inside a compiled program.
+@derive(Eq, Show)
+pub struct CapabilityUse {
+    pub kind: CapabilityKind,
+    pub module: str,
+    pub line: u32,
+    pub detail: str,
+}
+
+/// Event handler declared on a class, document, sheet, or form module.
+@derive(Eq, Show)
+pub struct EventHandlerInfo {
+    pub module: str,
+    pub source: str,
+    pub event: str,
+    pub proc_name: str,
+}
+
+/// Public parameterless entry `Sub` exposed by a standard or document module.
+@derive(Eq, Show)
+pub struct MacroInfo {
+    pub module: str,
+    pub name: str,
+}
+
+/// Derived metadata computed from a `VerifiedProgram`.
+@derive(Eq, Show)
+pub struct ProgramInfo {
+    pub capabilities: Vec<CapabilityUse>,
+    pub handlers: Vec<EventHandlerInfo>,
+    pub macros: Vec<MacroInfo>,
+}
+
+priv fn file_op_capability(op: FileOp) -> CapabilityKind {
+    match op {
+        .Shell | .SendKeys | .AppActivate | .MacScript => .Process,
+        .Environ => .Environment,
+        .GetSetting | .SaveSetting | .DeleteSetting | .GetAllSettings => .Settings,
+        .GetObject => .ComActivation,
+        _ => .FileSystem,
+    }
+}
+
+priv fn vba_member_capability(member: str) -> Option<CapabilityKind> {
+    let key = ascii_lower(member)
+    match key {
+        "date" | "date$" | "now" | "time" | "time$" | "timer" => .Some(.Clock),
+        "msgbox" | "inputbox" | "load" | "unload" | "userforms" | "loadpicture" => .Some(.Dialogs),
+        _ => .None,
+    }
+}
+
+priv fn record_capability(
+    mut caps: Vec<CapabilityUse>,
+    prog: Program,
+    mod_idx: u64,
+    kind: CapabilityKind,
+    line: u32,
+    detail: str,
+) {
+    for existing in caps {
+        if existing.kind == kind && ascii_eq_ignore_case(existing.detail, detail) {
+            return
+        }
+    }
+    let module = if mod_idx < prog.modules.len() { prog.modules[mod_idx].name.clone() } else { prog.module_name.clone() }
+    caps.push(CapabilityUse {
+        kind,
+        module,
+        line,
+        detail: detail.clone(),
+    })
+}
+
+/// Computes derived capabilities, event handlers, and entry macros in one pass over `vp`.
+pub fn program_info(vp: VerifiedProgram) -> ProgramInfo {
+    let prog = vp.program
+    let caps: Vec<CapabilityUse> = []
+    let handlers: Vec<EventHandlerInfo> = []
+    let macros: Vec<MacroInfo> = []
+
+    let macro_entries: Vec<(u64, str)> = []
+
+    for proc in prog.procs {
+        let mod_idx = proc.module.to_u64()
+        let mod_is_class = mod_idx < prog.modules.len() && prog.modules[mod_idx].is_class
+
+        if proc.is_public && !mod_is_class && proc.class == NO_CLASS && proc.param_kinds.is_empty() && proc.return_kind == .Void {
+            macro_entries.push((mod_idx, proc.name.clone()))
+        }
+
+        // Track literal string constants and VBA-root object registers linearly inside each proc.
+        let str_regs: Vec<(u16, str)> = []
+        let vba_regs: Vec<u16> = []
+        for i in 0..proc.code.len() {
+            let line = if i < proc.stmt_lines.len() { proc.stmt_lines[i] } else { 1u32 }
+            match proc.code[i] {
+                .ConstStr { dst, const_id } => {
+                    let s = if const_id.to_u64() < prog.string_consts.len() { prog.string_consts[const_id.to_u64()].clone() } else { "" }
+                    set_str_reg(mut str_regs, dst, move s)
+                },
+                .CreateObject { dst, prog_id, .. } => {
+                    let pid = lookup_str_reg(str_regs.view_of(), prog_id)
+                    if ascii_eq_ignore_case(pid, "vba") {
+                        if !vba_regs.contains(dst) {
+                            vba_regs.push(dst)
+                        }
+                    } else {
+                        let detail = if pid.is_empty() { "CreateObject" } else { pid }
+                        record_capability(mut caps, prog, mod_idx, .ComActivation, line, detail)
+                    }
+                },
+                .CallMember { obj, name, .. } => {
+                    if vba_regs.contains(obj) && name != DEFAULT_NAME && name.to_u64() < prog.member_names.len() {
+                        let mname = prog.member_names[name.to_u64()]
+                        if vba_member_capability(mname) is .Some(kind) {
+                            record_capability(mut caps, prog, mod_idx, kind, line, "VBA.$mname")
+                        }
+                    }
+                },
+                .FileCall { op, .. } => {
+                    record_capability(mut caps, prog, mod_idx, file_op_capability(op), line, file_op_name(op))
+                },
+                .DenyNative { name } => {
+                    let detail = if name.to_u64() < prog.string_consts.len() { prog.string_consts[name.to_u64()].clone() } else { "Declare" }
+                    record_capability(mut caps, prog, mod_idx, .NativeCode, line, detail)
+                },
+                _ => {},
+            }
+        }
+    }
+
+    for class in prog.classes {
+        for h in class.handlers {
+            let source = if h.source.to_u64() < prog.classes.len() { prog.classes[h.source.to_u64()].name.clone() } else { "" }
+            let ev_name = if h.source.to_u64() < prog.classes.len() && h.event.to_u64() < prog.classes[h.source.to_u64()].events.len() {
+                prog.classes[h.source.to_u64()].events[h.event.to_u64()].name.clone()
+            } else {
+                ""
+            }
+            let proc_name = if h.proc_id.to_u64() < prog.procs.len() { prog.procs[h.proc_id.to_u64()].name.clone() } else { "" }
+            handlers.push(EventHandlerInfo { module: class.name.clone(), source, event: ev_name, proc_name })
+        }
+        for hh in class.host_handlers {
+            let proc_name = if hh.proc_id.to_u64() < prog.procs.len() { prog.procs[hh.proc_id.to_u64()].name.clone() } else { "" }
+            let source = if hh.field == NO_FIELD {
+                if class.host_type.is_empty() { class.name.clone() } else { class.host_type.clone() }
+            } else {
+                "WithEvents"
+            }
+            handlers.push(EventHandlerInfo { module: class.name.clone(), source, event: hh.event_name.clone(), proc_name })
+        }
+    }
+
+    for (mod_idx, name) in move macro_entries {
+        let module = if mod_idx < prog.modules.len() { prog.modules[mod_idx].name.clone() } else { prog.module_name.clone() }
+        macros.push(MacroInfo { module, name: move name })
+    }
+
+    ProgramInfo { capabilities: move caps, handlers: move handlers, macros: move macros }
+}
+
+priv fn set_str_reg(mut regs: Vec<(u16, str)>, reg: u16, move val: str) {
+    for i in 0..regs.len() {
+        if regs[i].0 == reg {
+            regs[i] = (reg, move val)
+            return
+        }
+    }
+    regs.push((reg, move val))
+}
+
+priv fn lookup_str_reg(regs: [(u16, str)], reg: u16) -> str {
+    for i in 0..regs.len {
+        if regs[i].0 == reg {
+            return regs[i].1.clone()
+        }
+    }
+    ""
+}

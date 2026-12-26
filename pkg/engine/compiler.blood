@@ -1068,6 +1068,13 @@ fn Compiler.bind_name(mut c: Compiler, m: Module, name: str, want: Option<Value>
     if key == "err" {
         return .Some(c.bind_err_field(.Number, want))
     }
+    if !c.is_script {
+        if key == "freefile" || key == "curdir" || key == "curdir$" || key == "dir" || key == "dir$" {
+            if find_file_function(key) is .Some(op) {
+                return .Some(c.bind_file_op(m, op, [], want, span))
+            }
+        }
+    }
     if c.is_host_root(key) {
         return .Some(c.bind_host_root(name))
     }
@@ -1108,6 +1115,11 @@ fn Compiler.bind_call_expr(
         return c.bind_element(m, v, name, args, want, span)
     }
     let key = ascii_lower(name)
+    if !c.is_script && !c.is_procedure(key) {
+        if find_file_function(key) is .Some(op) {
+            return .Some(c.bind_file_op(m, op, args, want, span))
+        }
+    }
     if !c.is_procedure(key) {
         if c.library_name(key) is .Some(target) {
             if target is .HostCall { id: .UserForms } && args.len > 0 {
@@ -1775,6 +1787,9 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
                 let _ = c.truth(c.plain(m, expr, v, .Operand), .None)
             }
         },
+        .FileStmt { op, args } => {
+            let _ = c.bind_file_op(m, op, args.view_of(), .None, span)
+        },
         .If { arms, else_body } => c.bind_if(m, arms.view_of(), else_body.view_of()),
         .For { var_name, from, to, step, body, end_line } => {
             c.bind_for(m, var_name, from, to, step, body.view_of(), end_line, span)
@@ -2159,8 +2174,43 @@ priv fn Compiler.bind_mid_assign(
     }
 }
 
+fn Compiler.bind_file_op(mut c: Compiler, m: Module, op: FileOp, args: [u32], want: Option<Value>, span: Span) -> Value {
+    let regs: Vec<u16> = []
+    for arg in args {
+        if m.exprs[arg.to_u64()].kind is .Missing {
+            continue
+        }
+        let inner = match m.exprs[arg.to_u64()].kind {
+            .NamedArg { value, .. } => value,
+            _ => arg,
+        }
+        if c.bind_expr(m, inner, .None) is .Some(v) {
+            let plain = c.plain(m, inner, v, .Operand)
+            regs.push(c.convert(plain, .Variant, .None).reg)
+        }
+    }
+    if regs.len() > 255 {
+        c.report(.PolicyStop, "VB0005", "file/OS call has too many arguments", span)
+        return Value { ty: .Variant, reg: c.temp(.Var) }
+    }
+    let arg_start = c.call_arg_regs.len().to_u32()
+    let arg_count = regs.len().to_u8()
+    for r in regs {
+        c.call_arg_regs.push(r)
+    }
+    let dst = c.dest(.Var, want)
+    c.emit(.FileCall { op, dst, arg_start, arg_count })
+    Value { ty: .Variant, reg: dst }
+}
+
 fn Compiler.bind_call_stmt(mut c: Compiler, m: Module, name: str, args: [u32], span: Span) {
     let key = ascii_lower(name)
+    if !c.is_script && c.indexed_variable(name).is_none() && !c.is_procedure(key) {
+        if find_file_function(key) is .Some(op) {
+            let _ = c.bind_file_op(m, op, args, .None, span)
+            return
+        }
+    }
     if c.indexed_variable(name).is_none() && !c.is_procedure(key) && c.is_host_root(key) {
         let owner = c.bind_host_root(name)
         if args.len > 0 {
@@ -2992,6 +3042,7 @@ pub struct ProjectModule {
     pub is_document: bool = false,
     pub is_empty_document: bool = false,
     pub controls: Vec<str> = [],
+    pub host_type: str = "",
 }
 
 priv fn new_compiler() -> Compiler {
@@ -3126,6 +3177,8 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
                 members: [],
                 initialize: .None,
                 terminate: .None,
+                host_type: info.host_type.clone(),
+                host_root: if info.is_document || info.is_form { info.name.clone() } else { "" },
             })
         }
         c.scopes.push(ModuleScope {
@@ -3143,6 +3196,7 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
             is_form: info.is_form,
             is_document: info.is_document,
             controls: info.controls.clone(),
+            host_type: info.host_type.clone(),
         })
         c.has_objects = c.has_objects || modules[i].uses_objects
         c.select_module(i.to_u32())
@@ -3177,11 +3231,24 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
             }
         }
     }
+    // Record global singleton slots for all document/sheet/form predeclared classes.
+    for i in 0..infos.len {
+        if infos[i].is_empty_document || (!infos[i].is_document && !infos[i].is_form) {
+            continue
+        }
+        let doc_class = c.scopes[i].class
+        if doc_class != NO_CLASS && c.predeclared.lookup(ascii_lower(infos[i].name)) is .Some(pre) {
+            if pre.place is .Global { slot } {
+                c.classes[doc_class.to_u64()].host_slot = slot
+            }
+        }
+    }
     // Emit document-module entry thunks after all real procedures so `c.sigs[proc_id]` stays 1:1.
     for (mod_idx, real_id, proc_name, proc_line) in doc_thunks {
         let doc_class = c.scopes[mod_idx.to_u64()].class
         if doc_class != NO_CLASS && c.predeclared.lookup(ascii_lower(infos[mod_idx.to_u64()].name)) is .Some(pre) {
             if pre.place is .Global { slot } {
+                c.classes[doc_class.to_u64()].host_slot = slot
                 let thunk_code: Vec<Instr> = [
                     .LoadGlobal { dst: 0u16, slot, ty: .Object },
                     .IsNothing { dst: 0u16, src: 0u16 },
@@ -3227,7 +3294,12 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
     }
     let module_infos: Vec<ModuleInfo> = []
     for info in infos {
-        module_infos.push(ModuleInfo { name: info.name.clone(), label: info.label.clone(), is_class: info.is_class && !info.is_document })
+        module_infos.push(ModuleInfo {
+            name: info.name.clone(),
+            label: info.label.clone(),
+            is_class: info.is_class && !info.is_document,
+            host_type: info.host_type.clone(),
+        })
     }
     let globals = ProcCode {
         name: "module",

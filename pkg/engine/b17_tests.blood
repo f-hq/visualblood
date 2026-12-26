@@ -1,0 +1,197 @@
+/// Tests for Lane B17: lexer `#` date-vs-file-number, Stage 1 FileCall deny-only ops,
+/// derived `ProgramInfo`, unified document-module host identity, and `Session.raise_event`.
+namespace engine
+
+priv fn b17_outcome(src: str) -> str {
+    let .Ok(vp) = compile_buffer("b17.bas", std.bytes.of_str(src), Profile.default(), Limits.default()) else {
+        return "compile_err"
+    }
+    match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => output,
+        .Failed { diagnostics } => if diagnostics.is_empty() { "fail" } else { "${diagnostics[0].kind} ${diagnostics[0].code}" },
+    }
+}
+
+priv fn b17_compile_ok(src: str) -> bool {
+    compile_buffer("b17.bas", std.bytes.of_str(src), Profile.default(), Limits.default()) is .Ok(_)
+}
+
+test "b17: lexer distinguishes VBA date literals from file-number hash tokens" {
+    let cases: [str] = [
+        "Close #1, #2",
+        "Write #1, 5#",
+        "Write #1, #1/2/2020#",
+        "Print #f, x#",
+    ]
+    for line in cases {
+        let lex = lex_source(0u32, "hash.bas", line)
+        assert lex.diagnostics.is_empty()
+        assert lex.tokens[1].kind == .Hash
+    }
+    let w = lex_source(0u32, "hash.bas", "Write #1, #1/2/2020#")
+    assert w.tokens[1].kind == .Hash
+    assert w.tokens[4].kind == .DateLit
+    assert w.tokens[4].lexeme == "#1/2/2020#"
+}
+
+test "b17: Stage 1 file and OS statements compile while soft keywords remain valid variables" {
+    let src = "Sub Main()\n  Dim Output, Read, Random, Binary, Append, Access, Name, Line, s, n, b\n  Output = 1: Read = 2: Random = 3: Binary = 4: Append = 5: Access = 6: Name = 7: Line = 8\n  Open \"a.txt\" For Input Access Read Shared As #1 Len = 128\n  Open \"b.txt\" For Output Access Write Lock Read Write As #2\n  Open \"c.txt\" For Append As #3\n  Open \"d.txt\" For Binary As #4\n  Open \"e.txt\" For Random As #5\n  Print #1, \"hi\"; Tab(4); Spc(2); Output\n  Write #2, 5#, #1/2/2020#\n  Input #1, s, n\n  Line Input #1, s\n  Get #4, 1, b\n  Put #4, 1, b\n  Seek #4, 1\n  Width #1, 80\n  Lock #4, 1 To 10\n  Unlock #4, 1 To 10\n  Close #1, #2\n  Name \"a\" As \"b\"\n  Kill \"a\"\n  MkDir \"d\"\n  RmDir \"d\"\n  ChDir \"d\"\n  ChDrive \"C\"\n  FileCopy \"a\", \"b\"\n  SetAttr \"a\", 0\n  SaveSetting \"app\", \"sec\", \"k\", \"v\"\n  DeleteSetting \"app\", \"sec\", \"k\"\n  SendKeys \"x\"\n  AppActivate \"t\"\n  s = EOF(1): s = LOF(1): s = Loc(1): s = Seek(1): s = FileLen(\"a\"): s = FileDateTime(\"a\")\n  s = FileAttr(1, 1): s = GetAttr(\"a\"): s = CurDir(): s = CurDir$(\"C\"): s = Dir(\"*\"): s = Dir$()\n  s = Shell(\"cmd\", 1): s = Environ(\"PATH\"): s = Environ$(\"PATH\"): s = GetSetting(\"a\", \"s\", \"k\", \"d\")\n  s = GetAllSettings(\"a\", \"s\"): s = GetObject(\"\", \"X.Y\"): s = MacScript(\"1\")\n  Reset\n  Close\nEnd Sub\n"
+    assert b17_compile_ok(src)
+}
+
+test "b17: Stage 1 runtime allows FreeFile/Reset/bare Close and denies all other FileCall ops with VB4001" {
+    assert b17_outcome("Sub Main()\n  Debug.Print FreeFile & \",\" & FreeFile(0) & \",\" & FreeFile(1)\n  Reset\n  Close\nEnd Sub\n") == "1,1,256\n"
+    assert b17_outcome("Sub Main()\n  On Error Resume Next\n  Dim x\n  x = FreeFile(2)\n  Debug.Print Err.Number\nEnd Sub\n") == "5\n"
+    let denied: [str] = [
+        "Open \"a.txt\" For Input As #1",
+        "Close #1",
+        "Kill \"a.txt\"",
+        "Shell \"cmd.exe\", 1",
+        "Dim x: x = Dir$(\"*\")",
+        "Dim x: x = Environ$(\"PATH\")",
+        "Dim x: x = GetObject(\"\", \"X.Y\")",
+        "SaveSetting \"a\", \"b\", \"c\", \"d\"",
+        "Line Input #1, s",
+    ]
+    for stmt in denied {
+        assert b17_outcome("Sub Main()\n  Dim s\n  On Error Resume Next\n  $stmt\n  Debug.Print \"after\"\nEnd Sub\n") == "DiagKind.PolicyStop VB4001"
+    }
+}
+
+priv fn has_cap(caps: [CapabilityUse], kind: CapabilityKind, detail: str) -> bool {
+    for c in caps {
+        if c.kind == kind && ascii_eq_ignore_case(c.detail, detail) {
+            return true
+        }
+    }
+    false
+}
+
+test "b17: ProgramInfo derives capabilities, handlers, and macros from VerifiedProgram" {
+    let src = "Public Sub MacroA()\n  Dim x\n  x = Now\n  MsgBox \"hi\"\n  Open \"a.txt\" For Input As #1\n  x = Shell(\"cmd\", 1)\n  x = Environ(\"PATH\")\n  x = GetSetting(\"a\", \"s\", \"k\", \"d\")\n  Set x = CreateObject(\"Scripting.Dictionary\")\nEnd Sub\nPrivate Sub Helper(ByVal n As Long)\nEnd Sub\n"
+    let .Ok(vp) = compile_buffer("info.bas", std.bytes.of_str(src), Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    let info = program_info(vp)
+    assert has_cap(info.capabilities.view_of(), .Clock, "VBA.Now")
+    assert has_cap(info.capabilities.view_of(), .Dialogs, "VBA.MsgBox")
+    assert has_cap(info.capabilities.view_of(), .FileSystem, "Open")
+    assert has_cap(info.capabilities.view_of(), .Process, "Shell")
+    assert has_cap(info.capabilities.view_of(), .Environment, "Environ")
+    assert has_cap(info.capabilities.view_of(), .Settings, "GetSetting")
+    assert has_cap(info.capabilities.view_of(), .ComActivation, "Scripting.Dictionary")
+    assert info.macros.len() == 1
+    assert info.macros[0].name == "MacroA"
+}
+
+// Minimal mock Word host sharing one handle between `ThisDocument` and `ActiveDocument`.
+@derive(Copy)
+priv struct B17DocHost {
+    session_id: u64,
+    doc_handle: HostHandle,
+    app_handle: HostHandle,
+    live: i32,
+    received_same_doc: bool,
+}
+
+impl Host for B17DocHost {
+    fn host_session_id(b: Self) -> u64 {
+        b.session_id
+    }
+    fn host_roots(b: Self) -> Vec<str> {
+        ["ThisDocument", "ActiveDocument", "Application"]
+    }
+    fn resolve_root(mut b: Self, name: str) -> Result<HostHandle, HostError> {
+        let key = ascii_lower(name)
+        b.live = b.live + 1
+        if key == "thisdocument" || key == "activedocument" {
+            return .Ok(b.doc_handle)
+        }
+        if key == "application" {
+            return .Ok(b.app_handle)
+        }
+        .Err(.UnknownRoot { name: name.clone() })
+    }
+    fn invoke(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, args: [HostValue]) -> Result<HostValue, HostError> {
+        let m = ascii_lower(member)
+        if handles_same_object(receiver, b.doc_handle) && m == "name" {
+            return .Ok(.Str("Spec.docm"))
+        }
+        if handles_same_object(receiver, b.app_handle) && m == "inspect" && args.len == 1 {
+            if args[0] is .Obj(h) && handles_same_object(h, b.doc_handle) {
+                b.received_same_doc = true
+                return .Ok(.Bool(true))
+            }
+            return .Ok(.Bool(false))
+        }
+        .Err(.UnknownMember { name: member.clone() })
+    }
+    fn invoke_named(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, positional: [HostValue], named: [HostNamedArg]) -> Result<HostValue, HostError> {
+        .Err(.InvalidArgs { message: "named args unused" })
+    }
+    fn release(mut b: Self, handle: HostHandle) {
+        b.live = b.live - 1
+    }
+}
+
+test "b17: unified document host identity and idle-session raise_event share ByRef cells" {
+    let word_lib = TypeLibrary.from_compact(TypeLibSpec {
+        name: "Word",
+        types: "Document,Application",
+        globals: "ActiveDocument:Document,Application:Application",
+    })
+    let profile = Profile { type_libraries: [word_lib], ..Profile.default() }
+    let doc_src = "Attribute VB_Name = \"ThisDocument\"\nAttribute VB_PredeclaredId = True\nPublic WithEvents app As Word.Application\nPublic Function Tag() As String\n  Tag = \"local-tag\"\nEnd Function\nPublic Sub Hook()\n  Set app = Application\nEnd Sub\nPublic Sub CheckIdentity()\n  Dim d As Object\n  Set d = ThisDocument\n  Debug.Print ThisDocument.Tag; \"|\"; d.Name; \"|\"; CStr(ActiveDocument Is ThisDocument); \"|\"; CStr(Application.Inspect(Me))\nEnd Sub\nPrivate Sub Document_BeforeSave(ByVal SaveAsUI As Boolean, ByRef Cancel As Boolean)\n  Debug.Print \"doc:\" & CStr(Cancel)\n  Cancel = True\nEnd Sub\nPrivate Sub app_DocumentBeforeSave(ByVal SaveAsUI As Boolean, ByRef Cancel As Boolean)\n  Debug.Print \"app:\" & CStr(Cancel)\nEnd Sub\n"
+    let mods = [
+        ModuleSource {
+            label: "ThisDocument.cls",
+            kind: .Class,
+            bytes: std.bytes.of_str(doc_src),
+            is_document: true,
+            host_type: "Word.Document",
+        },
+    ]
+    let .Ok(vp) = compile_project_for_host(mods, ["ThisDocument", "ActiveDocument", "Application"], profile, Limits.default()) else {
+        assert false
+        return
+    }
+    let info = program_info(vp)
+    assert info.handlers.len() == 2
+
+    let doc_h = HostHandle { session_id: 7, object_id: 1u32, generation: 1u32 }
+    let app_h = HostHandle { session_id: 7, object_id: 2u32, generation: 1u32 }
+    let host = B17DocHost { session_id: 7, doc_handle: doc_h, app_handle: app_h, live: 0, received_same_doc: false }
+    let .Ok(hs) = Session.open_with_host(move vp, Limits.default(), move host) else {
+        assert false
+        return
+    }
+    match hs.call_entry("ThisDocument.CheckIdentity", []) {
+        .Completed { output, .. } => assert output == "local-tag|Spec.docm|True|True\n",
+        .Failed { .. } => assert false,
+    }
+    assert hs.host.received_same_doc
+    assert hs.call_entry("ThisDocument.Hook", []) is .Completed { .. }
+    assert hs.has_listener(doc_h, "BeforeSave")
+    assert !hs.has_listener(doc_h, "NoSuchEvent")
+
+    let ev_doc = hs.raise_event(doc_h, "BeforeSave", [.Bool(false), .Bool(false)])
+    assert ev_doc.handlers_run == 1
+    assert ev_doc.updated_args.len() == 2
+    assert ev_doc.updated_args[1] == .Bool(true)
+    match ev_doc.outcome {
+        .Completed { output, .. } => assert output == "doc:False\n",
+        .Failed { .. } => assert false,
+    }
+
+    let ev_app = hs.raise_event(app_h, "DocumentBeforeSave", [.Bool(false), .Bool(false)])
+    assert ev_app.handlers_run == 1
+    match ev_app.outcome {
+        .Completed { output, .. } => assert output == "app:False\n",
+        .Failed { .. } => assert false,
+    }
+
+    let (report, done_host) = hs.close()
+    assert done_host.live == 0
+    assert report.live_objects == 0
+}

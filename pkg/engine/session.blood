@@ -98,3 +98,220 @@ pub fn Session.cancel(mut s: Session) {
 pub fn Session.reset_cancel(mut s: Session) {
     s.vm.cancelled = false
 }
+
+/// Result of dispatching a host event across matching listeners on an idle session.
+pub struct EventResult {
+    pub outcome: RunOutcome,
+    pub updated_args: Vec<HostValue>,
+    pub handlers_run: u64,
+}
+
+/// Ensures a document/sheet/form module singleton exists and carries `handle`.
+pub fn Session.attach_host_object(mut s: Session, host_root: str, handle: HostHandle, owns: bool) -> Result<(), Diagnostic> {
+    let prog = s.program.program
+    for ci in 0..prog.classes.len() {
+        let info = prog.classes[ci]
+        if info.host_slot == NO_FIELD || !ascii_eq_ignore_case(info.host_root, host_root) {
+            continue
+        }
+        let slot = info.host_slot.to_u64()
+        let obj_ref: ObjRef = match s.vm.vars[slot] {
+            .Obj(r) if !r.is_nothing() => r,
+            _ => match s.vm.new_object(prog, ci.to_u16()) {
+                .Ok(r) => {
+                    if s.vm.store_var(slot, .Obj(r)) is .Err(fault) {
+                        return .Err(s.vm.stop_diag(prog, prog.procs.len().to_u32(), 1u32, fault))
+                    }
+                    r
+                },
+                .Err(fault) => return .Err(s.vm.stop_diag(prog, prog.procs.len().to_u32(), 1u32, fault)),
+            },
+        }
+        let idx = obj_ref.index.to_u64()
+        s.vm.objects[idx].handle = handle
+        s.vm.objects[idx].has_host = true
+        s.vm.objects[idx].owns_handle = owns
+    }
+    .Ok(())
+}
+
+/// Collects `(listener_obj_ref, proc_id)` pairs matching `(source, event_name)`.
+fn Session.collect_host_listeners(s: Session, source: HostHandle, event_name: str) -> Vec<(ObjRef, u32)> {
+    let found: Vec<(ObjRef, u32)> = []
+    let prog = s.program.program
+    for i in 0..s.vm.objects.len() {
+        let obj = s.vm.objects[i]
+        if !obj.is_alive || obj.kind != .Instance || obj.is_ending {
+            continue
+        }
+        if obj.class == NO_CLASS || obj.class.to_u64() >= prog.classes.len() {
+            continue
+        }
+        let class = prog.classes[obj.class.to_u64()]
+        if class.host_handlers.is_empty() {
+            continue
+        }
+        let r = ObjRef { index: i.to_u32(), generation: obj.generation }
+        for hh in class.host_handlers {
+            if !ascii_eq_ignore_case(hh.event_name, event_name) {
+                continue
+            }
+            if hh.field == NO_FIELD {
+                if obj.has_host && handles_same_object(obj.handle, source) {
+                    found.push((r, hh.proc_id))
+                }
+            } else if hh.field.to_u64() < obj.fields.len() {
+                if obj.fields[hh.field.to_u64()] is .Obj(fr) && !fr.is_nothing() {
+                    let fobj = s.vm.objects[fr.index.to_u64()]
+                    if fobj.is_alive && (fobj.kind == .Host || fobj.has_host) && handles_same_object(fobj.handle, source) {
+                        found.push((r, hh.proc_id))
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Reports whether any alive listener handles `event_name` on `source`.
+pub fn Session.has_listener(s: Session, source: HostHandle, event_name: str) -> bool {
+    !s.collect_host_listeners(source, event_name).is_empty()
+}
+
+/// Allocates a temporary object whose fields serve as shared `ByRef` cells for an event dispatch.
+fn Session.open_event_cells(mut s: Session, args: [HostValue]) -> Result<ObjRef, RunOutcome> {
+    let prog = s.program.program
+    let cell_values: Vec<VbaValue> = Vec.with_capacity(args.len)
+    for hv in args {
+        match s.vm.host_to_vba_value(hv, 0u32) {
+            .Ok(v) => cell_values.push(move v),
+            .Err(fault) => {
+                for prev in cell_values {
+                    s.vm.release(prev)
+                }
+                return .Err(s.finish(.Err(s.vm.stop_diag(prog, prog.procs.len().to_u32(), 1u32, fault))))
+            },
+        }
+    }
+    for v in cell_values {
+        s.vm.retain(v)
+    }
+    let cell_obj = Object { fields: move cell_values, ..Object.new(NO_CLASS, .Instance) }
+    .Ok(s.vm.add_object(move cell_obj))
+}
+
+/// Opens a frame for one event handler with `ByRef` parameters bound to `cell_ref`'s fields.
+fn Session.begin_event_handler(mut s: Session, listener_ref: ObjRef, proc_id: u32, cell_ref: ObjRef) -> Result<(), RunOutcome> {
+    let prog = s.program.program
+    let linked = s.program.linked
+    let cell_idx = cell_ref.index.to_u64()
+    if s.vm.enter(prog, linked, proc_id, false, 0u16) is .Err(fault) {
+        return .Err(s.finish(.Err(s.vm.stop_diag(prog, proc_id, 1u32, fault))))
+    }
+    s.vm.frames[s.vm.top].stops_errors = true
+    let to = s.vm.frames[s.vm.top].bases
+    if s.vm.store_var(to.vars, .Obj(listener_ref)) is .Err(fault) {
+        s.vm.abandon(prog, linked)
+        return .Err(s.finish(.Err(s.vm.stop_diag(prog, proc_id, 1u32, fault))))
+    }
+    let proc = prog.procs[proc_id.to_u64()]
+    let p_to = to.after_one(.Var)
+    let max_p = std.num.min(s.vm.objects[cell_idx].fields.len(), proc.param_kinds.len() - 1)
+    for p in 0..max_p {
+        let p_ty = proc.param_types[1 + p].ty
+        if proc.param_kinds[1 + p] == .Ref {
+            let raw = s.vm.objects[cell_idx].fields[p].clone()
+            let converted = match convert_elem_value(p_ty, raw) {
+                .Ok(cv) => cv,
+                .Err(e) => {
+                    s.vm.abandon(prog, linked)
+                    return .Err(s.finish(.Err(s.vm.stop_diag(prog, proc_id, 1u32, vba_fault(e)))))
+                },
+            }
+            if s.vm.store_field(cell_idx, p, p_ty, converted) is .Err(f) {
+                s.vm.abandon(prog, linked)
+                return .Err(s.finish(.Err(s.vm.stop_diag(prog, proc_id, 1u32, f))))
+            }
+            s.vm.refs[p_to.refs] = VarRef {
+                loc: RefLocation.local(0u32, 0u32, p.to_u16()),
+                ty: p_ty,
+                object: cell_ref,
+            }
+            p_to = p_to.after_one(.Ref)
+        } else {
+            let raw = s.vm.objects[cell_idx].fields[p].clone()
+            if s.vm.write_slot(p_ty, p_to.slot(p_ty, 0u16), raw) is .Err(f) {
+                s.vm.abandon(prog, linked)
+                return .Err(s.finish(.Err(s.vm.stop_diag(prog, proc_id, 1u32, f))))
+            }
+            p_to = p_to.after_one(bank_of(p_ty))
+        }
+    }
+    .Ok(())
+}
+
+/// Reads updated cell values back to `HostValue`s and frees the temporary cell object.
+fn Session.close_event_cells(mut s: Session, cell_idx: u64) -> Vec<HostValue> {
+    let updated: Vec<HostValue> = Vec.with_capacity(s.vm.objects[cell_idx].fields.len())
+    for i in 0..s.vm.objects[cell_idx].fields.len() {
+        let v = s.vm.objects[cell_idx].fields[i].clone()
+        match s.vm.host_value(v) {
+            .Ok(hv) => updated.push(move hv),
+            .Err(_) => updated.push(.Empty),
+        }
+    }
+    s.vm.free_object(cell_idx)
+    updated
+}
+
+/// Dispatches `event_name` on `source` across matching listeners using shared `ByRef` cells.
+pub fn Session.raise_event(mut s: Session, source: HostHandle, event_name: str, move args: Vec<HostValue>) -> EventResult {
+    let listeners = s.collect_host_listeners(source, event_name)
+    if listeners.is_empty() {
+        return EventResult {
+            outcome: .Completed { output: "", value: .None },
+            updated_args: move args,
+            handlers_run: 0,
+        }
+    }
+    if s.has_ended {
+        return EventResult {
+            outcome: project_failure(s.program.program, .PolicyStop, .Run, "VB5005", "the session has ended after an earlier stop"),
+            updated_args: move args,
+            handlers_run: 0,
+        }
+    }
+    let cell_ref = match s.open_event_cells(args.view_of()) {
+        .Ok(r) => r,
+        .Err(outcome) => return EventResult { outcome, updated_args: move args, handlers_run: 0 },
+    }
+    let cell_idx = cell_ref.index.to_u64()
+    let handlers_run: u64 = 0
+    let all_output = ""
+    let failed: Option<RunOutcome> = .None
+    for (listener_ref, proc_id) in listeners {
+        if s.begin_event_handler(listener_ref, proc_id, cell_ref) is .Err(outcome) {
+            failed = .Some(move outcome)
+            break
+        }
+        let none_lent: Vec<LentText> = []
+        let outcome = s.finish(vm_run_to_end(mut s.vm, s.program, mut none_lent))
+        handlers_run = handlers_run + 1
+        match outcome {
+            .Completed { output, .. } => all_output.push(output),
+            .Failed { .. } => {
+                failed = .Some(move outcome)
+                break
+            },
+        }
+    }
+    let updated = s.close_event_cells(cell_idx)
+    match failed {
+        .Some(outcome) => EventResult { outcome, updated_args: move updated, handlers_run },
+        .None => EventResult {
+            outcome: .Completed { output: move all_output, value: .None },
+            updated_args: move updated,
+            handlers_run,
+        },
+    }
+}

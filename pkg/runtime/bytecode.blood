@@ -377,6 +377,8 @@ pub enum Instr {
     Call { proc_id: u32, arg_start: u32, arg_count: u16, has_dst: bool, dst: u16 },
     /// Stops the program, because it called code outside of it.
     DenyNative { name: u32 },
+    /// Standard VBA file or OS statement/function.
+    FileCall { op: FileOp, dst: u16, arg_start: u32, arg_count: u8 },
     PrintStr { src: u16 },
     PrintLong { src: u16 },
     PrintVar { src: u16 },
@@ -534,6 +536,151 @@ pub struct EventInfo {
     pub param_types: Vec<ParamType>,
 }
 
+/// Standard VBA file and OS operations carried by `Instr.FileCall`.
+@derive(Copy, Eq, Show)
+pub enum FileOp {
+    // File statements
+    Open,
+    Close,
+    Print,
+    Write,
+    Input,
+    LineInput,
+    Get,
+    Put,
+    SeekStmt,
+    Name,
+    Kill,
+    MkDir,
+    RmDir,
+    ChDir,
+    ChDrive,
+    FileCopy,
+    SetAttr,
+    Reset,
+    Width,
+    Lock,
+    Unlock,
+    // File and OS functions/statements
+    FreeFile,
+    Eof,
+    Lof,
+    Loc,
+    SeekFn,
+    FileLen,
+    FileDateTime,
+    FileAttr,
+    GetAttr,
+    CurDir,
+    Dir,
+    Shell,
+    Environ,
+    GetSetting,
+    SaveSetting,
+    DeleteSetting,
+    GetAllSettings,
+    GetObject,
+    SendKeys,
+    AppActivate,
+    MacScript,
+}
+
+/// Display name for a `FileOp` in diagnostics and `ProgramInfo`.
+pub fn file_op_name(op: FileOp) -> str {
+    match op {
+        .Open => "Open",
+        .Close => "Close",
+        .Print => "Print",
+        .Write => "Write",
+        .Input => "Input",
+        .LineInput => "Line Input",
+        .Get => "Get",
+        .Put => "Put",
+        .SeekStmt | .SeekFn => "Seek",
+        .Name => "Name",
+        .Kill => "Kill",
+        .MkDir => "MkDir",
+        .RmDir => "RmDir",
+        .ChDir => "ChDir",
+        .ChDrive => "ChDrive",
+        .FileCopy => "FileCopy",
+        .SetAttr => "SetAttr",
+        .Reset => "Reset",
+        .Width => "Width",
+        .Lock => "Lock",
+        .Unlock => "Unlock",
+        .FreeFile => "FreeFile",
+        .Eof => "EOF",
+        .Lof => "LOF",
+        .Loc => "Loc",
+        .FileLen => "FileLen",
+        .FileDateTime => "FileDateTime",
+        .FileAttr => "FileAttr",
+        .GetAttr => "GetAttr",
+        .CurDir => "CurDir",
+        .Dir => "Dir",
+        .Shell => "Shell",
+        .Environ => "Environ",
+        .GetSetting => "GetSetting",
+        .SaveSetting => "SaveSetting",
+        .DeleteSetting => "DeleteSetting",
+        .GetAllSettings => "GetAllSettings",
+        .GetObject => "GetObject",
+        .SendKeys => "SendKeys",
+        .AppActivate => "AppActivate",
+        .MacScript => "MacScript",
+    }
+}
+
+/// Looks up a Stage 1 file/OS function or call-form statement by lowercased VBA name.
+/// Strips a trailing `$` so `CurDir$`, `Dir$`, and `Environ$` share the same op.
+pub fn find_file_function(key: str) -> Option<FileOp> {
+    let bare = if key.ends_with("$") { key[0..key.len() - 1].clone() } else { key.clone() }
+    match bare {
+        "freefile" => .Some(.FreeFile),
+        "eof" => .Some(.Eof),
+        "lof" => .Some(.Lof),
+        "loc" => .Some(.Loc),
+        "seek" => .Some(.SeekFn),
+        "filelen" => .Some(.FileLen),
+        "filedatetime" => .Some(.FileDateTime),
+        "fileattr" => .Some(.FileAttr),
+        "getattr" => .Some(.GetAttr),
+        "curdir" => .Some(.CurDir),
+        "dir" => .Some(.Dir),
+        "shell" => .Some(.Shell),
+        "environ" => .Some(.Environ),
+        "getsetting" => .Some(.GetSetting),
+        "savesetting" => .Some(.SaveSetting),
+        "deletesetting" => .Some(.DeleteSetting),
+        "getallsettings" => .Some(.GetAllSettings),
+        "getobject" => .Some(.GetObject),
+        "sendkeys" => .Some(.SendKeys),
+        "appactivate" => .Some(.AppActivate),
+        "macscript" => .Some(.MacScript),
+        "kill" => .Some(.Kill),
+        "mkdir" => .Some(.MkDir),
+        "rmdir" => .Some(.RmDir),
+        "chdir" => .Some(.ChDir),
+        "chdrive" => .Some(.ChDrive),
+        "filecopy" => .Some(.FileCopy),
+        "setattr" => .Some(.SetAttr),
+        _ => .None,
+    }
+}
+
+/// Sentinel for `HostEventHandler.field` meaning the module's own host object.
+pub const NO_FIELD: u16 = 0xFFFFu16
+
+/// Event handler on a class or document module targeting a host object event.
+@derive(Eq, Show)
+pub struct HostEventHandler {
+    /// Field index for a `WithEvents` field, or `NO_FIELD` for the module's own host object.
+    pub field: u16,
+    pub event_name: str,
+    pub proc_id: u32,
+}
+
 /// Procedure that runs when the object in field `field` raises event `event`.
 @derive(Copy, Eq, Show)
 pub struct EventHandler {
@@ -582,6 +729,14 @@ pub struct ClassInfo {
     pub iface_members: Vec<IfaceMember> = [],
     /// True when at least one class in the program `Implements` this class.
     pub is_interface: bool = false,
+    /// Host COM type name for document/sheet/form modules (e.g. `"Word.Document"`).
+    pub host_type: str = "",
+    /// Global host root name for a document/sheet/form module singleton (e.g. `"ThisDocument"`).
+    pub host_root: str = "",
+    /// Global slot holding the predeclared singleton instance, or `NO_FIELD`.
+    pub host_slot: u16 = NO_FIELD,
+    /// Host event handlers (`<host_prefix>_<Event>` and `WithEvents` TypeLib handlers).
+    pub host_handlers: Vec<HostEventHandler> = [],
 }
 
 /// Whether an object of class `actual` is an instance of `want` or implements interface `want`.
@@ -607,6 +762,8 @@ pub struct ModuleInfo {
     /// Name for diagnostics.
     pub label: str,
     pub is_class: bool,
+    /// Host COM type name (e.g. `"Word.Document"`), if any.
+    pub host_type: str = "",
 }
 
 /// Compiled field descriptor for a `Type ... End Type` record.

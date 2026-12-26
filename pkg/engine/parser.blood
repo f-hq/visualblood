@@ -16,7 +16,7 @@ priv const PREC_POWER: u32 = 14u32
 priv const RESERVED_WORDS: str = " addressof and any as attribute boolean byref byte byval call case const currency date debug declare dim do double each else elseif empty end endif enum eqv erase event exit false for friend function global gosub goto if imp implements in integer is let like long longlong longptr loop lset me mod new next not nothing null on open option optional or paramarray preserve print private public raiseevent redim rem resume return rset select set shared single static stop string sub then to true type typeof until variant wend while with withevents xor "
 
 /// Statement keywords that are valid VBA but not implemented.
-priv const UNSUPPORTED_STATEMENTS: str = " date declare event get global implements lset open print put rset write "
+priv const UNSUPPORTED_STATEMENTS: str = " date declare event global implements lset rset "
 
 /// Built-in type names that are valid VBA but not implemented.
 priv const UNSUPPORTED_TYPES: str = " any "
@@ -1142,7 +1142,7 @@ fn Parser.parse_stmt_inner(mut p: Parser, inline: bool) -> Option<u32> {
     if p.at_bang() {
         return p.parse_target_stmt()
     }
-    if p.kind() == .TypeSuffix && p.at_line_start() {
+    if p.kind() == .Hash && p.at_line_start() {
         p.unsupported("VB2910", "conditional compilation is not supported yet", start)
         return .None
     }
@@ -1267,6 +1267,15 @@ fn Parser.parse_stmt_inner(mut p: Parser, inline: bool) -> Option<u32> {
         p.advance()
         p.saw_jump = true
         return p.add_stmt(.Return, start)
+    }
+    if word == "open" && !p.profile.is_script() {
+        return p.parse_open_stmt()
+    }
+    if word == "print" && !p.profile.is_script() {
+        return p.parse_print_file_stmt()
+    }
+    if word == "write" && !p.profile.is_script() {
+        return p.parse_write_file_stmt()
     }
     if word_in(UNSUPPORTED_STATEMENTS, word) {
         let shown = p.toks[p.pos].lexeme.clone()
@@ -1710,12 +1719,324 @@ priv fn Parser.at_file_statement(p: Parser) -> bool {
     false
 }
 
+/// Parses `Open path For Input|Output|Append|Binary|Random [Access Read|Write|Read Write] [Shared|Lock Read|Lock Write|Lock Read Write] As [#]n [Len = rec]`.
+priv fn Parser.parse_open_stmt(mut p: Parser) -> Option<u32> {
+    let start = p.span()
+    p.advance()
+    let .Some(path) = p.parse_expr() else { return .None }
+    if !p.eat_word("for") {
+        p.expected("'For'")
+        return .None
+    }
+    if p.eat_word("input") || p.eat_word("output") || p.eat_word("append") || p.eat_word("binary") || p.eat_word("random") {
+    } else {
+        p.expected("'Input', 'Output', 'Append', 'Binary', or 'Random'")
+        return .None
+    }
+    if p.eat_word("access") {
+        if p.eat_word("read") {
+            let _ = p.eat_word("write")
+        } else if !p.eat_word("write") {
+            p.expected("'Read' or 'Write'")
+            return .None
+        }
+    }
+    if p.eat_word("shared") {
+    } else if p.eat_word("lock") {
+        if p.eat_word("read") {
+            let _ = p.eat_word("write")
+        } else if !p.eat_word("write") {
+            p.expected("'Read' or 'Write'")
+            return .None
+        }
+    }
+    if !p.eat_word("as") {
+        p.expected("'As'")
+        return .None
+    }
+    let _ = p.eat(.Hash)
+    let .Some(filenum) = p.parse_expr() else { return .None }
+    let args: Vec<u32> = [path, filenum]
+    if p.eat_word("len") {
+        if !p.eat(.Eq) {
+            p.expected("'='")
+            return .None
+        }
+        let .Some(rec) = p.parse_expr() else { return .None }
+        args.push(rec)
+    }
+    p.add_stmt(.FileStmt { op: .Open, args: move args }, start)
+}
+
+/// Parses `Print #n[, item1; item2 ...]` or `Write #n[, item1, ...]`.
+priv fn Parser.parse_stream_out_stmt(mut p: Parser, op: FileOp) -> Option<u32> {
+    let start = p.span()
+    p.advance()
+    if !p.eat(.Hash) {
+        p.expected("'#'")
+        return .None
+    }
+    let .Some(filenum) = p.parse_expr() else { return .None }
+    let args: Vec<u32> = [filenum]
+    if p.eat(.Comma) {
+        while !p.at_stmt_end() && !p.is_word("else") {
+            if p.kind() == .Comma || p.kind() == .Semicolon {
+                p.advance()
+                continue
+            }
+            if (p.is_word("spc") || p.is_word("tab")) && p.kind_at(1) == .LParen {
+                p.advance()
+                p.advance()
+                if !p.eat(.RParen) {
+                    let .Some(e) = p.parse_expr() else { return .None }
+                    args.push(e)
+                    if !p.eat(.RParen) {
+                        p.expected("')'")
+                        return .None
+                    }
+                }
+            } else {
+                let .Some(e) = p.parse_expr() else { return .None }
+                args.push(e)
+            }
+            if p.kind() == .Comma || p.kind() == .Semicolon {
+                p.advance()
+            } else if !p.at_stmt_end() && !p.is_word("else") {
+                p.expected("',' or ';' or end of line")
+                return .None
+            }
+        }
+    }
+    p.add_stmt(.FileStmt { op, args: move args }, start)
+}
+
+priv fn Parser.parse_print_file_stmt(mut p: Parser) -> Option<u32> {
+    p.parse_stream_out_stmt(.Print)
+}
+
+priv fn Parser.parse_write_file_stmt(mut p: Parser) -> Option<u32> {
+    p.parse_stream_out_stmt(.Write)
+}
+
+/// Parses `Get [#]n, [rec], [var]` or `Put [#]n, [rec], [var]`.
+priv fn Parser.parse_get_put_stmt(mut p: Parser, op: FileOp) -> Option<u32> {
+    let start = p.span()
+    p.advance()
+    let _ = p.eat(.Hash)
+    let .Some(filenum) = p.parse_expr() else { return .None }
+    let args: Vec<u32> = [filenum]
+    if p.eat(.Comma) {
+        if p.kind() != .Comma && !p.at_stmt_end() && !p.is_word("else") {
+            let .Some(rec) = p.parse_expr() else { return .None }
+            args.push(rec)
+        }
+        if p.eat(.Comma) && !p.at_stmt_end() && !p.is_word("else") {
+            let .Some(v) = p.parse_expr() else { return .None }
+            args.push(v)
+        }
+    }
+    p.add_stmt(.FileStmt { op, args: move args }, start)
+}
+
+/// Parses `Close [[#]n, ...]`.
+priv fn Parser.parse_close_stmt(mut p: Parser) -> Option<u32> {
+    let start = p.span()
+    p.advance()
+    let args: Vec<u32> = []
+    if !p.at_stmt_end() && !p.is_word("else") {
+        loop {
+            let _ = p.eat(.Hash)
+            let .Some(n) = p.parse_expr() else { return .None }
+            args.push(n)
+            if !p.eat(.Comma) {
+                break
+            }
+        }
+    }
+    p.add_stmt(.FileStmt { op: .Close, args: move args }, start)
+}
+
+/// Parses `Input #n, var1[, ...]` or `Line Input #n, var`.
+priv fn Parser.parse_input_file_stmt(mut p: Parser, is_line: bool) -> Option<u32> {
+    let start = p.span()
+    if is_line {
+        p.advance()
+    }
+    p.advance()
+    let _ = p.eat(.Hash)
+    let .Some(filenum) = p.parse_expr() else { return .None }
+    let args: Vec<u32> = [filenum]
+    if !p.eat(.Comma) {
+        p.expected("','")
+        return .None
+    }
+    loop {
+        let .Some(v) = p.parse_expr() else { return .None }
+        args.push(v)
+        if !p.eat(.Comma) {
+            break
+        }
+    }
+    p.add_stmt(.FileStmt { op: if is_line { .LineInput } else { .Input }, args: move args }, start)
+}
+
+/// Parses `Lock [#]n[, rec1 [To rec2]]` or `Unlock [#]n[, rec1 [To rec2]]`.
+priv fn Parser.parse_lock_stmt(mut p: Parser, op: FileOp) -> Option<u32> {
+    let start = p.span()
+    p.advance()
+    let _ = p.eat(.Hash)
+    let .Some(filenum) = p.parse_expr() else { return .None }
+    let args: Vec<u32> = [filenum]
+    if p.eat(.Comma) {
+        let .Some(lo) = p.parse_expr() else { return .None }
+        args.push(lo)
+        if p.eat_word("to") {
+            let .Some(hi) = p.parse_expr() else { return .None }
+            args.push(hi)
+        }
+    }
+    p.add_stmt(.FileStmt { op, args: move args }, start)
+}
+
+/// Parses `Name old As new`.
+priv fn Parser.parse_name_file_stmt(mut p: Parser) -> Option<u32> {
+    let start = p.span()
+    p.advance()
+    let .Some(old_path) = p.parse_expr() else { return .None }
+    if !p.eat_word("as") {
+        p.expected("'As'")
+        return .None
+    }
+    let .Some(new_path) = p.parse_expr() else { return .None }
+    p.add_stmt(.FileStmt { op: .Name, args: [old_path, new_path] }, start)
+}
+
+/// Parses a plain file/OS statement whose arguments are a comma-separated list (with optional leading `#`).
+priv fn Parser.parse_simple_file_stmt(mut p: Parser, op: FileOp) -> Option<u32> {
+    let start = p.span()
+    p.advance()
+    let args: Vec<u32> = []
+    if !p.at_stmt_end() && !p.is_word("else") {
+        let _ = p.eat(.Hash)
+        if !p.parse_args(mut args) {
+            return .None
+        }
+    }
+    p.add_stmt(.FileStmt { op, args: move args }, start)
+}
+
+/// Dispatches soft-keyword VBA file/OS statements without reserving ordinary variable names.
+priv fn Parser.try_parse_file_stmt(mut p: Parser) -> Option<u32> {
+    if p.profile.is_script() {
+        return .None
+    }
+    let w = p.word_lower()
+    if w == "line" && p.is_word_at(1, "input") {
+        return p.parse_input_file_stmt(true)
+    }
+    if w == "name" && p.at_file_statement() {
+        return p.parse_name_file_stmt()
+    }
+    // Leave assignments (`x = ...`), member accesses (`x.y`), and indexed writes (`x(i) = ...`) alone.
+    let k1 = p.kind_at(1)
+    if k1 == .Eq || k1 == .Dot {
+        return .None
+    }
+    if p.kind_after_index() is .Some(after) {
+        if after == .Eq || after == .Dot {
+            return .None
+        }
+    }
+    if w == "get" && (k1 == .Hash || p.has_comma_before_stmt_end()) {
+        return p.parse_get_put_stmt(.Get)
+    }
+    if w == "put" && (k1 == .Hash || p.has_comma_before_stmt_end()) {
+        return p.parse_get_put_stmt(.Put)
+    }
+    if w == "write" && k1 == .Hash {
+        return p.parse_write_file_stmt()
+    }
+    if w == "close" {
+        return p.parse_close_stmt()
+    }
+    if w == "reset" && (p.at_stmt_end_at(1) || p.is_word_at(1, "else")) {
+        return p.parse_simple_file_stmt(.Reset)
+    }
+    if w == "input" && k1 == .Hash {
+        return p.parse_input_file_stmt(false)
+    }
+    if w == "seek" && k1 == .Hash {
+        return p.parse_simple_file_stmt(.SeekStmt)
+    }
+    if w == "width" && k1 == .Hash {
+        return p.parse_simple_file_stmt(.Width)
+    }
+    if w == "lock" && k1 == .Hash {
+        return p.parse_lock_stmt(.Lock)
+    }
+    if w == "unlock" && k1 == .Hash {
+        return p.parse_lock_stmt(.Unlock)
+    }
+    if w == "kill" {
+        return p.parse_simple_file_stmt(.Kill)
+    }
+    if w == "mkdir" {
+        return p.parse_simple_file_stmt(.MkDir)
+    }
+    if w == "rmdir" {
+        return p.parse_simple_file_stmt(.RmDir)
+    }
+    if w == "chdir" {
+        return p.parse_simple_file_stmt(.ChDir)
+    }
+    if w == "chdrive" {
+        return p.parse_simple_file_stmt(.ChDrive)
+    }
+    if w == "filecopy" {
+        return p.parse_simple_file_stmt(.FileCopy)
+    }
+    if w == "setattr" {
+        return p.parse_simple_file_stmt(.SetAttr)
+    }
+    if w == "savesetting" {
+        return p.parse_simple_file_stmt(.SaveSetting)
+    }
+    if w == "deletesetting" {
+        return p.parse_simple_file_stmt(.DeleteSetting)
+    }
+    if w == "sendkeys" {
+        return p.parse_simple_file_stmt(.SendKeys)
+    }
+    if w == "appactivate" {
+        return p.parse_simple_file_stmt(.AppActivate)
+    }
+    .None
+}
+
+priv fn Parser.at_stmt_end_at(p: Parser, offset: u64) -> bool {
+    let k = p.kind_at(offset)
+    k == .Newline || k == .Colon || k == .Eof
+}
+
+priv fn Parser.has_comma_before_stmt_end(p: Parser) -> bool {
+    let i: u64 = 1
+    while !p.at_stmt_end_at(i) {
+        if p.kind_at(i) == .Comma {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
 /// Parses `name = expr` or a call without the `Call` keyword.
 fn Parser.parse_name_stmt(mut p: Parser) -> Option<u32> {
     let start = p.span()
-    if p.at_file_statement() {
-        let shown = p.toks[p.pos].lexeme.clone()
-        p.unsupported("VB2911", "statement '$shown' is not supported yet", start)
+    let before = p.pos
+    if p.try_parse_file_stmt() is .Some(id) {
+        return .Some(id)
+    }
+    if p.pos != before {
         return .None
     }
     if p.kind_after_index() is .Some(after) {
@@ -2559,7 +2880,7 @@ fn Parser.parse_module_item(mut p: Parser) {
         p.parse_option()
         return
     }
-    if p.kind() == .TypeSuffix && p.at_line_start() {
+    if p.kind() == .Hash && p.at_line_start() {
         p.unsupported("VB2910", "conditional compilation is not supported yet", start)
         p.skip_line()
         return
