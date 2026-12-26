@@ -99,6 +99,24 @@ class TypeLibSnapshotTests(unittest.TestCase):
                     for a in acc:
                         self.assertIn(a, ("get", "put", "putref"))
 
+            events = data.get("events", {})
+            self.assertIsInstance(events, dict)
+            src_names = list(events.keys())
+            self.assertEqual(src_names, sorted(src_names, key=str.lower))
+            for cls_name, src_info in events.items():
+                self.assertIsInstance(src_info["interface"], str)
+                self.assertTrue(src_info["interface"])
+                ev_map = src_info["events"]
+                self.assertIsInstance(ev_map, dict)
+                ev_names = list(ev_map.keys())
+                self.assertEqual(ev_names, sorted(ev_names, key=str.lower))
+                for ev_name, params in ev_map.items():
+                    self.assertIsInstance(params, list, f"{filename}: {cls_name}.{ev_name} params not list")
+                    for pm in params:
+                        self.assertIsInstance(pm["name"], str)
+                        self.assertIsInstance(pm["type"], str)
+                        self.assertIsInstance(pm["by_ref"], bool)
+
             enums = data["enums"]
             self.assertIsInstance(enums, dict)
             enum_names = list(enums.keys())
@@ -231,6 +249,30 @@ class TypeLibSnapshotTests(unittest.TestCase):
 
         msxml = _load_no_duplicate_keys(TYPELIBS_DIR / "msxml2.json")
         self.assertIn("DOMDocument60", msxml["creatable"])
+
+    def test_com_event_interfaces_and_signatures(self) -> None:
+        w = _load_no_duplicate_keys(TYPELIBS_DIR / "word16.json")
+        self.assertEqual(w["events"]["Document"]["interface"], "DocumentEvents2")
+        self.assertIn("Open", w["events"]["Document"]["events"])
+        self.assertEqual(w["events"]["Document"]["events"]["Open"], [])
+        self.assertEqual(w["events"]["Application"]["interface"], "ApplicationEvents4")
+        dbs = w["events"]["Application"]["events"]["DocumentBeforeSave"]
+        dbs_by_name = {p["name"]: p for p in dbs}
+        self.assertEqual(dbs_by_name["Doc"]["type"], "Document")
+        self.assertEqual(dbs_by_name["SaveAsUI"]["by_ref"], True)
+        self.assertEqual(dbs_by_name["Cancel"]["type"], "Boolean")
+        self.assertEqual(dbs_by_name["Cancel"]["by_ref"], True)
+
+        excel = _load_no_duplicate_keys(TYPELIBS_DIR / "excel16.json")
+        self.assertEqual(excel["events"]["Workbook"]["interface"], "WorkbookEvents")
+        self.assertIn("Open", excel["events"]["Workbook"]["events"])
+        self.assertEqual(excel["events"]["Worksheet"]["interface"], "DocEvents")
+        chg = excel["events"]["Worksheet"]["events"]["Change"]
+        self.assertEqual(chg, [{"name": "Target", "type": "Range", "by_ref": False}])
+
+        msforms = _load_no_duplicate_keys(TYPELIBS_DIR / "msforms.json")
+        self.assertEqual(msforms["events"]["UserForm"]["interface"], "FormEvents")
+        self.assertIn("Click", msforms["events"]["UserForm"]["events"])
 
 
 if __name__ == "__main__":

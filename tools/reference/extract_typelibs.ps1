@@ -40,6 +40,22 @@ public sealed class TypeLibGlobal {
     public List<string> Accessors = new List<string>();
 }
 
+public sealed class TypeLibEventParam {
+    public string Name;
+    public string Type;
+    public bool ByRef;
+}
+
+public sealed class TypeLibEvent {
+    public string Name;
+    public List<TypeLibEventParam> Params = new List<TypeLibEventParam>();
+}
+
+public sealed class TypeLibEventSource {
+    public string InterfaceName;
+    public List<TypeLibEvent> Events = new List<TypeLibEvent>();
+}
+
 public sealed class TypeLibDump {
     public string Library;
     public int MajorVersion;
@@ -50,6 +66,7 @@ public sealed class TypeLibDump {
     public SortedDictionary<string, string> Aliases = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     public List<TypeLibGlobal> Globals = new List<TypeLibGlobal>();
     public List<TypeLibEnum> Enums = new List<TypeLibEnum>();
+    public SortedDictionary<string, TypeLibEventSource> Events = new SortedDictionary<string, TypeLibEventSource>(StringComparer.OrdinalIgnoreCase);
 }
 
 public static class TypeLibExtractor {
@@ -155,6 +172,88 @@ public static class TypeLibExtractor {
         } catch {
             return false;
         }
+    }
+
+    private static bool IsInterfaceUserDefined(ITypeInfo owner, ComTypes.TYPEDESC td) {
+        if ((VarEnum)td.vt != VarEnum.VT_USERDEFINED) return false;
+        try {
+            int hRef = unchecked((int)td.lpValue.ToInt64());
+            ITypeInfo refTi;
+            owner.GetRefTypeInfo(hRef, out refTi);
+            if (refTi == null) return false;
+            try {
+                IntPtr pAttr;
+                refTi.GetTypeAttr(out pAttr);
+                try {
+                    var attr = (ComTypes.TYPEATTR)Marshal.PtrToStructure(pAttr, typeof(ComTypes.TYPEATTR));
+                    return attr.typekind == ComTypes.TYPEKIND.TKIND_INTERFACE ||
+                           attr.typekind == ComTypes.TYPEKIND.TKIND_DISPATCH ||
+                           attr.typekind == ComTypes.TYPEKIND.TKIND_COCLASS;
+                } finally {
+                    refTi.ReleaseTypeAttr(pAttr);
+                }
+            } finally {
+                Marshal.ReleaseComObject(refTi);
+            }
+        } catch {
+            return false;
+        }
+    }
+
+    private static TypeLibEventSource CollectEventsFromInterface(ITypeInfo iface, string ifaceName) {
+        var src = new TypeLibEventSource { InterfaceName = ifaceName };
+        var byName = new SortedDictionary<string, TypeLibEvent>(StringComparer.OrdinalIgnoreCase);
+        IntPtr pAttr;
+        iface.GetTypeAttr(out pAttr);
+        try {
+            var attr = (ComTypes.TYPEATTR)Marshal.PtrToStructure(pAttr, typeof(ComTypes.TYPEATTR));
+            for (int f = 0; f < attr.cFuncs; f++) {
+                IntPtr pFd;
+                iface.GetFuncDesc(f, out pFd);
+                try {
+                    var fd = (ComTypes.FUNCDESC)Marshal.PtrToStructure(pFd, typeof(ComTypes.FUNCDESC));
+                    if (fd.wFuncFlags != 0 && ((fd.wFuncFlags & (int)ComTypes.FUNCFLAGS.FUNCFLAG_FRESTRICTED) != 0)) {
+                        continue;
+                    }
+                    int maxNames = Math.Max(1, fd.cParams + 1);
+                    string[] names = new string[maxNames];
+                    int cNames;
+                    iface.GetNames(fd.memid, names, maxNames, out cNames);
+                    if (cNames < 1 || string.IsNullOrEmpty(names[0]) || names[0].StartsWith("_")) {
+                        continue;
+                    }
+                    var ev = new TypeLibEvent { Name = names[0] };
+                    int elemSize = Marshal.SizeOf(typeof(ComTypes.ELEMDESC));
+                    for (int p = 0; p < fd.cParams; p++) {
+                        IntPtr pElem = IntPtr.Add(fd.lprgelemdescParam, p * elemSize);
+                        var ed = (ComTypes.ELEMDESC)Marshal.PtrToStructure(pElem, typeof(ComTypes.ELEMDESC));
+                        string pName = (p + 1 < cNames && !string.IsNullOrEmpty(names[p + 1])) ? names[p + 1] : ("arg" + p);
+                        string pType = FormatVarType(iface, ed.tdesc);
+                        bool isByRef = false;
+                        if ((VarEnum)ed.tdesc.vt == VarEnum.VT_PTR && ed.tdesc.lpValue != IntPtr.Zero) {
+                            var inner = (ComTypes.TYPEDESC)Marshal.PtrToStructure(ed.tdesc.lpValue, typeof(ComTypes.TYPEDESC));
+                            isByRef = !IsInterfaceUserDefined(iface, inner);
+                        }
+                        if ((ed.desc.paramdesc.wParamFlags & ComTypes.PARAMFLAG.PARAMFLAG_FOUT) != 0 &&
+                            (VarEnum)ed.tdesc.vt == VarEnum.VT_PTR) {
+                            // Double-pointer interface or [in,out] scalar pointer is ByRef.
+                            var inner = (ComTypes.TYPEDESC)Marshal.PtrToStructure(ed.tdesc.lpValue, typeof(ComTypes.TYPEDESC));
+                            if ((VarEnum)inner.vt == VarEnum.VT_PTR || !IsInterfaceUserDefined(iface, inner)) {
+                                isByRef = true;
+                            }
+                        }
+                        ev.Params.Add(new TypeLibEventParam { Name = pName, Type = pType, ByRef = isByRef });
+                    }
+                    byName[ev.Name] = ev;
+                } finally {
+                    iface.ReleaseFuncDesc(pFd);
+                }
+            }
+        } finally {
+            iface.ReleaseTypeAttr(pAttr);
+        }
+        foreach (var kv in byName) src.Events.Add(kv.Value);
+        return src;
     }
 
     private static void CollectGlobalsFromInterface(ITypeInfo iface, Dictionary<string, TypeLibGlobal> globals) {
@@ -278,6 +377,31 @@ public static class TypeLibExtractor {
                                     creatableNames.Add(name);
                                 }
                             }
+                            if (attr.typekind == ComTypes.TYPEKIND.TKIND_COCLASS && !name.StartsWith("_") && !restricted) {
+                                for (int impl = 0; impl < attr.cImplTypes; impl++) {
+                                    ComTypes.IMPLTYPEFLAGS implFlags;
+                                    ti.GetImplTypeFlags(impl, out implFlags);
+                                    bool isSource = (implFlags & ComTypes.IMPLTYPEFLAGS.IMPLTYPEFLAG_FSOURCE) != 0;
+                                    bool isDefault = (implFlags & ComTypes.IMPLTYPEFLAGS.IMPLTYPEFLAG_FDEFAULT) != 0;
+                                    if (isSource && isDefault) {
+                                        int hRef;
+                                        ti.GetRefTypeOfImplType(impl, out hRef);
+                                        ITypeInfo refTi;
+                                        ti.GetRefTypeInfo(hRef, out refTi);
+                                        if (refTi != null) {
+                                            try {
+                                                string srcName = GetName(refTi, -1);
+                                                var evSrc = CollectEventsFromInterface(refTi, srcName);
+                                                if (evSrc.Events.Count > 0) {
+                                                    dump.Events[name] = evSrc;
+                                                }
+                                            } finally {
+                                                Marshal.ReleaseComObject(refTi);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             bool isAppObj = attr.typekind == ComTypes.TYPEKIND.TKIND_COCLASS &&
                                             (attr.wTypeFlags & ComTypes.TYPEFLAGS.TYPEFLAG_FAPPOBJECT) != 0;
                             if (isAppObj) {
@@ -365,6 +489,25 @@ function Export-Dump([string]$LoadPath, [string]$VersionFilePath, [string]$OutFi
   foreach ($kv in $dump.Aliases.GetEnumerator()) {
     $aliasesObj[$kv.Key] = $kv.Value
   }
+  $eventsObj = [ordered]@{}
+  foreach ($kv in $dump.Events.GetEnumerator()) {
+    $evMap = [ordered]@{}
+    foreach ($ev in $kv.Value.Events) {
+      $pList = @()
+      foreach ($pm in $ev.Params) {
+        $pList += , ([ordered]@{
+          name = $pm.Name
+          type = $pm.Type
+          by_ref = $pm.ByRef
+        })
+      }
+      $evMap[$ev.Name] = $pList
+    }
+    $eventsObj[$kv.Key] = [ordered]@{
+      interface = $kv.Value.InterfaceName
+      events = $evMap
+    }
+  }
   $payload = [ordered]@{
     schema = 1
     library = $dump.Library
@@ -378,6 +521,7 @@ function Export-Dump([string]$LoadPath, [string]$VersionFilePath, [string]$OutFi
     aliases = $aliasesObj
     globals = $globalsList
     enums = $enumsObj
+    events = $eventsObj
   }
   $outPath = Join-Path $OutDir $OutFileName
   $json = $payload | ConvertTo-Json -Depth 6

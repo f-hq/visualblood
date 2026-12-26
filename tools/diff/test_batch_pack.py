@@ -226,6 +226,10 @@ EXPECTED_CASES = {
     "strings.format-large-and-wide-decimals",
     "types.datediff-wide-and-overflow",
     "controlflow.then-colon-single-line",
+    "math.financial-functions",
+    "types.deftype-directives",
+    "classes.callbyname",
+    "errors.err-raise-help-fields",
 }
 
 
