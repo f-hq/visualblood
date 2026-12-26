@@ -1044,6 +1044,44 @@ priv fn check_entry(prog: Program, entry: u32, mut diags: Vec<Diagnostic>) {
     }
 }
 
+/// Checks `Program.udts` for out-of-range field type IDs, cycles, and excessive nesting depth.
+priv fn check_udts(prog: Program, mut diags: Vec<Diagnostic>) {
+    let n = prog.udts.len()
+    let state: Vec<u8> = []
+    for _ in 0..n {
+        state.push(0u8)
+    }
+    for i in 0..n {
+        if state[i] == 0u8 {
+            check_udt_node(prog, i, 0u32, mut state, mut diags)
+        }
+    }
+}
+
+priv fn check_udt_node(prog: Program, uid: u64, depth: u32, mut state: Vec<u8>, mut diags: Vec<Diagnostic>) {
+    if depth > 32u32 {
+        diags.push(verify_diag(prog.module_name, 1u32, "VB3022", "user-defined type '${prog.udts[uid].name}' exceeds maximum nesting depth"))
+        state[uid] = 2u8
+        return
+    }
+    state[uid] = 1u8
+    for f in prog.udts[uid].fields {
+        if f.ty == .Udt && !f.is_dynamic_array {
+            if f.udt_id.to_u64() >= prog.udts.len() {
+                diags.push(verify_diag(prog.module_name, 1u32, "VB3022", "user-defined type '${prog.udts[uid].name}': invalid nested type id ${f.udt_id}"))
+            } else {
+                let target = f.udt_id.to_u64()
+                if state[target] == 1u8 {
+                    diags.push(verify_diag(prog.module_name, 1u32, "VB3022", "user-defined type '${prog.udts[uid].name}' contains a cycle"))
+                } else if state[target] == 0u8 {
+                    check_udt_node(prog, target, depth + 1u32, mut state, mut diags)
+                }
+            }
+        }
+    }
+    state[uid] = 2u8
+}
+
 /// Independently verifies every procedure and instruction of `prog`.
 /// Returns a `VerifiedProgram` on success or all collected diagnostics on failure.
 pub fn verify_program(move prog: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
@@ -1052,6 +1090,7 @@ pub fn verify_program(move prog: Program) -> Result<VerifiedProgram, Vec<Diagnos
         check_entry(prog, entry, mut diags)
     }
     check_classes(prog, mut diags)
+    check_udts(prog, mut diags)
     if prog.globals is .Some(globals) {
         check_decls(prog.module_name, globals.name, globals.arrays.view_of(), globals.num_var_regs.to_u64(), mut diags)
         check_proc_tables(prog, globals, mut diags)

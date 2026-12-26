@@ -183,6 +183,7 @@ struct Compiler {
     publics: Map<str, u32>,
     ambiguous: Set<str>,
     consts: Vec<ConstSlot>,
+    const_bytes: u64,
     classes: Vec<ClassInfo>,
     /// Module of each class module. The classes of the library come after them.
     class_modules: Vec<u32>,
@@ -247,6 +248,7 @@ struct Compiler {
     currency_regs: Vec<u16>,
     date_regs: Vec<u16>,
     udt_regs: Vec<(u16, u16)>,
+    udt_writebacks: Vec<UdtWriteback>,
     fixed_str_regs: Vec<(u16, u32)>,
     /// End of the Var temporaries used since they were last dropped.
     var_high: u32,
@@ -671,7 +673,7 @@ fn Compiler.find_or_declare(mut c: Compiler, name: str) -> Option<Variable> {
         return .Some(v)
     }
     let key = ascii_lower(name)
-    if c.option_explicit || c.find_symbol(key).is_some() || c.is_missing_name(key) || c.library_name(key).is_some() {
+    if c.option_explicit || c.find_symbol(key).is_some() || c.is_missing_name(key) || c.library_name(key).is_some() || c.is_host_root(key) {
         return .None
     }
     let place: Place = if c.is_static || c.in_script_body() { c.module_slot(.Variant) } else { .Reg { reg: c.new_slot(.Var) } }
@@ -1080,9 +1082,11 @@ fn Compiler.bind_element(
 
 fn Compiler.bind_unary(mut c: Compiler, m: Module, op: UnaryOp, operand: u32, want: Option<Value>) -> Option<Value> {
     if op == .Neg {
-        // A literal is never the most negative value, so negating it cannot overflow.
+        // Guard against negating the minimum signed value, which would trap at compile time.
         if m.exprs[operand.to_u64()].kind is .IntLit { val, is_integer } {
-            return .Some(c.emit_whole(0i32 - val, is_integer, want))
+            if val != -2147483648i32 && !(is_integer && val == -32768i32) {
+                return .Some(c.emit_whole(0i32 - val, is_integer, want))
+            }
         }
     }
     let .Some(bound) = c.bind_expr(m, operand, .None) else { return .None }
@@ -1149,10 +1153,10 @@ priv fn binary_type(op: BinaryOp, a: VbaArrayElemKind, b: VbaArrayElemKind) -> V
     if a == .Variant || b == .Variant {
         return .Variant
     }
-    let wide = a == .Double || b == .Double || a == .Str || b == .Str
+    let has_dbl_or_str = a == .Double || b == .Double || a == .Str || b == .Str
     if (a == .LongLong || b == .LongLong) && op != .Concat && op != .Div && op != .Pow {
         // Only the arithmetic of `+`, `-` and `*` widens to a Double.
-        return if wide && (op == .Add || op == .Sub || op == .Mul) { .Double } else { .LongLong }
+        return if has_dbl_or_str && (op == .Add || op == .Sub || op == .Mul) { .Double } else { .LongLong }
     }
     match op {
         .Concat => .Str,
@@ -1160,10 +1164,18 @@ priv fn binary_type(op: BinaryOp, a: VbaArrayElemKind, b: VbaArrayElemKind) -> V
         .Add | .Sub | .Mul => {
             if op == .Add && a == .Str && b == .Str {
                 .Str
-            } else if wide {
+            } else if (a == .Date || b == .Date) && op != .Mul {
+                if a == .Date && b == .Date && op == .Sub { .Double } else { .Date }
+            } else if (a == .Currency || b == .Currency) && !has_dbl_or_str && a != .Single && b != .Single {
+                .Currency
+            } else if has_dbl_or_str {
                 .Double
+            } else if a == .Single || b == .Single {
+                .Single
             } else if a == .Long || b == .Long {
                 .Long
+            } else if a == .Byte && b == .Byte {
+                .Byte
             } else {
                 .Integer
             }
@@ -1171,7 +1183,9 @@ priv fn binary_type(op: BinaryOp, a: VbaArrayElemKind, b: VbaArrayElemKind) -> V
         _ => {
             if a == .Bool && b == .Bool && op != .IntDiv && op != .Mod {
                 .Bool
-            } else if wide || a == .Long || b == .Long {
+            } else if a == .Byte && b == .Byte && (op == .IntDiv || op == .Mod) {
+                .Byte
+            } else if has_dbl_or_str || a == .Single || b == .Single || a == .Currency || b == .Currency || a == .Date || b == .Date || a == .Long || b == .Long {
                 .Long
             } else {
                 .Integer
@@ -1444,11 +1458,16 @@ fn Compiler.bind_function_call(
         }
         return .None
     }
-    let .Some(packed) = c.bind_args(m, callee, args, span) else { return .None }
+    let wb_start = c.udt_writebacks.len()
+    let .Some(packed) = c.bind_args(m, callee, args, span) else {
+        c.udt_writebacks.truncate(wb_start)
+        return .None
+    }
     let ty = c.sigs[callee.to_u64()].result
     let class = c.sigs[callee.to_u64()].result_class
     let dst = c.dest(bank_of(ty), want)
     c.emit(.Call { proc_id: callee, arg_start: packed.start, arg_count: packed.count, has_dst: true, dst })
+    c.flush_udt_writebacks(wb_start)
     .Some(Value { ty, reg: dst, class })
 }
 
@@ -1538,6 +1557,43 @@ fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, param: ParamSig) -
                 }
                 if !param.is_array && !c.check_ref_type(v, param, name, expr.span) {
                     return .None
+                }
+            }
+        },
+        .Member { object, name, args } if args.is_empty() => {
+            if c.owner_of(m, whole(object)) is .Module { module } {
+                if c.module_symbol(module, name) is .Some(Symbol { kind: .Var { var }, .. }) {
+                    if var.is_array() || param.is_array {
+                        return c.ref_whole_array(var, param, expr.span)
+                    }
+                    if c.needs_object_copy(var, param) {
+                        return c.ref_object_copy(m, id, param)
+                    }
+                    if !c.check_ref_type(var, param, name, expr.span) {
+                        return .None
+                    }
+                    return .Some(c.ref_variable(var))
+                }
+            }
+            if c.udt_chain(m, id) is .Some(chain) && chain.trailing.is_empty() {
+                if chain.leaf_is_array && (param.is_array && chain.leaf_ty == param.ty || param.ty == .Variant) {
+                    let .Some(root) = c.udt_chain_root(m, UdtChain {
+                        root_var: chain.root_var,
+                        root_name: chain.root_name,
+                        root_elem_args: chain.root_elem_args,
+                        path: [],
+                        leaf_ty: chain.leaf_ty,
+                        leaf_udt_id: chain.leaf_udt_id,
+                        leaf_is_array: true,
+                        trailing: [],
+                        leaf_fixed: 0u32,
+                    }, expr.span) else { return .None }
+                    let arg_start = c.emit_udt_path_args(chain.path.view_of())
+                    let depth = chain.path.len().to_u8()
+                    let tmp = c.temp(.Var)
+                    c.emit(.LoadUdtPath { dst: tmp, root, arg_start, depth, ty: .Variant })
+                    c.udt_writebacks.push(UdtWriteback { root, arg_start, depth, tmp })
+                    return .Some(c.ref_to(Value { ty: .Variant, reg: tmp }))
                 }
             }
         },
@@ -1776,6 +1832,10 @@ fn Compiler.bind_assign(mut c: Compiler, m: Module, name: str, value: u32, span:
         c.bind_property_put(m, .Some(symbol), name, .Own, [], NewValue { id: value }, false, span)
         return
     }
+    if c.find_variable(name).is_none() && c.is_host_root(key) {
+        c.bind_default_put(m, .Value { v: c.bind_host_root(name) }, [], NewValue { id: value }, false, span)
+        return
+    }
     let .Some(dst) = c.find_or_declare(name) else {
         if c.is_script {
             let _ = c.bind_expr(m, value, .None)
@@ -2004,8 +2064,13 @@ fn Compiler.bind_call_stmt(mut c: Compiler, m: Module, name: str, args: [u32], s
         return
     }
     let .Some(callee) = c.bind_callee(m, name, args, span) else { return }
-    let .Some(packed) = c.bind_args(m, callee, args, span) else { return }
+    let wb_start = c.udt_writebacks.len()
+    let .Some(packed) = c.bind_args(m, callee, args, span) else {
+        c.udt_writebacks.truncate(wb_start)
+        return
+    }
     c.emit(.Call { proc_id: callee, arg_start: packed.start, arg_count: packed.count, has_dst: false, dst: 0u16 })
+    c.flush_udt_writebacks(wb_start)
 }
 
 /// Jumps out of the innermost loop of one kind.
@@ -2663,6 +2728,7 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
     c.currency_regs.clear()
     c.date_regs.clear()
     c.udt_regs.clear()
+    c.udt_writebacks.clear()
     c.fixed_str_regs.clear()
     c.var_high = 0u32
     c.unknown = Set.new()
@@ -2720,7 +2786,7 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
             c.udt_regs.push((reg, sig_class))
         }
         if proc.return_type is .Some(ty) && ty.is_array {
-            c.arrays.push(ArrayDecl { ty: ty.kind, reg, dims: [], is_loose: true })
+            c.arrays.push(ArrayDecl { ty: ty.kind, reg, dims: [], is_loose: true, udt_id: if ty.kind == .Udt { sig_class } else { NO_CLASS } })
         }
         c.result = .Some(Variable { ty: sig_result, place: .Reg { reg }, class: sig_class })
         return_kind = return_kind_of(sig_result)
@@ -2828,6 +2894,7 @@ priv fn new_compiler() -> Compiler {
         publics: Map.new(),
         ambiguous: Set.new(),
         consts: [],
+        const_bytes: 0u64,
         classes: [],
         class_modules: [],
         predeclared: Map.new(),
@@ -2876,6 +2943,7 @@ priv fn new_compiler() -> Compiler {
         currency_regs: [],
         date_regs: [],
         udt_regs: [],
+        udt_writebacks: [],
         fixed_str_regs: [],
         var_high: 0u32,
         unknown: Set.new(),

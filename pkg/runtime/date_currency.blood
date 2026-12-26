@@ -660,6 +660,9 @@ fn pad2(n: i64) -> str {
 
 /// Formats an OLE Automation Date serial matching Excel's en-US / en-SG `CStr` output.
 pub fn format_vba_date(serial: f64, locale: Locale) -> str {
+    if std.f64.is_nan(serial) || std.f64.is_infinite(serial) || serial < DATE_MIN_SERIAL || serial > DATE_MAX_SERIAL {
+        return ""
+    }
     let whole_days = std.f64.trunc(serial).to_i64()
     let frac = std.f64.abs(serial - std.f64.trunc(serial))
     let total_secs = std.f64.round_ties_even(frac * 86_400.0).to_i64()
@@ -907,6 +910,101 @@ pub fn vba_compare_text_mode(a: [u8], b: [u8], text_compare: bool) -> i32 {
     }
 }
 
+/// Compares two strings using either binary or text comparison with an ASCII fast path.
+pub fn vba_compare_text_mode_limited(a: str, b: str, ignore_case: bool, max_work: u64) -> Result<i32, TooMuchWork> {
+    if !ignore_case {
+        return .Ok(vba_compare_text_mode(a, b, false))
+    }
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let work: u64 = 0
+    let pend_a: u32 = 0u32
+    let pend_b: u32 = 0u32
+    loop {
+        if pend_a == 0u32 && pend_b == 0u32 {
+            // Fast path for matching/differing ASCII bytes without UTF-8 decoding or binary search.
+            while ia < a.len && ib < b.len {
+                let ba = a.byte(ia)
+                let bb = b.byte(ib)
+                if ba >= 0x80u8 || bb >= 0x80u8 {
+                    break
+                }
+                work = work + 1
+                if work > max_work {
+                    return .Err(TooMuchWork {})
+                }
+                let la = if ba >= 0x41u8 && ba <= 0x5Au8 { ba + 0x20u8 } else { ba }
+                let lb = if bb >= 0x41u8 && bb <= 0x5Au8 { bb + 0x20u8 } else { bb }
+                if la != lb {
+                    return .Ok(if la < lb { -1i32 } else { 1i32 })
+                }
+                ia = ia + 1
+                ib = ib + 1
+            }
+        }
+        let ca: u32 = 0u32
+        let has_a = false
+        if pend_a != 0u32 {
+            ca = pend_a
+            pend_a = 0u32
+            has_a = true
+        } else if ia < a.len {
+            let sz = utf8_scalar_bytes(a, ia, a.len)
+            let raw = scalar_at(a, ia)
+            ia = ia + sz
+            if raw == 0xDFu32 || raw == 0x1E9Eu32 {
+                ca = 0x73u32
+                pend_a = 0x73u32
+            } else {
+                ca = if raw < 0x80u32 {
+                    if raw >= 0x41u32 && raw <= 0x5Au32 { raw + 0x20u32 } else { raw }
+                } else {
+                    small_letter(raw)
+                }
+            }
+            has_a = true
+        }
+        let cb: u32 = 0u32
+        let has_b = false
+        if pend_b != 0u32 {
+            cb = pend_b
+            pend_b = 0u32
+            has_b = true
+        } else if ib < b.len {
+            let sz = utf8_scalar_bytes(b, ib, b.len)
+            let raw = scalar_at(b, ib)
+            ib = ib + sz
+            if raw == 0xDFu32 || raw == 0x1E9Eu32 {
+                cb = 0x73u32
+                pend_b = 0x73u32
+            } else {
+                cb = if raw < 0x80u32 {
+                    if raw >= 0x41u32 && raw <= 0x5Au32 { raw + 0x20u32 } else { raw }
+                } else {
+                    small_letter(raw)
+                }
+            }
+            has_b = true
+        }
+        work = work + 1
+        if work > max_work {
+            return .Err(TooMuchWork {})
+        }
+        if !has_a && !has_b {
+            return .Ok(0i32)
+        }
+        if !has_a {
+            return .Ok(-1i32)
+        }
+        if !has_b {
+            return .Ok(1i32)
+        }
+        if ca != cb {
+            return .Ok(if ca < cb { -1i32 } else { 1i32 })
+        }
+    }
+}
+
 /// `StrComp`: returns Integer -1, 0, or 1; Null propagates.
 pub fn vba_strcomp(a: VbaValue, b: VbaValue, compare: TextCompare) -> Result<VbaValue, VbaRuntimeErr> {
     if a is .Null || b is .Null {
@@ -914,8 +1012,25 @@ pub fn vba_strcomp(a: VbaValue, b: VbaValue, compare: TextCompare) -> Result<Vba
     }
     let sa = vba_cstr(a)?
     let sb = vba_cstr(b)?
-    let ord = vba_compare_text_mode(sa, sb, compare == .IgnoreCase)
+    let ord = match vba_compare_text_mode_limited(sa, sb, compare == .IgnoreCase, 0xFFFF_FFFF_FFFFu64) {
+        .Ok(n) => n,
+        .Err(_) => 0i32,
+    }
     .Ok(.Integer(ord.to_i16()))
+}
+
+/// `StrComp` with explicit work bound for `Allowance.work`.
+pub fn vba_strcomp_limited(a: VbaValue, b: VbaValue, compare: TextCompare, max_work: u64) -> VbaValue fails { VbaRuntimeErr, TooMuchWork } {
+    if a is .Null || b is .Null {
+        return .Null
+    }
+    let sa = vba_cstr(a)?
+    let sb = vba_cstr(b)?
+    let ord = match vba_compare_text_mode_limited(sa, sb, compare == .IgnoreCase, max_work) {
+        .Ok(n) => n,
+        .Err(_) => fail TooMuchWork {},
+    }
+    .Integer(ord.to_i16())
 }
 
 // ---- User-Defined Types (UDTs) ------------------------------------------

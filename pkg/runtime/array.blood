@@ -149,13 +149,14 @@ priv const MAX_ELEMENTS: u64 = 1_099_511_627_776
 fn count_elements(dims: [Bounds]) -> Result<u64, VbaRuntimeErr> {
     let total: u64 = 1
     for b in dims {
-        if b.count() == 0 {
+        let count = b.count()
+        if count == 0 {
             return .Err(VbaRuntimeErr.subscript_out_of_range())
         }
-        total = total * b.count()
-        if total > MAX_ELEMENTS {
+        if count > MAX_ELEMENTS / total {
             return .Err(VbaRuntimeErr.numbered(7i32))
         }
+        total = total * count
     }
     .Ok(total)
 }
@@ -207,6 +208,10 @@ pub struct ArrayInfo {
     /// Compact unboxed storage used when `storage == .Doubles` (8 bytes per element).
     pub doubles: Vec<f64> = [],
     pub storage: ArrayStorage = .Boxed,
+    /// Index into `Program.udts` when `elem_kind == .Udt`, else `NO_CLASS`.
+    pub udt_id: u16 = NO_CLASS,
+    /// Deep-cloned default element template for UDT arrays (`ReDim`/`Erase`).
+    pub udt_template: Option<Box<VbaUdt>> = .None,
 }
 
 /// The rest stands behind a pointer, because every value is as large as the largest one.
@@ -287,6 +292,27 @@ pub fn VbaArray.set_item(mut arr: VbaArray, at: u64, move val: VbaValue) -> Resu
 fn VbaArray.set_declared(mut arr: VbaArray, declared: Declared) {
     let info = arr.info.view_of_mut()
     info[0].declared = declared
+}
+
+/// Sets the UDT metadata template on an array of UDTs and initializes existing elements.
+pub fn VbaArray.init_udt_elements(mut arr: VbaArray, udt_id: u16, move template: VbaUdt) {
+    let info = arr.info.view_of_mut()
+    info[0].udt_id = udt_id
+    let boxed = Box.new(move template)
+    for elem in mut arr.elements {
+        elem = .Udt(boxed.clone())
+    }
+    info[0].udt_template = .Some(move boxed)
+}
+
+priv fn default_array_item(arr: VbaArray) -> VbaValue {
+    let info = arr.info.view()
+    if info.elem_kind == .Udt {
+        if info.udt_template is .Some(tpl) {
+            return .Udt(tpl.clone())
+        }
+    }
+    default_elem_value(info.elem_kind)
 }
 
 fn VbaArray.set_locks(mut arr: VbaArray, lock_count: u32) {
@@ -395,7 +421,6 @@ pub fn VbaArray.offset(arr: VbaArray, indices: [i32]) -> Result<u64, VbaRuntimeE
 /// Gives the array new bounds. With `preserve` it keeps its elements, and then only the
 /// upper bound of the last dimension may differ.
 pub fn VbaArray.redim(mut arr: VbaArray, dims: [Bounds], preserve: bool) -> Result<(), VbaRuntimeErr> {
-    let elem_kind = arr.info.view().elem_kind
     let storage = arr.info.view().storage
     if arr.info.view().declared == .Fixed || arr.info.view().lock_count > 0u32 {
         return .Err(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked"))
@@ -436,7 +461,7 @@ pub fn VbaArray.redim(mut arr: VbaArray, dims: [Bounds], preserve: bool) -> Resu
                 info[0].dims[0].upper = dims[0].upper
                 arr.elements.truncate(count)
                 for _ in arr.elements.len()..count {
-                    arr.elements.push(default_elem_value(elem_kind))
+                    arr.elements.push(default_array_item(arr))
                 }
             },
         }
@@ -490,7 +515,7 @@ pub fn VbaArray.redim(mut arr: VbaArray, dims: [Bounds], preserve: bool) -> Resu
             arr.set_dims(dims.to_vec())
             arr.elements.truncate(count)
             for _ in arr.elements.len()..count {
-                arr.elements.push(default_elem_value(elem_kind))
+                arr.elements.push(default_array_item(arr))
             }
         },
     }
@@ -538,9 +563,8 @@ pub fn VbaArray.erase(mut arr: VbaArray) -> Result<(), VbaRuntimeErr> {
         },
         .Boxed => {
             if arr.info.view().declared == .Fixed {
-                let kind = arr.info.view().elem_kind
-                for item in mut arr.elements {
-                    item = default_elem_value(kind)
+                for i in 0..arr.elements.len() {
+                    arr.elements[i] = default_array_item(arr)
                 }
             } else {
                 arr.elements = []

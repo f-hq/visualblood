@@ -1,0 +1,254 @@
+/// Regression tests for Lane B15 engine and runtime defects.
+namespace engine
+
+priv fn b15_compile(src: str) -> Result<VerifiedProgram, Vec<Diagnostic>> {
+    compile_project([ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(src) }], Profile.default(), Limits.default())
+}
+
+priv fn b15_run(src: str) -> str {
+    match b15_compile(src) {
+        .Err(diags) => diags[0].code.clone(),
+        .Ok(vp) => match run_main(vp, Limits.default()) {
+            .Completed { output, .. } => output,
+            .Failed { diagnostics } => diagnostics[0].code.clone(),
+        },
+    }
+}
+
+test "b15: cyclic and oversized UDTs fail cleanly at compile time and verifier" {
+    let self_cycle = "Type A\n  x As A\nEnd Type\nSub Main()\n  Dim a As A\nEnd Sub\n"
+    assert b15_run(self_cycle) == "VB2141"
+
+    let mutual_cycle = "Type A\n  x As B\nEnd Type\nType B\n  y As A\nEnd Type\nSub Main()\n  Dim a As A\nEnd Sub\n"
+    assert b15_run(mutual_cycle) == "VB2141"
+
+    let huge = "Type Big\n  a(1 To 100000000) As String\nEnd Type\nSub Main()\n  Dim b As Big\nEnd Sub\n"
+    assert b15_run(huge) == "VB2141"
+
+    let fanout = "Type T0\n  x As Long\n  y As Long\nEnd Type\n"
+    for i in 1..28 {
+        fanout.push("Type T$i\n  a As T${i - 1}\n  b As T${i - 1}\nEnd Type\n")
+    }
+    fanout.push("Sub Main()\n  Dim t As T27\nEnd Sub\n")
+    assert b15_run(fanout) == "VB2141"
+
+    // Dynamic array self-reference is allowed (pointer/descriptor, not inline embedding).
+    let dyn_self = "Type Node\n  val As Long\n  kids() As Node\nEnd Type\nSub Main()\n  Dim n As Node\n  n.val = 5\n  Debug.Print n.val\nEnd Sub\n"
+    assert b15_run(dyn_self) == "5\n"
+
+    // Independent verifier rejects a cyclic Program.udts directly.
+    let bad_prog = Program {
+        module_name: "Test.bas",
+        string_consts: [],
+        procs: [ProcCode {
+            name: "Main",
+            param_kinds: [],
+            return_kind: .Void,
+            num_long_regs: 0u16,
+            num_bool_regs: 0u16,
+            num_str_regs: 0u16,
+            code: [.ReturnVoid],
+            stmt_lines: [1u32],
+            call_arg_regs: [],
+        }],
+        entry_proc: .Some(0u32),
+        udts: [
+            UdtInfo { name: "A", fields: [UdtFieldInfo { name: "b", ty: .Udt, udt_id: 1u16 }] },
+            UdtInfo { name: "B", fields: [UdtFieldInfo { name: "a", ty: .Udt, udt_id: 0u16 }] },
+        ],
+    }
+    match verify_program(move bad_prog) {
+        .Ok(_) => assert false,
+        .Err(diags) => assert diags[0].code == "VB3022",
+    }
+}
+
+test "b15: doubling Const string chains fail cleanly and UDTs obey max_storage_bytes" {
+    let chain = "Const a0 = \"xxxxxxxxxxxxxxxx\"\n"
+    for i in 1..20 {
+        chain.push("Const a$i = a${i - 1} & a${i - 1}\n")
+    }
+    chain.push("Sub Main()\n  Debug.Print Len(a19)\nEnd Sub\n")
+    assert b15_run(chain) == "VB2121"
+
+    let udt_src = "Type Pair\n  a As String * 200\n  b As String * 200\nEnd Type\nSub Main()\n  Dim p As Pair\n  Debug.Print Len(p)\nEnd Sub\n"
+    let .Ok(vp) = b15_compile(udt_src) else {
+        assert false
+        return
+    }
+    let tight = Limits { max_storage_bytes: 128, ..Limits.default() }
+    match run_main(vp, tight) {
+        .Failed { diagnostics } => assert diagnostics[0].code == "VB5004",
+        .Completed { .. } => assert false,
+    }
+
+    let arr_src = "Type Box\n  s As String * 100\nEnd Type\nSub Main()\n  Dim a(1 To 5) As Box\nEnd Sub\n"
+    let .Ok(avp) = b15_compile(arr_src) else {
+        assert false
+        return
+    }
+    match run_main(avp, tight) {
+        .Failed { diagnostics } => assert diagnostics[0].code == "VB5004",
+        .Completed { .. } => assert false,
+    }
+
+    // value_text_bytes accounts recursively for .Udt fields.
+    let u = VbaValue.Udt(Box.new(VbaUdt { type_id: 0u16, fields: [.Str("hello"), .Long(1i32)] }))
+    assert value_text_bytes(u) >= 5
+}
+
+test "b15: StrComp text mode uses fast path and obeys instruction limit" {
+    let src = "Sub Main()\n  Dim s As String\n  s = String(4096, \"A\")\n  Debug.Print StrComp(s, LCase(s), vbTextCompare)\nEnd Sub\n"
+    assert b15_run(src) == "0\n"
+
+    let .Ok(vp) = b15_compile(src) else {
+        assert false
+        return
+    }
+    let tight = Limits { max_instructions: 10, ..Limits.default() }
+    match run_main(vp, tight) {
+        .Failed { diagnostics } => assert diagnostics[0].code == "VB5002",
+        .Completed { .. } => assert false,
+    }
+}
+
+test "b15: constant expressions preserve Single, Currency, Date, and Optional defaults" {
+    let src = "Option Explicit\nConst K = -1.5!\nConst C = -2.75@\nConst M = 1.5@ + 1\nConst R = 0.1! * 3\nConst P As Currency = 19.99@ * 2\nConst D = #1/1/2024# + 1\nFunction OptS(Optional x As Single = -1.5!) As Single\n  OptS = x\nEnd Function\nFunction OptC(Optional c As Currency = -0.5@) As Currency\n  OptC = c\nEnd Function\nSub Main()\n  Debug.Print K; \"|\"; C; \"|\"; M; \"|\"; P; \"|\"; Year(D); \"-\"; Month(D); \"-\"; Day(D); \"|\"; OptS(); \"|\"; OptC(); \"|\"; (Abs(R - 0.3!) < 0.0001)\nEnd Sub\n"
+    assert b15_run(src) == "-1.5|-2.75|2.5|39.98|2024-1-2|-1.5|-0.5|True\n"
+}
+
+test "b15: unary min-long, ReDim overflow, wide Format, Date bounds, and DateDiff overflow" {
+    // -&H80000000 raises VBA Error 6 at runtime instead of trapping at compile time.
+    assert b15_run("Sub Main()\n  Debug.Print -&H80000000\nEnd Sub\n") == "VB4006"
+
+    // ReDim product overflow raises Error 7 instead of trapping.
+    assert b15_run("Sub Main()\n  Dim a() As Long\n  ReDim a(1 To 1000000000, 1 To 1000000000)\nEnd Sub\n") == "VB4007"
+
+    // Format avoids i64 overflow for >= 19 decimals and large numbers.
+    assert b15_run("Sub Main()\n  Debug.Print Format(1.5, \"0.\" & String(19, \"0\"))\n  Debug.Print Format(123456789012#, \"0.0000000000\")\nEnd Sub\n")
+        == "1.5000000000000000000\n123456789012.0000000000\n"
+
+    // Date arithmetic enforces VBA valid range (Error 6).
+    assert b15_run("Sub Main()\n  Dim d As Date\n  d = #1/1/2024# - 1E+10\nEnd Sub\n") == "VB4006"
+    assert b15_run("Sub Main()\n  Dim d As Date\n  d = #1/1/2024# + 1E+300\nEnd Sub\n") == "VB4006"
+
+    // DateDiff widens to Double when exceeding signed 32-bit Long (matching Excel VBA 7.1).
+    assert b15_run("Sub Main()\n  Debug.Print DateDiff(\"s\", #1/1/100#, #12/31/9999#)\nEnd Sub\n") == "312413673600\n"
+    assert b15_run("Sub Main()\n  Debug.Print TypeName(DateDiff(\"s\", #1/1/100#, #12/31/9999#))\nEnd Sub\n") == "Double\n"
+    assert b15_run("Sub Main()\n  Debug.Print DateDiff(\"n\", #1/1/100#, #12/31/9999#)\nEnd Sub\n") == "5206894560\n"
+    assert b15_run("Const cmp = -3 <= \"b\"\nSub Main()\nEnd Sub\n") == "VB2121"
+}
+
+test "b15: End clears active frames so subsequent session call runs cleanly" {
+    let src = "Sub First()\n  Debug.Print \"before\"\n  End\n  Debug.Print \"after\"\nEnd Sub\nSub Second()\n  Debug.Print \"second\"\nEnd Sub\n"
+    let .Ok(vp) = b15_compile(src) else {
+        assert false
+        return
+    }
+    let .Ok(session) = Session.open(move vp, Limits.default()) else {
+        assert false
+        return
+    }
+    match session.call_entry("First", []) {
+        .Completed { output, .. } => assert output == "before\n",
+        .Failed { .. } => assert false,
+    }
+    match session.call_entry("Second", []) {
+        .Completed { output, .. } => assert output == "second\n",
+        .Failed { .. } => assert false,
+    }
+}
+
+test "b15: host reply handle is freed when instruction limit triggers right after callback" {
+    let src = "Sub Main()\n  Dim d As Object\n  Set d = ActiveDoc\n  Dim x As Long\n  x = 1\nEnd Sub\n"
+    let mods = [ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(src) }]
+    let .Ok(vp) = compile_project_for_host(mods, ["ActiveDoc"], Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    let saw_handle = false
+    for limit in 1u64..10u64 {
+        let limits = Limits { max_instructions: limit, ..Limits.default() }
+        let .Ok(s) = Session.open_hosted(vp.clone(), limits, ["ActiveDoc"]) else {
+            assert false
+            return
+        }
+        if s.begin_host_call("Main", []) is .Err(_) {
+            continue
+        }
+        let gave_handle = false
+        let freed_count: u64 = 0
+        let h = HostHandle { session_id: 1u64, object_id: 77u32, generation: 1u32 }
+        loop {
+            match s.step_host_call() {
+                .Request { freed, .. } => {
+                    freed_count = freed_count + freed.len()
+                    gave_handle = true
+                    saw_handle = true
+                    s.supply_host_reply(.Ok(.Obj(h)))
+                },
+                .Finished { freed, .. } => {
+                    freed_count = freed_count + freed.len()
+                    break
+                },
+            }
+        }
+        if gave_handle {
+            assert freed_count == 1
+        }
+    }
+    assert saw_handle
+}
+
+test "b15: named property write verifies cleanly without VB3021" {
+    let src = "Option Explicit\nSub Main()\n  ActiveDoc.X(Index:=1) = 2\n  ActiveDoc.Y(A:=1, B:=2) = 3\nEnd Sub\n"
+    let mods = [ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(src) }]
+    assert compile_project_for_host(mods, ["ActiveDoc"], Profile.default(), Limits.default()) is .Ok(_)
+}
+
+test "b15: typelib reference order, implicit host roots, strict Vb enums, ByRef arrays, and UDT arrays" {
+    let word = TypeLibrary.from_compact(TypeLibSpec {
+        name: "Word",
+        types: "SystemObj,Document",
+        globals: "System:SystemObj,ActiveDocument:Document,StatusBar:String",
+    })
+    let scripting = TypeLibrary.from_compact(TypeLibSpec {
+        name: "Scripting",
+        types: "FileSystemObject",
+        enums: "FileAttribute:System=4",
+    })
+    let profile = Profile { type_libraries: [move word, move scripting], ..Profile.default() }
+
+    // Word's System global wins over Scripting's System=4 enum const.
+    let sys_src = "Option Explicit\nSub Main()\n  Dim s As Object\n  Set s = System\nEnd Sub\n"
+    let .Ok(sys_vp) = compile_project([ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(sys_src) }], profile, Limits.default()) else {
+        assert false
+        return
+    }
+    assert sys_vp.program.host_roots.len() == 1
+
+    // Without Option Explicit, StatusBar = "x" binds to host global rather than creating a local.
+    let sb_src = "Sub Main()\n  StatusBar = \"x\"\nEnd Sub\n"
+    let .Ok(sb_vp) = compile_project([ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(sb_src) }], profile, Limits.default()) else {
+        assert false
+        return
+    }
+    assert sb_vp.program.host_roots.len() == 1
+
+    // VbMsgBoxStyle.vbSunday is rejected while VbDayOfWeek.vbSunday == 1.
+    assert b15_run("Option Explicit\nSub Main()\n  Debug.Print VbMsgBoxStyle.vbSunday\nEnd Sub\n") == "VB2103"
+    assert b15_run("Option Explicit\nSub Main()\n  Debug.Print VbDayOfWeek.vbSunday\nEnd Sub\n") == "1\n"
+
+    // Cross-module array and UDT array field passed ByRef.
+    let mod1 = ModuleSource { label: "Mod1.bas", kind: .Standard, bytes: std.bytes.of_str("Public g(1 To 3) As Long\n") }
+    let main_ref = "Option Explicit\nType Bag\n  items(1 To 2) As Long\nEnd Type\nSub Bump(a() As Long)\n  a(1) = a(1) + 10\nEnd Sub\nSub Main()\n  Dim t As Bag\n  Mod1.g(1) = 5\n  t.items(1) = 7\n  Bump Mod1.g\n  Bump t.items\n  Debug.Print Mod1.g(1) & \",\" & t.items(1)\nEnd Sub\n"
+    let .Ok(ref_vp) = compile_project([move mod1, ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main_ref) }], Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    assert run_main(ref_vp, Limits.default()) is .Completed { output: "15,17\n", .. }
+
+    // Arrays of UDTs (fixed local, ReDim dynamic, and module-level).
+    let udt_arr = "Option Explicit\nType Item\n  n As Long\n  tag As String\nEnd Type\nPrivate gq(1 To 2) As Item\nSub Main()\n  Dim q(1 To 3) As Item\n  q(2).n = 7\n  q(2).tag = \"ok\"\n  gq(1).n = 9\n  Dim d() As Item\n  ReDim d(1 To 2)\n  d(2).n = 4\n  Debug.Print q(2).n & \",\" & q(2).tag & \",\" & gq(1).n & \",\" & d(2).n\nEnd Sub\n"
+    assert b15_run(udt_arr) == "7,ok,9,4\n"
+}

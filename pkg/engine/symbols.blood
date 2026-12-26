@@ -274,6 +274,11 @@ priv const HOST_CLASSES: str = " application bookmark chart dictionary document 
 
 // ---- Constants ----------------------------------------------------------
 
+priv const MAX_CONST_STR_BYTES: u64 = 65_536
+priv const MAX_CONST_POOL_BYTES: u64 = 1_048_576
+priv const MAX_UDT_DEPTH: u32 = 32u32
+priv const MAX_UDT_STATIC_BYTES: u64 = 16_777_216
+
 /// Value of an expression that has one at compile time.
 fn Compiler.const_value(c: Compiler, m: Module, id: u32) -> Result<VbaValue, ConstFault> {
     match m.exprs[id.to_u64()].kind {
@@ -340,10 +345,27 @@ fn Compiler.const_value(c: Compiler, m: Module, id: u32) -> Result<VbaValue, Con
             let ka = kind_of_value(a)
             let kb = kind_of_value(b)
             if is_comparison(op) {
-                let mode: CompareMode = if ka == .Str && kb == .Str { .Text } else { .Numeric }
+                let mode: CompareMode = if ka == .Str && kb == .Str { .Text } else { .Strict }
                 return const_result(vba_variant_compare(op, mode, a, b))
             }
-            const_result(typed_const(binary_type(op, ka, kb), vba_variant_binary(op, a, b)))
+            if op == .Concat || (op == .Add && ka == .Str && kb == .Str) {
+                let sa = match vba_cstr(a) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(.Failed { err: e }),
+                }
+                let sb = match vba_cstr(b) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(.Failed { err: e }),
+                }
+                if sa.len() > MAX_CONST_STR_BYTES || sb.len() > MAX_CONST_STR_BYTES - sa.len() {
+                    return .Err(.Failed { err: VbaRuntimeErr.numbered(14i32) })
+                }
+            }
+            let res = const_result(typed_const(binary_type(op, ka, kb), vba_variant_binary(op, a, b)))
+            if res is .Ok(.Str(s)) && s.len() > MAX_CONST_STR_BYTES {
+                return .Err(.Failed { err: VbaRuntimeErr.numbered(14i32) })
+            }
+            res
         },
         _ => .Err(.NotConstant),
     }
@@ -405,7 +427,16 @@ fn Compiler.eval_const(mut c: Compiler, m: Module, decl: ConstDecl) -> VbaValue 
         .Err(fault) => .Err(fault),
     }
     match result {
-        .Ok(v) => v,
+        .Ok(v) => {
+            if v is .Str(s) {
+                if s.len() > MAX_CONST_STR_BYTES || c.const_bytes > MAX_CONST_POOL_BYTES || s.len() > MAX_CONST_POOL_BYTES - c.const_bytes {
+                    c.invalid("VB2121", "'${decl.name}' exceeds constant string storage limit", decl.span)
+                    return .Empty
+                }
+                c.const_bytes = c.const_bytes + s.len()
+            }
+            v
+        },
         .Err(.NotConstant) => {
             c.invalid("VB2121", "'${decl.name}' needs a constant expression", decl.span)
             .Empty
@@ -629,7 +660,7 @@ fn Compiler.module_variable(mut c: Compiler, m: Module, d: VarDecl, ty: VbaArray
         .Field { field } => field,
         _ => 0u16,
     }
-    let decl = ArrayDecl { ty, reg, dims: move dims }
+    let decl = ArrayDecl { ty, reg, dims: move dims, udt_id: if ty == .Udt { class } else { NO_CLASS } }
     if c.class != NO_CLASS {
         c.classes[c.class.to_u64()].arrays.push(move decl)
     } else {
@@ -890,6 +921,7 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
             udt_cursor = udt_cursor + 1
         }
     }
+    c.validate_udts(modules)
     for i in 0..modules.len {
         c.select_module(i.to_u32())
         c.add_events(modules[i])
@@ -1047,4 +1079,110 @@ priv fn Compiler.finish_class(mut c: Compiler, m: Module) {
             c.classes[class].members.push(ClassMember { name, target })
         }
     }
+}
+
+/// Detects UDT cycles, excessive nesting depth, and oversized static layouts.
+priv fn Compiler.validate_udts(mut c: Compiler, modules: [Module]) {
+    let n = c.udts.len()
+    let spans: Vec<Span> = []
+    for m in modules {
+        for udt in m.udts {
+            spans.push(udt.span)
+        }
+    }
+    let state: Vec<u8> = []
+    let sizes: Vec<u64> = []
+    for _ in 0..n {
+        state.push(0u8)
+        sizes.push(0u64)
+    }
+    let ptr_size: u64 = if c.profile.target == .Win64 { 8 } else { 4 }
+    let var_size: u64 = if c.profile.target == .Win64 { 24 } else { 16 }
+    for uid in 0..n {
+        if state[uid] == 0u8 {
+            let _ = c.check_udt_layout(uid, 0u32, spans.view_of(), ptr_size, var_size, mut state, mut sizes)
+        }
+    }
+}
+
+priv fn Compiler.check_udt_layout(
+    mut c: Compiler,
+    uid: u64,
+    depth: u32,
+    spans: [Span],
+    ptr_size: u64,
+    var_size: u64,
+    mut state: Vec<u8>,
+    mut sizes: Vec<u64>,
+) -> u64 {
+    if state[uid] == 2u8 {
+        return sizes[uid]
+    }
+    let span = if uid < spans.len { spans[uid] } else { Span {} }
+    if depth > MAX_UDT_DEPTH {
+        c.invalid("VB2141", "user-defined type '${c.udts[uid].name}' exceeds maximum nesting depth", span)
+        state[uid] = 2u8
+        return 0
+    }
+    state[uid] = 1u8
+    let total: u64 = 0
+    let field_count = c.udts[uid].fields.len()
+    for fi in 0..field_count {
+        let f = c.udts[uid].fields[fi].clone()
+        let elem_size: u64 = if f.is_dynamic_array {
+            ptr_size
+        } else {
+            match f.ty {
+                .Byte => 1,
+                .Bool | .Integer => 2,
+                .Long | .Single => 4,
+                .Double | .Currency | .Date | .LongLong => 8,
+                .Str => if f.fixed_len > 0u32 { f.fixed_len.to_u64() } else { ptr_size },
+                .Object => ptr_size,
+                .Variant => var_size,
+                .Udt => {
+                    let target = f.udt_id.to_u64()
+                    if target >= c.udts.len() {
+                        0
+                    } else if state[target] == 1u8 {
+                        c.invalid("VB2141", "user-defined type '${c.udts[uid].name}' contains a recursive field '${f.name}'", span)
+                        c.udts[uid].fields[fi].udt_id = NO_CLASS
+                        0
+                    } else {
+                        c.check_udt_layout(target, depth + 1u32, spans, ptr_size, var_size, mut state, mut sizes)
+                    }
+                },
+            }
+        }
+        let count: u64 = 1
+        let overflowed = false
+        if !f.is_dynamic_array && !f.dims.is_empty() {
+            for b in f.dims {
+                let span_n = b.count()
+                if span_n == 0 {
+                    continue
+                }
+                if span_n > MAX_UDT_STATIC_BYTES / count {
+                    overflowed = true
+                    break
+                }
+                count = count * span_n
+            }
+        }
+        if overflowed || (elem_size > 0 && count > MAX_UDT_STATIC_BYTES / elem_size) {
+            c.invalid("VB2141", "user-defined type '${c.udts[uid].name}' exceeds maximum static size", span)
+            total = MAX_UDT_STATIC_BYTES + 1
+            break
+        }
+        let fbytes = count * elem_size
+        if fbytes > MAX_UDT_STATIC_BYTES || total > MAX_UDT_STATIC_BYTES - fbytes {
+            c.invalid("VB2141", "user-defined type '${c.udts[uid].name}' exceeds maximum static size", span)
+            total = MAX_UDT_STATIC_BYTES + 1
+            break
+        }
+        total = total + fbytes
+    }
+    sizes[uid] = total
+    state[uid] = 2u8
+    total
 }

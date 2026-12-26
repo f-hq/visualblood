@@ -37,6 +37,13 @@ fn value_text_bytes(v: VbaValue) -> u64 {
     match v {
         .Str(s) => s.len(),
         .Arr(_) => array_bytes(v),
+        .Udt(box) => {
+            let total = box.view().fields.len() * VALUE_BYTES
+            for f in box.view().fields {
+                total = total + value_text_bytes(f)
+            }
+            total
+        },
         _ => 0,
     }
 }
@@ -51,9 +58,9 @@ priv fn array_bytes(v: VbaValue) -> u64 {
         .Boxed => {},
     }
     let total = a.elements.len() * VALUE_BYTES
-    if info.elem_kind == .Str || info.elem_kind == .Variant {
+    if info.elem_kind == .Str || info.elem_kind == .Variant || info.elem_kind == .Udt {
         for item in a.elements {
-            total = total + (if item is .Str(s) { s.len() } else { array_bytes(item) })
+            total = total + value_text_bytes(item)
         }
     }
     total
@@ -297,15 +304,36 @@ fn accept_value(old: VbaValue, move v: VbaValue) -> Result<VbaValue, VbaRuntimeE
 }
 
 /// Puts the declared arrays of a frame or an object in their places.
-fn Vm.place_arrays(mut vm: Vm, home: Home, decls: [ArrayDecl]) -> Result<(), Fault> {
+fn Vm.place_arrays(mut vm: Vm, home: Home, decls: [ArrayDecl], udts: [UdtInfo]) -> Result<(), Fault> {
     for decl in decls {
         let made = VbaArray.new_unallocated_packed(decl.ty)
+        let udt_tpl: Option<VbaUdt> = if decl.ty == .Udt && decl.udt_id != NO_CLASS && decl.udt_id.to_u64() < udts.len() {
+            if default_udt_value_from(udts, decl.udt_id) is .Udt(box) {
+                .Some(box.take())
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
         if !decl.dims.is_empty() {
             let count = match count_elements(decl.dims.view_of()) {
                 .Ok(n) => n,
                 .Err(e) => return .Err(vba_fault(e)),
             }
-            let bytes = count * elem_bytes_of(decl.ty)
+            let per_elem: u64 = if udt_tpl is .Some(tpl) {
+                let tpl_bytes: u64 = VALUE_BYTES + tpl.fields.len() * VALUE_BYTES
+                for f in tpl.fields {
+                    tpl_bytes = tpl_bytes + value_text_bytes(f)
+                }
+                tpl_bytes
+            } else {
+                elem_bytes_of(decl.ty)
+            }
+            if count > vm.limits.max_storage_bytes / (if per_elem > 0 { per_elem } else { 1 }) {
+                return .Err(vm.storage_stop())
+            }
+            let bytes = count * per_elem
             vm.reserve(bytes)?
             vm.charge_bytes(bytes)
             vm.live_bytes = vm.live_bytes + bytes
@@ -313,6 +341,9 @@ fn Vm.place_arrays(mut vm: Vm, home: Home, decls: [ArrayDecl]) -> Result<(), Fau
                 .Ok(a) => a,
                 .Err(e) => return .Err(vba_fault(e)),
             }
+        }
+        if move udt_tpl is .Some(tpl) {
+            made.init_udt_elements(decl.udt_id, move tpl)
         }
         made.set_declared(if decl.is_loose {
             .No
@@ -497,6 +528,9 @@ fn Vm.redim(mut vm: Vm, place: ValuePlace, dims: [Bounds], preserve: bool, ty: V
 
 fn Vm.erase(mut vm: Vm, place: ValuePlace) -> Result<(), Fault> {
     let before = value_text_bytes(vm.value_in(place))
+    if before > 0 {
+        vm.charge_bytes(before)
+    }
     let dropped: Vec<VbaValue> = []
     if !vm.objects.is_empty() && vm.value_in(place) is .Arr(a) {
         for v in a.elements {

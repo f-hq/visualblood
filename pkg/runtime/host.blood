@@ -141,6 +141,37 @@ fn Vm.ask_host(mut vm: Vm, move request: HostRequest, dst: u16) -> Result<(), Fa
     .Ok(())
 }
 
+/// Releases any handles inside a host reply that the VM cannot accept (for example,
+/// when the instruction limit triggers right after a host callback).
+fn Vm.release_unaccepted_reply(mut vm: Vm, reply: Result<HostValue, HostError>) {
+    if reply is .Ok(val) {
+        vm.release_unaccepted_value(val, 0u32)
+    }
+}
+
+priv fn Vm.release_unaccepted_value(mut vm: Vm, hv: HostValue, depth: u32) {
+    if depth > MAX_HOST_ARRAY_DEPTH {
+        return
+    }
+    match hv {
+        .Obj(handle) => {
+            if vm.host_ids.lookup(handle_key(handle)) is .Some(index) {
+                let i = index.to_u64()
+                if handles_same_object(vm.objects[i].handle, handle) {
+                    return
+                }
+            }
+            vm.freed_handles.push(handle)
+        },
+        .Array(items) => {
+            for item in items {
+                vm.release_unaccepted_value(item, depth + 1u32)
+            }
+        },
+        _ => {},
+    }
+}
+
 /// Finishes the instruction that left the request.
 fn Vm.accept_reply(mut vm: Vm, reply: Result<HostValue, HostError>) -> Result<(), Fault> {
     let at = vm.frames[vm.top].bases.vars + vm.host_dst.to_u64()
