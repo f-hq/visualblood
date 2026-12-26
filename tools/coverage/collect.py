@@ -38,6 +38,14 @@ from render import render_html  # noqa: E402
 SCHEMA_VERSION = 1
 DEFAULT_DATASETS = ("f-office-docm", "f-office-xlsm", "f-office-vba-source")
 DEFAULT_CLI = Path(os.environ.get("F_DATASET_CLI", str(REPO_ROOT.parent / "f-dataset" / "dist" / "cli" / "main.js")))
+DEFAULT_EXCLUSIONS = SCRIPT_DIR / "excluded_visible.json"
+EXCLUSION_REASONS = (
+    "broken_syntax",
+    "compiled_stub",
+    "missing_external_ref",
+    "win32_declare_only",
+    "unsupported_cp0",
+)
 IGNORE_SUFFIXES = {".json", ".txt", ".md"}
 
 OS_IO_MARKERS = (
@@ -207,6 +215,32 @@ def _pull_split(cli_path: Path, dataset: str, split: str, dest: Path) -> Path:
     return split_dir
 
 
+def load_exclusions(path: Path | None) -> dict[str, dict[str, dict[str, str]]]:
+    """Load strictly-visible exclusion manifest keyed by dataset -> filename -> {reason, note}."""
+    if path is None or not path.is_file():
+        return {}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or payload.get("split") not in (None, "visible"):
+        raise ValueError(f"Exclusion manifest must only apply to split 'visible': {path}")
+    raw_datasets = payload.get("datasets", {})
+    if not isinstance(raw_datasets, dict):
+        raise ValueError(f"Invalid datasets map in exclusion manifest: {path}")
+    cleaned: dict[str, dict[str, dict[str, str]]] = {}
+    for ds_name, entries in raw_datasets.items():
+        if not isinstance(entries, dict):
+            continue
+        ds_map: dict[str, dict[str, str]] = {}
+        for filename, meta in entries.items():
+            if not isinstance(meta, dict):
+                raise ValueError(f"Invalid exclusion entry for {ds_name}: {meta!r}")
+            reason = str(meta.get("reason") or "")
+            if reason not in EXCLUSION_REASONS:
+                raise ValueError(f"Invalid exclusion reason {reason!r} in {ds_name}")
+            ds_map[str(filename)] = {"reason": reason, "note": str(meta.get("note") or "")}
+        cleaned[str(ds_name)] = ds_map
+    return cleaned
+
+
 def measure_office_split(
     vb: Path,
     split_dir: Path,
@@ -215,9 +249,12 @@ def measure_office_split(
     timeout: int,
     record_blockers: bool,
     top_n: int = 15,
+    exclusions: dict[str, dict[str, str]] | None = None,
 ) -> dict:
     """Measure inspect, standalone check, and host check for an Office split."""
     files = _collect_files(split_dir)
+    # Strict hygiene rule: exclusions apply ONLY to visible splits (record_blockers=True).
+    active_exclusions = exclusions if (record_blockers and exclusions) else {}
     with ThreadPoolExecutor(jobs) as pool:
         ins_res = list(pool.map(lambda p: _run_vb(vb, ["inspect"], p, timeout), files))
         chk_res = list(pool.map(lambda p: _run_vb(vb, ["check"], p, timeout), files))
@@ -227,33 +264,59 @@ def measure_office_split(
     damaged = 0
     inspect_timeouts = 0
     ins_ok = 0
-    for rc, err in ins_res:
+    damaged_indices: set[int] = set()
+    timeout_indices: set[int] = set()
+    for idx, (rc, err) in enumerate(ins_res):
         if rc == 0:
             ins_ok += 1
         elif rc == 124:
             inspect_timeouts += 1
+            timeout_indices.add(idx)
         else:
             low = err.lower()
             if "protected with a password" in low or "locked for viewing" in low or "protectedproject" in low:
                 protected += 1
             else:
                 damaged += 1
+                damaged_indices.add(idx)
 
     unlocked = len(files) - protected
     check_pass = sum(1 for rc, _ in chk_res if rc == 0)
     check_standalone_timeouts = sum(1 for rc, _ in chk_res if rc == 124)
     check_host_pass = sum(1 for rc, _ in host_res if rc == 0)
     check_host_timeouts = sum(1 for rc, _ in host_res if rc == 124)
-    no_std_module = sum(
-        1 for rc, err in host_res if rc != 0 and rc != 124 and "file has no standard module" in err.lower()
-    )
+    no_std_indices = {
+        idx
+        for idx, (rc, err) in enumerate(host_res)
+        if rc != 0 and rc != 124 and "file has no standard module" in err.lower()
+    }
+    no_std_module = len(no_std_indices)
     unlocked_non_empty = max(0, unlocked - no_std_module)
+
+    excluded_by_reason: Counter[str] = Counter()
+    excluded_indices: set[int] = set()
+    for idx, path in enumerate(files):
+        entry = active_exclusions.get(path.name)
+        if entry is None:
+            continue
+        if idx in damaged_indices or idx in timeout_indices or idx in no_std_indices:
+            continue
+        rc, _ = host_res[idx]
+        if rc == 0:
+            continue
+        excluded_indices.add(idx)
+        excluded_by_reason[entry["reason"]] += 1
+    excluded_broken = len(excluded_indices)
+    for reason in EXCLUSION_REASONS:
+        excluded_by_reason.setdefault(reason, 0)
+
     # Since vb check compiles view-locked (CMG/DPB) projects like Word and Excel,
     # the honest denominator includes view-locked files and only excludes empty,
-    # damaged, and timed-out files. Never drop below check_host_pass.
+    # damaged, timed-out, and verified broken/external visible files.
+    # Never drop below check_host_pass.
     check_readable = max(
         check_host_pass,
-        len(files) - no_std_module - damaged - inspect_timeouts,
+        len(files) - no_std_module - damaged - inspect_timeouts - excluded_broken,
     )
 
     base = {
@@ -273,15 +336,20 @@ def measure_office_split(
         "check_host_pass": check_host_pass,
         "unlocked_non_empty": unlocked_non_empty,
         "check_readable": check_readable,
+        "excluded_broken": excluded_broken,
+        "excluded_by_reason": {r: int(excluded_by_reason[r]) for r in EXCLUSION_REASONS},
     }
     if not record_blockers:
-        # Strict privacy rule for validation and holdout splits: aggregate counts only.
+        # Strict privacy rule for validation and holdout splits: aggregate counts only,
+        # and never apply visible-split exclusions.
+        base.pop("excluded_broken", None)
+        base.pop("excluded_by_reason", None)
         return base
 
     buckets: Counter[str] = Counter()
     blocker_counts: Counter[str] = Counter()
-    for rc, err in host_res:
-        if rc == 0:
+    for idx, (rc, err) in enumerate(host_res):
+        if rc == 0 or idx in excluded_indices:
             continue
         msg = sanitize_blocker(err)
         blocker_counts[msg] += 1
@@ -659,6 +727,8 @@ def build_history_entry(meta: dict, datasets: dict, conformance: dict) -> dict:
         "docm_readable": int(docm_v.get("check_readable", docm_v.get("unlocked_non_empty", docm_v.get("unlocked", 0)))),
         "docm_inspect_ok": int(docm_v.get("inspect_ok", 0)),
         "docm_timed_out": int(docm_v.get("timed_out", 0)),
+        "docm_excluded_broken": int(docm_v.get("excluded_broken", 0)),
+        "docm_excluded_by_reason": dict(docm_v.get("excluded_by_reason", {})),
         "xlsm_pass": int(xlsm_v.get("check_host_pass", 0)),
         "xlsm_total": int(xlsm_v.get("total", 0)),
         "xlsm_unlocked": int(xlsm_v.get("unlocked", 0)),
@@ -666,6 +736,8 @@ def build_history_entry(meta: dict, datasets: dict, conformance: dict) -> dict:
         "xlsm_check_readable": int(xlsm_v.get("check_readable", xlsm_v.get("unlocked_non_empty", xlsm_v.get("total", 0)))),
         "xlsm_readable": int(xlsm_v.get("check_readable", xlsm_v.get("unlocked_non_empty", xlsm_v.get("unlocked", 0)))),
         "xlsm_timed_out": int(xlsm_v.get("timed_out", 0)),
+        "xlsm_excluded_broken": int(xlsm_v.get("excluded_broken", 0)),
+        "xlsm_excluded_by_reason": dict(xlsm_v.get("excluded_by_reason", {})),
         "vba_source_pass": int(src_v.get("check_pass", 0)),
         "vba_source_total": int(src_v.get("total", 0)),
         "excel_conformance": _opt_int(conformance, "excel_vba71"),
@@ -692,10 +764,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs", type=int, default=8, help="Parallel worker count")
     parser.add_argument("--timeout", type=int, default=30, help="Per-file timeout in seconds")
     parser.add_argument("--cli", type=Path, default=DEFAULT_CLI, help="Path to f-dataset CLI main.js")
+    parser.add_argument(
+        "--exclusions",
+        type=Path,
+        default=DEFAULT_EXCLUSIONS,
+        help="Path to visible-split broken/external exclusion manifest JSON",
+    )
     args = parser.parse_args(argv)
 
     datasets_list = [d.strip() for d in args.datasets.split(",") if d.strip()]
     store_path = args.store or (args.out / "history.json")
+    all_exclusions = load_exclusions(args.exclusions)
     datasets_out: dict[str, dict] = {}
     measured_conf: dict | None = None
     if args.conformance_results is not None and args.conformance_results.is_file():
@@ -710,9 +789,13 @@ def main(argv: list[str] | None = None) -> int:
             ds_entry: dict[str, dict] = {}
             vis_dir = _pull_split(args.cli, ds, "visible", tmp_root / ds)
             if ds == "f-office-docm":
-                ds_entry["visible"] = measure_office_split(vb_path, vis_dir, "word", args.jobs, args.timeout, True)
+                ds_entry["visible"] = measure_office_split(
+                    vb_path, vis_dir, "word", args.jobs, args.timeout, True, exclusions=all_exclusions.get(ds)
+                )
             elif ds == "f-office-xlsm":
-                ds_entry["visible"] = measure_office_split(vb_path, vis_dir, "excel", args.jobs, args.timeout, True)
+                ds_entry["visible"] = measure_office_split(
+                    vb_path, vis_dir, "excel", args.jobs, args.timeout, True, exclusions=all_exclusions.get(ds)
+                )
             else:
                 ds_entry["visible"] = measure_source_split(vb_path, vis_dir, args.jobs, args.timeout, True)
 

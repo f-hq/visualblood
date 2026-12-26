@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -422,6 +425,128 @@ class CoverageTests(unittest.TestCase):
     def test_holdout_is_off_by_default(self) -> None:
         src = (COVERAGE_DIR / "collect.py").read_text(encoding="utf-8")
         self.assertIn('"--include-holdout", action="store_true"', src)
+
+    def test_load_exclusions_validates_split_and_reasons(self) -> None:
+        real_path = COVERAGE_DIR / "excluded_visible.json"
+        loaded = collect.load_exclusions(real_path)
+        self.assertIn("f-office-docm", loaded)
+        self.assertIn("f-office-xlsm", loaded)
+        for ds_map in loaded.values():
+            for meta in ds_map.values():
+                self.assertIn(meta["reason"], collect.EXCLUSION_REASONS)
+                self.assertNotIn("/home/", meta["note"])
+                self.assertNotIn("/tmp/", meta["note"])
+
+        self.assertEqual(collect.load_exclusions(None), {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_split = Path(tmp) / "bad_split.json"
+            bad_split.write_text(json.dumps({"split": "validation", "datasets": {}}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                collect.load_exclusions(bad_split)
+
+            bad_reason = Path(tmp) / "bad_reason.json"
+            bad_reason.write_text(
+                json.dumps({"split": "visible", "datasets": {"f-office-docm": {"a.docm": {"reason": "real_vb_bug"}}}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                collect.load_exclusions(bad_reason)
+
+    def test_exclusions_apply_only_to_visible_and_update_blockers_and_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            split_dir = Path(tmp) / "visible"
+            split_dir.mkdir()
+            for name in ("ok.docm", "broken.docm", "ext.docm", "now_ok.docm", "real_bug.docm", "empty.docm"):
+                (split_dir / name).write_bytes(b"x")
+
+            exclusions = {
+                "broken.docm": {"reason": "broken_syntax", "note": "missing End If"},
+                "ext.docm": {"reason": "missing_external_ref", "note": "missing add-in"},
+                "now_ok.docm": {"reason": "broken_syntax", "note": "stale entry that passes"},
+            }
+
+            def fake_run(vb: Path, args: list[str], path: Path, timeout: int) -> tuple[int, str]:
+                if args == ["inspect"]:
+                    return 0, ""
+                if path.name in ("ok.docm", "now_ok.docm"):
+                    return 0, ""
+                if path.name == "empty.docm":
+                    return 3, "file has no standard module"
+                if path.name == "broken.docm":
+                    return 3, "[parse/VB2003] 'If' block has no 'End If'"
+                if path.name == "ext.docm":
+                    return 3, "[bind/VB2102] procedure 'ExternalHelper' is not defined"
+                return 3, "[bind/VB2109] only an array can be assigned to an array"
+
+            with mock.patch.object(collect, "_run_vb", side_effect=fake_run):
+                vis = collect.measure_office_split(
+                    Path("vb"), split_dir, "word", 2, 30, record_blockers=True, exclusions=exclusions
+                )
+                val = collect.measure_office_split(
+                    Path("vb"), split_dir, "word", 2, 30, record_blockers=False, exclusions=exclusions
+                )
+
+            # Visible: 6 total - 1 empty - 2 failing excluded (now_ok.docm passes so stays in denom!) = 3.
+            self.assertEqual(vis["excluded_broken"], 2)
+            self.assertEqual(vis["excluded_by_reason"]["broken_syntax"], 1)
+            self.assertEqual(vis["excluded_by_reason"]["missing_external_ref"], 1)
+            self.assertEqual(vis["excluded_by_reason"]["win32_declare_only"], 0)
+            self.assertEqual(vis["check_host_pass"], 2)
+            self.assertEqual(vis["check_readable"], 3)
+            blocker_msgs = [b["message"] for b in vis["top_blockers"]]
+            self.assertNotIn("[parse/VB2003] 'If' block has no 'End If'", blocker_msgs)
+            self.assertNotIn("[bind/VB2102] procedure 'ExternalHelper' is not defined", blocker_msgs)
+            self.assertIn("[bind/VB2109] only an array can be assigned to an array", blocker_msgs)
+
+            # Validation: exclusions NEVER applied!
+            self.assertNotIn("excluded_broken", val)
+            self.assertNotIn("excluded_by_reason", val)
+            self.assertEqual(val["check_readable"], 5)
+
+            entry = collect.build_history_entry(
+                {"commit": "abc", "date": "2026-12-26", "subject": "x"},
+                {"f-office-docm": {"visible": vis}},
+                {},
+            )
+            self.assertEqual(entry["docm_excluded_broken"], 2)
+            self.assertEqual(entry["docm_excluded_by_reason"]["broken_syntax"], 1)
+
+    def test_render_html_shows_transparent_exclusion_footer_and_valid_js(self) -> None:
+        payload = _sample_payload()
+        docm_vis = payload["datasets"]["f-office-docm"]["visible"]
+        docm_vis["excluded_broken"] = 54
+        docm_vis["excluded_by_reason"] = {
+            "broken_syntax": 33,
+            "missing_external_ref": 17,
+            "win32_declare_only": 4,
+            "compiled_stub": 0,
+            "unsupported_cp0": 0,
+        }
+        xlsm_vis = payload["datasets"]["f-office-xlsm"]["visible"]
+        xlsm_vis["excluded_broken"] = 5
+        xlsm_vis["excluded_by_reason"] = {
+            "broken_syntax": 0,
+            "missing_external_ref": 0,
+            "win32_declare_only": 0,
+            "compiled_stub": 4,
+            "unsupported_cp0": 1,
+        }
+        html = render.render_html(payload)
+        for label in ("broken source", "external ref", "win32-only", "compiled stub", "ambiguous cp0"):
+            self.assertIn(label, html)
+
+        if shutil.which("node"):
+            scripts = re.findall(r"<script>(.*?)</script>", html, re.DOTALL)
+            self.assertEqual(len(scripts), 1)
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+                tf.write(scripts[0])
+                js_path = Path(tf.name)
+            try:
+                proc = subprocess.run(["node", "--check", str(js_path)], capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            finally:
+                js_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

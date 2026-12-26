@@ -572,6 +572,12 @@ HTML_TEMPLATE = r"""<!doctype html>
       const dv = docm.visible || {}, xv = xlsm.visible || {}, sv = src.visible || {};
       const dval = docm.validation || null, xval = xlsm.validation || null, sval = src.validation || null;
       const sumBucket = (k) => (dv.buckets?.[k] || 0) + (xv.buckets?.[k] || 0) + (sv.buckets?.[k] || 0);
+      const REASON_KEYS = ["broken_syntax", "compiled_stub", "missing_external_ref", "win32_declare_only", "unsupported_cp0"];
+      const excluded_by_reason = {};
+      for (const rk of REASON_KEYS) {
+        excluded_by_reason[rk] = (dv.excluded_by_reason?.[rk] || 0) + (xv.excluded_by_reason?.[rk] || 0);
+      }
+      const excluded_broken = (dv.excluded_broken || 0) + (xv.excluded_broken || 0);
       const mergedBlockers = new Map();
       for (const list of [dv.top_blockers || [], xv.top_blockers || [], sv.top_blockers || []]) {
         for (const b of list) {
@@ -592,6 +598,8 @@ HTML_TEMPLATE = r"""<!doctype html>
         protected: (dv.protected || 0) + (xv.protected || 0),
         timed_out: (dv.timed_out || 0) + (xv.timed_out || 0) + (sv.timed_out || 0),
         damaged: (dv.damaged || 0) + (xv.damaged || 0),
+        excluded_broken,
+        excluded_by_reason,
         pass_count: (dv.pass_count || 0) + (xv.pass_count || 0) + (sv.pass_count || 0),
         check_standalone_pass: (dv.check_standalone_pass || 0) + (xv.check_standalone_pass || 0) + (sv.pass_count || 0),
         check_host_pass: (dv.pass_count || 0) + (xv.pass_count || 0) + (sv.pass_count || 0),
@@ -916,17 +924,28 @@ HTML_TEMPLATE = r"""<!doctype html>
       const sandboxCount = v.buckets?.sandbox_os_io ?? 0;
       const nonSandboxDenom = Math.max(0, readable - sandboxCount);
       const excludedCount = Math.max(0, (v.total || 0) - readable);
+      const REASON_LABELS = [
+        ["broken_syntax", "broken source"],
+        ["missing_external_ref", "external ref"],
+        ["win32_declare_only", "win32-only"],
+        ["compiled_stub", "compiled stub"],
+        ["unsupported_cp0", "ambiguous cp0"]
+      ];
+      const byReason = v.excluded_by_reason || {};
+      const reasonParts = [];
+      for (const [key, label] of REASON_LABELS) {
+        if (byReason[key]) reasonParts.push(`${fmtInt(byReason[key])} ${label}`);
+      }
       const excludedParts = [];
       const viewLocked = v.view_locked ?? v.protected ?? 0;
       const emptyCount = v.no_std_module ?? Math.max(0, (v.unlocked || 0) - (v.unlocked_non_empty || v.unlocked || 0));
       if (emptyCount) excludedParts.push(`${fmtInt(emptyCount)} empty`);
       if (v.damaged) excludedParts.push(`${fmtInt(v.damaged)} damaged`);
       if (v.timed_out) excludedParts.push(`${fmtInt(v.timed_out)} timed out`);
+      for (const part of reasonParts) excludedParts.push(part);
       const infoParts = [];
       if (viewLocked) infoParts.push(`${fmtInt(viewLocked)} view-locked`);
-      if (emptyCount) infoParts.push(`${fmtInt(emptyCount)} empty`);
-      if (v.damaged) infoParts.push(`${fmtInt(v.damaged)} damaged`);
-      if (v.timed_out) infoParts.push(`${fmtInt(v.timed_out)} timed out`);
+      for (const part of excludedParts) infoParts.push(part);
 
       const docRows = [
         {
