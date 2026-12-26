@@ -33,13 +33,15 @@ This runs the Blood checks and unit tests, assembles `target/web/`, confirms `vb
 
 ## Deploy
 
-### Cloudflare Pages
+### Cloudflare (`cf` CLI)
+
+With Cloudflare's `cf` CLI and a `cloudflare.config.ts` pointing `assets.directory` at `./target/web`:
 
 ```sh
-wrangler pages deploy target/web --project-name visualblood
+cf deploy
 ```
 
-Cloudflare Pages picks up `target/web/_headers` automatically.
+Cloudflare picks up `target/web/_headers` automatically.
 
 ### Netlify
 
