@@ -189,6 +189,31 @@ pub enum HostValue {
     Nothing,
 }
 
+/// Type libraries that can be attached to an [`Engine`] for host object models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TypeLibrary {
+    /// Official Microsoft Word, Office, Scripting, and `VBScript` `RegExp` type libraries.
+    Word,
+}
+
+impl TypeLibrary {
+    pub(crate) fn bit(self) -> u32 {
+        match self {
+            Self::Word => 1,
+        }
+    }
+}
+
+/// A named argument crossing the boundary between VBA and a [`Host`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedArg<'a> {
+    /// Argument name as spelled in VBA (matched case-insensitively).
+    pub name: &'a str,
+    /// Argument value.
+    pub value: HostValue,
+}
+
 /// Error returned by a [`Host`] callback. Only [`HostError::Vba`] reaches `On Error`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostError {
@@ -238,6 +263,25 @@ pub trait Host: Send {
         kind: InvokeKind,
         args: &[HostValue],
     ) -> Result<HostValue, HostError>;
+
+    /// Dispatches a member call with named arguments on `receiver`.
+    /// Calls without named arguments continue to use [`Host::invoke`].
+    ///
+    /// # Errors
+    /// Returns a [`HostError`] on denial, stale handle, invalid arguments, or VBA error.
+    fn invoke_named(
+        &mut self,
+        receiver: HostHandle,
+        member: &str,
+        kind: InvokeKind,
+        positional: &[HostValue],
+        named: &[NamedArg<'_>],
+    ) -> Result<HostValue, HostError> {
+        let _ = (receiver, member, kind, positional, named);
+        Err(HostError::InvalidArgs(
+            "host does not implement invoke_named".to_owned(),
+        ))
+    }
 
     /// Releases a handle that the program no longer references.
     fn release_handle(&mut self, handle: HostHandle);
@@ -317,13 +361,24 @@ pub struct Output {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Engine {
     limits: Limits,
+    typelibs: u32,
 }
 
 impl Engine {
     /// An engine with these limits. `Engine::default()` has the default limits.
     #[must_use]
     pub fn new(limits: Limits) -> Self {
-        Self { limits }
+        Self {
+            limits,
+            typelibs: 0,
+        }
+    }
+
+    /// Attaches a host [`TypeLibrary`] for subsequent `*_with_host` calls.
+    #[must_use]
+    pub fn with_type_library(mut self, lib: TypeLibrary) -> Self {
+        self.typelibs |= lib.bit();
+        self
     }
 
     /// Checks one VBA module without running it. `name` appears in diagnostics.
@@ -380,7 +435,8 @@ impl Engine {
         modules: &[ModuleSource<'_>],
         host: H,
     ) -> Result<Session, Failure> {
-        SessionHandle::open_with_host(modules, &self.limits, host).map(|handle| Session { handle })
+        SessionHandle::open_with_host(modules, &self.limits, self.typelibs, host)
+            .map(|handle| Session { handle })
     }
 
     /// Compiles a project against `host`, runs `entry` (or `Sub Main` when empty) in fresh state,
@@ -394,7 +450,8 @@ impl Engine {
         entry: &str,
         host: &mut H,
     ) -> Result<Output, Failure> {
-        Handle::run_with_host(modules, entry, &self.limits, host).map(|r| r.run_output())
+        Handle::run_with_host(modules, entry, &self.limits, self.typelibs, host)
+            .map(|r| r.run_output())
     }
 }
 

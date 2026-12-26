@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use visualblood::{
-    Engine, Host, HostError, HostHandle, HostValue, InvokeKind, Limits, ModuleSource, Status,
+    Engine, Host, HostError, HostHandle, HostValue, InvokeKind, Limits, ModuleSource, NamedArg,
+    Status, TypeLibrary,
 };
 
 struct WordRange {
@@ -665,4 +666,113 @@ End Sub\n";
     assert_eq!(err.status, Status::Limit);
     assert!(err.to_string().contains("VB4001"), "{err}");
     assert!(err.to_string().contains("WScript.Shell"), "{err}");
+}
+
+struct WordTypelibHost {
+    session_id: u64,
+    events: Vec<String>,
+    released: Vec<HostHandle>,
+}
+
+impl Host for WordTypelibHost {
+    fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    fn roots(&self) -> &[&str] {
+        &["ActiveDocument", "VBA"]
+    }
+
+    fn get_root(&mut self, name: &str) -> Result<HostHandle, HostError> {
+        let oid = if name.eq_ignore_ascii_case("ActiveDocument") {
+            1
+        } else if name.eq_ignore_ascii_case("VBA") {
+            2
+        } else {
+            return Err(HostError::UnknownRoot(name.to_owned()));
+        };
+        Ok(HostHandle {
+            session_id: self.session_id,
+            object_id: oid,
+            generation: 1,
+        })
+    }
+
+    fn invoke(
+        &mut self,
+        receiver: HostHandle,
+        member: &str,
+        kind: InvokeKind,
+        args: &[HostValue],
+    ) -> Result<HostValue, HostError> {
+        if receiver.object_id == 2 && member.eq_ignore_ascii_case("MsgBox") {
+            self.events.push(format!("MsgBox({kind:?},{})", args.len()));
+            return Ok(HostValue::Long(1));
+        }
+        Err(HostError::Denied(format!("unexpected invoke: {member}")))
+    }
+
+    fn invoke_named(
+        &mut self,
+        receiver: HostHandle,
+        member: &str,
+        kind: InvokeKind,
+        positional: &[HostValue],
+        named: &[NamedArg<'_>],
+    ) -> Result<HostValue, HostError> {
+        if receiver.object_id == 1 && member.eq_ignore_ascii_case("SaveAs2") {
+            let formatted: Vec<String> = named
+                .iter()
+                .map(|n| format!("{}:={:?}", n.name, n.value))
+                .collect();
+            self.events.push(format!(
+                "SaveAs2({kind:?},pos={},[{}])",
+                positional.len(),
+                formatted.join(",")
+            ));
+            return Ok(HostValue::Empty);
+        }
+        Err(HostError::Denied(format!(
+            "unexpected invoke_named: {member}"
+        )))
+    }
+
+    fn release_handle(&mut self, handle: HostHandle) {
+        self.released.push(handle);
+    }
+}
+
+#[test]
+fn word_typelib_and_named_args_route_through_rust_host() {
+    let source = b"Option Explicit\n\
+Public Sub Main()\n\
+    Dim doc As Word.Document\n\
+    Dim rep As WdReplace\n\
+    rep = WdReplace.wdReplaceAll\n\
+    ActiveDocument.SaveAs2 FileName:=\"report.docx\", FileFormat:=wdFormatXMLDocument\n\
+    MsgBox \"done\"\n\
+    Debug.Print rep\n\
+End Sub\n";
+    let mut host = WordTypelibHost {
+        session_id: 202,
+        events: Vec::new(),
+        released: Vec::new(),
+    };
+    let engine = Engine::default().with_type_library(TypeLibrary::Word);
+    let out = engine
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", source)],
+            "Main",
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(out.printed, "2\n");
+    assert_eq!(
+        host.events,
+        vec![
+            "SaveAs2(Method,pos=0,[FileName:=String(\"report.docx\"),FileFormat:=Long(12)])",
+            "MsgBox(PropertyGet,1)",
+        ]
+    );
+    assert_eq!(host.released.len(), 2);
 }

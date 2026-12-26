@@ -62,6 +62,8 @@ priv const HOST_ERR_UNKNOWN_MEMBER: u32 = 4u32
 priv const HOST_ERR_INVALID_ARGS: u32 = 5u32
 priv const HOST_ERR_VBA: u32 = 6u32
 
+priv const TYPELIB_WORD: u32 = 1u32
+
 priv extern service CMemory {
     fn alloc(size: u64) -> Option<std.ffi.MutPtr<u8>> = "malloc"
     fn release(block: std.ffi.MutPtr<ResultHeader>) = "free"
@@ -89,6 +91,21 @@ priv extern service CHostCalls {
         kind: u32,
         args: Option<std.ffi.Ptr<CHostValue>>,
         arg_count: u64,
+        out_value: std.ffi.MutPtr<CHostValue>,
+        out_error: std.ffi.MutPtr<CHostError>,
+    ) -> u32
+
+    @indirect fn invoke_named(
+        fp: u64,
+        user_data: u64,
+        move receiver: CHostHandle,
+        member: Option<std.ffi.Ptr<u8>>,
+        member_len: u64,
+        kind: u32,
+        positional: Option<std.ffi.Ptr<CHostValue>>,
+        positional_count: u64,
+        named: Option<std.ffi.Ptr<CHostNamedArg>>,
+        named_count: u64,
         out_value: std.ffi.MutPtr<CHostValue>,
         out_error: std.ffi.MutPtr<CHostError>,
     ) -> u32
@@ -186,13 +203,32 @@ pub struct CHostVtable {
     release_handle: u64,
 }
 
-/// Saved host callback configuration copied out of `vb_host`.
+/// `vb_host_named_arg` in the header.
+@repr(C)
+pub struct CHostNamedArg {
+    name: std.ffi.Ptr<u8>,
+    name_len: u64,
+    value: CHostValue,
+}
+
+/// `vb_host_options` in the header.
+@repr(C)
+@derive(Copy)
+pub struct CHostOptions {
+    typelibs: u32,
+    reserved: u32,
+    invoke_named: u64,
+}
+
+/// Saved host callback configuration copied out of `vb_host` and optional `vb_host_options`.
 @derive(Copy)
 struct CHostState {
     session_id: u64,
     user_data: u64,
     get_root: u64,
     invoke: u64,
+    invoke_named: u64,
+    typelibs: u32,
     release_handle: u64,
     max_text: u64,
 }
@@ -623,8 +659,139 @@ priv fn answer_c_request(
             }
             .Ok(.Obj(from_c_handle(out_h)))
         },
-        .InvokeNamed { .. } => {
-            return .Err(.InvalidArgs { message: "named arguments are not supported over the C ABI yet" })
+        .InvokeNamed { receiver, member, call_kind, positional, named } => {
+            if receiver.session_id != host.session_id {
+                return .Err(.StaleHandle)
+            }
+            if host.invoke_named == 0 {
+                return .Err(.InvalidArgs { message: "host does not implement invoke_named" })
+            }
+            let allocs: Vec<std.ffi.MutPtr<u8>> = []
+            let .Some((mem_ptr, mem_len)) = alloc_pinned_str(member, mut allocs) else {
+                free_pinned_all(move allocs)
+                return .Err(.Denied { message: "out of memory preparing host request" })
+            }
+            let pos_ptr: std.ffi.Ptr<CHostValue> = std.ffi.Ptr.null()
+            let pos_count = positional.len()
+            let pos_buf: Option<std.ffi.MutPtr<u8>> = .None
+            if pos_count > 0 {
+                let elem_size = std.mem.size_of<CHostValue>()
+                let .Some(raw_buf) = CMemory.alloc(pos_count * elem_size) else {
+                    free_pinned_all(move allocs)
+                    return .Err(.Denied { message: "out of memory preparing host arguments" })
+                }
+                let typed = std.ffi.MutPtr.from_raw<CHostValue>(raw_buf.raw())
+                for i: u64 in 0u64..pos_count {
+                    match to_c_value(positional[i], mut allocs) {
+                        .Some(cv) => typed.write_at(i, cv),
+                        .None => {
+                            CMemory.free_bytes(raw_buf)
+                            free_pinned_all(move allocs)
+                            return .Err(.Denied { message: "out of memory preparing host argument" })
+                        },
+                    }
+                }
+                pos_ptr = std.ffi.Ptr.from_raw(raw_buf.raw())
+                pos_buf = .Some(raw_buf)
+            }
+            let named_ptr: std.ffi.Ptr<CHostNamedArg> = std.ffi.Ptr.null()
+            let named_count = named.len()
+            let named_buf: Option<std.ffi.MutPtr<u8>> = .None
+            if named_count > 0 {
+                let elem_size = std.mem.size_of<CHostNamedArg>()
+                let .Some(raw_buf) = CMemory.alloc(named_count * elem_size) else {
+                    if pos_buf is .Some(b) {
+                        CMemory.free_bytes(b)
+                    }
+                    free_pinned_all(move allocs)
+                    return .Err(.Denied { message: "out of memory preparing named host arguments" })
+                }
+                for i: u64 in 0u64..named_count {
+                    let arg_name = match alloc_pinned_str(named[i].name, mut allocs) {
+                        .Some(pair) => pair,
+                        .None => {
+                            CMemory.free_bytes(raw_buf)
+                            if pos_buf is .Some(b) {
+                                CMemory.free_bytes(b)
+                            }
+                            free_pinned_all(move allocs)
+                            return .Err(.Denied { message: "out of memory preparing named argument name" })
+                        },
+                    }
+                    match to_c_value(named[i].value, mut allocs) {
+                        .Some(cv) => {
+                            let base = raw_buf.raw() + i * elem_size
+                            std.ffi.MutPtr.from_raw<std.ffi.Ptr<u8>>(base).write(arg_name.0)
+                            std.ffi.MutPtr.from_raw<u64>(base + 8).write(arg_name.1)
+                            std.ffi.MutPtr.from_raw<CHostValue>(base + 16).write(cv)
+                        },
+                        .None => {
+                            CMemory.free_bytes(raw_buf)
+                            if pos_buf is .Some(b) {
+                                CMemory.free_bytes(b)
+                            }
+                            free_pinned_all(move allocs)
+                            return .Err(.Denied { message: "out of memory preparing named argument value" })
+                        },
+                    }
+                }
+                named_ptr = std.ffi.Ptr.from_raw(raw_buf.raw())
+                named_buf = .Some(raw_buf)
+            }
+            let .Some(val_raw) = CMemory.alloc(std.mem.size_of<CHostValue>()) else {
+                if named_buf is .Some(b) {
+                    CMemory.free_bytes(b)
+                }
+                if pos_buf is .Some(b) {
+                    CMemory.free_bytes(b)
+                }
+                free_pinned_all(move allocs)
+                return .Err(.Denied { message: "out of memory preparing host request" })
+            }
+            let .Some(err_raw) = CMemory.alloc(std.mem.size_of<CHostError>()) else {
+                CMemory.free_bytes(val_raw)
+                if named_buf is .Some(b) {
+                    CMemory.free_bytes(b)
+                }
+                if pos_buf is .Some(b) {
+                    CMemory.free_bytes(b)
+                }
+                free_pinned_all(move allocs)
+                return .Err(.Denied { message: "out of memory preparing host request" })
+            }
+            let out_v_ptr = std.ffi.MutPtr.from_raw<CHostValue>(val_raw.raw())
+            let out_e_ptr = std.ffi.MutPtr.from_raw<CHostError>(err_raw.raw())
+            out_v_ptr.write(zero_value())
+            out_e_ptr.write(zero_error())
+            let code = CHostCalls.invoke_named(
+                host.invoke_named,
+                host.user_data,
+                to_c_handle(receiver),
+                non_null(mem_ptr),
+                mem_len,
+                invoke_kind_code(call_kind),
+                if pos_count == 0 { .None } else { .Some(pos_ptr) },
+                pos_count,
+                if named_count == 0 { .None } else { .Some(named_ptr) },
+                named_count,
+                out_v_ptr,
+                out_e_ptr,
+            )
+            let out_v = out_v_ptr.read()
+            let out_e = out_e_ptr.read()
+            CMemory.free_bytes(err_raw)
+            CMemory.free_bytes(val_raw)
+            if named_buf is .Some(b) {
+                CMemory.free_bytes(b)
+            }
+            if pos_buf is .Some(b) {
+                CMemory.free_bytes(b)
+            }
+            free_pinned_all(move allocs)
+            if code != HOST_ERR_OK {
+                return .Err(read_host_error(code, out_e))
+            }
+            from_c_value(out_v, host.session_id, host.max_text)
         },
         .Invoke { receiver, member, call_kind, args } => {
             if receiver.session_id != host.session_id {
@@ -733,8 +900,20 @@ priv fn call_hosted(
     }
 }
 
+priv fn read_host_options(options_ptr: Option<std.ffi.Ptr<CHostOptions>>) -> Result<(u32, u64), Report> needs { std.Unsafe } {
+    let .Some(op) = options_ptr else {
+        return .Ok((0u32, 0u64))
+    }
+    let opts = op.read()
+    if (opts.typelibs & TYPELIB_WORD) != opts.typelibs {
+        return .Err(refuse(STATUS_INVALID, "unknown host typelib flag"))
+    }
+    .Ok((opts.typelibs, opts.invoke_named))
+}
+
 priv fn read_host_vtable(
     host_ptr: Option<std.ffi.Ptr<CHostVtable>>,
+    options_ptr: Option<std.ffi.Ptr<CHostOptions>>,
     limits: engine.Limits,
 ) -> Result<(CHostState, Vec<str>), Report> needs { CMemory, std.Unsafe } {
     let .Some(hp) = host_ptr else {
@@ -750,6 +929,7 @@ priv fn read_host_vtable(
     if h.release_handle == 0 {
         return .Err(refuse(STATUS_INVALID, "host release_handle callback is NULL"))
     }
+    let (typelibs, invoke_named) = read_host_options(options_ptr)?
     if h.root_count > MAX_ROOTS {
         return .Err(refuse(STATUS_POLICY, "host root count ${h.root_count} exceeds the limit of $MAX_ROOTS"))
     }
@@ -773,6 +953,8 @@ priv fn read_host_vtable(
         user_data: h.user_data,
         get_root: h.get_root,
         invoke: h.invoke,
+        invoke_named,
+        typelibs,
         release_handle: h.release_handle,
         max_text: limits.max_storage_bytes,
     }
@@ -782,17 +964,23 @@ priv fn read_host_vtable(
 priv fn open_hosted_live(
     modules: [engine.ModuleSource],
     limits: engine.Limits,
-    host: CHostState,
+    host_state: CHostState,
     roots: [str],
 ) -> Result<LiveSession, Report> {
-    let program = match engine.compile_project_for_host(modules, roots, engine.Profile.default(), limits) {
+    let type_libraries: Vec<engine.TypeLibrary> = if (host_state.typelibs & TYPELIB_WORD) != 0u32 {
+        host.word_type_libraries()
+    } else {
+        []
+    }
+    let profile = engine.Profile { type_libraries: move type_libraries, ..engine.Profile.default() }
+    let program = match engine.compile_project_for_host(modules, roots, profile, limits) {
         .Ok(p) => move p,
         .Err(diagnostics) => return .Err(failed(diagnostics)),
     }
     match engine.Session.open_hosted(move program, limits, roots) {
         .Ok(session) => .Ok(LiveSession {
             session: move session,
-            host: .Some(host),
+            host: .Some(host_state),
             max_text: limits.max_storage_bytes,
         }),
         .Err(diagnostic) => .Err(failed([move diagnostic])),
@@ -1002,13 +1190,25 @@ pub fn vb_session_open_with_host(
     host: Option<std.ffi.Ptr<CHostVtable>>,
     out_session: Option<std.ffi.MutPtr<std.ffi.MutPtr<SessionTag>>>,
 ) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    vb_session_open_with_host_options(modules, module_count, limits, host, .None, out_session)
+}
+
+@export("vb_session_open_with_host_options")
+pub fn vb_session_open_with_host_options(
+    modules: Option<std.ffi.Ptr<SourceModule>>,
+    module_count: u64,
+    limits: Option<std.ffi.Ptr<RunLimits>>,
+    host: Option<std.ffi.Ptr<CHostVtable>>,
+    options: Option<std.ffi.Ptr<CHostOptions>>,
+    out_session: Option<std.ffi.MutPtr<std.ffi.MutPtr<SessionTag>>>,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
     provide { CMemory, std.Unsafe } {
         let .Some(slot) = out_session else {
             return publish(refuse(STATUS_INVALID, "session output pointer is NULL"))
         }
         slot.write(std.ffi.MutPtr.null())
         let bounds = read_limits(limits)
-        let (host_state, roots) = match read_host_vtable(host, bounds) {
+        let (host_state, roots) = match read_host_vtable(host, options, bounds) {
             .Ok(pair) => move pair,
             .Err(r) => return publish(r),
         }
@@ -1028,6 +1228,19 @@ pub fn vb_run_with_host(
     limits: Option<std.ffi.Ptr<RunLimits>>,
     host: Option<std.ffi.Ptr<CHostVtable>>,
 ) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    vb_run_with_host_options(modules, module_count, entry, entry_len, limits, host, .None)
+}
+
+@export("vb_run_with_host_options")
+pub fn vb_run_with_host_options(
+    modules: Option<std.ffi.Ptr<SourceModule>>,
+    module_count: u64,
+    entry: Option<std.ffi.Ptr<u8>>,
+    entry_len: u64,
+    limits: Option<std.ffi.Ptr<RunLimits>>,
+    host: Option<std.ffi.Ptr<CHostVtable>>,
+    options: Option<std.ffi.Ptr<CHostOptions>>,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
     provide { CMemory, std.Unsafe } {
         provide { CHostCalls } {
             let bounds = read_limits(limits)
@@ -1035,7 +1248,7 @@ pub fn vb_run_with_host(
                 .Ok(p) => move p,
                 .Err(r) => return publish(r),
             }
-            let (host_state, roots) = match read_host_vtable(host, bounds) {
+            let (host_state, roots) = match read_host_vtable(host, options, bounds) {
                 .Ok(pair) => move pair,
                 .Err(r) => return publish(r),
             }

@@ -90,6 +90,10 @@ typedef struct vb_session vb_session;
 #define VB_HOST_ERR_INVALID_ARGS 5u
 #define VB_HOST_ERR_VBA 6u
 
+/* Bitmask flags for vb_host_options.typelibs. */
+#define VB_TYPELIB_NONE 0u
+#define VB_TYPELIB_WORD 1u /* Word, Office, Scripting, and VBScript RegExp type libraries. */
+
 /*
  * One module of a project. `name` appears in diagnostics and may be a file name. The module is
  * called what its `Attribute VB_Name` says, or else `name` without folder and extension.
@@ -175,6 +179,33 @@ typedef uint32_t (*vb_host_invoke_fn)(void *user_data,
 
 /* Releases a handle that the program no longer references. */
 typedef void (*vb_host_release_handle_fn)(void *user_data, vb_host_handle handle);
+
+/* A named argument crossing the host boundary (`Name:=Value`). */
+typedef struct vb_host_named_arg {
+    const uint8_t *name;
+    uint64_t name_len;
+    vb_host_value value;
+} vb_host_named_arg;
+
+/*
+ * Dispatches a member call with named arguments on `receiver`.
+ * Borrows `member`, `positional`, and `named` for the duration of the call.
+ */
+typedef uint32_t (*vb_host_invoke_named_fn)(void *user_data,
+                                            vb_host_handle receiver,
+                                            const uint8_t *member, size_t member_len,
+                                            uint32_t kind,
+                                            const vb_host_value *positional, size_t positional_count,
+                                            const vb_host_named_arg *named, size_t named_count,
+                                            vb_host_value *out_value,
+                                            vb_host_error *out_error);
+
+/* Optional configuration extending vb_host without changing vb_host's ABI v2 layout. */
+typedef struct vb_host_options {
+    uint32_t typelibs;                    /* Bitwise OR of VB_TYPELIB_*. */
+    uint32_t reserved;                    /* Set to 0. */
+    vb_host_invoke_named_fn invoke_named; /* May be NULL if named arguments are unsupported. */
+} vb_host_options;
 
 /*
  * Host callback table for embedding VBA inside an application.
@@ -262,6 +293,26 @@ vb_result *vb_run_with_host(const vb_module_source *modules, size_t module_count
                             const uint8_t *entry, size_t entry_len,
                             const vb_limits *limits,
                             const vb_host *host);
+
+/*
+ * Same as vb_session_open_with_host, with optional type libraries and `invoke_named` callback.
+ * `options` may be NULL.
+ */
+vb_result *vb_session_open_with_host_options(const vb_module_source *modules, size_t module_count,
+                                             const vb_limits *limits,
+                                             const vb_host *host,
+                                             const vb_host_options *options,
+                                             vb_session **out_session);
+
+/*
+ * Same as vb_run_with_host, with optional type libraries and `invoke_named` callback.
+ * `options` may be NULL.
+ */
+vb_result *vb_run_with_host_options(const vb_module_source *modules, size_t module_count,
+                                    const uint8_t *entry, size_t entry_len,
+                                    const vb_limits *limits,
+                                    const vb_host *host,
+                                    const vb_host_options *options);
 
 /*
  * Runs a public procedure of a standard module. Module-level variables, and the objects that they

@@ -112,7 +112,7 @@ A host gives a program objects such as `ActiveDocument`.
 
 | Host | What works | Label |
 |---|---|---|
-| Standalone, as in `vb run` | `Debug.Print`, and `WScript.Echo` in scripts | Measured for `WScript.Echo`, prediction only for `Debug.Print` |
+| Standalone, as in `vb run` | `Debug.Print`, and `WScript.Echo` in scripts; `--host word` attaches the official Word, Office, Scripting, and `VBScript_RegExp_55` type libraries (663 types, 76 globals, 639 enums, 6,644 constants) for checking, running, and building | Measured for `WScript.Echo`, prediction only for `Debug.Print`; on the 611-file visible `f-office-docm` corpus, `vb check --host word` raises pass rate from 205/611 (33.6%) to 320/611 (52.4%) |
 | Word document in memory, `MockWordHost` | `ActiveDocument.Range`, `Range.Text`, `Font.Bold`, `Close` | Measured: 34 of 35 scenarios are [as in Word](HOSTS.md#what-word-did). The other one differs on purpose |
 | Pure in-memory automation objects (`AutomationHost`) | `Scripting.Dictionary` and `VBScript.RegExp` (`MatchCollection`, `Match`, `SubMatches`) | Prediction only, verified against clean-room `cscript.exe` probes. OS objects (`WScript.Shell`, `FileSystemObject`) remain denied |
 | Other objects of Word | | Unsupported |

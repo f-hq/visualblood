@@ -24,6 +24,7 @@ else
     WS="$TMP/ws"
     mkdir -p "$WS/pkg" "$WS/formats" "$WS/bindings"
     cp -R "$REPO_ROOT/pkg/engine" "$WS/pkg/engine"
+    cp -R "$REPO_ROOT/pkg/host" "$WS/pkg/host"
     cp -R "$REPO_ROOT/pkg/runtime" "$WS/pkg/runtime"
     cp -R "$REPO_ROOT/formats/ovba" "$WS/formats/ovba"
     cp -R "$C_DIR" "$WS/bindings/c"
@@ -31,7 +32,7 @@ else
     cat > "$WS/workspace.blood" <<'WSEOF'
 Workspace {
     toolchain: "0.0.21"
-    members: ["bindings/c", "formats/ovba", "pkg/engine", "pkg/runtime"]
+    members: ["bindings/c", "formats/ovba", "pkg/engine", "pkg/host", "pkg/runtime"]
 }
 WSEOF
 fi

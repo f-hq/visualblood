@@ -879,6 +879,134 @@ static void test_host_callbacks(void) {
     CHECK(s == NULL && state.live_mask == 0u && state.double_releases == 0u);
 }
 
+typedef struct test_word_host {
+    uint64_t session_id;
+    uint64_t live_mask;
+    int saw_save_as;
+    int saw_msgbox;
+    int saw_named_file;
+    int saw_named_format;
+} test_word_host;
+
+static uint32_t c_word_get_root(void *user_data, const uint8_t *name, size_t name_len,
+                                vb_host_handle *out_handle, vb_host_error *out_error) {
+    test_word_host *h = user_data;
+    if (c_name_eq(name, name_len, "ActiveDocument")) {
+        *out_handle = (vb_host_handle){h->session_id, 1u, 1u};
+        h->live_mask |= (1ull << 1);
+        return VB_HOST_ERR_OK;
+    }
+    if (c_name_eq(name, name_len, "VBA")) {
+        *out_handle = (vb_host_handle){h->session_id, 2u, 1u};
+        h->live_mask |= (1ull << 2);
+        return VB_HOST_ERR_OK;
+    }
+    out_error->kind = VB_HOST_ERR_UNKNOWN_ROOT;
+    return VB_HOST_ERR_UNKNOWN_ROOT;
+}
+
+static uint32_t c_word_invoke(void *user_data, vb_host_handle receiver,
+                              const uint8_t *member, size_t member_len,
+                              uint32_t kind, const vb_host_value *args, size_t arg_count,
+                              vb_host_value *out_value, vb_host_error *out_error) {
+    test_word_host *h = user_data;
+    (void)kind;
+    if (receiver.object_id == 2u && c_name_eq(member, member_len, "MsgBox") && arg_count >= 1 &&
+        args[0].kind == VB_HOST_VAL_STRING && c_name_eq(args[0].str_data, (size_t)args[0].str_len, "hi")) {
+        h->saw_msgbox = 1;
+        out_value->kind = VB_HOST_VAL_LONG;
+        out_value->int_val = 1;
+        return VB_HOST_ERR_OK;
+    }
+    out_error->kind = VB_HOST_ERR_DENIED;
+    return VB_HOST_ERR_DENIED;
+}
+
+static uint32_t c_word_invoke_named(void *user_data, vb_host_handle receiver,
+                                    const uint8_t *member, size_t member_len,
+                                    uint32_t kind,
+                                    const vb_host_value *positional, size_t positional_count,
+                                    const vb_host_named_arg *named, size_t named_count,
+                                    vb_host_value *out_value, vb_host_error *out_error) {
+    test_word_host *h = user_data;
+    (void)kind;
+    (void)positional;
+    if (receiver.object_id == 1u && c_name_eq(member, member_len, "SaveAs2") &&
+        positional_count == 0 && named_count == 2) {
+        h->saw_save_as = 1;
+        for (size_t i = 0; i < named_count; i++) {
+            if (c_name_eq(named[i].name, (size_t)named[i].name_len, "FileName") &&
+                named[i].value.kind == VB_HOST_VAL_STRING &&
+                c_name_eq(named[i].value.str_data, (size_t)named[i].value.str_len, "report.docx")) {
+                h->saw_named_file = 1;
+            }
+            if (c_name_eq(named[i].name, (size_t)named[i].name_len, "FileFormat") &&
+                named[i].value.kind == VB_HOST_VAL_LONG && named[i].value.int_val == 12) {
+                h->saw_named_format = 1;
+            }
+        }
+        out_value->kind = VB_HOST_VAL_EMPTY;
+        return VB_HOST_ERR_OK;
+    }
+    out_error->kind = VB_HOST_ERR_DENIED;
+    return VB_HOST_ERR_DENIED;
+}
+
+static void c_word_release(void *user_data, vb_host_handle handle) {
+    test_word_host *h = user_data;
+    if (handle.session_id == h->session_id && handle.object_id > 0u && handle.object_id < 64u) {
+        h->live_mask &= ~(1ull << handle.object_id);
+    }
+}
+
+static void test_host_options_word(void) {
+    const char *r0 = "ActiveDocument";
+    const char *r1 = "VBA";
+    vb_text roots[2] = {{bytes(r0), strlen(r0)}, {bytes(r1), strlen(r1)}};
+    test_word_host state = {.session_id = 77u};
+    vb_host host = {
+        .session_id = 77u,
+        .roots = roots,
+        .root_count = 2u,
+        .user_data = &state,
+        .get_root = c_word_get_root,
+        .invoke = c_word_invoke,
+        .release_handle = c_word_release,
+    };
+    vb_host_options opts = {
+        .typelibs = VB_TYPELIB_WORD,
+        .reserved = 0u,
+        .invoke_named = c_word_invoke_named,
+    };
+    const char *src =
+        "Option Explicit\n"
+        "Public Sub Main()\n"
+        "  Dim doc As Word.Document\n"
+        "  Dim t As WdReplace\n"
+        "  t = WdReplace.wdReplaceAll\n"
+        "  ActiveDocument.SaveAs2 FileName:=\"report.docx\", FileFormat:=wdFormatXMLDocument\n"
+        "  MsgBox \"hi\"\n"
+        "  Debug.Print t\n"
+        "End Sub\n";
+    vb_module_source mod = module("Main.bas", VB_MODULE_STANDARD, src);
+    vb_result *r = vb_run_with_host_options(&mod, 1, bytes("Main"), 4, NULL, &host, &opts);
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    CHECK(output_is(r, "2\n"));
+    vb_result_free(&r);
+    CHECK(state.saw_save_as && state.saw_named_file && state.saw_named_format && state.saw_msgbox);
+    CHECK(state.live_mask == 0u);
+
+    /* Unknown typelib bit is rejected cleanly. */
+    vb_host_options bad = {.typelibs = 0x80u, .reserved = 0u, .invoke_named = NULL};
+    expect_failure(vb_run_with_host_options(&mod, 1, NULL, 0, NULL, &host, &bad),
+                   VB_STATUS_INVALID, "unknown host typelib flag");
+
+    /* NULL invoke_named rejects named host calls cleanly with VB4003. */
+    vb_host_options no_named = {.typelibs = VB_TYPELIB_WORD, .reserved = 0u, .invoke_named = NULL};
+    expect_failure(vb_run_with_host_options(&mod, 1, NULL, 0, NULL, &host, &no_named),
+                   VB_STATUS_UNSUPPORTED, "VB4003");
+}
+
 int main(int argc, char **argv) {
     if (argc != 7) {
         fprintf(stderr, "usage: %s hello.bas fibonacci.bas workbook.xlsm vbaProject.bin VbaProbes.bas rows\n", argv[0]);
@@ -909,6 +1037,7 @@ int main(int argc, char **argv) {
     test_flat_memory();
     test_session_threads();
     test_host_callbacks();
+    test_host_options_word();
     for (int i = 0; i < 6; i++) {
         free(files[i].data);
     }

@@ -3,7 +3,7 @@
 
 use crate::{
     Failure, Host, HostError, HostHandle, HostValue, InvokeKind, Limits, ModuleKind, ModuleSource,
-    Output, Status, Value, ValueKind,
+    NamedArg, Output, Status, Value, ValueKind,
 };
 use std::{
     ffi::c_void,
@@ -123,6 +123,37 @@ type RawInvokeFn = unsafe extern "C" fn(
     out_value: *mut RawHostValue,
     out_error: *mut RawHostError,
 ) -> u32;
+
+/// `vb_host_named_arg`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawHostNamedArg {
+    name: *const u8,
+    name_len: u64,
+    value: RawHostValue,
+}
+
+type RawInvokeNamedFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    receiver: RawHostHandle,
+    member: *const u8,
+    member_len: usize,
+    kind: u32,
+    positional: *const RawHostValue,
+    positional_count: usize,
+    named: *const RawHostNamedArg,
+    named_count: usize,
+    out_value: *mut RawHostValue,
+    out_error: *mut RawHostError,
+) -> u32;
+
+/// `vb_host_options`.
+#[repr(C)]
+struct RawHostOptions {
+    typelibs: u32,
+    reserved: u32,
+    invoke_named: Option<RawInvokeNamedFn>,
+}
 
 type RawReleaseHandleFn = unsafe extern "C" fn(user_data: *mut c_void, handle: RawHostHandle);
 
@@ -455,6 +486,106 @@ unsafe extern "C" fn host_invoke_cb(
     }
 }
 
+unsafe extern "C" fn host_invoke_named_cb(
+    user_data: *mut c_void,
+    receiver: RawHostHandle,
+    member: *const u8,
+    member_len: usize,
+    kind: u32,
+    positional: *const RawHostValue,
+    positional_count: usize,
+    named: *const RawHostNamedArg,
+    named_count: usize,
+    out_value: *mut RawHostValue,
+    out_error: *mut RawHostError,
+) -> u32 {
+    if user_data.is_null() || out_value.is_null() {
+        return HOST_ERR_DENIED;
+    }
+    // SAFETY: `user_data` points to the live `HostAdapter` for the lifetime of this session/run.
+    let adapter = unsafe { &mut *user_data.cast::<HostAdapter<'_>>() };
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let member_bytes = if member_len == 0 || member.is_null() {
+            &[][..]
+        } else {
+            // SAFETY: the C engine guarantees `member` has `member_len` readable bytes.
+            unsafe { slice::from_raw_parts(member, member_len) }
+        };
+        let Ok(member_str) = std::str::from_utf8(member_bytes) else {
+            return Err(HostError::InvalidArgs(
+                "member name is not valid UTF-8".to_owned(),
+            ));
+        };
+        let Some(invoke_kind) = invoke_kind_from_raw(kind) else {
+            return Err(HostError::InvalidArgs(format!(
+                "unknown invoke kind {kind}"
+            )));
+        };
+        let mut decoded_pos = Vec::with_capacity(positional_count);
+        if positional_count > 0 {
+            if positional.is_null() {
+                return Err(HostError::InvalidArgs(
+                    "host positional argument pointer is NULL".to_owned(),
+                ));
+            }
+            // SAFETY: the C engine guarantees `positional` has `positional_count` valid entries.
+            let raw_slice = unsafe { slice::from_raw_parts(positional, positional_count) };
+            for raw in raw_slice {
+                decoded_pos.push(decode_host_value(raw)?);
+            }
+        }
+        let mut decoded_named = Vec::with_capacity(named_count);
+        if named_count > 0 {
+            if named.is_null() {
+                return Err(HostError::InvalidArgs(
+                    "host named argument pointer is NULL".to_owned(),
+                ));
+            }
+            // SAFETY: the C engine guarantees `named` has `named_count` valid entries.
+            let raw_slice = unsafe { slice::from_raw_parts(named, named_count) };
+            for raw in raw_slice {
+                let name_bytes = if raw.name_len == 0 || raw.name.is_null() {
+                    &[][..]
+                } else {
+                    let len = usize::try_from(raw.name_len).map_err(|_| {
+                        HostError::InvalidArgs("named argument name length overflow".to_owned())
+                    })?;
+                    // SAFETY: the C engine guarantees `raw.name` has `len` readable bytes.
+                    unsafe { slice::from_raw_parts(raw.name, len) }
+                };
+                let arg_name = std::str::from_utf8(name_bytes).map_err(|_| {
+                    HostError::InvalidArgs("named argument name is not valid UTF-8".to_owned())
+                })?;
+                decoded_named.push(NamedArg {
+                    name: arg_name,
+                    value: decode_host_value(&raw.value)?,
+                });
+            }
+        }
+        adapter.host.invoke_named(
+            HostHandle::from(receiver),
+            member_str,
+            invoke_kind,
+            &decoded_pos,
+            &decoded_named,
+        )
+    }));
+    match res {
+        Ok(Ok(value)) => {
+            let encoded = encode_host_value(value, &mut adapter.str_scratch);
+            // SAFETY: `out_value` was checked non-null and is supplied by the C engine.
+            unsafe { *out_value = encoded };
+            HOST_ERR_OK
+        }
+        Ok(Err(err)) => write_host_error(out_error, err, &mut adapter.err_scratch),
+        Err(_) => write_host_error(
+            out_error,
+            HostError::Denied("host invoke_named callback panicked".to_owned()),
+            &mut adapter.err_scratch,
+        ),
+    }
+}
+
 unsafe extern "C" fn host_release_handle_cb(user_data: *mut c_void, handle: RawHostHandle) {
     if user_data.is_null() {
         return;
@@ -528,20 +659,22 @@ unsafe extern "C" {
         limits: *const RawLimits,
         out_session: *mut *mut RawSession,
     ) -> *mut RawResult;
-    fn vb_session_open_with_host(
+    fn vb_session_open_with_host_options(
         modules: *const RawModule,
         module_count: usize,
         limits: *const RawLimits,
         host: *const RawHost,
+        options: *const RawHostOptions,
         out_session: *mut *mut RawSession,
     ) -> *mut RawResult;
-    fn vb_run_with_host(
+    fn vb_run_with_host_options(
         modules: *const RawModule,
         module_count: usize,
         entry: *const u8,
         entry_len: usize,
         limits: *const RawLimits,
         host: *const RawHost,
+        options: *const RawHostOptions,
     ) -> *mut RawResult;
     fn vb_session_call(
         session: *mut RawSession,
@@ -612,6 +745,7 @@ impl Handle {
         modules: &[ModuleSource<'_>],
         entry: &str,
         limits: &Limits,
+        typelibs: u32,
         host: &mut H,
     ) -> Result<Self, Failure> {
         require_abi()?;
@@ -637,16 +771,22 @@ impl Handle {
             invoke: host_invoke_cb,
             release_handle: host_release_handle_cb,
         };
-        // SAFETY: all slices, `raw_host`, and `adapter` remain live and unmoved for the entire
-        // synchronous call to `vb_run_with_host`.
+        let raw_options = RawHostOptions {
+            typelibs,
+            reserved: 0,
+            invoke_named: Some(host_invoke_named_cb),
+        };
+        // SAFETY: all slices, `raw_host`, `raw_options`, and `adapter` remain live and unmoved
+        // for the entire synchronous call to `vb_run_with_host_options`.
         Self(unsafe {
-            vb_run_with_host(
+            vb_run_with_host_options(
                 raw_modules.as_ptr(),
                 raw_modules.len(),
                 entry.as_ptr(),
                 entry.len(),
                 &raw const raw_limits,
                 &raw const raw_host,
+                &raw const raw_options,
             )
         })
         .into_success()
@@ -787,6 +927,7 @@ impl SessionHandle {
     pub(crate) fn open_with_host<H: Host + 'static>(
         modules: &[ModuleSource<'_>],
         limits: &Limits,
+        typelibs: u32,
         host: H,
     ) -> Result<Self, Failure> {
         require_abi()?;
@@ -818,18 +959,25 @@ impl SessionHandle {
             invoke: host_invoke_cb,
             release_handle: host_release_handle_cb,
         };
+        let raw_options = RawHostOptions {
+            typelibs,
+            reserved: 0,
+            invoke_named: Some(host_invoke_named_cb),
+        };
         let owned = OwnedHost {
             _adapter: boxed_adapter,
             _host: boxed_host,
         };
-        // SAFETY: `raw_modules`, `raw_roots`, and `raw_host` stay valid during the open call, and
-        // `owned` keeps the heap-allocated host and adapter pinned until after `vb_session_close`.
+        // SAFETY: `raw_modules`, `raw_roots`, `raw_host`, and `raw_options` stay valid during the
+        // open call, and `owned` keeps the heap-allocated host and adapter pinned until after
+        // `vb_session_close`.
         Self::receive(Some(owned), |out| unsafe {
-            vb_session_open_with_host(
+            vb_session_open_with_host_options(
                 raw_modules.as_ptr(),
                 raw_modules.len(),
                 &raw const raw_limits,
                 &raw const raw_host,
+                &raw const raw_options,
                 out,
             )
         })
@@ -892,6 +1040,7 @@ const _: () = assert!(size_of::<RawLimits>() == 40 && size_of::<usize>() == 8);
 const _: () = assert!(size_of::<RawModule>() == 40 && size_of::<RawText>() == 16);
 const _: () = assert!(size_of::<RawHostHandle>() == 16 && size_of::<RawHostValue>() == 56);
 const _: () = assert!(size_of::<RawHostError>() == 24 && size_of::<RawHost>() == 56);
+const _: () = assert!(size_of::<RawHostNamedArg>() == 72 && size_of::<RawHostOptions>() == 16);
 
 #[cfg(test)]
 mod tests {

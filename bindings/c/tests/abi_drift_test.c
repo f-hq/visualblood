@@ -11,9 +11,13 @@
 /* vb_host uses typed C function pointers, whereas Blood emits uint64_t slots for @indirect. */
 #define vb_session_open_with_host vb_generated_session_open_with_host
 #define vb_run_with_host vb_generated_run_with_host
+#define vb_session_open_with_host_options vb_generated_session_open_with_host_options
+#define vb_run_with_host_options vb_generated_run_with_host_options
 #include "visualblood_generated.h"
 #undef vb_session_open_with_host
 #undef vb_run_with_host
+#undef vb_session_open_with_host_options
+#undef vb_run_with_host_options
 #include "visualblood.h"
 
 static_assert(sizeof(size_t) == sizeof(uint64_t), "the ABI passes lengths as 64-bit integers");
@@ -47,3 +51,14 @@ static_assert(offsetof(vb_host, user_data) == offsetof(vb_cabi_CHostVtable, user
 static_assert(offsetof(vb_host, get_root) == offsetof(vb_cabi_CHostVtable, get_root), "vb_host.get_root");
 static_assert(offsetof(vb_host, invoke) == offsetof(vb_cabi_CHostVtable, invoke), "vb_host.invoke");
 static_assert(offsetof(vb_host, release_handle) == offsetof(vb_cabi_CHostVtable, release_handle), "vb_host.release_handle");
+
+static_assert(sizeof(vb_host_named_arg) == 72 && alignof(vb_host_named_arg) == 8, "vb_host_named_arg layout");
+static_assert(offsetof(vb_host_named_arg, name) == 0, "vb_host_named_arg.name");
+static_assert(offsetof(vb_host_named_arg, name_len) == 8, "vb_host_named_arg.name_len");
+static_assert(offsetof(vb_host_named_arg, value) == 16, "vb_host_named_arg.value");
+
+static_assert(sizeof(vb_host_options) == 16 && alignof(vb_host_options) == 8, "vb_host_options layout");
+static_assert(sizeof(vb_host_options) == sizeof(vb_cabi_CHostOptions), "vb_host_options size matches generated");
+static_assert(offsetof(vb_host_options, typelibs) == offsetof(vb_cabi_CHostOptions, typelibs), "vb_host_options.typelibs");
+static_assert(offsetof(vb_host_options, reserved) == offsetof(vb_cabi_CHostOptions, reserved), "vb_host_options.reserved");
+static_assert(offsetof(vb_host_options, invoke_named) == offsetof(vb_cabi_CHostOptions, invoke_named), "vb_host_options.invoke_named");
