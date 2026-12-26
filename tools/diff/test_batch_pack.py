@@ -230,6 +230,9 @@ EXPECTED_CASES = {
     "types.deftype-directives",
     "classes.callbyname",
     "errors.err-raise-help-fields",
+    "strings.dollar-aliases-and-lenb",
+    "arrays.assign-from-variant-and-split",
+    "errors.err-description-fn",
 }
 
 
