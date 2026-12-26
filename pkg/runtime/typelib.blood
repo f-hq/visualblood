@@ -23,11 +23,18 @@ pub struct TypeLibGlobal {
 }
 
 @derive(Eq, Show)
+pub struct TypeLibStrConst {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
 pub struct TypeLibrary {
     pub name: str,
     pub globals: Vec<TypeLibGlobal>,
     pub types: Vec<str>,
     pub enums: Vec<TypeLibEnum>,
+    pub str_constants: Vec<TypeLibStrConst> = [],
 }
 
 priv fn trim_ascii_slice(s: str, start: u64, end: u64) -> str {
@@ -381,4 +388,58 @@ pub fn Profile.find_typelib_enum_const(p: Profile, enum_name: str, member_name: 
 pub fn Profile.find_typelib_lib_enum_const(p: Profile, lib_name: str, enum_name: str, member_name: str) -> Option<i32> {
     let .Some(idx) = p.find_typelib(lib_name) else { return .None }
     p.type_libraries[idx].find_enum_const_in(enum_name, member_name)
+}
+
+/// Attaches string constants encoded as `"Name=Value\n..."` lines (preserving
+/// existing `TypeLibrary.from_compact` signature for generated tables).
+pub fn TypeLibrary.with_str_constants(move lib: TypeLibrary, raw: str) -> TypeLibrary {
+    let out: Vec<TypeLibStrConst> = lib.str_constants
+    let pos: u64 = 0
+    let n = raw.len()
+    while pos < n {
+        let line_end = pos
+        while line_end < n && raw.byte(line_end) != 0x0Au8 {
+            line_end = line_end + 1
+        }
+        let eff_end = if line_end > pos && raw.byte(line_end - 1) == 0x0Du8 { line_end - 1 } else { line_end }
+        let eq = pos
+        while eq < eff_end && raw.byte(eq) != 0x3Du8 {
+            eq = eq + 1
+        }
+        if eq < eff_end {
+            let name = trim_ascii_slice(raw, pos, eq)
+            if !name.is_empty() {
+                let value = raw[eq + 1..eff_end].clone()
+                out.push(TypeLibStrConst { name: move name, value: move value })
+            }
+        }
+        pos = if line_end < n { line_end + 1 } else { n }
+    }
+    TypeLibrary { str_constants: move out, ..lib }
+}
+
+pub fn TypeLibrary.find_str_const(lib: TypeLibrary, name: str) -> Option<str> {
+    for c in lib.str_constants {
+        if ascii_eq_ignore_case(c.name, name) {
+            return .Some(c.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Profile.find_typelib_str_const(p: Profile, name: str) -> Option<str> {
+    for lib in p.type_libraries {
+        if lib.find_global(name).is_some() {
+            return .None
+        }
+        if lib.find_str_const(name) is .Some(val) {
+            return .Some(move val)
+        }
+    }
+    .None
+}
+
+pub fn Profile.find_typelib_lib_str_const(p: Profile, lib_name: str, member_name: str) -> Option<str> {
+    let .Some(idx) = p.find_typelib(lib_name) else { return .None }
+    p.type_libraries[idx].find_str_const(member_name)
 }

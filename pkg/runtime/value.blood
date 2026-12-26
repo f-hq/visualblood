@@ -133,6 +133,8 @@ pub enum VbaValue {
     Currency(i64),
     /// OLE Automation serial Date (epoch 1899-12-30).
     Date(f64),
+    /// Exact 96-bit scaled decimal (`VarType = 14`, `CDec`).
+    Decimal(Box<VbaDecimal>),
     Arr(VbaArray),
     Udt(Box<VbaUdt>),
 }
@@ -146,6 +148,7 @@ impl std.Eq for VbaValue {
             (.Long(x), .Long(y)) => x == y,
             (.LongLong(x), .LongLong(y)) => x == y,
             (.Currency(x), .Currency(y)) => x == y,
+            (.Decimal(x), .Decimal(y)) => VbaDecimal.eq_val(x.view(), y.view()),
             (.Date(x), .Date(y)) => x == y,
             (.Double(x), .Double(y)) => x == y,
             (.Single(x), .Single(y)) => x == y,
@@ -212,6 +215,7 @@ pub fn vba_var_type(v: VbaValue) -> i32 {
         .Single(_) => 4i32,
         .Byte(_) => 17i32,
         .Currency(_) => 6i32,
+        .Decimal(_) => 14i32,
         .Date(_) => 7i32,
         .Arr(a) => 8192i32 + a.info.view().elem_kind.describe().1,
         .Udt(_) => 36i32,
@@ -369,6 +373,10 @@ pub fn vba_cint(v: VbaValue) -> Result<i16, VbaRuntimeErr> {
         .Long(n) => i64_to_i16_checked(n.to_i64()),
         .LongLong(n) => i64_to_i16_checked(n),
         .Currency(raw) => i64_to_i16_checked(round_currency_to_i64(raw)),
+        .Decimal(dec) => match dec.view().to_i64_rounded() {
+            .Ok(r) => i64_to_i16_checked(r),
+            .Err(e) => .Err(e),
+        },
         .Date(d) => match bankers_round_f64(d) {
             .Ok(r) => i64_to_i16_checked(r),
             .Err(e) => .Err(e),
@@ -409,6 +417,10 @@ pub fn vba_clng(v: VbaValue) -> Result<i32, VbaRuntimeErr> {
         .Long(n) => .Ok(n),
         .LongLong(n) => i64_to_i32_checked(n),
         .Currency(raw) => i64_to_i32_checked(round_currency_to_i64(raw)),
+        .Decimal(dec) => match dec.view().to_i64_rounded() {
+            .Ok(r) => i64_to_i32_checked(r),
+            .Err(e) => .Err(e),
+        },
         .Date(d) => match bankers_round_f64(d) {
             .Ok(r) => i64_to_i32_checked(r),
             .Err(e) => .Err(e),
@@ -444,6 +456,7 @@ pub fn vba_clnglng(v: VbaValue) -> Result<i64, VbaRuntimeErr> {
     match v {
         .LongLong(n) => .Ok(n),
         .Currency(raw) => .Ok(round_currency_to_i64(raw)),
+        .Decimal(dec) => dec.view().to_i64_rounded(),
         .Date(d) => bankers_round_f64(d),
         .Double(x) => bankers_round_f64(x),
         .Single(x) => bankers_round_f64(x.to_f64()),
@@ -479,6 +492,7 @@ pub fn vba_cdbl(v: VbaValue) -> Result<f64, VbaRuntimeErr> {
         .Long(n) => .Ok(n.to_f64()),
         .LongLong(n) => .Ok(n.to_f64()),
         .Currency(raw) => .Ok(currency_to_f64(raw)),
+        .Decimal(dec) => .Ok(dec.view().to_f64()),
         .Date(d) => .Ok(d),
         .Double(x) => .Ok(x),
         .Single(x) => .Ok(x.to_f64()),
@@ -509,6 +523,7 @@ pub fn vba_cbool(v: VbaValue) -> Result<bool, VbaRuntimeErr> {
         .Long(n) => .Ok(n != 0i32),
         .LongLong(n) => .Ok(n != 0),
         .Currency(raw) => .Ok(raw != 0),
+        .Decimal(dec) => .Ok(!dec.view().is_zero()),
         .Date(d) => .Ok(d != 0.0),
         .Double(x) => {
             if std.f64.is_nan(x) {
@@ -684,6 +699,7 @@ pub fn vba_cstr_locale(v: VbaValue, locale: Locale) -> Result<str, VbaRuntimeErr
         .Long(n) => .Ok("$n"),
         .LongLong(n) => .Ok("$n"),
         .Currency(raw) => .Ok(format_vba_currency(raw)),
+        .Decimal(dec) => .Ok(dec.view().format()),
         .Date(d) => .Ok(format_vba_date(d, locale)),
         .Double(x) => .Ok(format_vba_f64(x)),
         .Single(x) => .Ok(format_vba_f32(x)),

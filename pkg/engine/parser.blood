@@ -1184,7 +1184,7 @@ fn Parser.parse_stmt_inner(mut p: Parser, inline: bool) -> Option<u32> {
         p.no_separator = true
         return p.parse_label_def()
     }
-    if p.kind() == .Dot || p.is_word("me") {
+    if p.kind() == .Dot || p.is_word("me") || p.kind() == .Bracket {
         return p.parse_target_stmt()
     }
     if p.at_bang() {
@@ -1211,6 +1211,15 @@ fn Parser.parse_stmt_inner(mut p: Parser, inline: bool) -> Option<u32> {
         }
         if !p.profile.is_script() && (word == "mid" || word == "mid$") && p.kind_after_index() is .Some(.Eq) {
             return p.parse_mid_assign()
+        }
+        if !p.profile.is_script() && word == "vba" && p.kind_at(1) == .Dot {
+            let next_idx = p.index_at(2)
+            let next_word = ascii_lower(p.toks[next_idx].lexeme)
+            if (next_word == "mid" || next_word == "mid$") && p.kind_after_parens(p.index_at(3)) is .Some(.Eq) {
+                p.advance()
+                p.advance()
+                return p.parse_mid_assign()
+            }
         }
         return p.parse_name_stmt()
     }
@@ -2177,6 +2186,13 @@ fn Parser.parse_target(mut p: Parser) -> Option<u32> {
     } else if p.eat_word("me") {
         p.module.uses_objects = true
         p.add_expr(.Me, start, 0u32)
+    } else if p.kind() == .Bracket {
+        let raw = p.toks[p.pos].lexeme.clone()
+        p.advance()
+        p.module.uses_objects = true
+        let .Some(app) = p.add_expr(.Name { name: "Application" }, start, 0u32) else { return .None }
+        let .Some(arg) = p.add_expr(.StrLit { val: move raw }, start, 0u32) else { return .None }
+        p.add_expr(.Member { object: app, name: "Evaluate", args: [arg] }, start, 1u32)
     } else {
         let has_args = p.is_target_index(p.pos + 1)
         let .Some(name) = p.parse_name("a name") else { return .None }
@@ -3389,7 +3405,15 @@ fn Parser.parse_declare(mut p: Parser, is_public: bool, start: Span) {
     let ok = p.parse_params(mut params)
     if ok && is_function {
         return_type = p.parse_as_type()
-        ok = return_type.is_some()
+        if return_type is .Some(rt) && p.eat(.LParen) {
+            if !p.eat(.RParen) {
+                p.expected("')'")
+                ok = false
+            } else {
+                return_type = .Some(TypeRef { is_array: true, ..rt })
+            }
+        }
+        ok = ok && return_type.is_some()
     }
     p.in_declare = false
     if !ok {
@@ -3436,7 +3460,14 @@ fn Parser.parse_enum(mut p: Parser, is_public: bool, start: Span) {
             break
         }
         let mspan = p.span()
-        let .Some(mname) = p.parse_name("an enum member name") else {
+        let mname_opt: Option<str> = if p.kind() == .Bracket {
+            let inner = p.toks[p.pos].lexeme.clone()
+            p.advance()
+            .Some(move inner)
+        } else {
+            p.parse_name("an enum member name")
+        }
+        let .Some(mname) = mname_opt else {
             p.skip_stmt()
             continue
         }

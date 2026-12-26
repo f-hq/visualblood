@@ -1,0 +1,483 @@
+/// Exact 96-bit signed scaled decimal (`VarType = 14`, `DECIMAL` / `CDec`).
+///
+/// Represents `(-1)^neg * (w0 + w1*2^32 + w2*2^64) * 10^(-scale)` with `0 <= scale <= 28`.
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub struct VbaDecimal {
+    pub neg: bool,
+    pub scale: u8,
+    pub lo: u64,
+    pub hi: u32,
+}
+
+priv const DEC_MAX_SCALE: u8 = 28u8
+
+pub fn VbaDecimal.zero() -> VbaDecimal {
+    VbaDecimal { neg: false, scale: 0u8, lo: 0u64, hi: 0u32 }
+}
+
+pub fn VbaDecimal.is_zero(d: VbaDecimal) -> bool {
+    d.lo == 0u64 && d.hi == 0u32
+}
+
+/// Multiplies a 96-bit unsigned magnitude `(lo, hi)` by 10. Returns `.None` on overflow.
+priv fn u96_mul10(lo: u64, hi: u32) -> Option<(u64, u32)> {
+    let w0 = (lo & 0xFFFFFFFFu64) * 10u64
+    let c0 = w0 >> 32
+    let w1 = (lo >> 32) * 10u64 + c0
+    let c1 = w1 >> 32
+    let w2 = hi.to_u64() * 10u64 + c1
+    if w2 > 0xFFFFFFFFu64 {
+        return .None
+    }
+    .Some(((w0 & 0xFFFFFFFFu64) | ((w1 & 0xFFFFFFFFu64) << 32), w2.to_u32()))
+}
+
+/// Adds a small digit (0..9) to a 96-bit unsigned magnitude. Returns `.None` on overflow.
+priv fn u96_add_digit(lo: u64, hi: u32, digit: u64) -> Option<(u64, u32)> {
+    let new_lo = lo + digit
+    let carry: u64 = if new_lo < lo { 1u64 } else { 0u64 }
+    let new_hi = hi.to_u64() + carry
+    if new_hi > 0xFFFFFFFFu64 {
+        return .None
+    }
+    .Some((new_lo, new_hi.to_u32()))
+}
+
+/// Divides a 96-bit unsigned magnitude `(lo, hi)` by 10, returning `(lo, hi, rem)`.
+priv fn u96_div10(lo: u64, hi: u32) -> (u64, u32, u32) {
+    let q2 = hi.to_u64() / 10u64
+    let r2 = hi.to_u64() % 10u64
+    let n1 = (r2 << 32) | (lo >> 32)
+    let q1 = n1 / 10u64
+    let r1 = n1 % 10u64
+    let n0 = (r1 << 32) | (lo & 0xFFFFFFFFu64)
+    let q0 = n0 / 10u64
+    let r0 = n0 % 10u64
+    ((q1 << 32) | q0, q2.to_u32(), r0.to_u32())
+}
+
+/// Adds two 96-bit unsigned magnitudes. Returns `.None` on overflow.
+priv fn u96_add(a_lo: u64, a_hi: u32, b_lo: u64, b_hi: u32) -> Option<(u64, u32)> {
+    let lo = a_lo + b_lo
+    let carry: u64 = if lo < a_lo { 1u64 } else { 0u64 }
+    let hi = a_hi.to_u64() + b_hi.to_u64() + carry
+    if hi > 0xFFFFFFFFu64 {
+        return .None
+    }
+    .Some((lo, hi.to_u32()))
+}
+
+/// Subtracts `b` from `a` assuming `a >= b`.
+priv fn u96_sub(a_lo: u64, a_hi: u32, b_lo: u64, b_hi: u32) -> (u64, u32) {
+    let borrow: u64 = if a_lo < b_lo { 1u64 } else { 0u64 }
+    let lo = a_lo - b_lo
+    let hi = (a_hi.to_u64() - b_hi.to_u64() - borrow).to_u32()
+    (lo, hi)
+}
+
+/// Compares two 96-bit unsigned magnitudes: `-1`, `0`, or `1`.
+priv fn u96_cmp(a_lo: u64, a_hi: u32, b_lo: u64, b_hi: u32) -> i32 {
+    if a_hi != b_hi {
+        return if a_hi < b_hi { -1i32 } else { 1i32 }
+    }
+    if a_lo != b_lo {
+        return if a_lo < b_lo { -1i32 } else { 1i32 }
+    }
+    0i32
+}
+
+/// Rounds `(lo, hi)` down by dividing by 10 once with banker's rounding (half-to-even).
+priv fn u96_round_div10(lo: u64, hi: u32) -> (u64, u32) {
+    let (q_lo, q_hi, rem) = u96_div10(lo, hi)
+    let round_up = rem > 5u32 || (rem == 5u32 && (q_lo & 1u64) == 1u64)
+    if round_up {
+        if u96_add_digit(q_lo, q_hi, 1u64) is .Some(bumped) {
+            return bumped
+        }
+    }
+    (q_lo, q_hi)
+}
+
+/// Removes trailing fractional zeros from `d` (used for canonical display/comparison).
+priv fn dec_strip_zeros(d: VbaDecimal) -> VbaDecimal {
+    let lo = d.lo
+    let hi = d.hi
+    let scale = d.scale
+    if lo == 0u64 && hi == 0u32 {
+        return VbaDecimal.zero()
+    }
+    while scale > 0u8 {
+        let (q_lo, q_hi, rem) = u96_div10(lo, hi)
+        if rem != 0u32 {
+            break
+        }
+        lo = q_lo
+        hi = q_hi
+        scale = scale - 1u8
+    }
+    VbaDecimal { neg: d.neg, scale, lo, hi }
+}
+
+/// Aligns two unsigned 96-bit decimals to a common scale (raising the smaller scale
+/// while it fits, otherwise rounding the larger scale down with banker's rounding).
+priv fn dec_align(a: VbaDecimal, b: VbaDecimal) -> (u64, u32, u64, u32, u8) {
+    let a_lo = a.lo
+    let a_hi = a.hi
+    let a_sc = a.scale
+    let b_lo = b.lo
+    let b_hi = b.hi
+    let b_sc = b.scale
+    while a_sc < b_sc {
+        if u96_mul10(a_lo, a_hi) is .Some((nl, nh)) {
+            a_lo = nl
+            a_hi = nh
+            a_sc = a_sc + 1u8
+        } else {
+            let (nl, nh) = u96_round_div10(b_lo, b_hi)
+            b_lo = nl
+            b_hi = nh
+            b_sc = b_sc - 1u8
+        }
+    }
+    while b_sc < a_sc {
+        if u96_mul10(b_lo, b_hi) is .Some((nl, nh)) {
+            b_lo = nl
+            b_hi = nh
+            b_sc = b_sc + 1u8
+        } else {
+            let (nl, nh) = u96_round_div10(a_lo, a_hi)
+            a_lo = nl
+            a_hi = nh
+            a_sc = a_sc - 1u8
+        }
+    }
+    (a_lo, a_hi, b_lo, b_hi, a_sc)
+}
+
+pub fn VbaDecimal.from_i64(n: i64) -> VbaDecimal {
+    if n == 0 {
+        return VbaDecimal.zero()
+    }
+    let neg = n < 0
+    let mag: u64 = if n == -9223372036854775808i64 {
+        9223372036854775808u64
+    } else if neg {
+        (0 - n).to_u64()
+    } else {
+        n.to_u64()
+    }
+    VbaDecimal { neg, scale: 0u8, lo: mag, hi: 0u32 }
+}
+
+pub fn VbaDecimal.from_currency(raw: i64) -> VbaDecimal {
+    if raw == 0 {
+        return VbaDecimal.zero()
+    }
+    let neg = raw < 0
+    let mag: u64 = if raw == -9223372036854775808i64 {
+        9223372036854775808u64
+    } else if neg {
+        (0 - raw).to_u64()
+    } else {
+        raw.to_u64()
+    }
+    dec_strip_zeros(VbaDecimal { neg, scale: 4u8, lo: mag, hi: 0u32 })
+}
+
+pub fn VbaDecimal.from_f64(x: f64) -> Result<VbaDecimal, VbaRuntimeErr> {
+    if x.is_nan() || x.is_infinite() {
+        return .Err(VbaRuntimeErr.overflow())
+    }
+    if x == 0.0 {
+        return .Ok(VbaDecimal.zero())
+    }
+    let text = format_vba_f64(x)
+    VbaDecimal.parse(text)
+}
+
+pub fn VbaDecimal.to_f64(d: VbaDecimal) -> f64 {
+    if d.is_zero() {
+        return 0.0
+    }
+    let mag = d.hi.to_f64() * 18446744073709551616.0 + d.lo.to_f64()
+    let sc = d.scale
+    while sc > 0u8 {
+        mag = mag / 10.0
+        sc = sc - 1u8
+    }
+    if d.neg { 0.0 - mag } else { mag }
+}
+
+pub fn VbaDecimal.to_i64_rounded(d: VbaDecimal) -> Result<i64, VbaRuntimeErr> {
+    let lo = d.lo
+    let hi = d.hi
+    let sc = d.scale
+    while sc > 0u8 {
+        let (nl, nh) = u96_round_div10(lo, hi)
+        lo = nl
+        hi = nh
+        sc = sc - 1u8
+    }
+    if hi != 0u32 {
+        return .Err(VbaRuntimeErr.overflow())
+    }
+    if d.neg {
+        if lo > 9223372036854775808u64 {
+            return .Err(VbaRuntimeErr.overflow())
+        }
+        if lo == 9223372036854775808u64 {
+            return .Ok(-9223372036854775808i64)
+        }
+        return .Ok(0 - lo.to_i64())
+    }
+    if lo > 9223372036854775807u64 {
+        return .Err(VbaRuntimeErr.overflow())
+    }
+    .Ok(lo.to_i64())
+}
+
+pub fn VbaDecimal.eq_val(a: VbaDecimal, b: VbaDecimal) -> bool {
+    let na = dec_strip_zeros(a)
+    let nb = dec_strip_zeros(b)
+    na.neg == nb.neg && na.scale == nb.scale && na.lo == nb.lo && na.hi == nb.hi
+}
+
+pub fn VbaDecimal.cmp_val(a: VbaDecimal, b: VbaDecimal) -> i32 {
+    let na = dec_strip_zeros(a)
+    let nb = dec_strip_zeros(b)
+    if na.is_zero() && nb.is_zero() {
+        return 0i32
+    }
+    if na.neg != nb.neg {
+        return if na.neg { -1i32 } else { 1i32 }
+    }
+    let (a_lo, a_hi, b_lo, b_hi, _) = dec_align(na, nb)
+    let raw = u96_cmp(a_lo, a_hi, b_lo, b_hi)
+    if na.neg { 0i32 - raw } else { raw }
+}
+
+pub fn VbaDecimal.format(d: VbaDecimal) -> str {
+    let norm = dec_strip_zeros(d)
+    if norm.is_zero() {
+        return "0"
+    }
+    let lo = norm.lo
+    let hi = norm.hi
+    let rev: Vec<u8> = []
+    while lo != 0u64 || hi != 0u32 {
+        let (ql, qh, rem) = u96_div10(lo, hi)
+        rev.push((0x30u32 + rem).to_u8())
+        lo = ql
+        hi = qh
+    }
+    let scale = norm.scale.to_u64()
+    if rev.len() <= scale {
+        rev.reserve(scale + 1 - rev.len())
+        while rev.len() <= scale {
+            rev.push(0x30u8)
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len() + 2)
+    if norm.neg {
+        out.push(0x2Du8)
+    }
+    let n = rev.len()
+    let int_len = n - scale
+    for i in 0..n {
+        if i == int_len && scale > 0 {
+            out.push(0x2Eu8)
+        }
+        out.push(rev[n - 1 - i])
+    }
+    let fallback = "0"
+    std.text.from_utf8(out) catch { std.Malformed { .. } => fallback }
+}
+
+/// Parses a VBA decimal string (optional whitespace, sign, digits, decimal point, exponent).
+pub fn VbaDecimal.parse(raw: str) -> Result<VbaDecimal, VbaRuntimeErr> {
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n && (raw.byte(i) == 0x20u8 || raw.byte(i) == 0x09u8 || raw.byte(i) == 0x0Du8 || raw.byte(i) == 0x0Au8) {
+        i = i + 1
+    }
+    let end = n
+    while end > i && (raw.byte(end - 1) == 0x20u8 || raw.byte(end - 1) == 0x09u8 || raw.byte(end - 1) == 0x0Du8 || raw.byte(end - 1) == 0x0Au8) {
+        end = end - 1
+    }
+    if i >= end {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    let neg = false
+    let fb = raw.byte(i)
+    if fb == 0x2Du8 {
+        neg = true
+        i = i + 1
+    } else if fb == 0x2Bu8 {
+        i = i + 1
+    }
+    let lo: u64 = 0u64
+    let hi: u32 = 0u32
+    let saw_digit = false
+    let saw_dot = false
+    let scale: i64 = 0
+    while i < end {
+        let ch = raw.byte(i)
+        if ch >= 0x30u8 && ch <= 0x39u8 {
+            saw_digit = true
+            let digit = (ch - 0x30u8).to_u64()
+            if u96_mul10(lo, hi) is .Some((ml, mh)) {
+                if u96_add_digit(ml, mh, digit) is .Some((al, ah)) {
+                    lo = al
+                    hi = ah
+                    if saw_dot {
+                        scale = scale + 1
+                    }
+                } else if !saw_dot {
+                    return .Err(VbaRuntimeErr.overflow())
+                }
+            } else if !saw_dot {
+                return .Err(VbaRuntimeErr.overflow())
+            }
+            i = i + 1
+        } else if ch == 0x2Eu8 && !saw_dot {
+            saw_dot = true
+            i = i + 1
+        } else if ch == 0x2Cu8 && !saw_dot && saw_digit {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if !saw_digit {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    let exp: i64 = 0
+    if i < end && (raw.byte(i) == 0x65u8 || raw.byte(i) == 0x45u8 || raw.byte(i) == 0x64u8 || raw.byte(i) == 0x44u8) {
+        i = i + 1
+        let exp_neg = false
+        if i < end && raw.byte(i) == 0x2Du8 {
+            exp_neg = true
+            i = i + 1
+        } else if i < end && raw.byte(i) == 0x2Bu8 {
+            i = i + 1
+        }
+        let saw_exp = false
+        while i < end {
+            let ch = raw.byte(i)
+            if ch >= 0x30u8 && ch <= 0x39u8 {
+                saw_exp = true
+                if exp < 10000 {
+                    exp = exp * 10 + (ch - 0x30u8).to_i64()
+                }
+                i = i + 1
+            } else {
+                break
+            }
+        }
+        if !saw_exp {
+            return .Err(VbaRuntimeErr.type_mismatch())
+        }
+        if exp_neg {
+            exp = 0 - exp
+        }
+    }
+    if i != end {
+        return .Err(VbaRuntimeErr.type_mismatch())
+    }
+    let eff_scale = scale - exp
+    while eff_scale < 0 {
+        let .Some((nl, nh)) = u96_mul10(lo, hi) else {
+            return .Err(VbaRuntimeErr.overflow())
+        }
+        lo = nl
+        hi = nh
+        eff_scale = eff_scale + 1
+    }
+    while eff_scale > DEC_MAX_SCALE.to_i64() {
+        let (nl, nh) = u96_round_div10(lo, hi)
+        lo = nl
+        hi = nh
+        eff_scale = eff_scale - 1
+    }
+    if lo == 0u64 && hi == 0u32 {
+        return .Ok(VbaDecimal.zero())
+    }
+    .Ok(VbaDecimal { neg, scale: eff_scale.to_u8(), lo, hi })
+}
+
+pub fn VbaDecimal.add(a: VbaDecimal, b: VbaDecimal) -> Result<VbaDecimal, VbaRuntimeErr> {
+    if a.is_zero() {
+        return .Ok(b)
+    }
+    if b.is_zero() {
+        return .Ok(a)
+    }
+    let (a_lo, a_hi, b_lo, b_hi, sc) = dec_align(a, b)
+    if a.neg == b.neg {
+        match u96_add(a_lo, a_hi, b_lo, b_hi) {
+            .Some((lo, hi)) => .Ok(dec_strip_zeros(VbaDecimal { neg: a.neg, scale: sc, lo, hi })),
+            .None => {
+                if sc == 0u8 {
+                    return .Err(VbaRuntimeErr.overflow())
+                }
+                let (ra_lo, ra_hi) = u96_round_div10(a_lo, a_hi)
+                let (rb_lo, rb_hi) = u96_round_div10(b_lo, b_hi)
+                let .Some((lo, hi)) = u96_add(ra_lo, ra_hi, rb_lo, rb_hi) else {
+                    return .Err(VbaRuntimeErr.overflow())
+                }
+                .Ok(dec_strip_zeros(VbaDecimal { neg: a.neg, scale: sc - 1u8, lo, hi }))
+            },
+        }
+    } else {
+        let ord = u96_cmp(a_lo, a_hi, b_lo, b_hi)
+        if ord == 0i32 {
+            return .Ok(VbaDecimal.zero())
+        }
+        let (lo, hi) = if ord > 0i32 { u96_sub(a_lo, a_hi, b_lo, b_hi) } else { u96_sub(b_lo, b_hi, a_lo, a_hi) }
+        let neg = if ord > 0i32 { a.neg } else { b.neg }
+        .Ok(dec_strip_zeros(VbaDecimal { neg, scale: sc, lo, hi }))
+    }
+}
+
+pub fn VbaDecimal.sub(a: VbaDecimal, b: VbaDecimal) -> Result<VbaDecimal, VbaRuntimeErr> {
+    VbaDecimal.add(a, VbaDecimal { neg: !b.neg, scale: b.scale, lo: b.lo, hi: b.hi })
+}
+
+pub fn VbaDecimal.neg_val(d: VbaDecimal) -> VbaDecimal {
+    if d.is_zero() {
+        VbaDecimal.zero()
+    } else {
+        VbaDecimal { neg: !d.neg, scale: d.scale, lo: d.lo, hi: d.hi }
+    }
+}
+
+pub fn VbaDecimal.abs_val(d: VbaDecimal) -> VbaDecimal {
+    VbaDecimal { neg: false, scale: d.scale, lo: d.lo, hi: d.hi }
+}
+
+pub fn vba_cdec(v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    let d: VbaDecimal = match v {
+        .Empty => VbaDecimal.zero(),
+        .Null => return .Err(VbaRuntimeErr.invalid_use_of_null()),
+        .Bool(true) => VbaDecimal.from_i64(-1),
+        .Bool(false) => VbaDecimal.zero(),
+        .Byte(b) => VbaDecimal.from_i64(b.to_i64()),
+        .Integer(n) => VbaDecimal.from_i64(n.to_i64()),
+        .Long(n) => VbaDecimal.from_i64(n.to_i64()),
+        .LongLong(n) => VbaDecimal.from_i64(n),
+        .Currency(raw) => VbaDecimal.from_currency(raw),
+        .Date(dt) => VbaDecimal.from_f64(dt)?,
+        .Double(x) => VbaDecimal.from_f64(x)?,
+        .Single(x) => VbaDecimal.from_f64(x.to_f64())?,
+        .Decimal(dec) => {
+            let dv = dec.view()
+            VbaDecimal { neg: dv.neg, scale: dv.scale, lo: dv.lo, hi: dv.hi }
+        },
+        .Str(s) => VbaDecimal.parse(s)?,
+        .Obj(r) => return .Err(object_value_error(r)),
+        .Arr(_) | .Udt(_) | .ErrVal(_) => return .Err(VbaRuntimeErr.type_mismatch()),
+    }
+    .Ok(.Decimal(Box.new(move d)))
+}

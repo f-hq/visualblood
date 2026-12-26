@@ -1,0 +1,189 @@
+/// Tests for Lane B22: doc_host_call soundness, TypeLib string constants, callable
+/// TypeLib globals, document/form controls shadowing builtins, VBA.Mid statement,
+/// Mid with LongLong args, SystemColorConstants, CDec, Declare array return,
+/// bracketed enum member names, and bracketed Evaluate shorthand LHS.
+namespace engine
+
+priv fn b22_run(src: str) -> str {
+    let .Ok(vp) = compile_buffer("b22.bas", std.bytes.of_str(src), Profile.default(), Limits.default()) else {
+        return "compile_err"
+    }
+    match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => output,
+        .Failed { diagnostics, .. } => if diagnostics.is_empty() { "fail" } else { diagnostics[0].code.clone() },
+    }
+}
+
+priv struct B22Host {
+    session_id: u64,
+    app_h: HostHandle,
+    ws_h: HostHandle,
+    range_h: HostHandle,
+    run_hits: i32,
+    ws_hits: i32,
+    eval_let_hits: i32,
+    clear_hits: i32,
+    list_hits: i32,
+    live: i32,
+}
+
+impl Host for B22Host {
+    fn host_session_id(b: Self) -> u64 {
+        b.session_id
+    }
+    fn host_roots(b: Self) -> Vec<str> {
+        ["Application", "Sheet1", "ThisDocument", "UserForm1", "Run", "Worksheets"]
+    }
+    fn resolve_root(mut b: Self, name: str) -> Result<HostHandle, HostError> {
+        b.live = b.live + 1
+        let k = ascii_lower(name)
+        if k == "application" || k == "run" || k == "worksheets" {
+            return .Ok(b.app_h)
+        }
+        .Ok(b.ws_h)
+    }
+    fn invoke(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, args: [HostValue]) -> Result<HostValue, HostError> {
+        let m = ascii_lower(member)
+        if m == "" && handles_same_object(receiver, b.app_h) {
+            if args.len == 1 {
+                if args[0] is .Str(_) {
+                    b.run_hits = b.run_hits + 1
+                    return .Ok(.Long(9i32))
+                }
+                b.ws_hits = b.ws_hits + 1
+                return .Ok(.Obj(b.ws_h))
+            }
+            return .Ok(.Empty)
+        }
+        if m == "evaluate" {
+            if call_kind == .PropertyLet {
+                b.eval_let_hits = b.eval_let_hits + 1
+                return .Ok(.Empty)
+            }
+            if args.len == 1 && args[0] is .Str("xsecond") {
+                return .Ok(.Long(12i32))
+            }
+            return .Ok(.Obj(b.range_h))
+        }
+        if m == "cells" || m == "resize" {
+            return .Ok(.Obj(b.range_h))
+        }
+        if m == "clearcontents" {
+            b.clear_hits = b.clear_hits + 1
+            return .Ok(.Empty)
+        }
+        if m == "listobjects" {
+            b.list_hits = b.list_hits + 1
+            return .Ok(.Obj(b.range_h))
+        }
+        if m == "name" {
+            return .Ok(.Str("tbl"))
+        }
+        if m == "space" {
+            return .Ok(.Bool(true))
+        }
+        if m == "cbodbb" || m == "button_filter1" {
+            return .Ok(.Str("ctl"))
+        }
+        .Err(.UnknownMember { name: member.clone() })
+    }
+    fn invoke_named(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, positional: [HostValue], named: [HostNamedArg]) -> Result<HostValue, HostError> {
+        .Err(.InvalidArgs { message: "unused" })
+    }
+    fn release(mut b: Self, handle: HostHandle) {
+        b.live = b.live - 1
+    }
+}
+
+priv fn b22_profile() -> Profile {
+    let excel = TypeLibrary.from_compact(TypeLibSpec {
+        name: "Excel",
+        types: "Application,Worksheet,Range",
+        globals: "Application:Application,Worksheets:Object",
+    })
+    let word = TypeLibrary.from_compact(TypeLibSpec {
+        name: "Word",
+        types: "Document,Application",
+        globals: "ActiveDocument:Document,Run:Object",
+    })
+    let cdo = TypeLibrary.from_compact(TypeLibSpec {
+        name: "CDO",
+        types: "Message",
+        globals: "",
+    }).with_str_constants("cdoSendUsingMethod=http://schemas.microsoft.com/cdo/configuration/sendusing\ncdoSMTPServer=smtp\n")
+    Profile { type_libraries: [excel, word, cdo], ..Profile.default() }
+}
+
+test "b22: undefined bare calls in ThisDocument fail VB2102 while ListObjects passes" {
+    let profile = b22_profile()
+    for bad in ["Keuze 1", "Call ClearHiddenText"] {
+        let doc_src = "Attribute VB_Name = \"ThisDocument\"\nAttribute VB_PredeclaredId = True\nOption Explicit\nPublic Sub Go()\n  $bad\nEnd Sub\n"
+        let mods = [
+            ModuleSource { label: "ThisDocument.cls", kind: .Class, bytes: std.bytes.of_str(doc_src), is_document: true },
+        ]
+        match compile_project_for_host(mods, ["ThisDocument"], profile, Limits.default()) {
+            .Ok(_) => assert false,
+            .Err(diags) => assert diags[0].code == "VB2102",
+        }
+    }
+}
+
+test "b22: CDO string constants, Run/Worksheets globals, doc/form controls, Space shadow, bracketed enum and LHS" {
+    let profile = b22_profile()
+    let doc_src = "Attribute VB_Name = \"ThisDocument\"\nAttribute VB_PredeclaredId = True\nOption Explicit\nPublic Sub Go()\n  Debug.Print cboDBB\nEnd Sub\n"
+    let form_src = "Attribute VB_Name = \"UserForm1\"\nAttribute VB_PredeclaredId = True\nOption Explicit\nPublic Sub Go()\n  If Space Then\n    Debug.Print \"space-ctl\"\n  End If\nEnd Sub\n"
+    let sheet_src = "Attribute VB_Name = \"Sheet1\"\nAttribute VB_PredeclaredId = True\nOption Explicit\nPublic Sub Go()\n  Debug.Print Button_Filter1\n  With ListObjects(\"T1\")\n    Debug.Print .Name\n  End With\nEnd Sub\n"
+    let main_src = "Option Explicit\nEnum Mode\n  [_First] = 0\n  [Swap Fields] = 3\nEnd Enum\nSub Main()\n  Dim s As String\n  Debug.Print cdoSendUsingMethod & \"|\" & CDO.cdoSMTPServer\n  Dim cdoSMTPServer As String\n  cdoSMTPServer = \"local\"\n  Debug.Print cdoSMTPServer\n  Debug.Print Run(\"AutomationModule.proceduresCount\") & \"|\" & Worksheets(1).Name\n  Debug.Print Mode.[_First] & \"|\" & Mode.[Swap Fields]\n  [xsecond] = [xsecond] - 6\n  [et_List01_4].Cells(1, 2).Resize(3).ClearContents\n  ThisDocument.Go\n  UserForm1.Go\n  Sheet1.Go\nEnd Sub\n"
+    let mods = [
+        ModuleSource { label: "ThisDocument.cls", kind: .Class, bytes: std.bytes.of_str(doc_src), is_document: true, controls: ["cboDBB"] },
+        ModuleSource { label: "UserForm1.frm", kind: .Class, bytes: std.bytes.of_str(form_src), is_form: true, controls: ["Space"] },
+        ModuleSource { label: "Sheet1.cls", kind: .Class, bytes: std.bytes.of_str(sheet_src), is_document: true, controls: ["Button_Filter1"] },
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main_src) },
+    ]
+    let .Ok(vp) = compile_project_for_host(mods, ["Application", "Sheet1", "ThisDocument", "UserForm1", "Run", "Worksheets"], profile, Limits.default()) else {
+        assert false
+        return
+    }
+    let host = B22Host {
+        session_id: 22,
+        app_h: HostHandle { session_id: 22, object_id: 1u32, generation: 1u32 },
+        ws_h: HostHandle { session_id: 22, object_id: 2u32, generation: 1u32 },
+        range_h: HostHandle { session_id: 22, object_id: 3u32, generation: 1u32 },
+        run_hits: 0,
+        ws_hits: 0,
+        eval_let_hits: 0,
+        clear_hits: 0,
+        list_hits: 0,
+        live: 0,
+    }
+    let .Ok(hs) = Session.open_with_host(move vp, Limits.default(), move host) else {
+        assert false
+        return
+    }
+    match hs.call_entry("Main", []) {
+        .Completed { output, .. } => assert output == "http://schemas.microsoft.com/cdo/configuration/sendusing|smtp\nlocal\n9|tbl\n0|3\nctl\nspace-ctl\nctl\ntbl\n",
+        .Failed { .. } => assert false,
+    }
+    assert hs.host.run_hits == 1
+    assert hs.host.ws_hits == 1
+    assert hs.host.eval_let_hits == 1
+    assert hs.host.clear_hits == 1
+    assert hs.host.list_hits == 1
+    let _ = hs.close()
+}
+
+test "b22: VBA.Mid statement, Mid with LongLong args, SystemColorConstants, and Declare array return" {
+    let src = "Declare PtrSafe Function NativeFlags Lib \"demo\" () As Boolean()\nSub Main()\n  Dim s As String, ll As LongLong, l2 As LongLong\n  s = \"abcde\"\n  VBA.Mid(s, 2, 1) = \"+\"\n  VBA.Mid$(s, 4, 1) = \"-\"\n  ll = 2^\n  l2 = 3^\n  Debug.Print s & \"|\" & Mid(\"abcde\", ll, l2)\n  Debug.Print SystemColorConstants.vbScrollBars & \"|\" & SystemColorConstants.vbInfoBackground & \"|\" & vbWindowText\nEnd Sub\n"
+    assert b22_run(src) == "a+c-e|bcd\n-2147483648|-2147483624|-2147483640\n"
+    // Direct LongLong -> Long variable assignment still rejects VB2142.
+    let .Err(diags) = compile_buffer("ll.bas", std.bytes.of_str("Sub Main()\n  Dim ll As LongLong, x As Long\n  x = ll\nEnd Sub\n"), Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    assert diags[0].code == "VB2142"
+}
+
+test "b22: CDec returns exact 96-bit Decimal with VarType 14" {
+    let src = "Sub Main()\n  Dim d, big, e, t\n  d = CDec(\"123.45\")\n  Debug.Print CStr(d) & \"|\" & TypeName(d) & \"|\" & VarType(d)\n  Debug.Print CStr(CDec(\"0.1\") + CDec(\"0.2\"))\n  big = CDec(\"12345678901234567890.12345678\")\n  Debug.Print CStr(big)\n  e = CDec(Empty)\n  t = CDec(True)\n  Debug.Print CStr(e) & \"|\" & VarType(e) & \"|\" & CStr(t) & \"|\" & VarType(t)\n  On Error Resume Next\n  Err.Clear\n  d = CDec(Null)\n  Debug.Print Err.Number\n  Err.Clear\n  d = CDec(\"abc\")\n  Debug.Print Err.Number\nEnd Sub\n"
+    assert b22_run(src) == "123.45|Decimal|14\n0.3\n12345678901234567890.12345678\n0|14|-1|14\n94\n13\n"
+}

@@ -103,6 +103,7 @@ priv fn to_num_val(v: VbaValue) -> Result<NumVal, VbaRuntimeErr> {
         .Long(n) => .Ok(.Lng(n)),
         .LongLong(n) => .Ok(.Big(n)),
         .Currency(raw) => .Ok(.Cur(raw)),
+        .Decimal(dec) => .Ok(.Dbl(dec.view().to_f64())),
         .Date(d) => .Ok(.Dat(d)),
         .Double(x) => .Ok(.Dbl(x)),
         .Single(x) => .Ok(.Sgl(x)),
@@ -183,6 +184,31 @@ priv fn single_result(x: f64) -> VbaValue {
 }
 
 priv fn eval_numeric_variant(op: ArithOp, a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    // Exact Decimal arithmetic when either operand is Decimal (unless paired with Date/Double/Single).
+    if (a is .Decimal(_) || b is .Decimal(_)) && op != .Mul && !(a is .Date(_) || b is .Date(_) || a is .Double(_) || b is .Double(_) || a is .Single(_) || b is .Single(_)) {
+        let da: VbaDecimal = match vba_cdec(a) {
+            .Ok(.Decimal(x)) => {
+                let xv = x.view()
+                VbaDecimal { neg: xv.neg, scale: xv.scale, lo: xv.lo, hi: xv.hi }
+            },
+            .Ok(_) => return .Err(VbaRuntimeErr.type_mismatch()),
+            .Err(e) => return .Err(e),
+        }
+        let db: VbaDecimal = match vba_cdec(b) {
+            .Ok(.Decimal(x)) => {
+                let xv = x.view()
+                VbaDecimal { neg: xv.neg, scale: xv.scale, lo: xv.lo, hi: xv.hi }
+            },
+            .Ok(_) => return .Err(VbaRuntimeErr.type_mismatch()),
+            .Err(e) => return .Err(e),
+        }
+        let res = match op {
+            .Add => VbaDecimal.add(da, db)?,
+            .Sub => VbaDecimal.sub(da, db)?,
+            .Mul => return .Err(VbaRuntimeErr.type_mismatch()),
+        }
+        return .Ok(.Decimal(Box.new(move res)))
+    }
     let na = match to_num_val(a) {
         .Ok(x) => x,
         .Err(e) => return .Err(e),
@@ -330,7 +356,7 @@ pub fn vba_bitwise_not(v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
         .Integer(n) => .Ok(.Integer((-1i64 - n.to_i64()).to_i16())),
         .Long(n) => .Ok(.Long((-1i64 - n.to_i64()).to_i32())),
         .LongLong(n) => .Ok(.LongLong(-1 - n)),
-        .Currency(_) | .Date(_) | .Double(_) | .Single(_) | .Str(_) => match vba_clng(v) {
+        .Currency(_) | .Decimal(_) | .Date(_) | .Double(_) | .Single(_) | .Str(_) => match vba_clng(v) {
             .Ok(n) => .Ok(.Long((-1i64 - n.to_i64()).to_i32())),
             .Err(e) => .Err(e),
         },
@@ -634,6 +660,9 @@ pub fn vba_variant_compare_in(op: BinaryOp, mode: CompareMode, text_compare: boo
     }
     if a is .Currency(x) && b is .Currency(y) {
         return .Ok(.Bool(order_satisfies(op, if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 })))
+    }
+    if a is .Decimal(x) && b is .Decimal(y) {
+        return .Ok(.Bool(order_satisfies(op, VbaDecimal.cmp_val(x.view(), y.view()))))
     }
     let x = match vba_cdbl(a) {
         .Ok(n) => n,

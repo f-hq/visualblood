@@ -1090,6 +1090,10 @@ fn Compiler.bind_name(mut c: Compiler, m: Module, name: str, want: Option<Value>
             }
         }
     }
+    if c.is_form_control(name) {
+        let form_name = c.scopes[c.module.to_u64()].name
+        return c.bind_late(m, .Value { v: c.bind_host_root(form_name) }, name, [], .Get, .None)
+    }
     if c.is_host_root(key) {
         return .Some(c.bind_host_root(name))
     }
@@ -1100,10 +1104,6 @@ fn Compiler.bind_name(mut c: Compiler, m: Module, name: str, want: Option<Value>
         }
         return c.bind_library_value(m, target, name, [], want, span)
     }
-    if c.is_form_control(name) {
-        let form_name = c.scopes[c.module.to_u64()].name
-        return c.bind_late(m, .Value { v: c.bind_host_root(form_name) }, name, [], .Get, .None)
-    }
     if c.find_or_declare(name) is .Some(v) {
         return c.read_variable(v, name, want, span)
     }
@@ -1111,14 +1111,19 @@ fn Compiler.bind_name(mut c: Compiler, m: Module, name: str, want: Option<Value>
     .None
 }
 
+/// Known Word/Excel document & worksheet host members allowed as bare calls inside a
+/// document module (preventing genuinely undefined procedure names like `Keuze 1` from
+/// silently becoming host calls).
+priv const DOC_HOST_MEMBERS: str = " activate autofilter bookmarks buttons calculate cells chartobjects checkboxes columns comments contentcontrols copy delete dropdowns exportasfixedformat fields hyperlinks listobjects move names oleobjects paragraphs pivottables printout protect querytables range rows saveas sections select shapes styles tables unprotect usedrange variables "
+
 fn Compiler.is_form_control(c: Compiler, name: str) -> bool {
     let scope = c.scopes[c.module.to_u64()]
-    scope.is_form && has_name(scope.controls.view_of(), name)
+    (scope.is_form || scope.is_document) && has_name(scope.controls.view_of(), name)
 }
 
-priv fn Compiler.doc_host_name(c: Compiler) -> Option<str> {
+priv fn Compiler.doc_host_call_name(c: Compiler, key: str) -> Option<str> {
     let scope = c.scopes[c.module.to_u64()]
-    if scope.is_document && !c.profile.type_libraries.is_empty() {
+    if scope.is_document && !c.profile.type_libraries.is_empty() && word_in(DOC_HOST_MEMBERS, key) {
         .Some(scope.name)
     } else {
         .None
@@ -1160,7 +1165,10 @@ fn Compiler.bind_call_expr(
         let form_name = c.scopes[c.module.to_u64()].name
         return c.bind_late(m, .Value { v: c.bind_host_root(form_name) }, name, args, .Get, .None)
     }
-    if c.find_symbol(key).is_none() && c.doc_host_name() is .Some(doc_name) {
+    if c.find_symbol(key).is_none() && !c.is_procedure(key) && c.is_host_root(key) {
+        return c.bind_default_get(m, c.bind_host_root(name), args, true, want, span)
+    }
+    if c.find_symbol(key).is_none() && c.doc_host_call_name(key) is .Some(doc_name) {
         return c.bind_late(m, .Value { v: c.bind_host_root(doc_name) }, name, args, .Get, .None)
     }
     c.bind_function_call(m, name, args, want, span)
@@ -2344,7 +2352,7 @@ fn Compiler.bind_call_stmt(mut c: Compiler, m: Module, name: str, args: [u32], s
         let _ = c.bind_library_call(m, target, name, args, .None, span)
         return
     }
-    if c.find_symbol(key).is_none() && c.doc_host_name() is .Some(doc_name) {
+    if c.find_symbol(key).is_none() && c.doc_host_call_name(key) is .Some(doc_name) {
         let _ = c.bind_late(m, .Value { v: c.bind_host_root(doc_name) }, name, args, .Call, .None)
         return
     }
