@@ -80,6 +80,7 @@ typedef struct vb_session vb_session;
 #define VB_HOST_VAL_STRING 9u   /* UTF-8 slice in `str_data`/`str_len`. */
 #define VB_HOST_VAL_OBJECT 10u  /* Host handle in `obj`. */
 #define VB_HOST_VAL_NOTHING 11u
+#define VB_HOST_VAL_ARRAY 12u   /* Element slice in `arr_data`/`arr_len`. */
 
 /* Error codes returned by host callbacks. Only VB_HOST_ERR_VBA reaches `On Error`. */
 #define VB_HOST_ERR_OK 0u
@@ -90,9 +91,10 @@ typedef struct vb_session vb_session;
 #define VB_HOST_ERR_INVALID_ARGS 5u
 #define VB_HOST_ERR_VBA 6u
 
-/* Bitmask flags for vb_host_options.typelibs. */
+/* Bitmask flags for vb_host_options.typelibs and vb_check_with_options. */
 #define VB_TYPELIB_NONE 0u
-#define VB_TYPELIB_WORD 1u /* Word, Office, Scripting, and VBScript RegExp type libraries. */
+#define VB_TYPELIB_WORD 1u  /* Word, Office, Scripting, VBScript RegExp, VBIDE, MSForms, MSXML2, WinHttp. */
+#define VB_TYPELIB_EXCEL 2u /* Excel, Office, Scripting, VBScript RegExp, VBIDE, MSForms, MSXML2, WinHttp. */
 
 /*
  * One module of a project. `name` appears in diagnostics and may be a file name. The module is
@@ -146,6 +148,8 @@ typedef struct vb_host_value {
     const uint8_t *str_data; /* UTF-8 bytes when kind == VB_HOST_VAL_STRING. */
     uint64_t str_len;
     vb_host_handle obj;      /* Object handle when kind == VB_HOST_VAL_OBJECT. */
+    const struct vb_host_value *arr_data; /* Elements when kind == VB_HOST_VAL_ARRAY. */
+    uint64_t arr_len;
 } vb_host_value;
 
 /*
@@ -242,6 +246,14 @@ vb_result *vb_check_utf8(const uint8_t *name, size_t name_len,
                          const vb_limits *limits);
 
 /*
+ * Same as vb_check_utf8, attaching the type libraries selected by `typelibs` (VB_TYPELIB_*).
+ */
+vb_result *vb_check_with_options(const uint8_t *name, size_t name_len,
+                                 const uint8_t *source, size_t source_len,
+                                 const vb_limits *limits,
+                                 uint32_t typelibs);
+
+/*
  * Checks one VBA module and runs its public, parameterless `Sub Main` in fresh state.
  * Arguments and return value are the same as for vb_check_utf8. A run that fails has no output.
  */
@@ -313,6 +325,28 @@ vb_result *vb_run_with_host_options(const vb_module_source *modules, size_t modu
                                     const vb_limits *limits,
                                     const vb_host *host,
                                     const vb_host_options *options);
+
+/*
+ * Extracts VBA modules (standard, class, non-empty document, and form modules) from raw
+ * Office container bytes (.docm, .dotm, .xlsm, .xlam, or vbaProject.bin), compiles them
+ * against `host` and `options`, and opens a session.
+ */
+vb_result *vb_session_open_office_with_host(const uint8_t *data, size_t data_len,
+                                            const vb_limits *limits,
+                                            const vb_host *host,
+                                            const vb_host_options *options,
+                                            vb_session **out_session);
+
+/*
+ * Extracts VBA modules from raw Office container bytes, compiles against `host` and `options`,
+ * runs `entry` (or `Sub Main` when `entry_len` is 0), releases every acquired host handle,
+ * and closes the session.
+ */
+vb_result *vb_run_office_with_host(const uint8_t *data, size_t data_len,
+                                   const uint8_t *entry, size_t entry_len,
+                                   const vb_limits *limits,
+                                   const vb_host *host,
+                                   const vb_host_options *options);
 
 /*
  * Runs a public procedure of a standard module. Module-level variables, and the objects that they

@@ -776,3 +776,156 @@ End Sub\n";
     );
     assert_eq!(host.released.len(), 2);
 }
+
+struct ArrayAndInputHost {
+    session_id: u64,
+    sum_seen: Option<i64>,
+    input_seen: bool,
+    released: Vec<HostHandle>,
+}
+
+impl Host for ArrayAndInputHost {
+    fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    fn roots(&self) -> &[&str] {
+        &["Items", "VBA"]
+    }
+
+    fn get_root(&mut self, name: &str) -> Result<HostHandle, HostError> {
+        let oid = if name.eq_ignore_ascii_case("Items") {
+            1
+        } else if name.eq_ignore_ascii_case("VBA") {
+            2
+        } else {
+            return Err(HostError::UnknownRoot(name.to_owned()));
+        };
+        Ok(HostHandle {
+            session_id: self.session_id,
+            object_id: oid,
+            generation: 1,
+        })
+    }
+
+    fn invoke(
+        &mut self,
+        receiver: HostHandle,
+        member: &str,
+        _kind: InvokeKind,
+        args: &[HostValue],
+    ) -> Result<HostValue, HostError> {
+        if receiver.object_id == 1 && member.eq_ignore_ascii_case("_NewEnum") {
+            return Ok(HostValue::Array(vec![
+                HostValue::String("x".to_owned()),
+                HostValue::String("y".to_owned()),
+                HostValue::String("z".to_owned()),
+            ]));
+        }
+        if receiver.object_id == 1
+            && member.eq_ignore_ascii_case("Sum")
+            && let [HostValue::Array(items)] = args
+        {
+            let mut total = 0i64;
+            for item in items {
+                match item {
+                    HostValue::Long(n) => total += i64::from(*n),
+                    HostValue::Int(n) => total += i64::from(*n),
+                    _ => return Err(HostError::InvalidArgs("expected number".to_owned())),
+                }
+            }
+            self.sum_seen = Some(total);
+            return Ok(HostValue::Long(i32::try_from(total).expect("fits i32")));
+        }
+        if receiver.object_id == 2 && member.eq_ignore_ascii_case("InputBox") {
+            self.input_seen = true;
+            return Ok(HostValue::String("Bob".to_owned()));
+        }
+        Err(HostError::Denied(format!("unexpected call: {member}")))
+    }
+
+    fn release_handle(&mut self, handle: HostHandle) {
+        self.released.push(handle);
+    }
+}
+
+#[test]
+fn host_array_foreach_inputbox_excel_typelib_and_office_runners() {
+    let excel_src = b"Option Explicit\n\
+Sub Main()\n\
+    Dim ws As Excel.Worksheet\n\
+    Dim d As XlDirection\n\
+    d = xlUp\n\
+End Sub\n";
+    assert!(Engine::default().check("e.bas", excel_src).is_err());
+    Engine::default()
+        .with_type_library(TypeLibrary::Excel)
+        .check("e.bas", excel_src)
+        .unwrap();
+
+    let word_src = b"Option Explicit\n\
+Sub Main()\n\
+    Dim doc As Word.Document\n\
+    Dim fmt As WdSaveFormat\n\
+    fmt = wdFormatXMLDocument\n\
+End Sub\n";
+    Engine::default()
+        .with_type_library(TypeLibrary::Word)
+        .with_type_library(TypeLibrary::Excel)
+        .check("w.bas", word_src)
+        .unwrap();
+
+    let src = b"Option Explicit\n\
+Public Sub Main()\n\
+    Dim it, s As String, nm As String, a(2) As Long\n\
+    For Each it In Items\n\
+        s = s & it\n\
+    Next\n\
+    a(0) = 10: a(1) = 20: a(2) = 30\n\
+    nm = InputBox(\"Who?\")\n\
+    Debug.Print s & \"|\" & Items.Sum(a) & \"|\" & nm\n\
+End Sub\n";
+    let mut host = ArrayAndInputHost {
+        session_id: 303,
+        sum_seen: None,
+        input_seen: false,
+        released: Vec::new(),
+    };
+    let out = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", src)],
+            "Main",
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(out.printed, "xyz|60|Bob\n");
+    assert_eq!(host.sum_seen, Some(60));
+    assert!(host.input_seen);
+    assert_eq!(host.released.len(), 3);
+
+    if let Ok(xlsm_path) = std::env::var("VISUALBLOOD_TEST_XLSM") {
+        let data = std::fs::read(xlsm_path).unwrap();
+        let mut h_run = ArrayAndInputHost {
+            session_id: 304,
+            sum_seen: None,
+            input_seen: false,
+            released: Vec::new(),
+        };
+        let out_run = Engine::default()
+            .run_office_with_host(&data, "Hello.Main", &mut h_run)
+            .unwrap();
+        assert_eq!(out_run.printed, "Hello, Visual Blood\n");
+
+        let h_sess = ArrayAndInputHost {
+            session_id: 305,
+            sum_seen: None,
+            input_seen: false,
+            released: Vec::new(),
+        };
+        let mut session = Engine::default()
+            .open_office_with_host(&data, h_sess)
+            .unwrap();
+        let out_sess = session.call("Fibonacci.Main", &[]).unwrap();
+        assert_eq!(out_sess.printed, "55\n");
+    }
+}

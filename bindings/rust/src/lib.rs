@@ -185,6 +185,8 @@ pub enum HostValue {
     String(String),
     /// An object handle owned by the host.
     Object(HostHandle),
+    /// A one-dimensional array of host values (for example, returned by `_NewEnum` or `Keys`).
+    Array(Vec<HostValue>),
     /// VBA `Nothing`.
     Nothing,
 }
@@ -195,12 +197,15 @@ pub enum HostValue {
 pub enum TypeLibrary {
     /// Official Microsoft Word, Office, Scripting, and `VBScript` `RegExp` type libraries.
     Word,
+    /// Official Microsoft Excel, Office, Scripting, and `VBScript` `RegExp` type libraries.
+    Excel,
 }
 
 impl TypeLibrary {
     pub(crate) fn bit(self) -> u32 {
         match self {
             Self::Word => 1,
+            Self::Excel => 2,
         }
     }
 }
@@ -382,11 +387,12 @@ impl Engine {
     }
 
     /// Checks one VBA module without running it. `name` appears in diagnostics.
+    /// Honors any [`TypeLibrary`] attached via [`Engine::with_type_library`].
     ///
     /// # Errors
     /// Fails when the source is not valid UTF-8 or VBA, or is above a limit.
     pub fn check(&self, name: &str, source: &[u8]) -> Result<(), Failure> {
-        Handle::check(name, source, &self.limits).map(drop)
+        Handle::check_with_options(name, source, &self.limits, self.typelibs).map(drop)
     }
 
     /// Checks one VBA module, runs its public `Sub Main`, and returns what it printed.
@@ -451,6 +457,38 @@ impl Engine {
         host: &mut H,
     ) -> Result<Output, Failure> {
         Handle::run_with_host(modules, entry, &self.limits, self.typelibs, host)
+            .map(|r| r.run_output())
+    }
+
+    /// Extracts VBA modules from raw Office container bytes (`.docm`, `.dotm`, `.xlsm`, `.xlam`,
+    /// or `vbaProject.bin`), compiles them against `host` and any attached [`TypeLibrary`], and
+    /// opens a session.
+    ///
+    /// # Errors
+    /// Fails when the Office file is damaged, protected, missing runnable modules, or fails to
+    /// compile against `host`.
+    pub fn open_office_with_host<H: Host + 'static>(
+        &self,
+        data: &[u8],
+        host: H,
+    ) -> Result<Session, Failure> {
+        SessionHandle::open_office_with_host(data, &self.limits, self.typelibs, host)
+            .map(|handle| Session { handle })
+    }
+
+    /// Extracts VBA modules from raw Office container bytes, compiles against `host` and any
+    /// attached [`TypeLibrary`], runs `entry` (or `Sub Main` when empty), releases all handles,
+    /// and closes the session.
+    ///
+    /// # Errors
+    /// Fails as [`Engine::open_office_with_host`] and [`Engine::run_with_host`] do.
+    pub fn run_office_with_host<H: Host>(
+        &self,
+        data: &[u8],
+        entry: &str,
+        host: &mut H,
+    ) -> Result<Output, Failure> {
+        Handle::run_office_with_host(data, entry, &self.limits, self.typelibs, host)
             .map(|r| r.run_output())
     }
 }

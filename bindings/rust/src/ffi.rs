@@ -92,6 +92,8 @@ struct RawHostValue {
     str_data: *const u8,
     str_len: u64,
     obj: RawHostHandle,
+    arr_data: *const RawHostValue,
+    arr_len: u64,
 }
 
 /// `vb_host_error`.
@@ -181,6 +183,10 @@ const HOST_VAL_DATE: u32 = 8;
 const HOST_VAL_STRING: u32 = 9;
 const HOST_VAL_OBJECT: u32 = 10;
 const HOST_VAL_NOTHING: u32 = 11;
+const HOST_VAL_ARRAY: u32 = 12;
+
+const MAX_HOST_ARRAY_DEPTH: usize = 16;
+const MAX_HOST_ARRAY_ELEMS: usize = 65_536;
 
 const HOST_ERR_OK: u32 = 0;
 const HOST_ERR_DENIED: u32 = 1;
@@ -220,7 +226,7 @@ fn invoke_kind_from_raw(raw: u32) -> Option<InvokeKind> {
     }
 }
 
-fn decode_host_value(raw: &RawHostValue) -> Result<HostValue, HostError> {
+fn decode_host_value(raw: &RawHostValue, depth: usize) -> Result<HostValue, HostError> {
     match raw.kind {
         HOST_VAL_EMPTY => Ok(HostValue::Empty),
         HOST_VAL_NULL => Ok(HostValue::Null),
@@ -257,13 +263,62 @@ fn decode_host_value(raw: &RawHostValue) -> Result<HostValue, HostError> {
         }
         HOST_VAL_OBJECT => Ok(HostValue::Object(HostHandle::from(raw.obj))),
         HOST_VAL_NOTHING => Ok(HostValue::Nothing),
+        HOST_VAL_ARRAY => {
+            if depth >= MAX_HOST_ARRAY_DEPTH {
+                return Err(HostError::InvalidArgs(
+                    "host array nesting exceeds limit".to_owned(),
+                ));
+            }
+            if raw.arr_len == 0 {
+                return Ok(HostValue::Array(Vec::new()));
+            }
+            if raw.arr_data.is_null() {
+                return Err(HostError::InvalidArgs(
+                    "host array pointer is NULL".to_owned(),
+                ));
+            }
+            let len = usize::try_from(raw.arr_len)
+                .map_err(|_| HostError::InvalidArgs("host array length overflow".to_owned()))?;
+            if len > MAX_HOST_ARRAY_ELEMS {
+                return Err(HostError::InvalidArgs(
+                    "host array length exceeds limit".to_owned(),
+                ));
+            }
+            // SAFETY: the C engine guarantees `arr_data` points to `len` readable `RawHostValue`
+            // entries for the duration of the callback.
+            let elems = unsafe { slice::from_raw_parts(raw.arr_data, len) };
+            let mut out = Vec::with_capacity(len);
+            for elem in elems {
+                out.push(decode_host_value(elem, depth + 1)?);
+            }
+            Ok(HostValue::Array(out))
+        }
         other => Err(HostError::InvalidArgs(format!(
             "unknown host value kind {other}"
         ))),
     }
 }
 
-fn encode_host_value(value: HostValue, scratch: &mut Vec<u8>) -> RawHostValue {
+/// Pinned buffers backing returned UTF-8 strings and nested `RawHostValue` arrays until the C
+/// engine copies them immediately after the callback returns.
+#[derive(Default)]
+struct ValueScratch {
+    bytes: Vec<Box<[u8]>>,
+    arrays: Vec<Box<[RawHostValue]>>,
+}
+
+impl ValueScratch {
+    fn clear(&mut self) {
+        self.arrays.clear();
+        self.bytes.clear();
+    }
+}
+
+fn encode_host_value(
+    value: HostValue,
+    scratch: &mut ValueScratch,
+    depth: usize,
+) -> Result<RawHostValue, HostError> {
     let mut raw = RawHostValue {
         kind: HOST_VAL_EMPTY,
         reserved: 0,
@@ -276,6 +331,8 @@ fn encode_host_value(value: HostValue, scratch: &mut Vec<u8>) -> RawHostValue {
             object_id: 0,
             generation: 0,
         },
+        arr_data: ptr::null(),
+        arr_len: 0,
     };
     match value {
         HostValue::Empty => {}
@@ -310,21 +367,43 @@ fn encode_host_value(value: HostValue, scratch: &mut Vec<u8>) -> RawHostValue {
         }
         HostValue::String(s) => {
             raw.kind = HOST_VAL_STRING;
-            *scratch = s.into_bytes();
-            raw.str_data = if scratch.is_empty() {
-                ptr::null()
-            } else {
-                scratch.as_ptr()
-            };
-            raw.str_len = scratch.len() as u64;
+            if !s.is_empty() {
+                let boxed = s.into_bytes().into_boxed_slice();
+                raw.str_data = boxed.as_ptr();
+                raw.str_len = boxed.len() as u64;
+                scratch.bytes.push(boxed);
+            }
         }
         HostValue::Object(h) => {
             raw.kind = HOST_VAL_OBJECT;
             raw.obj = RawHostHandle::from(h);
         }
         HostValue::Nothing => raw.kind = HOST_VAL_NOTHING,
+        HostValue::Array(items) => {
+            if depth >= MAX_HOST_ARRAY_DEPTH {
+                return Err(HostError::InvalidArgs(
+                    "host array nesting exceeds limit".to_owned(),
+                ));
+            }
+            if items.len() > MAX_HOST_ARRAY_ELEMS {
+                return Err(HostError::InvalidArgs(
+                    "host array length exceeds limit".to_owned(),
+                ));
+            }
+            raw.kind = HOST_VAL_ARRAY;
+            if !items.is_empty() {
+                let mut encoded = Vec::with_capacity(items.len());
+                for item in items {
+                    encoded.push(encode_host_value(item, scratch, depth + 1)?);
+                }
+                let boxed = encoded.into_boxed_slice();
+                raw.arr_data = boxed.as_ptr();
+                raw.arr_len = boxed.len() as u64;
+                scratch.arrays.push(boxed);
+            }
+        }
     }
-    raw
+    Ok(raw)
 }
 
 fn write_host_error(out: *mut RawHostError, err: HostError, scratch: &mut Vec<u8>) -> u32 {
@@ -361,7 +440,7 @@ fn write_host_error(out: *mut RawHostError, err: HostError, scratch: &mut Vec<u8
 /// copies them immediately after the callback returns.
 pub(crate) struct HostAdapter<'a> {
     host: &'a mut (dyn Host + 'a),
-    str_scratch: Vec<u8>,
+    val_scratch: ValueScratch,
     err_scratch: Vec<u8>,
 }
 
@@ -460,7 +539,7 @@ unsafe extern "C" fn host_invoke_cb(
             // SAFETY: the C engine guarantees `args` holds `arg_count` valid `RawHostValue` items.
             let raw_slice = unsafe { slice::from_raw_parts(args, arg_count) };
             for raw in raw_slice {
-                decoded_args.push(decode_host_value(raw)?);
+                decoded_args.push(decode_host_value(raw, 0)?);
             }
         }
         adapter.host.invoke(
@@ -472,10 +551,15 @@ unsafe extern "C" fn host_invoke_cb(
     }));
     match res {
         Ok(Ok(value)) => {
-            let encoded = encode_host_value(value, &mut adapter.str_scratch);
-            // SAFETY: `out_value` was checked non-null and is supplied by the C engine.
-            unsafe { *out_value = encoded };
-            HOST_ERR_OK
+            adapter.val_scratch.clear();
+            match encode_host_value(value, &mut adapter.val_scratch, 0) {
+                Ok(encoded) => {
+                    // SAFETY: `out_value` was checked non-null and is supplied by the C engine.
+                    unsafe { *out_value = encoded };
+                    HOST_ERR_OK
+                }
+                Err(err) => write_host_error(out_error, err, &mut adapter.err_scratch),
+            }
         }
         Ok(Err(err)) => write_host_error(out_error, err, &mut adapter.err_scratch),
         Err(_) => write_host_error(
@@ -531,7 +615,7 @@ unsafe extern "C" fn host_invoke_named_cb(
             // SAFETY: the C engine guarantees `positional` has `positional_count` valid entries.
             let raw_slice = unsafe { slice::from_raw_parts(positional, positional_count) };
             for raw in raw_slice {
-                decoded_pos.push(decode_host_value(raw)?);
+                decoded_pos.push(decode_host_value(raw, 0)?);
             }
         }
         let mut decoded_named = Vec::with_capacity(named_count);
@@ -558,7 +642,7 @@ unsafe extern "C" fn host_invoke_named_cb(
                 })?;
                 decoded_named.push(NamedArg {
                     name: arg_name,
-                    value: decode_host_value(&raw.value)?,
+                    value: decode_host_value(&raw.value, 0)?,
                 });
             }
         }
@@ -572,10 +656,15 @@ unsafe extern "C" fn host_invoke_named_cb(
     }));
     match res {
         Ok(Ok(value)) => {
-            let encoded = encode_host_value(value, &mut adapter.str_scratch);
-            // SAFETY: `out_value` was checked non-null and is supplied by the C engine.
-            unsafe { *out_value = encoded };
-            HOST_ERR_OK
+            adapter.val_scratch.clear();
+            match encode_host_value(value, &mut adapter.val_scratch, 0) {
+                Ok(encoded) => {
+                    // SAFETY: `out_value` was checked non-null and is supplied by the C engine.
+                    unsafe { *out_value = encoded };
+                    HOST_ERR_OK
+                }
+                Err(err) => write_host_error(out_error, err, &mut adapter.err_scratch),
+            }
         }
         Ok(Err(err)) => write_host_error(out_error, err, &mut adapter.err_scratch),
         Err(_) => write_host_error(
@@ -633,6 +722,14 @@ unsafe extern "C" {
         source_len: usize,
         limits: *const RawLimits,
     ) -> *mut RawResult;
+    fn vb_check_with_options(
+        name: *const u8,
+        name_len: usize,
+        source: *const u8,
+        source_len: usize,
+        limits: *const RawLimits,
+        typelibs: u32,
+    ) -> *mut RawResult;
     fn vb_run_utf8(
         name: *const u8,
         name_len: usize,
@@ -670,6 +767,23 @@ unsafe extern "C" {
     fn vb_run_with_host_options(
         modules: *const RawModule,
         module_count: usize,
+        entry: *const u8,
+        entry_len: usize,
+        limits: *const RawLimits,
+        host: *const RawHost,
+        options: *const RawHostOptions,
+    ) -> *mut RawResult;
+    fn vb_session_open_office_with_host(
+        data: *const u8,
+        data_len: usize,
+        limits: *const RawLimits,
+        host: *const RawHost,
+        options: *const RawHostOptions,
+        out_session: *mut *mut RawSession,
+    ) -> *mut RawResult;
+    fn vb_run_office_with_host(
+        data: *const u8,
+        data_len: usize,
         entry: *const u8,
         entry_len: usize,
         limits: *const RawLimits,
@@ -715,6 +829,31 @@ impl Handle {
         Self::call(vb_check_utf8, name, source, limits)
     }
 
+    pub(crate) fn check_with_options(
+        name: &str,
+        source: &[u8],
+        limits: &Limits,
+        typelibs: u32,
+    ) -> Result<Self, Failure> {
+        if typelibs == 0 {
+            return Self::check(name, source, limits);
+        }
+        require_abi()?;
+        let raw = RawLimits::from(limits);
+        // SAFETY: pointers and lengths come from live borrows read synchronously.
+        Self(unsafe {
+            vb_check_with_options(
+                name.as_ptr(),
+                name.len(),
+                source.as_ptr(),
+                source.len(),
+                &raw const raw,
+                typelibs,
+            )
+        })
+        .into_success()
+    }
+
     pub(crate) fn run(name: &str, source: &[u8], limits: &Limits) -> Result<Self, Failure> {
         Self::call(vb_run_utf8, name, source, limits)
     }
@@ -755,7 +894,7 @@ impl Handle {
         let session_id = host.session_id();
         let mut adapter = HostAdapter {
             host,
-            str_scratch: Vec::new(),
+            val_scratch: ValueScratch::default(),
             err_scratch: Vec::new(),
         };
         let raw_host = RawHost {
@@ -782,6 +921,56 @@ impl Handle {
             vb_run_with_host_options(
                 raw_modules.as_ptr(),
                 raw_modules.len(),
+                entry.as_ptr(),
+                entry.len(),
+                &raw const raw_limits,
+                &raw const raw_host,
+                &raw const raw_options,
+            )
+        })
+        .into_success()
+    }
+
+    pub(crate) fn run_office_with_host<H: Host>(
+        data: &[u8],
+        entry: &str,
+        limits: &Limits,
+        typelibs: u32,
+        host: &mut H,
+    ) -> Result<Self, Failure> {
+        require_abi()?;
+        let raw_limits = RawLimits::from(limits);
+        let raw_roots = build_raw_roots(host.roots());
+        let session_id = host.session_id();
+        let mut adapter = HostAdapter {
+            host,
+            val_scratch: ValueScratch::default(),
+            err_scratch: Vec::new(),
+        };
+        let raw_host = RawHost {
+            session_id,
+            roots: if raw_roots.is_empty() {
+                ptr::null()
+            } else {
+                raw_roots.as_ptr()
+            },
+            root_count: raw_roots.len() as u64,
+            user_data: (&raw mut adapter).cast::<c_void>(),
+            get_root: host_get_root_cb,
+            invoke: host_invoke_cb,
+            release_handle: host_release_handle_cb,
+        };
+        let raw_options = RawHostOptions {
+            typelibs,
+            reserved: 0,
+            invoke_named: Some(host_invoke_named_cb),
+        };
+        // SAFETY: all slices, `raw_host`, `raw_options`, and `adapter` remain live and unmoved
+        // for the entire synchronous call to `vb_run_office_with_host`.
+        Self(unsafe {
+            vb_run_office_with_host(
+                data.as_ptr(),
+                data.len(),
                 entry.as_ptr(),
                 entry.len(),
                 &raw const raw_limits,
@@ -943,7 +1132,7 @@ impl SessionHandle {
         let adapter_ref: &'static mut (dyn Host + 'static) = unsafe { &mut *host_ptr };
         let mut boxed_adapter = Box::new(HostAdapter {
             host: adapter_ref,
-            str_scratch: Vec::new(),
+            val_scratch: ValueScratch::default(),
             err_scratch: Vec::new(),
         });
         let raw_host = RawHost {
@@ -975,6 +1164,64 @@ impl SessionHandle {
             vb_session_open_with_host_options(
                 raw_modules.as_ptr(),
                 raw_modules.len(),
+                &raw const raw_limits,
+                &raw const raw_host,
+                &raw const raw_options,
+                out,
+            )
+        })
+    }
+
+    pub(crate) fn open_office_with_host<H: Host + 'static>(
+        data: &[u8],
+        limits: &Limits,
+        typelibs: u32,
+        host: H,
+    ) -> Result<Self, Failure> {
+        require_abi()?;
+        let raw_limits = RawLimits::from(limits);
+        let session_id = host.session_id();
+        let mut boxed_host: Box<dyn Host + 'static> = Box::new(host);
+        let raw_roots = build_raw_roots(boxed_host.roots());
+        let host_ptr: *mut (dyn Host + 'static) = &raw mut *boxed_host;
+        // SAFETY: `boxed_host` is heap-allocated and kept inside `OwnedHost` alongside `_adapter`
+        // for the entire lifetime of the returned `SessionHandle`. `Drop` closes the C session
+        // before either field is dropped, and `boxed_host` is never moved or aliased while alive.
+        let adapter_ref: &'static mut (dyn Host + 'static) = unsafe { &mut *host_ptr };
+        let mut boxed_adapter = Box::new(HostAdapter {
+            host: adapter_ref,
+            val_scratch: ValueScratch::default(),
+            err_scratch: Vec::new(),
+        });
+        let raw_host = RawHost {
+            session_id,
+            roots: if raw_roots.is_empty() {
+                ptr::null()
+            } else {
+                raw_roots.as_ptr()
+            },
+            root_count: raw_roots.len() as u64,
+            user_data: (&raw mut *boxed_adapter).cast::<c_void>(),
+            get_root: host_get_root_cb,
+            invoke: host_invoke_cb,
+            release_handle: host_release_handle_cb,
+        };
+        let raw_options = RawHostOptions {
+            typelibs,
+            reserved: 0,
+            invoke_named: Some(host_invoke_named_cb),
+        };
+        let owned = OwnedHost {
+            _adapter: boxed_adapter,
+            _host: boxed_host,
+        };
+        // SAFETY: `data`, `raw_roots`, `raw_host`, and `raw_options` stay valid during the open
+        // call, and `owned` keeps the heap-allocated host and adapter pinned until after
+        // `vb_session_close`.
+        Self::receive(Some(owned), |out| unsafe {
+            vb_session_open_office_with_host(
+                data.as_ptr(),
+                data.len(),
                 &raw const raw_limits,
                 &raw const raw_host,
                 &raw const raw_options,
@@ -1038,9 +1285,9 @@ fn require_abi() -> Result<(), Failure> {
 
 const _: () = assert!(size_of::<RawLimits>() == 40 && size_of::<usize>() == 8);
 const _: () = assert!(size_of::<RawModule>() == 40 && size_of::<RawText>() == 16);
-const _: () = assert!(size_of::<RawHostHandle>() == 16 && size_of::<RawHostValue>() == 56);
+const _: () = assert!(size_of::<RawHostHandle>() == 16 && size_of::<RawHostValue>() == 72);
 const _: () = assert!(size_of::<RawHostError>() == 24 && size_of::<RawHost>() == 56);
-const _: () = assert!(size_of::<RawHostNamedArg>() == 72 && size_of::<RawHostOptions>() == 16);
+const _: () = assert!(size_of::<RawHostNamedArg>() == 88 && size_of::<RawHostOptions>() == 16);
 
 #[cfg(test)]
 mod tests {

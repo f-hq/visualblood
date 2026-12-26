@@ -174,6 +174,33 @@ test "AutomationHost routes Dictionary and RegExp, denies OS objects, and releas
     assert engine.Host.invoke(mut a, d2, "Count", .PropertyGet, []) is .Err(.StaleHandle)
 }
 
+test "MatchCollection _NewEnum marks returned Array Match handles exposed so they survive collection release" {
+    let a = AutomationHost.new(12u64)
+    let re = expect_handle(engine.Host.resolve_root(mut a, "VBScript.RegExp"))
+    assert engine.Host.invoke(mut a, re, "Pattern", .PropertyLet, [.Str("([a-z]+)(\\d+)")]) == .Ok(.Empty)
+    assert engine.Host.invoke(mut a, re, "Global", .PropertyLet, [.Bool(true)]) == .Ok(.Empty)
+    let coll = expect_obj(engine.Host.invoke(mut a, re, "Execute", .Method, [.Str("ab12 cd34")]))
+    let yielded = match engine.Host.invoke(mut a, coll, "_NewEnum", .PropertyGet, []) {
+        .Ok(.Array(items)) => move items,
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert yielded.len() == 2
+    let m0 = expect_obj(.Ok(yielded[0].clone()))
+    let m1 = expect_obj(.Ok(yielded[1].clone()))
+    // Release the collection before reading the stored Match handles.
+    engine.Host.release(mut a, coll)
+    assert a.live_handles() == 3u64
+    assert engine.Host.invoke(mut a, m0, "Value", .PropertyGet, []) == .Ok(.Str("ab12"))
+    assert engine.Host.invoke(mut a, m1, "Value", .PropertyGet, []) == .Ok(.Str("cd34"))
+    engine.Host.release(mut a, m0)
+    engine.Host.release(mut a, m1)
+    engine.Host.release(mut a, re)
+    assert a.live_handles() == 0u64
+}
+
 test "VBA and VBScript CreateObject route through AutomationHost and deny WScript.Shell" {
     let vba_src = "Option Explicit\nSub Main()\nDim d, re\nSet d = CreateObject(\"Scripting.Dictionary\")\nd.CompareMode = 1\nd.Add \"Key1\", \"hello\"\nSet re = CreateObject(\"VBScript.RegExp\")\nre.Pattern = \"([a-z]+)(\\d+)\"\nre.Global = True\nDebug.Print d(\"key1\") & \"|\" & d.Count & \"|\" & re.Replace(\"x ab12 y\", \"$1:$2\")\nEnd Sub\n"
     let mod_vba = engine.ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(vba_src) }

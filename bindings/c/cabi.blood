@@ -53,6 +53,11 @@ priv const HOST_VAL_DATE: u32 = 8u32
 priv const HOST_VAL_STRING: u32 = 9u32
 priv const HOST_VAL_OBJECT: u32 = 10u32
 priv const HOST_VAL_NOTHING: u32 = 11u32
+priv const HOST_VAL_ARRAY: u32 = 12u32
+
+priv const HOST_VALUE_SIZE: u64 = 72u64
+priv const MAX_HOST_ARRAY_DEPTH: u64 = 16u64
+priv const MAX_HOST_ARRAY_ELEMS: u64 = 65536u64
 
 priv const HOST_ERR_OK: u32 = 0u32
 priv const HOST_ERR_DENIED: u32 = 1u32
@@ -63,6 +68,8 @@ priv const HOST_ERR_INVALID_ARGS: u32 = 5u32
 priv const HOST_ERR_VBA: u32 = 6u32
 
 priv const TYPELIB_WORD: u32 = 1u32
+priv const TYPELIB_EXCEL: u32 = 2u32
+priv const TYPELIB_ALL_MASK: u32 = 3u32
 
 priv extern service CMemory {
     fn alloc(size: u64) -> Option<std.ffi.MutPtr<u8>> = "malloc"
@@ -167,9 +174,8 @@ pub struct CHostHandle {
     generation: u32,
 }
 
-/// `vb_host_value` in the header.
+/// `vb_host_value` in the header (72 bytes, align 8; non-`Copy` to respect `large_copy_struct`).
 @repr(C)
-@derive(Copy)
 pub struct CHostValue {
     kind: u32,
     reserved: u32,
@@ -178,6 +184,8 @@ pub struct CHostValue {
     str_data: std.ffi.Ptr<u8>,
     str_len: u64,
     obj: CHostHandle,
+    arr_data: std.ffi.Ptr<CHostValue>,
+    arr_len: u64,
 }
 
 /// `vb_host_error` in the header.
@@ -465,16 +473,18 @@ priv fn zero_handle() -> CHostHandle {
     CHostHandle { session_id: 0, object_id: 0u32, generation: 0u32 }
 }
 
-priv fn zero_value() -> CHostValue {
-    CHostValue {
-        kind: HOST_VAL_EMPTY,
-        reserved: 0u32,
-        int_val: 0,
-        float_val: 0.0,
-        str_data: std.ffi.Ptr.null(),
-        str_len: 0,
-        obj: zero_handle(),
-    }
+priv fn write_zero_c_value(addr: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_EMPTY)
+    std.ffi.MutPtr.from_raw<u32>(addr + 4).write(0u32)
+    std.ffi.MutPtr.from_raw<i64>(addr + 8).write(0i64)
+    std.ffi.MutPtr.from_raw<f64>(addr + 16).write(0.0)
+    std.ffi.MutPtr.from_raw<u64>(addr + 24).write(0u64)
+    std.ffi.MutPtr.from_raw<u64>(addr + 32).write(0u64)
+    std.ffi.MutPtr.from_raw<u64>(addr + 40).write(0u64)
+    std.ffi.MutPtr.from_raw<u32>(addr + 48).write(0u32)
+    std.ffi.MutPtr.from_raw<u32>(addr + 52).write(0u32)
+    std.ffi.MutPtr.from_raw<u64>(addr + 56).write(0u64)
+    std.ffi.MutPtr.from_raw<u64>(addr + 64).write(0u64)
 }
 
 priv fn zero_error() -> CHostError {
@@ -566,63 +576,171 @@ priv fn read_host_error(code: u32, err: CHostError) -> engine.HostError needs { 
     }
 }
 
-priv fn from_c_value(v: CHostValue, session_id: u64, max_text: u64) -> Result<engine.HostValue, engine.HostError> needs { CMemory } {
-    match v.kind {
+priv fn read_c_value_at(
+    addr: u64,
+    session_id: u64,
+    max_text: u64,
+    depth: u64,
+) -> Result<engine.HostValue, engine.HostError> needs { CMemory, std.Unsafe } {
+    let kind = std.ffi.Ptr.from_raw<u32>(addr).read()
+    match kind {
         HOST_VAL_EMPTY => .Ok(.Empty),
         HOST_VAL_NULL => .Ok(.Null),
-        HOST_VAL_BOOL => .Ok(.Bool(v.int_val != 0)),
+        HOST_VAL_BOOL => .Ok(.Bool(std.ffi.Ptr.from_raw<i64>(addr + 8).read() != 0)),
         HOST_VAL_INT => {
-            if v.int_val < std.i16.MIN.to_i64() || v.int_val > std.i16.MAX.to_i64() {
+            let n = std.ffi.Ptr.from_raw<i64>(addr + 8).read()
+            if n < std.i16.MIN.to_i64() || n > std.i16.MAX.to_i64() {
                 return .Err(.InvalidArgs { message: "host Integer value out of range" })
             }
-            .Ok(.Integer(v.int_val.to_i16()))
+            .Ok(.Integer(n.to_i16()))
         },
         HOST_VAL_LONG => {
-            if v.int_val < std.i32.MIN.to_i64() || v.int_val > std.i32.MAX.to_i64() {
+            let n = std.ffi.Ptr.from_raw<i64>(addr + 8).read()
+            if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() {
                 return .Err(.InvalidArgs { message: "host Long value out of range" })
             }
-            .Ok(.Long(v.int_val.to_i32()))
+            .Ok(.Long(n.to_i32()))
         },
-        HOST_VAL_DOUBLE => .Ok(.Double(v.float_val)),
+        HOST_VAL_DOUBLE => .Ok(.Double(std.ffi.Ptr.from_raw<f64>(addr + 16).read())),
         HOST_VAL_BYTE => {
-            if v.int_val < 0 || v.int_val > 255 {
+            let n = std.ffi.Ptr.from_raw<i64>(addr + 8).read()
+            if n < 0 || n > 255 {
                 return .Err(.InvalidArgs { message: "host Byte value out of range" })
             }
-            .Ok(.Byte(v.int_val.to_u8()))
+            .Ok(.Byte(n.to_u8()))
         },
-        HOST_VAL_CURRENCY => .Ok(.Currency(v.int_val)),
-        HOST_VAL_DATE => .Ok(.Date(v.float_val)),
-        HOST_VAL_STRING => .Ok(.Str(read_host_text(v.str_data, v.str_len, max_text)?)),
+        HOST_VAL_CURRENCY => .Ok(.Currency(std.ffi.Ptr.from_raw<i64>(addr + 8).read())),
+        HOST_VAL_DATE => .Ok(.Date(std.ffi.Ptr.from_raw<f64>(addr + 16).read())),
+        HOST_VAL_STRING => {
+            let sp = std.ffi.Ptr.from_raw<u8>(std.ffi.Ptr.from_raw<u64>(addr + 24).read())
+            let sl = std.ffi.Ptr.from_raw<u64>(addr + 32).read()
+            .Ok(.Str(read_host_text(sp, sl, max_text)?))
+        },
         HOST_VAL_OBJECT => {
-            if v.obj.session_id != session_id {
+            let sid = std.ffi.Ptr.from_raw<u64>(addr + 40).read()
+            if sid != session_id {
                 return .Err(.StaleHandle)
             }
-            .Ok(.Obj(from_c_handle(v.obj)))
+            let oid = std.ffi.Ptr.from_raw<u32>(addr + 48).read()
+            let gen = std.ffi.Ptr.from_raw<u32>(addr + 52).read()
+            .Ok(.Obj(engine.HostHandle { session_id: sid, object_id: oid, generation: gen }))
         },
         HOST_VAL_NOTHING => .Ok(.Nothing),
-        _ => .Err(.InvalidArgs { message: "unknown host value kind ${v.kind}" }),
+        HOST_VAL_ARRAY => {
+            if depth >= MAX_HOST_ARRAY_DEPTH {
+                return .Err(.InvalidArgs { message: "host array nesting exceeds limit" })
+            }
+            let arr_ptr = std.ffi.Ptr.from_raw<u64>(addr + 56).read()
+            let arr_len = std.ffi.Ptr.from_raw<u64>(addr + 64).read()
+            if arr_len == 0 {
+                return .Ok(.Array([]))
+            }
+            if arr_ptr == 0 {
+                return .Err(.InvalidArgs { message: "host array pointer is NULL" })
+            }
+            if arr_len > MAX_HOST_ARRAY_ELEMS || arr_len > (std.u64.MAX - arr_ptr) / HOST_VALUE_SIZE {
+                return .Err(.InvalidArgs { message: "host array length exceeds limit" })
+            }
+            let items: Vec<engine.HostValue> = Vec.with_capacity(arr_len)
+            for i: u64 in 0u64..arr_len {
+                items.push(read_c_value_at(arr_ptr + i * HOST_VALUE_SIZE, session_id, max_text, depth + 1)?)
+            }
+            .Ok(.Array(move items))
+        },
+        _ => .Err(.InvalidArgs { message: "unknown host value kind $kind" }),
     }
 }
 
-priv fn to_c_value(v: engine.HostValue, mut allocs: Vec<std.ffi.MutPtr<u8>>) -> Option<CHostValue> needs { CMemory, std.Unsafe } {
-    let base = zero_value()
+priv fn write_c_value_at(
+    addr: u64,
+    v: engine.HostValue,
+    mut allocs: Vec<std.ffi.MutPtr<u8>>,
+    depth: u64,
+) -> bool needs { CMemory, std.Unsafe } {
+    write_zero_c_value(addr)
     match v {
-        .Empty => .Some(base),
-        .Null => .Some(CHostValue { kind: HOST_VAL_NULL, ..base }),
-        .Bool(b) => .Some(CHostValue { kind: HOST_VAL_BOOL, int_val: if b { 1 } else { 0 }, ..base }),
-        .Byte(b) => .Some(CHostValue { kind: HOST_VAL_BYTE, int_val: b.to_i64(), ..base }),
-        .Integer(n) => .Some(CHostValue { kind: HOST_VAL_INT, int_val: n.to_i64(), ..base }),
-        .Long(n) => .Some(CHostValue { kind: HOST_VAL_LONG, int_val: n.to_i64(), ..base }),
-        .Currency(raw) => .Some(CHostValue { kind: HOST_VAL_CURRENCY, int_val: raw, ..base }),
-        .Date(d) => .Some(CHostValue { kind: HOST_VAL_DATE, float_val: d, ..base }),
-        .Double(x) => .Some(CHostValue { kind: HOST_VAL_DOUBLE, float_val: x, ..base }),
-        .Str(s) => match alloc_pinned_str(s, mut allocs) {
-            .Some((ptr, len)) => .Some(CHostValue { kind: HOST_VAL_STRING, str_data: ptr, str_len: len, ..base }),
-            .None => .None,
+        .Empty => true,
+        .Null => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_NULL)
+            true
         },
-        .Obj(h) => .Some(CHostValue { kind: HOST_VAL_OBJECT, obj: to_c_handle(h), ..base }),
-        .Array(_) => .None,
-        .Nothing => .Some(CHostValue { kind: HOST_VAL_NOTHING, ..base }),
+        .Bool(b) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_BOOL)
+            std.ffi.MutPtr.from_raw<i64>(addr + 8).write(if b { 1 } else { 0 })
+            true
+        },
+        .Byte(b) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_BYTE)
+            std.ffi.MutPtr.from_raw<i64>(addr + 8).write(b.to_i64())
+            true
+        },
+        .Integer(n) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_INT)
+            std.ffi.MutPtr.from_raw<i64>(addr + 8).write(n.to_i64())
+            true
+        },
+        .Long(n) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_LONG)
+            std.ffi.MutPtr.from_raw<i64>(addr + 8).write(n.to_i64())
+            true
+        },
+        .Currency(raw) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_CURRENCY)
+            std.ffi.MutPtr.from_raw<i64>(addr + 8).write(raw)
+            true
+        },
+        .Date(d) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_DATE)
+            std.ffi.MutPtr.from_raw<f64>(addr + 16).write(d)
+            true
+        },
+        .Double(x) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_DOUBLE)
+            std.ffi.MutPtr.from_raw<f64>(addr + 16).write(x)
+            true
+        },
+        .Str(s) => match alloc_pinned_str(s, mut allocs) {
+            .Some((ptr, len)) => {
+                std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_STRING)
+                std.ffi.MutPtr.from_raw<u64>(addr + 24).write(ptr.raw())
+                std.ffi.MutPtr.from_raw<u64>(addr + 32).write(len)
+                true
+            },
+            .None => false,
+        },
+        .Obj(h) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_OBJECT)
+            std.ffi.MutPtr.from_raw<u64>(addr + 40).write(h.session_id)
+            std.ffi.MutPtr.from_raw<u32>(addr + 48).write(h.object_id)
+            std.ffi.MutPtr.from_raw<u32>(addr + 52).write(h.generation)
+            true
+        },
+        .Nothing => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_NOTHING)
+            true
+        },
+        .Array(items) => {
+            if depth >= MAX_HOST_ARRAY_DEPTH || items.len() > MAX_HOST_ARRAY_ELEMS {
+                return false
+            }
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_ARRAY)
+            let count = items.len()
+            if count == 0 {
+                return true
+            }
+            let .Some(buf) = CMemory.alloc(count * HOST_VALUE_SIZE) else {
+                return false
+            }
+            allocs.push(buf)
+            for i: u64 in 0u64..count {
+                if !write_c_value_at(buf.raw() + i * HOST_VALUE_SIZE, items[i], mut allocs, depth + 1) {
+                    return false
+                }
+            }
+            std.ffi.MutPtr.from_raw<u64>(addr + 56).write(buf.raw())
+            std.ffi.MutPtr.from_raw<u64>(addr + 64).write(count)
+            true
+        },
     }
 }
 
@@ -676,20 +794,15 @@ priv fn answer_c_request(
             let pos_count = positional.len()
             let pos_buf: Option<std.ffi.MutPtr<u8>> = .None
             if pos_count > 0 {
-                let elem_size = std.mem.size_of<CHostValue>()
-                let .Some(raw_buf) = CMemory.alloc(pos_count * elem_size) else {
+                let .Some(raw_buf) = CMemory.alloc(pos_count * HOST_VALUE_SIZE) else {
                     free_pinned_all(move allocs)
                     return .Err(.Denied { message: "out of memory preparing host arguments" })
                 }
-                let typed = std.ffi.MutPtr.from_raw<CHostValue>(raw_buf.raw())
                 for i: u64 in 0u64..pos_count {
-                    match to_c_value(positional[i], mut allocs) {
-                        .Some(cv) => typed.write_at(i, cv),
-                        .None => {
-                            CMemory.free_bytes(raw_buf)
-                            free_pinned_all(move allocs)
-                            return .Err(.Denied { message: "out of memory preparing host argument" })
-                        },
+                    if !write_c_value_at(raw_buf.raw() + i * HOST_VALUE_SIZE, positional[i], mut allocs, 0u64) {
+                        CMemory.free_bytes(raw_buf)
+                        free_pinned_all(move allocs)
+                        return .Err(.InvalidArgs { message: "cannot encode host argument" })
                     }
                 }
                 pos_ptr = std.ffi.Ptr.from_raw(raw_buf.raw())
@@ -719,27 +832,22 @@ priv fn answer_c_request(
                             return .Err(.Denied { message: "out of memory preparing named argument name" })
                         },
                     }
-                    match to_c_value(named[i].value, mut allocs) {
-                        .Some(cv) => {
-                            let base = raw_buf.raw() + i * elem_size
-                            std.ffi.MutPtr.from_raw<std.ffi.Ptr<u8>>(base).write(arg_name.0)
-                            std.ffi.MutPtr.from_raw<u64>(base + 8).write(arg_name.1)
-                            std.ffi.MutPtr.from_raw<CHostValue>(base + 16).write(cv)
-                        },
-                        .None => {
-                            CMemory.free_bytes(raw_buf)
-                            if pos_buf is .Some(b) {
-                                CMemory.free_bytes(b)
-                            }
-                            free_pinned_all(move allocs)
-                            return .Err(.Denied { message: "out of memory preparing named argument value" })
-                        },
+                    let base = raw_buf.raw() + i * elem_size
+                    std.ffi.MutPtr.from_raw<std.ffi.Ptr<u8>>(base).write(arg_name.0)
+                    std.ffi.MutPtr.from_raw<u64>(base + 8).write(arg_name.1)
+                    if !write_c_value_at(base + 16, named[i].value, mut allocs, 0u64) {
+                        CMemory.free_bytes(raw_buf)
+                        if pos_buf is .Some(b) {
+                            CMemory.free_bytes(b)
+                        }
+                        free_pinned_all(move allocs)
+                        return .Err(.InvalidArgs { message: "cannot encode named host argument value" })
                     }
                 }
                 named_ptr = std.ffi.Ptr.from_raw(raw_buf.raw())
                 named_buf = .Some(raw_buf)
             }
-            let .Some(val_raw) = CMemory.alloc(std.mem.size_of<CHostValue>()) else {
+            let .Some(val_raw) = CMemory.alloc(HOST_VALUE_SIZE) else {
                 if named_buf is .Some(b) {
                     CMemory.free_bytes(b)
                 }
@@ -762,7 +870,7 @@ priv fn answer_c_request(
             }
             let out_v_ptr = std.ffi.MutPtr.from_raw<CHostValue>(val_raw.raw())
             let out_e_ptr = std.ffi.MutPtr.from_raw<CHostError>(err_raw.raw())
-            out_v_ptr.write(zero_value())
+            write_zero_c_value(val_raw.raw())
             out_e_ptr.write(zero_error())
             let code = CHostCalls.invoke_named(
                 host.invoke_named,
@@ -778,8 +886,12 @@ priv fn answer_c_request(
                 out_v_ptr,
                 out_e_ptr,
             )
-            let out_v = out_v_ptr.read()
             let out_e = out_e_ptr.read()
+            let decoded = if code == HOST_ERR_OK {
+                read_c_value_at(val_raw.raw(), host.session_id, host.max_text, 0u64)
+            } else {
+                .Err(read_host_error(code, out_e))
+            }
             CMemory.free_bytes(err_raw)
             CMemory.free_bytes(val_raw)
             if named_buf is .Some(b) {
@@ -789,10 +901,7 @@ priv fn answer_c_request(
                 CMemory.free_bytes(b)
             }
             free_pinned_all(move allocs)
-            if code != HOST_ERR_OK {
-                return .Err(read_host_error(code, out_e))
-            }
-            from_c_value(out_v, host.session_id, host.max_text)
+            decoded
         },
         .Invoke { receiver, member, call_kind, args } => {
             if receiver.session_id != host.session_id {
@@ -807,26 +916,21 @@ priv fn answer_c_request(
             let args_count = args.len()
             let args_buf: Option<std.ffi.MutPtr<u8>> = .None
             if args_count > 0 {
-                let elem_size = std.mem.size_of<CHostValue>()
-                let .Some(raw_buf) = CMemory.alloc(args_count * elem_size) else {
+                let .Some(raw_buf) = CMemory.alloc(args_count * HOST_VALUE_SIZE) else {
                     free_pinned_all(move allocs)
                     return .Err(.Denied { message: "out of memory preparing host arguments" })
                 }
-                let typed = std.ffi.MutPtr.from_raw<CHostValue>(raw_buf.raw())
                 for i: u64 in 0u64..args_count {
-                    match to_c_value(args[i], mut allocs) {
-                        .Some(cv) => typed.write_at(i, cv),
-                        .None => {
-                            CMemory.free_bytes(raw_buf)
-                            free_pinned_all(move allocs)
-                            return .Err(.Denied { message: "out of memory preparing host argument" })
-                        },
+                    if !write_c_value_at(raw_buf.raw() + i * HOST_VALUE_SIZE, args[i], mut allocs, 0u64) {
+                        CMemory.free_bytes(raw_buf)
+                        free_pinned_all(move allocs)
+                        return .Err(.InvalidArgs { message: "cannot encode host argument" })
                     }
                 }
                 args_ptr = std.ffi.Ptr.from_raw(raw_buf.raw())
                 args_buf = .Some(raw_buf)
             }
-            let .Some(val_raw) = CMemory.alloc(std.mem.size_of<CHostValue>()) else {
+            let .Some(val_raw) = CMemory.alloc(HOST_VALUE_SIZE) else {
                 if args_buf is .Some(b) {
                     CMemory.free_bytes(b)
                 }
@@ -843,7 +947,7 @@ priv fn answer_c_request(
             }
             let out_v_ptr = std.ffi.MutPtr.from_raw<CHostValue>(val_raw.raw())
             let out_e_ptr = std.ffi.MutPtr.from_raw<CHostError>(err_raw.raw())
-            out_v_ptr.write(zero_value())
+            write_zero_c_value(val_raw.raw())
             out_e_ptr.write(zero_error())
             let code = CHostCalls.invoke(
                 host.invoke,
@@ -857,18 +961,19 @@ priv fn answer_c_request(
                 out_v_ptr,
                 out_e_ptr,
             )
-            let out_v = out_v_ptr.read()
             let out_e = out_e_ptr.read()
+            let decoded = if code == HOST_ERR_OK {
+                read_c_value_at(val_raw.raw(), host.session_id, host.max_text, 0u64)
+            } else {
+                .Err(read_host_error(code, out_e))
+            }
             CMemory.free_bytes(err_raw)
             CMemory.free_bytes(val_raw)
             if args_buf is .Some(b) {
                 CMemory.free_bytes(b)
             }
             free_pinned_all(move allocs)
-            if code != HOST_ERR_OK {
-                return .Err(read_host_error(code, out_e))
-            }
-            from_c_value(out_v, host.session_id, host.max_text)
+            decoded
         },
     }
 }
@@ -901,12 +1006,114 @@ priv fn call_hosted(
     }
 }
 
+priv fn load_type_libraries(mask: u32) -> Vec<engine.TypeLibrary> {
+    let out: Vec<engine.TypeLibrary> = []
+    if (mask & TYPELIB_WORD) != 0u32 {
+        for lib in host.word_type_libraries() {
+            out.push(lib.clone())
+        }
+    }
+    if (mask & TYPELIB_EXCEL) != 0u32 {
+        for lib in host.excel_type_libraries() {
+            let dup = false
+            for existing in out {
+                if existing.name == lib.name {
+                    dup = true
+                }
+            }
+            if !dup {
+                out.push(lib.clone())
+            }
+        }
+    }
+    move out
+}
+
+priv fn has_office_code(text: str) -> bool {
+    for line in text.lines() {
+        let word = engine.ascii_lower(line.trim())
+        if !word.is_empty() && !word.starts_with("attribute ") && !word.starts_with("option ") && !word.starts_with("'") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ensure_form_attributes(name: str, text: str) -> str {
+    let has_vb_name = false
+    let has_predeclared = false
+    for line in text.lines() {
+        let lower = engine.ascii_lower(line.trim())
+        if lower.starts_with("attribute vb_name") {
+            let rest = lower[17..lower.len()].trim()
+            if rest.starts_with("=") {
+                has_vb_name = true
+            }
+        } else if lower.starts_with("attribute vb_predeclaredid") {
+            let rest = lower[26..lower.len()].trim()
+            if rest.starts_with("=") {
+                has_predeclared = true
+            }
+        }
+    }
+    if has_vb_name && has_predeclared {
+        return text.clone()
+    }
+    let prefix = ""
+    if !has_vb_name {
+        prefix.push("Attribute VB_Name = \"${name}\"\r\n")
+    }
+    if !has_predeclared {
+        prefix.push("Attribute VB_PredeclaredId = True\r\n")
+    }
+    prefix.push(text)
+    move prefix
+}
+
+priv fn extract_office_modules(data: [u8]) -> Result<Vec<engine.ModuleSource>, Report> {
+    let is_compound = data.len >= 4 && data[0] == 0xD0 && data[1] == 0xCF && data[2] == 0x11 && data[3] == 0xE0
+    let limits = ovba.Limits {}
+    let project = try {
+        if is_compound { ovba.extract_vba_project(data, limits)? } else { ovba.extract_office_file(data, limits)? }
+    } catch {
+        e => return .Err(refuse(status_of(e), "$e\n")),
+    }
+    let modules: Vec<engine.ModuleSource> = []
+    let has_runnable = false
+    for m in project.modules {
+        let is_standard = m.kind == .Standard
+        let is_class = m.kind == .Class
+        let is_document = m.kind == .Document
+        let is_form = m.kind == .Form
+        if !is_standard && !is_class && !is_document && !is_form {
+            continue
+        }
+        let .Some(raw_text) = m.text else {
+            return .Err(refuse(STATUS_UNSUPPORTED, "source of '${m.name}' uses code page ${project.code_page}, which cannot be decoded yet"))
+        }
+        if is_document && !has_office_code(raw_text) {
+            continue
+        }
+        let text = if is_form { ensure_form_attributes(m.name, raw_text) } else { raw_text.clone() }
+        has_runnable = has_runnable || is_standard || is_document || is_form
+        modules.push(engine.ModuleSource {
+            label: m.name.clone(),
+            kind: if is_class || is_form { .Class } else { .Standard },
+            bytes: std.bytes.of_str(text),
+        })
+    }
+    if !has_runnable {
+        return .Err(refuse(STATUS_INVALID, "file has no standard module"))
+    }
+    .Ok(move modules)
+}
+
 priv fn read_host_options(options_ptr: Option<std.ffi.Ptr<CHostOptions>>) -> Result<(u32, u64), Report> needs { std.Unsafe } {
     let .Some(op) = options_ptr else {
         return .Ok((0u32, 0u64))
     }
     let opts = op.read()
-    if (opts.typelibs & TYPELIB_WORD) != opts.typelibs {
+    if (opts.typelibs & TYPELIB_ALL_MASK) != opts.typelibs {
         return .Err(refuse(STATUS_INVALID, "unknown host typelib flag"))
     }
     .Ok((opts.typelibs, opts.invoke_named))
@@ -968,12 +1175,7 @@ priv fn open_hosted_live(
     host_state: CHostState,
     roots: [str],
 ) -> Result<LiveSession, Report> {
-    let type_libraries: Vec<engine.TypeLibrary> = if (host_state.typelibs & TYPELIB_WORD) != 0u32 {
-        host.word_type_libraries()
-    } else {
-        []
-    }
-    let profile = engine.Profile { type_libraries: move type_libraries, ..engine.Profile.default() }
+    let profile = engine.Profile { type_libraries: load_type_libraries(host_state.typelibs), ..engine.Profile.default() }
     let program = match engine.compile_project_for_host(modules, roots, profile, limits) {
         .Ok(p) => move p,
         .Err(diagnostics) => return .Err(failed(diagnostics)),
@@ -1072,10 +1274,36 @@ pub fn vb_check_utf8(
     source_len: u64,
     limits: Option<std.ffi.Ptr<RunLimits>>,
 ) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    vb_check_with_options(name, name_len, source, source_len, limits, 0u32)
+}
+
+@export("vb_check_with_options")
+pub fn vb_check_with_options(
+    name: Option<std.ffi.Ptr<u8>>,
+    name_len: u64,
+    source: Option<std.ffi.Ptr<u8>>,
+    source_len: u64,
+    limits: Option<std.ffi.Ptr<RunLimits>>,
+    typelibs: u32,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
     provide { CMemory, std.Unsafe } {
+        if (typelibs & TYPELIB_ALL_MASK) != typelibs {
+            return publish(refuse(STATUS_INVALID, "unknown host typelib flag"))
+        }
         let bounds = read_limits(limits)
         publish(match read_module(name, name_len, source, source_len, bounds) {
-            .Ok(m) => check_source(m.name, m.source, bounds),
+            .Ok(m) => {
+                if typelibs == 0u32 {
+                    check_source(m.name, m.source, bounds)
+                } else {
+                    let profile = engine.Profile { type_libraries: load_type_libraries(typelibs), ..engine.Profile.default() }
+                    let mod_src = engine.ModuleSource { label: m.name, kind: .Standard, bytes: m.source }
+                    match engine.compile_project([move mod_src], profile, bounds) {
+                        .Ok(_) => Report { status: STATUS_OK },
+                        .Err(diags) => failed(diags),
+                    }
+                }
+            },
             .Err(r) => move r,
         })
     }
@@ -1258,6 +1486,91 @@ pub fn vb_run_with_host_options(
                 .Err(r) => return publish(r),
             }
             let live = match open_hosted_live(sources, bounds, host_state, roots.view_of()) {
+                .Ok(l) => move l,
+                .Err(r) => return publish(r),
+            }
+            let report = match live.host {
+                .Some(hs) => {
+                    let r = call_hosted(mut live.session, hs, proc, [])
+                    let rest = live.session.drain_host_handles()
+                    for h in rest {
+                        release_c_handle(hs, h)
+                    }
+                    let _ = live.session.close()
+                    move r
+                },
+                .None => {
+                    let _ = live.session.close()
+                    refuse(STATUS_INTERNAL, "unexpected non-hosted session")
+                },
+            }
+            publish(report)
+        }
+    }
+}
+
+@export("vb_session_open_office_with_host")
+pub fn vb_session_open_office_with_host(
+    data: Option<std.ffi.Ptr<u8>>,
+    data_len: u64,
+    limits: Option<std.ffi.Ptr<RunLimits>>,
+    host: Option<std.ffi.Ptr<CHostVtable>>,
+    options: Option<std.ffi.Ptr<CHostOptions>>,
+    out_session: Option<std.ffi.MutPtr<std.ffi.MutPtr<SessionTag>>>,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    provide { CMemory, std.Unsafe } {
+        let .Some(slot) = out_session else {
+            return publish(refuse(STATUS_INVALID, "session output pointer is NULL"))
+        }
+        slot.write(std.ffi.MutPtr.null())
+        let bounds = read_limits(limits)
+        let (host_state, roots) = match read_host_vtable(host, options, bounds) {
+            .Ok(pair) => move pair,
+            .Err(r) => return publish(r),
+        }
+        let max_bytes = ovba.Limits {}.max_input_bytes
+        let raw = match read_input(data, data_len, max_bytes, "office package") {
+            .Ok(b) => move b,
+            .Err(r) => return publish(r),
+        }
+        publish_session(slot, match extract_office_modules(raw.view_of()) {
+            .Ok(sources) => open_hosted_live(sources.view_of(), bounds, host_state, roots.view_of()),
+            .Err(r) => .Err(move r),
+        })
+    }
+}
+
+@export("vb_run_office_with_host")
+pub fn vb_run_office_with_host(
+    data: Option<std.ffi.Ptr<u8>>,
+    data_len: u64,
+    entry: Option<std.ffi.Ptr<u8>>,
+    entry_len: u64,
+    limits: Option<std.ffi.Ptr<RunLimits>>,
+    host: Option<std.ffi.Ptr<CHostVtable>>,
+    options: Option<std.ffi.Ptr<CHostOptions>>,
+) -> Option<std.ffi.MutPtr<ResultHeader>> {
+    provide { CMemory, std.Unsafe } {
+        provide { CHostCalls } {
+            let bounds = read_limits(limits)
+            let proc = match read_entry(entry, entry_len) {
+                .Ok(p) => move p,
+                .Err(r) => return publish(r),
+            }
+            let (host_state, roots) = match read_host_vtable(host, options, bounds) {
+                .Ok(pair) => move pair,
+                .Err(r) => return publish(r),
+            }
+            let max_bytes = ovba.Limits {}.max_input_bytes
+            let raw = match read_input(data, data_len, max_bytes, "office package") {
+                .Ok(b) => move b,
+                .Err(r) => return publish(r),
+            }
+            let sources = match extract_office_modules(raw.view_of()) {
+                .Ok(s) => move s,
+                .Err(r) => return publish(r),
+            }
+            let live = match open_hosted_live(sources.view_of(), bounds, host_state, roots.view_of()) {
                 .Ok(l) => move l,
                 .Err(r) => return publish(r),
             }

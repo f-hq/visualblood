@@ -93,13 +93,14 @@ def pull_visible_splits(target_dir: Path, cli_path: Path, datasets: tuple[str, .
 
 
 def run_census(root: Path, vb: Path, jobs: int, timeout: int, top_n: int, datasets: tuple[str, ...] = DATASETS) -> int:
-    print("| Dataset | Files | Inspect (all) | Protected | Inspect (unlocked) | Check pass | Check (`--host word`) |")
+    print("| Dataset | Files | Inspect (all) | Protected | Inspect (unlocked) | Check pass | Check (`--host word/excel`) |")
     print("|---|---:|---:|---:|---:|---:|---:|")
 
     total_files = 0
     total_check_ok = 0
     check_blockers: Counter[str] = Counter()
     word_check_blockers: Counter[str] = Counter()
+    excel_check_blockers: Counter[str] = Counter()
     inspect_blockers: Counter[str] = Counter()
 
     for ds in datasets:
@@ -137,7 +138,7 @@ def run_census(root: Path, vb: Path, jobs: int, timeout: int, top_n: int, datase
             if rc != 0:
                 check_blockers[normalize_error(err)] += 1
 
-        word_cell = "—"
+        host_cell = "—"
         if ds == "f-office-docm":
             with ThreadPoolExecutor(jobs) as pool:
                 word_res = list(pool.map(lambda p: run_vb(vb, ["check", "--host", "word"], p, timeout), files))
@@ -145,10 +146,18 @@ def run_census(root: Path, vb: Path, jobs: int, timeout: int, top_n: int, datase
             for rc, err in word_res:
                 if rc != 0:
                     word_check_blockers[normalize_error(err)] += 1
-            word_cell = f"{word_ok}/{len(files)} ({100.0 * word_ok / len(files):.1f}%)"
+            host_cell = f"{word_ok}/{len(files)} ({100.0 * word_ok / len(files):.1f}%)"
+        elif ds == "f-office-xlsm":
+            with ThreadPoolExecutor(jobs) as pool:
+                excel_res = list(pool.map(lambda p: run_vb(vb, ["check", "--host", "excel"], p, timeout), files))
+            excel_ok = sum(1 for rc, _ in excel_res if rc == 0)
+            for rc, err in excel_res:
+                if rc != 0:
+                    excel_check_blockers[normalize_error(err)] += 1
+            host_cell = f"{excel_ok}/{len(files)} ({100.0 * excel_ok / len(files):.1f}%)"
 
         chk_cell = f"{chk_ok}/{len(files)} ({100.0 * chk_ok / len(files):.1f}%)"
-        print(f"| `{ds}` | {len(files)} | {inspect_cell} | {protected_cell} | {unlocked_cell} | {chk_cell} | {word_cell} |")
+        print(f"| `{ds}` | {len(files)} | {inspect_cell} | {protected_cell} | {unlocked_cell} | {chk_cell} | {host_cell} |")
 
     overall_pct = (100.0 * total_check_ok / total_files) if total_files else 0.0
     print(f"\nOverall `vb check`: **{total_check_ok}/{total_files} ({overall_pct:.1f}%)**")
@@ -165,6 +174,11 @@ def run_census(root: Path, vb: Path, jobs: int, timeout: int, top_n: int, datase
     if word_check_blockers:
         print(f"\n## Top {top_n} `f-office-docm` `vb check --host word` blockers")
         for msg, count in word_check_blockers.most_common(top_n):
+            print(f"- {count:4d}  {msg}")
+
+    if excel_check_blockers:
+        print(f"\n## Top {top_n} `f-office-xlsm` `vb check --host excel` blockers")
+        for msg, count in excel_check_blockers.most_common(top_n):
             print(f"- {count:4d}  {msg}")
     return 0
 

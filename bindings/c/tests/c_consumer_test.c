@@ -1007,6 +1007,151 @@ static void test_host_options_word(void) {
                    VB_STATUS_UNSUPPORTED, "VB4003");
 }
 
+typedef struct test_array_host {
+    uint64_t session_id;
+    uint64_t live_mask;
+    int saw_array_arg;
+    int saw_inputbox;
+    vb_host_value enum_items[3];
+    char input_reply[32];
+} test_array_host;
+
+static uint32_t c_arr_get_root(void *user_data, const uint8_t *name, size_t name_len,
+                               vb_host_handle *out_handle, vb_host_error *out_error) {
+    test_array_host *h = user_data;
+    if (c_name_eq(name, name_len, "Items")) {
+        *out_handle = (vb_host_handle){h->session_id, 1u, 1u};
+        h->live_mask |= (1ull << 1);
+        return VB_HOST_ERR_OK;
+    }
+    if (c_name_eq(name, name_len, "VBA")) {
+        *out_handle = (vb_host_handle){h->session_id, 2u, 1u};
+        h->live_mask |= (1ull << 2);
+        return VB_HOST_ERR_OK;
+    }
+    out_error->kind = VB_HOST_ERR_UNKNOWN_ROOT;
+    return VB_HOST_ERR_UNKNOWN_ROOT;
+}
+
+static uint32_t c_arr_invoke(void *user_data, vb_host_handle receiver,
+                             const uint8_t *member, size_t member_len,
+                             uint32_t kind, const vb_host_value *args, size_t arg_count,
+                             vb_host_value *out_value, vb_host_error *out_error) {
+    test_array_host *h = user_data;
+    (void)kind;
+    if (receiver.object_id == 1u && c_name_eq(member, member_len, "_NewEnum")) {
+        out_value->kind = VB_HOST_VAL_ARRAY;
+        out_value->arr_data = h->enum_items;
+        out_value->arr_len = 3u;
+        return VB_HOST_ERR_OK;
+    }
+    if (receiver.object_id == 1u && c_name_eq(member, member_len, "Sum") && arg_count == 1 &&
+        args[0].kind == VB_HOST_VAL_ARRAY && args[0].arr_len == 3u) {
+        int64_t total = 0;
+        for (size_t i = 0; i < (size_t)args[0].arr_len; i++) {
+            total += args[0].arr_data[i].int_val;
+        }
+        h->saw_array_arg = (total == 60);
+        out_value->kind = VB_HOST_VAL_LONG;
+        out_value->int_val = total;
+        return VB_HOST_ERR_OK;
+    }
+    if (receiver.object_id == 2u && c_name_eq(member, member_len, "InputBox") && arg_count >= 1) {
+        h->saw_inputbox = 1;
+        out_value->kind = VB_HOST_VAL_STRING;
+        out_value->str_data = bytes(h->input_reply);
+        out_value->str_len = strlen(h->input_reply);
+        return VB_HOST_ERR_OK;
+    }
+    out_error->kind = VB_HOST_ERR_DENIED;
+    return VB_HOST_ERR_DENIED;
+}
+
+static void c_arr_release(void *user_data, vb_host_handle handle) {
+    test_array_host *h = user_data;
+    if (handle.session_id == h->session_id && handle.object_id > 0u && handle.object_id < 64u) {
+        h->live_mask &= ~(1ull << handle.object_id);
+    }
+}
+
+static void test_host_array_inputbox_and_office(buffer xlsm, buffer bin) {
+    /* vb_check_with_options supports Word, Excel, combined flags, and rejects bad bits. */
+    const char *word_src = "Option Explicit\nSub M()\nDim d As Word.Document\nDim x As WdSaveFormat\nx = wdFormatXMLDocument\nEnd Sub\n";
+    vb_result *r = vb_check_with_options(bytes("w.bas"), 5, bytes(word_src), strlen(word_src), NULL, VB_TYPELIB_WORD);
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    vb_result_free(&r);
+
+    const char *excel_src = "Option Explicit\nSub M()\nDim ws As Excel.Worksheet\nDim x As XlDirection\nx = xlUp\nEnd Sub\n";
+    r = vb_check_with_options(bytes("e.bas"), 5, bytes(excel_src), strlen(excel_src), NULL, VB_TYPELIB_EXCEL);
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    vb_result_free(&r);
+
+    const char *both_src = "Option Explicit\nSub M()\nDim d As Word.Document\nDim ws As Excel.Worksheet\nDebug.Print wdFormatXMLDocument + xlUp\nEnd Sub\n";
+    r = vb_check_with_options(bytes("b.bas"), 5, bytes(both_src), strlen(both_src), NULL, VB_TYPELIB_WORD | VB_TYPELIB_EXCEL);
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    vb_result_free(&r);
+
+    expect_failure(vb_check_with_options(bytes("x.bas"), 5, bytes(excel_src), strlen(excel_src), NULL, 0x40u),
+                   VB_STATUS_INVALID, "unknown host typelib flag");
+
+    /* For Each over HostValue::Array (_NewEnum), Array round-trip, and InputBox via VBA root. */
+    const char *r0 = "Items";
+    const char *r1 = "VBA";
+    vb_text roots[2] = {{bytes(r0), strlen(r0)}, {bytes(r1), strlen(r1)}};
+    test_array_host state = {
+        .session_id = 88u,
+        .enum_items = {
+            {.kind = VB_HOST_VAL_STRING, .str_data = bytes("a"), .str_len = 1u},
+            {.kind = VB_HOST_VAL_STRING, .str_data = bytes("b"), .str_len = 1u},
+            {.kind = VB_HOST_VAL_STRING, .str_data = bytes("c"), .str_len = 1u},
+        },
+        .input_reply = "Alice",
+    };
+    vb_host host = {
+        .session_id = 88u,
+        .roots = roots,
+        .root_count = 2u,
+        .user_data = &state,
+        .get_root = c_arr_get_root,
+        .invoke = c_arr_invoke,
+        .release_handle = c_arr_release,
+    };
+    const char *src =
+        "Option Explicit\n"
+        "Public Sub Main()\n"
+        "  Dim it, s As String, nm As String, a(2) As Long\n"
+        "  For Each it In Items\n"
+        "    s = s & it\n"
+        "  Next\n"
+        "  a(0) = 10: a(1) = 20: a(2) = 30\n"
+        "  nm = InputBox(\"Name?\")\n"
+        "  Debug.Print s & \"|\" & Items.Sum(a) & \"|\" & nm\n"
+        "End Sub\n";
+    vb_module_source mod = module("Main.bas", VB_MODULE_STANDARD, src);
+    r = vb_run_with_host_options(&mod, 1, bytes("Main"), 4, NULL, &host, NULL);
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    CHECK(output_is(r, "abc|60|Alice\n"));
+    vb_result_free(&r);
+    CHECK(state.saw_array_arg && state.saw_inputbox && state.live_mask == 0u);
+
+    /* vb_run_office_with_host and vb_session_open_office_with_host on workbook.xlsm and vbaProject.bin. */
+    r = vb_run_office_with_host(xlsm.data, xlsm.len, bytes("Hello.Main"), 10, NULL, &host, NULL);
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    CHECK(output_is(r, "Hello, Visual Blood\n"));
+    vb_result_free(&r);
+
+    vb_session *s = NULL;
+    r = vb_session_open_office_with_host(bin.data, bin.len, NULL, &host, NULL, &s);
+    CHECK(vb_result_status(r) == VB_STATUS_OK && s != NULL);
+    vb_result_free(&r);
+    r = vb_session_call(s, bytes("Fibonacci.Main"), 14, NULL, 0);
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    CHECK(output_is(r, "55\n"));
+    vb_result_free(&r);
+    vb_session_close(&s);
+    CHECK(s == NULL && state.live_mask == 0u);
+}
+
 int main(int argc, char **argv) {
     if (argc != 7) {
         fprintf(stderr, "usage: %s hello.bas fibonacci.bas workbook.xlsm vbaProject.bin VbaProbes.bas rows\n", argv[0]);
@@ -1038,6 +1183,7 @@ int main(int argc, char **argv) {
     test_session_threads();
     test_host_callbacks();
     test_host_options_word();
+    test_host_array_inputbox_and_office(files[2], files[3]);
     for (int i = 0; i < 6; i++) {
         free(files[i].data);
     }
