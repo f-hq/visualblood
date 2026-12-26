@@ -1271,5 +1271,5 @@ fn alpha_abi_missing_limits_structured_errors_and_cancel() {
     sess.cancel();
     let cancel_err = sess.call("Main", &[]).unwrap_err();
     assert_eq!(cancel_err.status, Status::Limit);
-    assert_eq!(cancel_err.error_code.as_deref(), Some("VB5007"));
+    assert_eq!(cancel_err.error_code.as_deref(), Some("VB5004"));
 }

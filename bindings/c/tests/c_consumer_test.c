@@ -139,7 +139,7 @@ static void test_program_failures(void) {
     expect_failure(run("Sub Main()\nDebug.Print \"hi\"\nx = = 1\nEnd Sub\n", NULL), VB_STATUS_INVALID, "t.bas:3:5: [parse/VB2001]");
     expect_failure(run("Sub Other()\nEnd Sub\n", NULL), VB_STATUS_INVALID, "VB2100");
     expect_failure(run("Sub Main()\nDebug.Print 2147483647 + 1\nEnd Sub\n", NULL), VB_STATUS_VBA_ERROR, "VB4006");
-    expect_failure(run("Sub Main()\nOpen \"a\" For Input As #1\nEnd Sub\n", NULL), VB_STATUS_UNSUPPORTED, "VB2911");
+    expect_failure(run("Sub Main()\nOn x GoTo 1, 2\nEnd Sub\n", NULL), VB_STATUS_UNSUPPORTED, "VB2911");
 }
 
 static void test_limits(void) {
@@ -1478,13 +1478,13 @@ static void test_alpha_abi_features(void) {
     vb_session_cancel(s);
     r = vb_session_call(s, bytes("Main"), 4, NULL, 0);
     CHECK(vb_result_status(r) == VB_STATUS_LIMIT);
-    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB5007"));
+    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB5004"));
     vb_result_free(&r);
     state.cancel_target = s;
     state.cancel_after = 3;
     r = vb_session_call(s, bytes("Main"), 4, NULL, 0);
     CHECK(vb_result_status(r) == VB_STATUS_LIMIT);
-    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB5007"));
+    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB5004"));
     CHECK(state.ping_count == 3);
     vb_result_free(&r);
     vb_session_close(&s);

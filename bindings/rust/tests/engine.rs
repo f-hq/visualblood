@@ -45,7 +45,7 @@ fn invalid_input_is_refused() {
 fn program_failures_keep_their_status() {
     let overflow = b"Sub Main()\nDebug.Print 2147483647 + 1\nEnd Sub\n";
     assert_fails(run_default(overflow), Status::VbaError, "VB4006");
-    let unsupported = b"Sub Main()\nOpen \"a\" For Input As #1\nEnd Sub\n";
+    let unsupported = b"Sub Main()\nOn x GoTo 1, 2\nEnd Sub\n";
     assert_fails(run_default(unsupported), Status::Unsupported, "VB2911");
 }
 
