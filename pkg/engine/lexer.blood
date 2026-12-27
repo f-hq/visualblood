@@ -185,13 +185,14 @@ priv fn bracketed_name_end(text: str, pos: u64, n: u64) -> u64 {
     if saw_non_space && end < n && text.byte(end) == 0x5Du8 { end + 1 } else { pos }
 }
 
-/// Scans a bracketed Excel Evaluate shorthand (`[Now()]`, `[A1:B2]`, `[NamedRange]`).
-/// Stops at the closing `]` on the same physical line (skipping `]` inside doubled-quote strings).
+/// Scans a bracketed Excel Evaluate shorthand (`[Now()]`, `[A1:B2]`, `[Contacts[Twitter]]`).
+/// Stops at the matching outer `]` on the same physical line (tracking nested `[...]` and skipping `]` inside doubled-quote strings).
 priv fn bracketed_expr_end(text: str, pos: u64, n: u64) -> u64 {
     if pos >= n || text.byte(pos) != 0x5Bu8 {
         return pos
     }
     let end = pos + 1
+    let depth: u64 = 1
     let saw_non_space = false
     let in_str = false
     while end < n {
@@ -209,8 +210,20 @@ priv fn bracketed_expr_end(text: str, pos: u64, n: u64) -> u64 {
             end = end + 1
             continue
         }
+        if !in_str && ch == 0x5Bu8 {
+            depth = depth + 1
+            saw_non_space = true
+            end = end + 1
+            continue
+        }
         if !in_str && ch == 0x5Du8 {
-            return if saw_non_space { end + 1 } else { pos }
+            depth = depth - 1
+            if depth == 0 {
+                return if saw_non_space { end + 1 } else { pos }
+            }
+            saw_non_space = true
+            end = end + 1
+            continue
         }
         if !is_horiz_space(ch) {
             saw_non_space = true

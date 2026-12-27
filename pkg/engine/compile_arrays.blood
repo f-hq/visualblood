@@ -435,13 +435,19 @@ fn Compiler.bind_redim_bounds(mut c: Compiler, m: Module, item: RedimItem) -> Op
 }
 
 fn Compiler.bind_redim_member(mut c: Compiler, m: Module, item: RedimItem, target_expr: u32, preserve: bool) {
-    let ty: VbaArrayElemKind = if item.ty is .Some(declared) { declared.kind } else { .Variant }
+    let ty: VbaArrayElemKind = .Variant
+    let resolved_class = NO_CLASS
+    if item.ty is .Some(declared) {
+        let .Some((rty, rclass)) = c.resolve_type(declared, item.span) else { return }
+        ty = rty
+        resolved_class = rclass
+    }
     if c.udt_chain(m, target_expr) is .Some(chain) && chain.trailing.is_empty() {
         if !chain.leaf_is_array {
             c.invalid("VB2109", "'${item.name}' is not an array field", item.span)
             return
         }
-        if item.ty.is_some() && ty != chain.leaf_ty {
+        if item.ty.is_some() && (ty != chain.leaf_ty || (ty == .Udt && resolved_class != chain.leaf_udt_id)) {
             c.invalid("VB2113", "ReDim cannot change the element type of '${item.name}'", item.span)
             return
         }
@@ -486,7 +492,7 @@ fn Compiler.bind_redim_member(mut c: Compiler, m: Module, item: RedimItem, targe
                 c.invalid("VB2113", "array '$name' has fixed bounds", item.span)
                 return
             }
-            if var.is_array() && item.ty.is_some() && ty != var.ty {
+            if var.is_array() && item.ty.is_some() && (ty != var.ty || (ty == .Udt && resolved_class != var.class)) {
                 c.invalid("VB2113", "ReDim cannot change the element type of '$name'", item.span)
                 return
             }
@@ -507,7 +513,7 @@ fn Compiler.bind_redim_member(mut c: Compiler, m: Module, item: RedimItem, targe
                 c.invalid("VB2113", "array '$name' has fixed bounds", item.span)
                 return
             }
-            if var.is_array() && item.ty.is_some() && ty != var.ty {
+            if var.is_array() && item.ty.is_some() && (ty != var.ty || (ty == .Udt && resolved_class != var.class)) {
                 c.invalid("VB2113", "ReDim cannot change the element type of '$name'", item.span)
                 return
             }
@@ -537,22 +543,17 @@ fn Compiler.bind_redim(mut c: Compiler, m: Module, item: RedimItem, preserve: bo
         c.invalid("VB2113", "'${item.name}' is a constant, not an array", item.span)
         return
     }
-    let ty: VbaArrayElemKind = if item.ty is .Some(declared) { declared.kind } else { .Variant }
+    let ty: VbaArrayElemKind = .Variant
+    let resolved_class = NO_CLASS
+    if item.ty is .Some(declared) {
+        let .Some((rty, rclass)) = c.resolve_type(declared, item.span) else { return }
+        ty = rty
+        resolved_class = rclass
+    }
     if c.is_script {
         let _ = c.find_or_declare(item.name)
     }
     if c.find_variable(item.name).is_none() {
-        let resolved_class = if item.ty is .Some(declared) {
-            match c.resolve_type(declared, item.span) {
-                .Some((rty, rclass)) => {
-                    ty = rty
-                    rclass
-                },
-                .None => NO_CLASS,
-            }
-        } else {
-            NO_CLASS
-        }
         c.declare(item.name, c.add_array(ty, resolved_class, []), "array", item.span)
     }
     let .Some(v) = c.use_variable(item.name) else { return }
@@ -563,7 +564,7 @@ fn Compiler.bind_redim(mut c: Compiler, m: Module, item: RedimItem, preserve: bo
         c.invalid("VB2113", "array '${item.name}' has fixed bounds", item.span)
         return
     }
-    if v.is_array() && item.ty.is_some() && ty != v.ty {
+    if v.is_array() && item.ty.is_some() && (ty != v.ty || (ty == .Udt && resolved_class != v.class)) {
         c.invalid("VB2113", "ReDim cannot change the element type of '${item.name}'", item.span)
         return
     }
