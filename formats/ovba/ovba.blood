@@ -164,8 +164,26 @@ priv const CP1252_HIGH: [u32; 32] = [
     0x2DCu32, 0x2122u32, 0x161u32, 0x203Au32, 0x153u32, 0x9Du32, 0x17Eu32, 0x178u32,
 ]
 
+priv fn normalize_dbcs_code_page(code_page: u16) -> u16 {
+    // Microsoft Word/Excel for Mac writes either Windows Mac CJK IDs (10001/10002/10003/10008)
+    // or 10000 + Apple Carbon TextEncoding script ID (e.g. 10025 = kTextEncodingMacChineseSimp)
+    // while storing standard CJK DBCS bytes.
+    if code_page == 10001 {
+        932
+    } else if code_page == 10002 {
+        950
+    } else if code_page == 10003 {
+        949
+    } else if code_page == 10008 || code_page == 10025 {
+        936
+    } else {
+        code_page
+    }
+}
+
 priv fn is_dbcs_code_page(code_page: u16) -> bool {
-    code_page == 932 || code_page == 936 || code_page == 949 || code_page == 950
+    let cp = normalize_dbcs_code_page(code_page)
+    cp == 932 || cp == 936 || cp == 949 || cp == 950
 }
 
 /// Decodes `bytes` using `cache` so DBCS tables are built at most once per project.
@@ -174,10 +192,12 @@ priv fn decode_text_cached(bytes: [u8], code_page: u16, mut cache: DbcsCache) ->
         return try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
     }
     // Windows code pages 1250..=1258 and Mac Roman (10000) have exact single-byte tables in
-    // `codepages.blood`, and DBCS code pages 932/936/949/950 have full RLE tables there. Code page
-    // 0 (CP_ACP) and Thai (874) are ASCII supersets below 0x80; non-ASCII bytes in those return `.None`.
-    if code_page == 932 || code_page == 936 || code_page == 949 || code_page == 950 {
-        return decode_dbcs_cached(bytes, code_page, mut cache)
+    // `codepages.blood`, and DBCS code pages 932/936/949/950 (plus Mac CJK aliases) have full RLE
+    // tables there. Code page 0 (CP_ACP) and Thai (874) are ASCII supersets below 0x80; non-ASCII
+    // bytes in those return `.None`.
+    let dbcs_cp = normalize_dbcs_code_page(code_page)
+    if dbcs_cp == 932 || dbcs_cp == 936 || dbcs_cp == 949 || dbcs_cp == 950 {
+        return decode_dbcs_cached(bytes, dbcs_cp, mut cache)
     }
     let ascii_superset = code_page == 0 || code_page == 874 || is_dbcs_code_page(code_page) ||
         (code_page >= 1250 && code_page <= 1258) || code_page == 10000

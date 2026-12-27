@@ -557,6 +557,10 @@ $shdocvw = Join-Path $env:SystemRoot 'System32\ieframe.dll'
 $wshom = Join-Path $env:SystemRoot 'System32\wshom.ocx'
 $stdole = Join-Path $env:SystemRoot 'System32\stdole2.tlb'
 $mshtml = Join-Path $env:SystemRoot 'System32\mshtml.tlb'
+$dao = Join-Path $env:ProgramFiles 'Microsoft Office\root\Office16\ACEDAO.DLL'
+if (-not (Test-Path -LiteralPath $dao)) {
+  $dao = Join-Path $env:ProgramFiles 'Microsoft Office\root\vfs\ProgramFilesCommonX64\Microsoft Shared\Office16\ACEDAO.DLL'
+}
 
 Export-Dump $officeWord $officeWord 'word16.json'
 Export-Dump $officeMso $officeMso 'office16.json'
@@ -575,3 +579,4 @@ Export-Dump $shdocvw $shdocvw 'shdocvw.json'
 Export-Dump $wshom $wshom 'wshom.json'
 Export-Dump $stdole $stdole 'stdole.json'
 Export-Dump $mshtml $mshtml 'mshtml.json'
+Export-Dump $dao $dao 'dao.json'

@@ -34,6 +34,7 @@ SOURCES = (
     ("wshom.json", "WSHOM"),
     ("stdole.json", "STDOLE"),
     ("mshtml.json", "MSHTML"),
+    ("dao.json", "DAO"),
 )
 
 EXTRA_SOURCES: dict[str, tuple[str, ...]] = {
@@ -59,6 +60,7 @@ SHARED_ORDER = (
     "WSHOM",
     "STDOLE",
     "MSHTML",
+    "DAO",
 )
 
 FORBIDDEN_DELIMS = set(",:;=\r\n\"\\$`")
@@ -271,12 +273,12 @@ def render() -> str:
 
     word_specs = [_spec_expr(lib_names["WORD"], "WORD", include_globals=True, has_str_consts=has_str_consts["WORD"])]
     for prefix in SHARED_ORDER:
-        word_specs.append(_spec_expr(lib_names[prefix], prefix, include_globals=True, has_str_consts=has_str_consts[prefix]))
+        word_specs.append(_spec_expr(lib_names[prefix], prefix, include_globals=(prefix != "DAO"), has_str_consts=has_str_consts[prefix]))
     word_specs.append(_spec_expr(lib_names["EXCEL"], "EXCEL", include_globals=False, has_str_consts=has_str_consts["EXCEL"]))
 
     excel_specs = [_spec_expr(lib_names["EXCEL"], "EXCEL", include_globals=True, has_str_consts=has_str_consts["EXCEL"])]
     for prefix in SHARED_ORDER:
-        excel_specs.append(_spec_expr(lib_names[prefix], prefix, include_globals=True, has_str_consts=has_str_consts[prefix]))
+        excel_specs.append(_spec_expr(lib_names[prefix], prefix, include_globals=(prefix != "DAO"), has_str_consts=has_str_consts[prefix]))
     excel_specs.append(_spec_expr(lib_names["WORD"], "WORD", include_globals=False, has_str_consts=has_str_consts["WORD"]))
 
     lines = [
@@ -299,8 +301,8 @@ def render() -> str:
         excel_specs,
     )
     lines.extend([
-        "/// Upgrades secondary host libraries (Excel or Word) with their global roots when a VBA",
-        "/// project explicitly lists them in its project references, preserving primary host order.",
+        "/// Upgrades secondary host/optional libraries (Excel, Word, DAO) with their global roots when",
+        "/// a VBA project explicitly lists them in its project references, preserving primary host order.",
         "pub fn merge_referenced_globals(libs: [engine.TypeLibrary], references: [str]) -> Vec<engine.TypeLibrary> {",
         "    let out: Vec<engine.TypeLibrary> = []",
         "    if libs.len == 0 {",
@@ -308,11 +310,14 @@ def render() -> str:
         "    }",
         "    let want_excel = false",
         "    let want_word = false",
+        "    let want_dao = false",
         "    for ref_name in references {",
         '        if engine.ascii_eq_ignore_case(ref_name, "Excel") {',
         "            want_excel = true",
         '        } else if engine.ascii_eq_ignore_case(ref_name, "Word") {',
         "            want_word = true",
+        '        } else if engine.ascii_eq_ignore_case(ref_name, "DAO") {',
+        "            want_dao = true",
         "        }",
         "    }",
         "    for lib in libs {",
@@ -329,6 +334,13 @@ def render() -> str:
         "                types: WORD_TYPES,",
         "                globals: WORD_GLOBALS,",
         "                enums: WORD_ENUMS,",
+        "            }))",
+        '        } else if want_dao && lib.globals.is_empty() && engine.ascii_eq_ignore_case(lib.name, "DAO") {',
+        "            out.push(engine.TypeLibrary.from_compact(engine.TypeLibSpec {",
+        '                name: "DAO",',
+        "                types: DAO_TYPES,",
+        "                globals: DAO_GLOBALS,",
+        "                enums: DAO_ENUMS,",
         "            }))",
         "        } else {",
         "            out.push(lib.clone())",

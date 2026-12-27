@@ -26,6 +26,7 @@ REQUIRED_FILES = {
     "wshom.json": "IWshRuntimeLibrary",
     "stdole.json": "stdole",
     "mshtml.json": "MSHTML",
+    "dao.json": "DAO",
 }
 FORBIDDEN_TOKENS = ("c:\\", "/home/", "/users/", "appdata\\local")
 
