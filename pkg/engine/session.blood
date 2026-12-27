@@ -194,11 +194,10 @@ fn Session.open_event_cells(mut s: Session, args: [HostValue]) -> Result<ObjRef,
             },
         }
     }
-    for v in cell_values {
-        s.vm.retain(v)
+    match s.vm.open_event_cell_object(move cell_values) {
+        .Ok(r) => .Ok(r),
+        .Err(fault) => .Err(s.finish(.Err(s.vm.stop_diag(prog, prog.procs.len().to_u32(), 1u32, fault)))),
     }
-    let cell_obj = Object { fields: move cell_values, ..Object.new(NO_CLASS, .Instance) }
-    .Ok(s.vm.add_object(move cell_obj))
 }
 
 /// Opens a frame for one event handler with `ByRef` parameters bound to `cell_ref`'s fields.
@@ -253,16 +252,59 @@ fn Session.begin_event_handler(mut s: Session, listener_ref: ObjRef, proc_id: u3
 
 /// Reads updated cell values back to `HostValue`s and frees the temporary cell object.
 fn Session.close_event_cells(mut s: Session, cell_idx: u64) -> Vec<HostValue> {
-    let updated: Vec<HostValue> = Vec.with_capacity(s.vm.objects[cell_idx].fields.len())
-    for i in 0..s.vm.objects[cell_idx].fields.len() {
-        let v = s.vm.objects[cell_idx].fields[i].clone()
-        match s.vm.host_value(v) {
-            .Ok(hv) => updated.push(move hv),
-            .Err(_) => updated.push(.Empty),
-        }
+    vm_close_event_cells(mut s.vm, cell_idx)
+}
+
+/// Supplies a mid-run host event to execute *before* delivering `final_reply` to the waiting
+/// host instruction.
+///
+/// If no alive listener matches `(source, event_name)`, `final_reply` is queued immediately
+/// and `.Ok(0)` is returned. Otherwise the matching listener(s) execute on top of the active
+/// call stack (with full host callback support and shared `ByRef` argument cells), and once
+/// every listener finishes, `final_reply` is delivered and the outer macro resumes.
+pub fn Session.supply_host_raise(
+    mut s: Session,
+    source: HostHandle,
+    event_name: str,
+    move args: Vec<HostValue>,
+    move final_reply: Result<HostValue, HostError>,
+) -> Result<u64, RunOutcome> {
+    let listeners = s.collect_host_listeners(source, event_name)
+    if listeners.is_empty() {
+        s.vm.last_mid_event_args = move args
+        s.vm.host_reply = .Some(move final_reply)
+        return .Ok(0)
     }
-    s.vm.free_object(cell_idx)
-    updated
+    let count = listeners.len()
+    let cell_ref = match s.open_event_cells(args.view_of()) {
+        .Ok(r) => r,
+        .Err(outcome) => {
+            s.vm.release_unaccepted_reply(final_reply)
+            return .Err(move outcome)
+        },
+    }
+    let resume_top = s.vm.top
+    let saved_dst = s.vm.host_dst
+    let first = listeners[0]
+    if s.begin_event_handler(first.0, first.1, cell_ref) is .Err(outcome) {
+        let _ = vm_close_event_cells(mut s.vm, cell_ref.index.to_u64())
+        s.vm.release_unaccepted_reply(final_reply)
+        return .Err(move outcome)
+    }
+    s.vm.paused_host_calls.push(PausedHostCall {
+        resume_top,
+        host_dst: saved_dst,
+        final_reply: move final_reply,
+        cell_ref,
+        listeners: move listeners,
+        next_idx: 1,
+    })
+    .Ok(count)
+}
+
+/// Returns the updated `ByRef` arguments from the most recently completed mid-run host event.
+pub fn Session.last_mid_run_event_args(s: Session) -> Vec<HostValue> {
+    s.vm.last_mid_event_args.clone()
 }
 
 /// State for stepped hosted event execution (`begin_host_event` / `next_host_event` / `finish_host_event`).

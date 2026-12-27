@@ -141,6 +141,16 @@ struct PendingError {
     erl: i32 = 0i32,
 }
 
+/// State of a host call paused while mid-run host event handler(s) execute on top of it.
+struct PausedHostCall {
+    resume_top: u64,
+    host_dst: u16,
+    final_reply: Result<HostValue, HostError>,
+    cell_ref: ObjRef,
+    listeners: Vec<(ObjRef, u32)>,
+    next_idx: u64,
+}
+
 /// Why an instruction did not complete.
 enum Fault {
     /// Can be handled by `On Error`.
@@ -220,6 +230,12 @@ struct Vm {
     host_ids: Map<u64, u32>,
     /// Handles that the program let go of and the host does not know about yet.
     freed_handles: Vec<HostHandle>,
+    /// Stack of outer host calls paused while mid-run host event handlers run on top of them.
+    paused_host_calls: Vec<PausedHostCall>,
+    /// Most recent updated `ByRef` arguments produced by a completed mid-run host event.
+    last_mid_event_args: Vec<HostValue>,
+    /// Virtual filesystem state (only active when `files.has_fs == true`).
+    files: VmFileState,
 }
 
 // ---- Faults and storage accounting --------------------------------------
@@ -1048,7 +1064,7 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             return .Err(native_code_stop(prog.string_consts[name.to_u64()]))
         },
         .FileCall { op, dst, arg_start, arg_count } => {
-            return vm.exec_file_call(op, dst, prog.args_of(vm.frames[vm.top].proc_id, arg_start, arg_count.to_u64()))
+            return vm.exec_file_call_full(prog, op, dst, prog.args_of(vm.frames[vm.top].proc_id, arg_start, arg_count.to_u64()))
         },
         .ConstNull { dst } => return vm.store_var(b.vars + dst.to_u64(), .Null),
         .MoveVar { dst, src } => return vm.copy_value(dst, src),
@@ -1221,6 +1237,9 @@ fn new_vm(limits: Limits) -> Vm {
         host_reply: .None,
         host_ids: Map.new(),
         freed_handles: [],
+        paused_host_calls: [],
+        last_mid_event_args: [],
+        files: VmFileState.new(),
     }
 }
 

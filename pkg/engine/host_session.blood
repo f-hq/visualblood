@@ -15,6 +15,31 @@ pub enum HostStep {
     Finished { outcome: RunOutcome, freed: Vec<HostHandle>, ended: bool },
 }
 
+/// What a caller handles next while driving a session with an attached `FileSystem`.
+pub enum IoStep {
+    /// The VM paused to ask the Office host for a root or member call. Answer with `supply_host_reply`.
+    HostRequest { request: HostRequest, freed: Vec<HostHandle> },
+    /// The VM paused to ask the `FileSystem` host for a file operation. Answer with `supply_file_reply`.
+    FileRequest { request: FileRequest, freed: Vec<HostHandle> },
+    /// The call finished or failed. Release `freed`; when `ended` is true, no more VBA code runs.
+    Finished { outcome: RunOutcome, freed: Vec<HostHandle>, ended: bool },
+}
+
+/// Enables typed `FileSystem` requests on this session (disabled by default: deny-only `VB4001`).
+pub fn Session.enable_filesystem(mut s: Session) {
+    s.vm.files.has_fs = true
+}
+
+/// Supplies the `FileSystem` host's reply for the last `IoStep.FileRequest`.
+pub fn Session.supply_file_reply(mut s: Session, move reply: FileReply) {
+    s.vm.files.reply = .Some(move reply)
+}
+
+/// Drains every live `FsHandle` held by open files in this session. Call before `Session.close`.
+pub fn Session.drain_fs_handles(mut s: Session) -> Vec<FsHandle> {
+    s.vm.files.drain_handles()
+}
+
 /// Validates that `offered_roots` covers every non-denied global root required by `program`,
 /// then opens a session for step-by-step host execution.
 pub fn Session.open_hosted(
@@ -38,16 +63,42 @@ pub fn Session.begin_host_call(mut s: Session, entry: str, move args: Vec<VbaVal
 
 /// Advances a hosted call until the next host request or completion.
 pub fn Session.step_host_call(mut s: Session) -> HostStep {
+    match s.step_io_call() {
+        .HostRequest { request, freed } => .Request { request: move request, freed: move freed },
+        .FileRequest { freed, .. } => {
+            let outcome = project_failure(s.program.program, .PolicyStop, .Run, "VB4001", "file/OS access is denied by sandbox")
+            s.has_ended = true
+            let rest = s.vm.drain_handles()
+            for h in rest {
+                freed.push(h)
+            }
+            .Finished { outcome: move outcome, freed: move freed, ended: true }
+        },
+        .Finished { outcome, freed, ended } => .Finished { outcome: move outcome, freed: move freed, ended },
+    }
+}
+
+/// Advances a session until the next host request, `FileSystem` request, or completion.
+pub fn Session.step_io_call(mut s: Session) -> IoStep {
     let none: Vec<LentText> = []
     let progress = vm_advance(mut s.vm, s.program, mut none)
     let freed = std.mem.take(mut s.vm.freed_handles)
     match progress {
         .Ok(.Waiting) => {
             match std.mem.take(mut s.vm.host_request) {
-                .Some(request) => .Request { request: move request, freed: move freed },
+                .Some(request) => .HostRequest { request: move request, freed: move freed },
                 .None => {
                     s.vm.host_reply = .Some(.Ok(.Empty))
-                    .Request { request: .Root { name: "" }, freed: move freed }
+                    .HostRequest { request: .Root { name: "" }, freed: move freed }
+                },
+            }
+        },
+        .Ok(.WaitingFile) => {
+            match std.mem.take(mut s.vm.files.request) {
+                .Some(request) => .FileRequest { request: move request, freed: move freed },
+                .None => {
+                    s.vm.files.reply = .Some(.Err(.PermissionDenied))
+                    .FileRequest { request: .Metadata { path: "" }, freed: move freed }
                 },
             }
         },
@@ -230,4 +281,123 @@ pub fn HostSession.close<H: Host>(move s: HostSession<H>) -> (CleanupReport, H) 
     let HostSession { session, host } = move s
     let report = session.close()
     (CleanupReport { released_handles, ..report }, move host)
+}
+
+/// A standalone `Session` paired with a typed `FileSystem` host (no Office object host).
+pub struct FsSession<F> {
+    priv session: Session,
+    pub fs: F,
+}
+
+/// Opens a standalone session with an attached `FileSystem` capability.
+pub fn Session.open_with_fs<F: FileSystem>(
+    move program: VerifiedProgram,
+    limits: Limits,
+    move fs: F,
+) -> Result<FsSession<F>, Diagnostic> {
+    let session = Session.open(move program, limits)?
+    session.enable_filesystem()
+    .Ok(FsSession { session: move session, fs: move fs })
+}
+
+/// Runs `entry` against the attached `FileSystem`, releasing any orphaned file handles on stop.
+pub fn FsSession.call_entry<F: FileSystem>(mut s: FsSession<F>, entry: str, move args: Vec<VbaValue>) -> RunOutcome {
+    if s.session.begin_host_call(entry, move args) is .Err(outcome) {
+        return outcome.clone()
+    }
+    loop {
+        match s.session.step_io_call() {
+            .FileRequest { request, .. } => {
+                let reply = dispatch_file_request(mut s.fs, move request)
+                s.session.supply_file_reply(move reply)
+            },
+            .HostRequest { request, .. } => {
+                let name = request_name(request)
+                s.session.supply_host_reply(.Err(.UnknownRoot { name }))
+            },
+            .Finished { outcome, ended, .. } => {
+                let freed_fs = std.mem.take(mut s.session.vm.files.freed_handles)
+                for fh in freed_fs {
+                    s.fs.close(fh)
+                }
+                if ended {
+                    for fh in s.session.drain_fs_handles() {
+                        s.fs.close(fh)
+                    }
+                }
+                return move outcome
+            },
+        }
+    }
+}
+
+/// Closes the session, closes every remaining open file handle, and returns the `FileSystem`.
+pub fn FsSession.close<F: FileSystem>(move s: FsSession<F>) -> (CleanupReport, F) {
+    let FsSession { session, fs } = move s
+    for fh in session.drain_fs_handles() {
+        fs.close(fh)
+    }
+    let report = session.close()
+    (report, move fs)
+}
+
+/// A `HostSession` paired with a typed `FileSystem` host.
+pub struct FileHostSession<H, F> {
+    priv inner: HostSession<H>,
+    pub fs: F,
+}
+
+/// Attaches a `FileSystem` capability to an open `HostSession`.
+pub fn HostSession.with_fs<H: Host, F: FileSystem>(move s: HostSession<H>, move fs: F) -> FileHostSession<H, F> {
+    s.session.enable_filesystem()
+    FileHostSession { inner: move s, fs: move fs }
+}
+
+pub fn FileHostSession.call_entry<H: Host, F: FileSystem>(mut s: FileHostSession<H, F>, entry: str, move args: Vec<VbaValue>) -> RunOutcome {
+    s.inner.ensure_doc_hosts()
+    if s.inner.session.begin_host_call(entry, move args) is .Err(outcome) {
+        return outcome.clone()
+    }
+    loop {
+        match s.inner.session.step_io_call() {
+            .HostRequest { request, freed } => {
+                for handle in freed {
+                    s.inner.host.release(handle)
+                }
+                let reply = s.inner.answer(move request)
+                s.inner.session.supply_host_reply(move reply)
+            },
+            .FileRequest { request, freed } => {
+                for handle in freed {
+                    s.inner.host.release(handle)
+                }
+                let reply = dispatch_file_request(mut s.fs, move request)
+                s.inner.session.supply_file_reply(move reply)
+            },
+            .Finished { outcome, freed, ended } => {
+                for handle in freed {
+                    s.inner.host.release(handle)
+                }
+                let freed_fs = std.mem.take(mut s.inner.session.vm.files.freed_handles)
+                for fh in freed_fs {
+                    s.fs.close(fh)
+                }
+                if ended {
+                    for fh in s.inner.session.drain_fs_handles() {
+                        s.fs.close(fh)
+                    }
+                }
+                return move outcome
+            },
+        }
+    }
+}
+
+pub fn FileHostSession.close<H: Host, F: FileSystem>(move s: FileHostSession<H, F>) -> (CleanupReport, H, F) {
+    let FileHostSession { inner, fs } = move s
+    for fh in inner.session.drain_fs_handles() {
+        fs.close(fh)
+    }
+    let (report, host) = inner.close()
+    (report, move host, move fs)
 }

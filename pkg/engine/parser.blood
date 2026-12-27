@@ -788,7 +788,12 @@ fn Parser.parse_word_operand(mut p: Parser) -> Option<u32> {
     let .Some(name) = p.parse_function_name() else { return .None }
     let result: Option<u32> = if p.kind() == .LParen {
         let args: Vec<u32> = []
-        let allow_hash = !p.profile.is_script() && (ascii_eq_ignore_case(name, "input") || ascii_eq_ignore_case(name, "input$"))
+        let allow_hash = !p.profile.is_script() && (
+            ascii_eq_ignore_case(name, "input")
+                || ascii_eq_ignore_case(name, "input$")
+                || ascii_eq_ignore_case(name, "inputb")
+                || ascii_eq_ignore_case(name, "inputb$")
+        )
         let ok = if allow_hash {
             p.parse_input_paren_args(mut args)
         } else {
@@ -1893,7 +1898,16 @@ priv fn Parser.parse_open_stmt(mut p: Parser) -> Option<u32> {
         p.expected("'For'")
         return .None
     }
-    if p.eat_word("input") || p.eat_word("output") || p.eat_word("append") || p.eat_word("binary") || p.eat_word("random") {
+    let mode_code: i32 = if p.eat_word("input") {
+        VBA_OPEN_INPUT
+    } else if p.eat_word("output") {
+        VBA_OPEN_OUTPUT
+    } else if p.eat_word("append") {
+        VBA_OPEN_APPEND
+    } else if p.eat_word("binary") {
+        VBA_OPEN_BINARY
+    } else if p.eat_word("random") {
+        VBA_OPEN_RANDOM
     } else {
         p.expected("'Input', 'Output', 'Append', 'Binary', or 'Random'")
         return .None
@@ -1921,7 +1935,8 @@ priv fn Parser.parse_open_stmt(mut p: Parser) -> Option<u32> {
     }
     let _ = p.eat(.Hash)
     let .Some(filenum) = p.parse_expr() else { return .None }
-    let args: Vec<u32> = [path, filenum]
+    let .Some(mode_expr) = p.add_expr(.IntLit { val: mode_code, is_integer: false }, start, 0u32) else { return .None }
+    let args: Vec<u32> = [path, filenum, mode_expr]
     if p.eat_word("len") {
         if !p.eat(.Eq) {
             p.expected("'='")
@@ -1943,27 +1958,84 @@ priv fn Parser.parse_stream_out_stmt(mut p: Parser, op: FileOp) -> Option<u32> {
     }
     let .Some(filenum) = p.parse_expr() else { return .None }
     let args: Vec<u32> = [filenum]
-    if p.eat(.Comma) {
+    let suppress_nl = false
+    if op == .Print {
+        let .Some(empty_e) = p.add_expr(.StrLit { val: "" }, start, 0u32) else { return .None }
+        if p.eat(.Comma) {
+            while !p.at_stmt_end() && !p.is_word("else") {
+                if p.kind() == .Comma {
+                    p.advance()
+                    let .Some(tag) = p.add_expr(.IntLit { val: PRINT_TAG_COMMA, is_integer: false }, start, 0u32) else { return .None }
+                    args.push(tag)
+                    args.push(empty_e)
+                    suppress_nl = true
+                    continue
+                }
+                if p.kind() == .Semicolon {
+                    p.advance()
+                    let .Some(tag) = p.add_expr(.IntLit { val: PRINT_TAG_SEMI, is_integer: false }, start, 0u32) else { return .None }
+                    args.push(tag)
+                    args.push(empty_e)
+                    suppress_nl = true
+                    continue
+                }
+                suppress_nl = false
+                if (p.is_word("spc") || p.is_word("tab")) && p.kind_at(1) == .LParen {
+                    let is_spc = p.is_word("spc")
+                    p.advance()
+                    p.advance()
+                    let val_e: u32 = if p.eat(.RParen) {
+                        let .Some(z) = p.add_expr(.IntLit { val: 0i32, is_integer: false }, start, 0u32) else { return .None }
+                        z
+                    } else {
+                        let .Some(e) = p.parse_expr() else { return .None }
+                        if !p.eat(.RParen) {
+                            p.expected("')'")
+                            return .None
+                        }
+                        e
+                    }
+                    let tag_v = if is_spc { PRINT_TAG_SPC } else { PRINT_TAG_TAB }
+                    let .Some(tag) = p.add_expr(.IntLit { val: tag_v, is_integer: false }, start, 0u32) else { return .None }
+                    args.push(tag)
+                    args.push(val_e)
+                } else {
+                    let .Some(e) = p.parse_expr() else { return .None }
+                    let .Some(tag) = p.add_expr(.IntLit { val: PRINT_TAG_VALUE, is_integer: false }, start, 0u32) else { return .None }
+                    args.push(tag)
+                    args.push(e)
+                }
+                if p.kind() == .Comma {
+                    p.advance()
+                    let .Some(tag) = p.add_expr(.IntLit { val: PRINT_TAG_COMMA, is_integer: false }, start, 0u32) else { return .None }
+                    args.push(tag)
+                    args.push(empty_e)
+                    suppress_nl = true
+                } else if p.kind() == .Semicolon {
+                    p.advance()
+                    let .Some(tag) = p.add_expr(.IntLit { val: PRINT_TAG_SEMI, is_integer: false }, start, 0u32) else { return .None }
+                    args.push(tag)
+                    args.push(empty_e)
+                    suppress_nl = true
+                } else if !p.at_stmt_end() && !p.is_word("else") {
+                    p.expected("',' or ';' or end of line")
+                    return .None
+                }
+            }
+        }
+        if !suppress_nl {
+            let .Some(tag) = p.add_expr(.IntLit { val: PRINT_TAG_NEWLINE, is_integer: false }, start, 0u32) else { return .None }
+            args.push(tag)
+            args.push(empty_e)
+        }
+    } else if p.eat(.Comma) {
         while !p.at_stmt_end() && !p.is_word("else") {
             if p.kind() == .Comma || p.kind() == .Semicolon {
                 p.advance()
                 continue
             }
-            if (p.is_word("spc") || p.is_word("tab")) && p.kind_at(1) == .LParen {
-                p.advance()
-                p.advance()
-                if !p.eat(.RParen) {
-                    let .Some(e) = p.parse_expr() else { return .None }
-                    args.push(e)
-                    if !p.eat(.RParen) {
-                        p.expected("')'")
-                        return .None
-                    }
-                }
-            } else {
-                let .Some(e) = p.parse_expr() else { return .None }
-                args.push(e)
-            }
+            let .Some(e) = p.parse_expr() else { return .None }
+            args.push(e)
             if p.kind() == .Comma || p.kind() == .Semicolon {
                 p.advance()
             } else if !p.at_stmt_end() && !p.is_word("else") {
@@ -1994,6 +2066,9 @@ priv fn Parser.parse_get_put_stmt(mut p: Parser, op: FileOp) -> Option<u32> {
         if p.kind() != .Comma && !p.at_stmt_end() && !p.is_word("else") {
             let .Some(rec) = p.parse_expr() else { return .None }
             args.push(rec)
+        } else {
+            let .Some(miss) = p.add_expr(.Missing, start, 0u32) else { return .None }
+            args.push(miss)
         }
         if p.eat(.Comma) && !p.at_stmt_end() && !p.is_word("else") {
             let .Some(v) = p.parse_expr() else { return .None }

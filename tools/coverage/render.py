@@ -662,6 +662,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       const vbs = suiteStatus(conf.vbscript);
       const probes = suiteStatus(conf.probes);
       const wordScenarios = suiteStatus(conf.word_scenarios);
+      const excelScenarios = suiteStatus(conf.excel_scenarios);
 
       const readable = readableCount(v);
       const valReadable = val ? readableCount(val) : null;
@@ -1024,6 +1025,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       const vbs = suiteStatus(conf.vbscript);
       const probes = suiteStatus(conf.probes);
       const wordScenarios = suiteStatus(conf.word_scenarios);
+      const excelScenarios = suiteStatus(conf.excel_scenarios);
 
       const symptomsHtml = `<div class="two-col">
         <div class="stack-4">
@@ -1048,6 +1050,7 @@ HTML_TEMPLATE = r"""<!doctype html>
                 <tr><td>VBScript (cscript.exe)</td><td class="num ${vbs.cls}">${esc(vbs.label)}</td><td class="num">${esc(vbs.diffs)}</td></tr>
                 <tr><td>VBA quirk probes</td><td class="num ${probes.cls}">${esc(probes.label)}</td><td class="num">${esc(probes.diffs)}</td></tr>
                 <tr><td>Word editing scenarios</td><td class="num ${wordScenarios.cls}">${esc(wordScenarios.label)}</td><td class="num">${esc(wordScenarios.diffs)}</td></tr>
+                <tr><td>Excel editing scenarios</td><td class="num ${excelScenarios.cls}">${esc(excelScenarios.label)}</td><td class="num">${esc(excelScenarios.diffs)}</td></tr>
               </tbody>
             </table>
           </section>

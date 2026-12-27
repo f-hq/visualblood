@@ -441,12 +441,14 @@ def read_conformance(
     vbs_entry = _entry("vbscript", vbs_total)
     probes_entry = _entry("probes", probes_total)
     word_entry = _entry("word_scenarios", None)
+    excel_host_entry = _entry("excel_scenarios", None)
 
     return {
         "excel_vba71": excel_entry,
         "vbscript": vbs_entry,
         "probes": probes_entry,
         "word_scenarios": word_entry,
+        "excel_scenarios": excel_host_entry,
         "known_differences": excel_entry["known_differences"],
     }
 
@@ -547,6 +549,26 @@ def run_conformance_suites(repo_root: Path, vb_path: Path, meta: dict) -> dict:
     if m_w:
         passed, total = int(m_w.group(1)), int(m_w.group(2))
         results["word_scenarios"] = {
+            "status": "measured",
+            "pass_count": passed,
+            "total": total,
+            "known_differences": max(0, total - passed),
+            **stamp,
+        }
+
+    # Excel editing scenarios via check-excel.sh
+    x_proc = subprocess.run(
+        ["sh", "tools/check-excel.sh"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    x_out = x_proc.stdout + "\n" + x_proc.stderr
+    m_x = re.search(r"(\d+)\s*(?:/|of)\s*(\d+)\s+excel\s+scenarios?", x_out, re.IGNORECASE)
+    if m_x:
+        passed, total = int(m_x.group(1)), int(m_x.group(2))
+        results["excel_scenarios"] = {
             "status": "measured",
             "pass_count": passed,
             "total": total,
@@ -744,6 +766,7 @@ def build_history_entry(meta: dict, datasets: dict, conformance: dict) -> dict:
         "vbscript_conformance": _opt_int(conformance, "vbscript"),
         "probes_conformance": _opt_int(conformance, "probes"),
         "word_scenarios_conformance": _opt_int(conformance, "word_scenarios"),
+        "excel_scenarios_conformance": _opt_int(conformance, "excel_scenarios"),
     }
 
 

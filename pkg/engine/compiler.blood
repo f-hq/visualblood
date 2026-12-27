@@ -1909,7 +1909,7 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
             }
         },
         .FileStmt { op, args } => {
-            let _ = c.bind_file_op(m, op, args.view_of(), .None, span)
+            c.bind_file_stmt(m, op, args.view_of(), span)
         },
         .If { arms, else_body } => c.bind_if(m, arms.view_of(), else_body.view_of()),
         .For { var_name, from, to, step, body, end_line } => {
@@ -2369,15 +2369,157 @@ fn Compiler.bind_address_of(mut c: Compiler, name: str, want: Option<Value>, spa
     .Some(Value { ty: .Variant, reg: dst })
 }
 
+/// Binds a file statement, writing read results back into target variables for `Line Input #`,
+/// `Input #`, and `Get #`.
+priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u32], span: Span) {
+    if op == .LineInput && args.len >= 2 {
+        let .Some(f_raw) = c.bind_expr(m, args[0], .None) else { return }
+        let f_reg = c.convert(c.plain(m, args[0], f_raw, .Operand), .Variant, .None).reg
+        let arg_start = c.call_arg_regs.len().to_u32()
+        c.call_arg_regs.push(f_reg)
+        let dst = c.temp(.Var)
+        c.emit(.FileCall { op: .LineInput, dst, arg_start, arg_count: 1u8 })
+        c.store_file_target(m, args[1], Value { ty: .Variant, reg: dst }, span)
+        return
+    }
+    if op == .Input && args.len >= 2 {
+        let .Some(f_raw) = c.bind_expr(m, args[0], .None) else { return }
+        let f_reg = c.convert(c.plain(m, args[0], f_raw, .Operand), .Variant, .None).reg
+        for i in 1..args.len {
+            let arg_start = c.call_arg_regs.len().to_u32()
+            c.call_arg_regs.push(f_reg)
+            let dst = c.temp(.Var)
+            c.emit(.FileCall { op: .Input, dst, arg_start, arg_count: 1u8 })
+            c.store_file_target(m, args[i], Value { ty: .Variant, reg: dst }, span)
+        }
+        return
+    }
+    if op == .Get && args.len >= 3 {
+        let .Some(f_raw) = c.bind_expr(m, args[0], .None) else { return }
+        let f_reg = c.convert(c.plain(m, args[0], f_raw, .Operand), .Variant, .None).reg
+        let rec_reg: u16 = if m.exprs[args[1].to_u64()].kind is .Missing {
+            let r = c.temp(.Var)
+            c.emit(.ConstMissing { dst: r })
+            r
+        } else {
+            let .Some(r_raw) = c.bind_expr(m, args[1], .None) else { return }
+            c.convert(c.plain(m, args[1], r_raw, .Operand), .Variant, .None).reg
+        }
+        let .Some(proto_val) = c.bind_file_target_proto(m, args[2], span) else { return }
+        let proto_reg = c.convert(proto_val, .Variant, .None).reg
+        let arg_start = c.call_arg_regs.len().to_u32()
+        c.call_arg_regs.push(f_reg)
+        c.call_arg_regs.push(rec_reg)
+        c.call_arg_regs.push(proto_reg)
+        if m.exprs[args[2].to_u64()].kind is .Name { name } {
+            if c.find_or_declare(name) is .Some(v) && v.array is .Fixed { .. } && v.place is .Reg { reg } {
+                c.emit(.FileCall { op: .Get, dst: reg, arg_start, arg_count: 3u8 })
+                return
+            }
+        }
+        let dst = c.temp(.Var)
+        c.emit(.FileCall { op: .Get, dst, arg_start, arg_count: 3u8 })
+        c.store_file_target(m, args[2], Value { ty: .Variant, reg: dst }, span)
+        return
+    }
+    let _ = c.bind_file_op(m, op, args, .None, span)
+}
+
+/// Evaluates the current value of a `Get #` target (including whole arrays) so `FileCall.Get`
+/// knows the target's exact runtime shape, string buffer length, or UDT layout.
+priv fn Compiler.bind_file_target_proto(mut c: Compiler, m: Module, target: u32, span: Span) -> Option<Value> {
+    if m.exprs[target.to_u64()].kind is .Name { name } {
+        if c.find_or_declare(name) is .Some(v) && v.is_array() {
+            return c.read_variable(v, name, .None, span)
+        }
+    }
+    if c.bind_expr(m, target, .None) is .Some(v) {
+        return .Some(c.plain(m, target, v, .Operand))
+    }
+    .None
+}
+
+/// Writes a Variant value produced by `Line Input #`, `Input #`, or `Get #` back into `target`.
+priv fn Compiler.store_file_target(mut c: Compiler, m: Module, target: u32, val: Value, span: Span) {
+    match m.exprs[target.to_u64()].kind {
+        .Name { name } => {
+            if c.find_or_declare(name) is .Some(dst) {
+                if dst.is_array() {
+                    c.store_place(dst, val)
+                } else {
+                    c.write_variable(dst, val)
+                }
+                return
+            }
+            c.report_unknown_target(name, span)
+        },
+        .Call { name, args } => {
+            if c.indexed_variable(name) is .Some(v) {
+                if args.is_empty() && v.is_array() {
+                    c.store_place(v, val)
+                    return
+                }
+                if c.check_holds_array(v, name, span) {
+                    let elem = c.convert(val, v.ty, .None)
+                    let idx_first = c.banks.longs.next.to_u16()
+                    for aid in args {
+                        let .Some(iv) = c.bind_as(m, aid, .Long) else { return }
+                        let slot = c.temp(.Long)
+                        c.emit_move(Value { ty: .Long, reg: slot }, iv)
+                    }
+                    c.emit_on(c.shadowed(name, v), .StoreElem { array: SOME_ARRAY, index: idx_first, rank: args.len().to_u8(), src: elem.reg, ty: v.ty })
+                    return
+                }
+            }
+            c.invalid("VB2108", "cannot assign to '$name'", span)
+        },
+        .Member { .. } => {
+            if c.udt_chain(m, target) is .Some(uchain) && uchain.trailing.is_empty() {
+                let UdtChain { root_var, root_name, root_elem_args, path, leaf_ty, leaf_udt_id, leaf_is_array, leaf_fixed, .. } = move uchain
+                let root_info = UdtChain { root_var, root_name, root_elem_args, path: [], leaf_ty, leaf_udt_id, leaf_is_array: false, trailing: [], leaf_fixed }
+                let .Some(root) = c.udt_chain_root(m, root_info, span) else { return }
+                let arg_start = c.emit_udt_path_args(path.view_of())
+                let depth = path.len().to_u8()
+                let store_ty: VbaArrayElemKind = if leaf_is_array { .Variant } else { leaf_ty }
+                let rhs = c.convert(val, store_ty, .None)
+                let src_reg = if store_ty == .Str && leaf_fixed > 0u32 {
+                    let fixed = c.temp(.Str)
+                    c.emit(.FixStr { dst: fixed, src: rhs.reg, len: leaf_fixed })
+                    fixed
+                } else {
+                    rhs.reg
+                }
+                c.emit(.StoreUdtPath { root, arg_start, depth, src: src_reg, ty: store_ty })
+                return
+            }
+            c.invalid("VB2108", "cannot assign file input to this target", span)
+        },
+        _ => c.invalid("VB2108", "cannot assign file input to this target", span),
+    }
+}
+
 fn Compiler.bind_file_op(mut c: Compiler, m: Module, op: FileOp, args: [u32], want: Option<Value>, span: Span) -> Value {
     let regs: Vec<u16> = []
     for arg in args {
         if m.exprs[arg.to_u64()].kind is .Missing {
+            if op == .Put || op == .Get {
+                let r = c.temp(.Var)
+                c.emit(.ConstMissing { dst: r })
+                regs.push(r)
+            }
             continue
         }
         let inner = match m.exprs[arg.to_u64()].kind {
             .NamedArg { value, .. } => value,
             _ => arg,
+        }
+        if op == .Put && m.exprs[inner.to_u64()].kind is .Name { name } {
+            if c.find_or_declare(name) is .Some(v) && v.is_array() {
+                if c.read_variable(v, name, .None, span) is .Some(av) {
+                    regs.push(c.convert(av, .Variant, .None).reg)
+                    continue
+                }
+            }
         }
         if c.bind_expr(m, inner, .None) is .Some(v) {
             let plain = c.plain(m, inner, v, .Operand)

@@ -1,0 +1,300 @@
+/// End-to-end tests for Holy Grail Stage 2:
+/// - Typed `FileSystem` host capability with pure in-memory `MemoryFileSystem` (`caps: []`)
+/// - Default-deny `VB4001` preserved when no `FileSystem` is attached and for all System/OS ops
+/// - Catchable VBA errors (`53`/`70`/`75`/`76`/`58`/`62`) on missing/denied virtual paths
+/// - Packed Excel 7.1 `Binary`/`Random` `Get`/`Put` UDT & Byte() round-trips
+/// - Zero leaked `FsHandle`s across `Close`, `Reset`, `End`, uncaught errors, and `Session.close`
+/// - Mid-run host event `Raise` (`Session.supply_host_raise`) firing `Worksheet_Change` while a
+///   macro waits on a host `Range.Value` write, running nested host calls, and resuming cleanly
+namespace host
+
+priv fn run_fs_macro(src: str, move fs: MemoryFileSystem) -> (engine.RunOutcome, MemoryFileSystem) {
+    let .Ok(vp) = engine.compile_buffer("fs_test.bas", std.bytes.of_str(src), engine.Profile.default(), engine.Limits.default()) else {
+        assert false
+        return (.Completed { output: "", value: .None }, move fs)
+    }
+    let .Ok(sess) = engine.Session.open_with_fs(move vp, engine.Limits.default(), move fs) else {
+        assert false
+        return (.Completed { output: "", value: .None }, MemoryFileSystem.new())
+    }
+    let out = sess.call_entry("Main", [])
+    let (_, returned_fs) = sess.close()
+    (move out, move returned_fs)
+}
+
+test "stage2a: sequential Print #, Write #, Line Input #, Input #, Input$, EOF, LOF, Seek, Append" {
+    let src = std.text.join([
+        "Option Explicit",
+        "Sub Main()",
+        "  Dim f As Integer",
+        "  f = FreeFile",
+        "  Open \"C:\\work\\notes.txt\" For Output As #f",
+        "  Print #f, \"hello\"; \" \"; \"world\"",
+        "  Print #f, \"line2\"",
+        "  Close #f",
+        "  Open \"C:\\work\\notes.txt\" For Append As #f",
+        "  Print #f, \"line3\"",
+        "  Close #f",
+        "  Dim l1 As String, l2 As String, l3 As String",
+        "  Open \"C:\\work\\notes.txt\" For Input As #f",
+        "  Debug.Print LOF(f) & \"|\" & EOF(f)",
+        "  Line Input #f, l1",
+        "  Line Input #f, l2",
+        "  Line Input #f, l3",
+        "  Debug.Print l1 & \"|\" & l2 & \"|\" & l3 & \"|\" & EOF(f)",
+        "  Seek #f, 1",
+        "  Debug.Print Input$(5, #f) & \"|\" & Seek(f)",
+        "  Close #f",
+        "  Open \"C:\\work\\csv.txt\" For Output As #f",
+        "  Write #f, \"alpha\", 42, True, #1/2/2024#",
+        "  Close #f",
+        "  Dim s As String, n As Long, b As Boolean, d As Date",
+        "  Open \"C:\\work\\csv.txt\" For Input As #f",
+        "  Input #f, s, n, b, d",
+        "  Close #f",
+        "  Debug.Print s & \"|\" & n & \"|\" & b & \"|\" & Year(d) & \"-\" & Month(d) & \"-\" & Day(d)",
+        "End Sub",
+    ], "\n")
+    let fs = MemoryFileSystem.new()
+    fs.seed_dir("C:\\work")
+    let (out, fs_after) = run_fs_macro(src, move fs)
+    assert fs_after.open_count == 0
+    assert fs_after.total_opened == fs_after.total_closed
+    match out {
+        .Completed { output, .. } => {
+            assert output == "27|False\nhello world|line2|line3|True\nhello|6\nalpha|42|True|2024-1-2\n"
+        },
+        .Failed { .. } => assert false,
+    }
+}
+
+test "stage2a: Binary Put/Get exact Excel 7.1 packed UDT layout (34 bytes) and Byte array" {
+    let src = std.text.join([
+        "Option Explicit",
+        "Private Type PackedRec",
+        "  b As Byte",
+        "  i As Integer",
+        "  l As Long",
+        "  flag As Boolean",
+        "  cur As Currency",
+        "  dt As Date",
+        "  fixStr As String * 4",
+        "  varStr As String",
+        "End Type",
+        "Sub Main()",
+        "  Dim w As PackedRec, r As PackedRec",
+        "  w.b = 17",
+        "  w.i = 2233",
+        "  w.l = 44556677",
+        "  w.flag = True",
+        "  w.cur = 1.2345@",
+        "  w.dt = #1/2/2024#",
+        "  w.fixStr = \"ABCD\"",
+        "  w.varStr = \"xyz\"",
+        "  Dim f As Integer: f = FreeFile",
+        "  Open \"C:\\rec.bin\" For Binary As #f",
+        "  Put #f, 1, w",
+        "  Debug.Print LOF(f)",
+        "  Get #f, 1, r",
+        "  Close #f",
+        "  Debug.Print r.b & \",\" & r.i & \",\" & r.l & \",\" & r.flag & \",\" & r.cur & \",\" & Year(r.dt) & \"-\" & Month(r.dt) & \"-\" & Day(r.dt) & \",\" & r.fixStr & \",\" & r.varStr",
+        "  Dim raw(0 To 3) As Byte",
+        "  Open \"C:\\rec.bin\" For Binary As #f",
+        "  Get #f, 1, raw",
+        "  Close #f",
+        "  Debug.Print raw(0) & \",\" & raw(1) & \",\" & raw(2) & \",\" & raw(3)",
+        "End Sub",
+    ], "\n")
+    let (out, fs_after) = run_fs_macro(src, MemoryFileSystem.new())
+    assert fs_after.open_count == 0
+    // Verify exact 34-byte packed layout matches Excel 7.1 C18 ground truth
+    let .Some(bytes) = fs_after.read_bytes("C:\\rec.bin") else {
+        assert false
+        return
+    }
+    assert bytes.len() == 34
+    assert bytes[0] == 0x11u8
+    assert bytes[1] == 0xB9u8 && bytes[2] == 0x08u8
+    assert bytes[29] == 0x03u8 && bytes[30] == 0x00u8
+    assert bytes[31] == 0x78u8 && bytes[32] == 0x79u8 && bytes[33] == 0x7Au8
+    match out {
+        .Completed { output, .. } => {
+            assert output == "34\n17,2233,44556677,True,1.2345,2024-1-2,ABCD,xyz\n17,185,8,133\n"
+        },
+        .Failed { .. } => assert false,
+    }
+}
+
+test "stage2a: Dir, MkDir, ChDir, CurDir, FileCopy, Name, Kill, RmDir, GetAttr/SetAttr, and denied-path Error 70" {
+    let src = std.text.join([
+        "Option Explicit",
+        "Sub Main()",
+        "  MkDir \"C:\\proj\"",
+        "  ChDir \"C:\\proj\"",
+        "  Debug.Print CurDir()",
+        "  Open \"b.txt\" For Output As #1: Print #1, \"beta\";: Close #1",
+        "  Open \"a.txt\" For Output As #1: Print #1, \"alpha\";: Close #1",
+        "  FileCopy \"a.txt\", \"c.txt\"",
+        "  Name \"c.txt\" As \"z.txt\"",
+        "  Debug.Print FileLen(\"z.txt\")",
+        "  SetAttr \"z.txt\", 1",
+        "  Debug.Print GetAttr(\"z.txt\")",
+        "  SetAttr \"z.txt\", 0",
+        "  Dim entry As String, all As String",
+        "  entry = Dir$(\"*.txt\")",
+        "  Do While entry <> \"\"",
+        "    If all <> \"\" Then all = all & \",\"",
+        "    all = all & entry",
+        "    entry = Dir$()",
+        "  Loop",
+        "  Debug.Print all",
+        "  Kill \"z.txt\"",
+        "  On Error Resume Next",
+        "  Open \"C:\\secret\\keys.txt\" For Input As #2",
+        "  Debug.Print \"denied=\" & Err.Number",
+        "  Err.Clear",
+        "  Open \"C:\\proj\\missing.txt\" For Input As #2",
+        "  Debug.Print \"missing=\" & Err.Number",
+        "  Err.Clear",
+        "  MkDir \"C:\\proj\\sub\"",
+        "  RmDir \"C:\\proj\\sub\"",
+        "  Debug.Print \"rmdir=\" & Err.Number",
+        "End Sub",
+    ], "\n")
+    let fs = MemoryFileSystem.new()
+    fs.seed_text("C:\\secret\\keys.txt", "top-secret")
+    fs.deny_prefix("C:\\secret")
+    let (out, fs_after) = run_fs_macro(src, move fs)
+    assert fs_after.open_count == 0
+    assert !fs_after.exists("C:\\proj\\z.txt")
+    assert !fs_after.exists("C:\\proj\\sub")
+    match out {
+        .Completed { output, .. } => {
+            assert output == "C:\\proj\n5\n1\na.txt,b.txt,z.txt\ndenied=70\nmissing=53\nrmdir=0\n"
+        },
+        .Failed { .. } => assert false,
+    }
+}
+
+test "stage2a: System ops (Shell/Environ) still stop VB4001 even with FileSystem attached, and End leaks 0 handles" {
+    let shell_src = "Sub Main()\n  On Error Resume Next\n  Open \"C:\\a.txt\" For Output As #1\n  Print #1, \"hi\"\n  Dim x: x = Shell(\"calc\", 1)\n  Debug.Print \"after\"\nEnd Sub\n"
+    let (out1, fs1) = run_fs_macro(shell_src, MemoryFileSystem.new())
+    assert fs1.open_count == 0
+    match out1 {
+        .Failed { diagnostics, .. } => {
+            assert diagnostics[0].kind == .PolicyStop
+            assert diagnostics[0].code == "VB4001"
+        },
+        .Completed { .. } => assert false,
+    }
+    let end_src = "Sub Main()\n  Open \"C:\\b.txt\" For Output As #1\n  Print #1, \"kept\"\n  Debug.Print \"before-end\"\n  End\n  Debug.Print \"unreachable\"\nEnd Sub\n"
+    let (out2, fs2) = run_fs_macro(end_src, MemoryFileSystem.new())
+    assert fs2.open_count == 0
+    assert fs2.read_text("C:\\b.txt") == .Some("kept\r\n")
+    match out2 {
+        .Completed { output, .. } => assert output == "before-end\n",
+        .Failed { .. } => assert false,
+    }
+}
+
+test "stage2b: mid-run Worksheet_Change event fires during Range.Value write and resumes outer macro" {
+    let sheet_src = std.text.join([
+        "Attribute VB_Name = \"Sheet1\"",
+        "Attribute VB_PredeclaredId = True",
+        "Option Explicit",
+        "Private Sub Worksheet_Change(ByVal Target As Range)",
+        "  Debug.Print \"on-change:\" & Target.Address & \"=\" & Target.Value",
+        "  If Target.Address = \"$$A$$1\" Then",
+        "    Target.Offset(0, 1).Value = Target.Value * 2",
+        "  End If",
+        "End Sub",
+    ], "\n")
+    let main_src = std.text.join([
+        "Option Explicit",
+        "Sub Main()",
+        "  Sheet1.Range(\"A1\").Value = 21",
+        "  Debug.Print \"after:\" & Sheet1.Range(\"A1\").Value & \",\" & Sheet1.Range(\"B1\").Value",
+        "End Sub",
+    ], "\n")
+    let mods = [
+        engine.ModuleSource {
+            label: "Sheet1.cls",
+            kind: .Class,
+            bytes: std.bytes.of_str(sheet_src),
+            is_document: true,
+            host_type: "Excel.Worksheet",
+        },
+        engine.ModuleSource {
+            label: "Main.bas",
+            kind: .Standard,
+            bytes: std.bytes.of_str(main_src),
+        },
+    ]
+    let prof = engine.Profile { type_libraries: excel_type_libraries(), ..engine.Profile.default() }
+    let mock = MockExcelHost.new(77)
+    let offered = engine.Host.host_roots(mock)
+    let .Ok(vp) = engine.compile_project_for_host(mods, offered.view_of(), prof, engine.Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(sess) = engine.Session.open_hosted(move vp, engine.Limits.default(), offered.view_of()) else {
+        assert false
+        return
+    }
+    let .Ok(sheet_h) = engine.Host.resolve_root(mut mock, "Sheet1") else {
+        assert false
+        return
+    }
+    assert sess.attach_host_object("Sheet1", sheet_h, true).is_ok()
+    assert sess.has_listener(sheet_h, "Change")
+    assert sess.begin_host_call("Main", []).is_ok()
+    let final_output = ""
+    let change_triggers: u64 = 0
+    loop {
+        match sess.step_host_call() {
+            .Request { request, freed } => {
+                for h in freed {
+                    engine.Host.release(mut mock, h)
+                }
+                let is_value_let = match request {
+                    .Invoke { member, call_kind: .PropertyLet, .. } => member == "Value" || member == "value",
+                    _ => false,
+                }
+                let target_handle: Option<engine.HostHandle> = match request {
+                    .Invoke { receiver, .. } if is_value_let => .Some(receiver),
+                    _ => .None,
+                }
+                let reply: Result<engine.HostValue, engine.HostError> = match request {
+                    .Root { name } => match engine.Host.resolve_root(mut mock, name) {
+                        .Ok(h) => .Ok(.Obj(h)),
+                        .Err(e) => .Err(move e),
+                    },
+                    .Invoke { receiver, member, call_kind, args } => engine.Host.invoke(mut mock, receiver, member, call_kind, args.view_of()),
+                    .InvokeNamed { receiver, member, call_kind, positional, named } => engine.Host.invoke_named(mut mock, receiver, member, call_kind, positional.view_of(), named.view_of()),
+                }
+                if target_handle is .Some(th) && reply.is_ok() {
+                    change_triggers = change_triggers + 1
+                    assert sess.supply_host_raise(sheet_h, "Change", [.Obj(th)], move reply).is_ok()
+                } else {
+                    sess.supply_host_reply(move reply)
+                }
+            },
+            .Finished { outcome, freed, .. } => {
+                for h in freed {
+                    engine.Host.release(mut mock, h)
+                }
+                match outcome {
+                    .Completed { output, .. } => final_output = output,
+                    .Failed { .. } => assert false,
+                }
+                break
+            },
+        }
+    }
+    for h in sess.drain_host_handles() {
+        engine.Host.release(mut mock, h)
+    }
+    let _ = sess.close()
+    assert change_triggers == 2
+    assert final_output == "on-change:$$A$$1=21\non-change:$$B$$1=42\nafter:21,42\n"
+}

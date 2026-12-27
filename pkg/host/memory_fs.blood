@@ -1,0 +1,482 @@
+/// Pure in-memory `FileSystem` host (`caps: []`) for sandboxed VBA file I/O.
+///
+/// Stores virtual files and folders under Windows-style case-insensitive paths
+/// (e.g. `C:\work\data.txt`), supports denied-prefix policies (returning `FsError.Denied`
+/// -> VBA Error 70), and tracks live open handles so tests can prove zero handle leaks.
+namespace host
+
+priv struct MemNode {
+    path: str,
+    is_dir: bool,
+    data: Vec<u8>,
+    attrs: i32,
+    mtime_serial: f64,
+}
+
+priv struct MemOpenHandle {
+    key: str,
+    generation: u32,
+    is_open: bool,
+    can_read: bool,
+    can_write: bool,
+}
+
+/// Pure in-memory virtual filesystem implementing `engine.FileSystem` (`caps: []`).
+pub struct MemoryFileSystem {
+    priv nodes: Map<str, MemNode>,
+    priv keys: Vec<str>,
+    priv handles: Vec<MemOpenHandle>,
+    priv denied_prefixes: Vec<str>,
+    priv next_gen: u32,
+    pub open_count: u64,
+    pub total_opened: u64,
+    pub total_closed: u64,
+}
+
+priv fn MemoryFileSystem.put_node(mut fs: MemoryFileSystem, move key: str, move node: MemNode) {
+    if fs.nodes.lookup(key).is_none() {
+        fs.keys.push(key.clone())
+    }
+    fs.nodes.insert(move key, move node)
+}
+
+priv fn MemoryFileSystem.del_node(mut fs: MemoryFileSystem, key: str) {
+    let _ = fs.nodes.remove(key)
+    let next: Vec<str> = Vec.with_capacity(fs.keys.len())
+    for k in fs.keys {
+        if k != key {
+            next.push(k.clone())
+        }
+    }
+    fs.keys = move next
+}
+
+priv fn fs_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x41u8 && b <= 0x5Au8 {
+            out.push_byte(b + 32u8)
+        } else if b == 0x2Fu8 {
+            out.push_byte(0x5Cu8)
+        } else if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push(s[i..i + 1])
+        }
+    }
+    out
+}
+
+priv fn trim_trailing_slash(norm: str) -> str {
+    if norm.len() > 3 && norm.ends_with("\\") {
+        return norm[0..norm.len() - 1].clone()
+    }
+    norm.clone()
+}
+
+priv fn parent_of(norm: str) -> Option<str> {
+    let trimmed = trim_trailing_slash(norm)
+    if trimmed.len() <= 3 {
+        return .None
+    }
+    let last: u64 = 0
+    let found = false
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == 0x5Cu8 {
+            last = i
+            found = true
+        }
+    }
+    if !found {
+        return .None
+    }
+    if last <= 2 {
+        .Some(trimmed[0..last + 1].clone())
+    } else {
+        .Some(trimmed[0..last].clone())
+    }
+}
+
+priv fn basename_of(norm: str) -> str {
+    let trimmed = trim_trailing_slash(norm)
+    let last: u64 = 0
+    let found = false
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == 0x5Cu8 {
+            last = i
+            found = true
+        }
+    }
+    if !found || last + 1 >= trimmed.len() {
+        return trimmed
+    }
+    trimmed[last + 1..trimmed.len()].clone()
+}
+
+/// Creates a fresh in-memory filesystem with `C:\` pre-populated.
+pub fn MemoryFileSystem.new() -> MemoryFileSystem {
+    let nodes: Map<str, MemNode> = Map.new()
+    nodes.insert("c:\\", MemNode { path: "C:\\", is_dir: true, data: [], attrs: 16i32, mtime_serial: 45292.0 })
+    MemoryFileSystem {
+        nodes: move nodes,
+        keys: ["c:\\"],
+        handles: [],
+        denied_prefixes: [],
+        next_gen: 1u32,
+        open_count: 0,
+        total_opened: 0,
+        total_closed: 0,
+    }
+}
+
+/// Denies access to any path equal to or below `prefix` (maps to VBA Error 70).
+pub fn MemoryFileSystem.deny_prefix(mut fs: MemoryFileSystem, prefix: str) {
+    fs.denied_prefixes.push(trim_trailing_slash(fs_lower(prefix)))
+}
+
+/// Ensures directory `path` and its parents exist.
+pub fn MemoryFileSystem.seed_dir(mut fs: MemoryFileSystem, path: str) {
+    let norm = trim_trailing_slash(path)
+    if parent_of(norm) is .Some(p) {
+        let pk = fs_lower(p)
+        if fs.nodes.lookup(pk).is_none() {
+            fs.seed_dir(p)
+        }
+    }
+    let key = fs_lower(norm)
+    if fs.nodes.lookup(key).is_none() {
+        fs.put_node(move key, MemNode { path: move norm, is_dir: true, data: [], attrs: 16i32, mtime_serial: 45292.0 })
+    }
+}
+
+/// Seeds a file with exact raw bytes, creating parent directories if needed.
+pub fn MemoryFileSystem.seed_bytes(mut fs: MemoryFileSystem, path: str, move bytes: Vec<u8>) {
+    let norm = trim_trailing_slash(path)
+    if parent_of(norm) is .Some(p) {
+        fs.seed_dir(p)
+    }
+    let key = fs_lower(norm)
+    fs.put_node(move key, MemNode { path: move norm, is_dir: false, data: move bytes, attrs: 32i32, mtime_serial: 45292.0 })
+}
+
+/// Seeds a file with UTF-8 / ASCII text.
+pub fn MemoryFileSystem.seed_text(mut fs: MemoryFileSystem, path: str, text: str) {
+    let bytes: Vec<u8> = Vec.with_capacity(text.len())
+    for i in 0..text.len() {
+        bytes.push(text.byte(i))
+    }
+    fs.seed_bytes(path, move bytes)
+}
+
+/// Reads a file's current bytes for test assertions.
+pub fn MemoryFileSystem.read_bytes(fs: MemoryFileSystem, path: str) -> Option<Vec<u8>> {
+    let key = fs_lower(trim_trailing_slash(path))
+    match fs.nodes.lookup(key) {
+        .Some(node) if !node.is_dir => .Some(node.data.clone()),
+        _ => .None,
+    }
+}
+
+/// Reads a file's current content as text for test assertions.
+pub fn MemoryFileSystem.read_text(fs: MemoryFileSystem, path: str) -> Option<str> {
+    let .Some(bytes) = fs.read_bytes(path) else { return .None }
+    let decoded: Option<str> = try std.text.from_utf8(bytes)
+    decoded
+}
+
+/// Reports whether a file or directory exists at `path`.
+pub fn MemoryFileSystem.exists(fs: MemoryFileSystem, path: str) -> bool {
+    fs.nodes.lookup(fs_lower(trim_trailing_slash(path))).is_some()
+}
+
+priv fn MemoryFileSystem.is_denied(fs: MemoryFileSystem, key: str) -> bool {
+    for pref in fs.denied_prefixes {
+        if key == pref {
+            return true
+        }
+        if key.starts_with(pref) && key.len() > pref.len() {
+            if pref.ends_with("\\") || key.byte(pref.len()) == 0x5Cu8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn MemoryFileSystem.check_handle(fs: MemoryFileSystem, handle: engine.FsHandle) -> Option<u64> {
+    let idx = handle.id.to_u64()
+    if idx >= fs.handles.len() {
+        return .None
+    }
+    let h = fs.handles[idx]
+    if !h.is_open || h.generation != handle.generation {
+        return .None
+    }
+    .Some(idx)
+}
+
+priv fn node_to_metadata(node: MemNode) -> engine.FsMetadata {
+    engine.FsMetadata {
+        size: node.data.len(),
+        is_dir: node.is_dir,
+        read_only: (node.attrs & 1i32) != 0i32,
+        hidden: (node.attrs & 2i32) != 0i32,
+        system: (node.attrs & 4i32) != 0i32,
+        archive: (node.attrs & 32i32) != 0i32,
+        mtime_serial: node.mtime_serial,
+    }
+}
+
+impl engine.FileSystem for MemoryFileSystem {
+    fn open(mut fs: MemoryFileSystem, path: str, mode: engine.FsOpenMode) -> Result<engine.FsHandle, engine.FsError> {
+        let norm = trim_trailing_slash(path)
+        let key = fs_lower(norm)
+        if fs.is_denied(key) {
+            return .Err(.Denied("path blocked by policy"))
+        }
+        if parent_of(norm) is .Some(par) {
+            let pkey = fs_lower(par)
+            match fs.nodes.lookup(pkey) {
+                .Some(pnode) if pnode.is_dir => {},
+                _ => return .Err(.PathNotFound),
+            }
+        }
+        let existing = fs.nodes.lookup(key)
+        match mode {
+            .Read => match existing {
+                .Some(node) if node.is_dir => return .Err(.IsDirectory),
+                .Some(_) => {},
+                .None => return .Err(.NotFound),
+            },
+            .WriteTruncate => match existing {
+                .Some(node) if node.is_dir => return .Err(.IsDirectory),
+                .Some(node) if (node.attrs & 1i32) != 0i32 => return .Err(.PermissionDenied),
+                _ => {
+                    fs.put_node(key.clone(), MemNode { path: norm.clone(), is_dir: false, data: [], attrs: 32i32, mtime_serial: 45292.0 })
+                },
+            },
+            .WriteAppend | .ReadWriteCreate => match existing {
+                .Some(node) if node.is_dir => return .Err(.IsDirectory),
+                .Some(node) if (node.attrs & 1i32) != 0i32 => return .Err(.PermissionDenied),
+                .Some(_) => {},
+                .None => {
+                    fs.put_node(key.clone(), MemNode { path: norm.clone(), is_dir: false, data: [], attrs: 32i32, mtime_serial: 45292.0 })
+                },
+            },
+            .ReadWrite => match existing {
+                .Some(node) if node.is_dir => return .Err(.IsDirectory),
+                .Some(node) if (node.attrs & 1i32) != 0i32 => return .Err(.PermissionDenied),
+                .Some(_) => {},
+                .None => return .Err(.NotFound),
+            },
+        }
+        let gen = fs.next_gen
+        fs.next_gen = fs.next_gen + 1u32
+        let id = fs.handles.len().to_u32()
+        let can_read = mode == .Read || mode == .ReadWrite || mode == .ReadWriteCreate
+        let can_write = mode != .Read
+        fs.handles.push(MemOpenHandle { key: move key, generation: gen, is_open: true, can_read, can_write })
+        fs.open_count = fs.open_count + 1
+        fs.total_opened = fs.total_opened + 1
+        .Ok(engine.FsHandle { id, generation: gen })
+    }
+
+    fn read_at(mut fs: MemoryFileSystem, handle: engine.FsHandle, offset: u64, len: u64) -> Result<Vec<u8>, engine.FsError> {
+        let .Some(idx) = fs.check_handle(handle) else { return .Err(.InvalidPath) }
+        let slot = fs.handles[idx]
+        if !slot.can_read {
+            return .Err(.PermissionDenied)
+        }
+        let .Some(node) = fs.nodes.lookup(slot.key) else { return .Err(.NotFound) }
+        if offset >= node.data.len() || len == 0 {
+            return .Ok([])
+        }
+        let end = std.num.min(node.data.len(), offset + len)
+        let out: Vec<u8> = Vec.with_capacity(end - offset)
+        for i in offset..end {
+            out.push(node.data[i])
+        }
+        .Ok(move out)
+    }
+
+    fn write_at(mut fs: MemoryFileSystem, handle: engine.FsHandle, offset: u64, data: [u8]) -> Result<(), engine.FsError> {
+        let .Some(idx) = fs.check_handle(handle) else { return .Err(.InvalidPath) }
+        let slot = fs.handles[idx]
+        if !slot.can_write {
+            return .Err(.PermissionDenied)
+        }
+        let .Some(node) = fs.nodes.lookup(slot.key) else { return .Err(.NotFound) }
+        let buf = node.data.clone()
+        let end = offset + data.len
+        if end > buf.len() {
+            buf.resize_u8(end, 0u8)
+        }
+        for i in 0..data.len {
+            buf[offset + i] = data[i]
+        }
+        fs.nodes.insert(slot.key.clone(), MemNode { data: move buf, ..node })
+        .Ok(())
+    }
+
+    fn set_length(mut fs: MemoryFileSystem, handle: engine.FsHandle, len: u64) -> Result<(), engine.FsError> {
+        let .Some(idx) = fs.check_handle(handle) else { return .Err(.InvalidPath) }
+        let slot = fs.handles[idx]
+        if !slot.can_write {
+            return .Err(.PermissionDenied)
+        }
+        let .Some(node) = fs.nodes.lookup(slot.key) else { return .Err(.NotFound) }
+        let buf = node.data.clone()
+        if buf.len() > len {
+            buf.truncate(len)
+        } else if len > buf.len() {
+            buf.resize_u8(len, 0u8)
+        }
+        fs.nodes.insert(slot.key.clone(), MemNode { data: move buf, ..node })
+        .Ok(())
+    }
+
+    fn close(mut fs: MemoryFileSystem, handle: engine.FsHandle) {
+        if fs.check_handle(handle) is .Some(idx) {
+            fs.handles[idx].is_open = false
+            if fs.open_count > 0 {
+                fs.open_count = fs.open_count - 1
+            }
+            fs.total_closed = fs.total_closed + 1
+        }
+    }
+
+    fn metadata(mut fs: MemoryFileSystem, path: str) -> Result<engine.FsMetadata, engine.FsError> {
+        let key = fs_lower(trim_trailing_slash(path))
+        if fs.is_denied(key) {
+            return .Err(.Denied("path blocked by policy"))
+        }
+        match fs.nodes.lookup(key) {
+            .Some(node) => .Ok(node_to_metadata(node)),
+            .None => .Err(.NotFound),
+        }
+    }
+
+    fn list(mut fs: MemoryFileSystem, dir_path: str) -> Result<Vec<engine.FsEntry>, engine.FsError> {
+        let norm = trim_trailing_slash(dir_path)
+        let dir_key = fs_lower(norm)
+        if fs.is_denied(dir_key) {
+            return .Err(.Denied("path blocked by policy"))
+        }
+        match fs.nodes.lookup(dir_key) {
+            .Some(node) if node.is_dir => {},
+            .Some(_) => return .Err(.PathNotFound),
+            .None => return .Err(.PathNotFound),
+        }
+        let entries: Vec<engine.FsEntry> = []
+        for k in fs.keys {
+            if k == dir_key {
+                continue
+            }
+            let .Some(node) = fs.nodes.lookup(k) else { continue }
+            if parent_of(node.path) is .Some(p) && fs_lower(p) == dir_key {
+                entries.push(engine.FsEntry {
+                    name: basename_of(node.path),
+                    is_dir: node.is_dir,
+                    read_only: (node.attrs & 1i32) != 0i32,
+                    hidden: (node.attrs & 2i32) != 0i32,
+                    system: (node.attrs & 4i32) != 0i32,
+                    archive: (node.attrs & 32i32) != 0i32,
+                })
+            }
+        }
+        .Ok(move entries)
+    }
+
+    fn remove_file(mut fs: MemoryFileSystem, path: str) -> Result<(), engine.FsError> {
+        let key = fs_lower(trim_trailing_slash(path))
+        if fs.is_denied(key) {
+            return .Err(.Denied("path blocked by policy"))
+        }
+        match fs.nodes.lookup(key) {
+            .Some(node) if node.is_dir => return .Err(.IsDirectory),
+            .Some(node) if (node.attrs & 1i32) != 0i32 => return .Err(.PermissionDenied),
+            .Some(_) => {},
+            .None => return .Err(.NotFound),
+        }
+        fs.del_node(key)
+        .Ok(())
+    }
+
+    fn rename(mut fs: MemoryFileSystem, old_path: str, new_path: str) -> Result<(), engine.FsError> {
+        let old_norm = trim_trailing_slash(old_path)
+        let new_norm = trim_trailing_slash(new_path)
+        let old_key = fs_lower(old_norm)
+        let new_key = fs_lower(new_norm)
+        if fs.is_denied(old_key) || fs.is_denied(new_key) {
+            return .Err(.Denied("path blocked by policy"))
+        }
+        let .Some(node) = fs.nodes.lookup(old_key) else { return .Err(.NotFound) }
+        if fs.nodes.lookup(new_key).is_some() {
+            return .Err(.AlreadyExists)
+        }
+        if parent_of(new_norm) is .Some(par) {
+            match fs.nodes.lookup(fs_lower(par)) {
+                .Some(pnode) if pnode.is_dir => {},
+                _ => return .Err(.PathNotFound),
+            }
+        }
+        fs.del_node(old_key)
+        fs.put_node(move new_key, MemNode { path: move new_norm, ..node })
+        .Ok(())
+    }
+
+    fn create_folder(mut fs: MemoryFileSystem, path: str) -> Result<(), engine.FsError> {
+        let norm = trim_trailing_slash(path)
+        let key = fs_lower(norm)
+        if fs.is_denied(key) {
+            return .Err(.Denied("path blocked by policy"))
+        }
+        if fs.nodes.lookup(key).is_some() {
+            return .Err(.AlreadyExists)
+        }
+        if parent_of(norm) is .Some(par) {
+            match fs.nodes.lookup(fs_lower(par)) {
+                .Some(pnode) if pnode.is_dir => {},
+                _ => return .Err(.PathNotFound),
+            }
+        }
+        fs.put_node(move key, MemNode { path: move norm, is_dir: true, data: [], attrs: 16i32, mtime_serial: 45292.0 })
+        .Ok(())
+    }
+
+    fn remove_folder(mut fs: MemoryFileSystem, path: str) -> Result<(), engine.FsError> {
+        let norm = trim_trailing_slash(path)
+        let key = fs_lower(norm)
+        if fs.is_denied(key) {
+            return .Err(.Denied("path blocked by policy"))
+        }
+        match fs.nodes.lookup(key) {
+            .Some(node) if node.is_dir => {},
+            .Some(_) => return .Err(.PathNotFound),
+            .None => return .Err(.PathNotFound),
+        }
+        for k in fs.keys {
+            if k != key {
+                if fs.nodes.lookup(k) is .Some(child) {
+                    if parent_of(child.path) is .Some(p) && fs_lower(p) == key {
+                        return .Err(.NotEmpty)
+                    }
+                }
+            }
+        }
+        fs.del_node(key)
+        .Ok(())
+    }
+
+    fn set_attributes(mut fs: MemoryFileSystem, path: str, attrs: i32) -> Result<(), engine.FsError> {
+        let key = fs_lower(trim_trailing_slash(path))
+        if fs.is_denied(key) {
+            return .Err(.Denied("path blocked by policy"))
+        }
+        let .Some(node) = fs.nodes.lookup(key) else { return .Err(.NotFound) }
+        let kept_dir = if node.is_dir { 16i32 } else { 0i32 }
+        fs.nodes.insert(move key, MemNode { attrs: (attrs & 0x27i32) | kept_dir, ..node })
+        .Ok(())
+    }
+}
