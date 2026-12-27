@@ -237,6 +237,8 @@ EXPECTED_CASES = {
     "strings.byte-string-functions",
     "classes.implements-byref-and-member-erase",
     "types.lset-rset-and-weekday",
+    "profile.cond-chain-and-cmp-aliases",
+    "classes.variant-default-put",
 }
 
 
