@@ -108,3 +108,39 @@ test "calls without a frame count for the depth and the storage" {
     assert rt.next_frame(0) == .None
     assert ending(move rt) == "m.bas:2:1: [run/VB5001] call depth exceeds limit of 256 frames"
 }
+
+test "redim reserves packed element bytes matching the VM fast path" {
+    let main = ProcCode {
+        name: "Main",
+        param_kinds: [],
+        return_kind: .Void,
+        num_long_regs: 0u16,
+        num_bool_regs: 0u16,
+        num_str_regs: 0u16,
+        num_var_regs: 1u16,
+        arrays: [ArrayDecl { ty: .Long, reg: 0u16, dims: [] }],
+        code: [],
+        stmt_lines: lines_of(4, [0, 2, 2, 3]),
+        call_arg_regs: [],
+        stmt_starts: [0u32, 2u32],
+    }
+    let prog = Program {
+        module_name: "m",
+        string_consts: [],
+        procs: [move main],
+        entry_proc: .Some(0u32),
+        modules: [ModuleInfo { name: "m", label: "m.bas", is_class: false }],
+    }
+    // 280 bytes fits module+Main frames (64 + 96 = 160B) + ReDim 10 Longs (40B -> 200B live)
+    // + ReDim Preserve 15 Longs (60B reserve -> 260B <= 280B, 220B live),
+    // but would fail VB5004 if Vm.redim reserved 32B/elem from the .Variant fallback ty.
+    let lim = Limits { max_storage_bytes: 280, ..Limits.default() }
+    let .Ok(rt) = Native.start(move prog, [], .None, [], lim) else { assert false; return }
+    assert rt.next_frame(0) == .Some(0u32)
+    assert !rt.redim(0u32, local(0u16), [1i32, 10i32], false, .Variant)
+    assert !rt.redim(1u32, local(0u16), [1i32, 15i32], true, .Variant)
+    // Exceeding the real packed limit (220B live + 80B reserve = 300B > 280B) still stops.
+    assert rt.redim(2u32, local(0u16), [1i32, 20i32], true, .Variant)
+    assert rt.next_frame(0) == .None
+    assert ending(move rt) == "m.bas:3:1: [run/VB5004] variable storage exceeds limit of 280 bytes"
+}

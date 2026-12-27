@@ -291,12 +291,13 @@ priv fn Body.order_skips(mut b: Body) {
 /// text never gets to its end.
 priv fn Body.parts(mut b: Body, u: Unit, f: Flow, first: u64, is_loop: bool) -> bool {
     let list = b.lists.len()
+    let saved_around = b.around.len()
     b.lists.push(Parts { labels: [first], at: 0 })
     let ends = false
     let i: u64 = 0
     while i < b.lists[list].labels.len() {
         let label = b.lists[list].labels[i]
-        while b.around.len() > 0 && b.around[b.around.len() - 1] is .Skip { label: until, key } && until == label {
+        while b.around.len() > saved_around && b.around[b.around.len() - 1] is .Skip { label: until, key } && until == label {
             if !ends {
                 b.out.line("break")
             }
@@ -312,11 +313,18 @@ priv fn Body.parts(mut b: Body, u: Unit, f: Flow, first: u64, is_loop: bool) -> 
         b.around.truncate(b.around.len() - 1)
         i = i + 1
     }
-    // A skip whose end is in another list by now is out of date.
-    while b.around.len() > 0 && b.around[b.around.len() - 1] is .Skip { label, .. } && b.opened_here(list, label) {
-        b.out.close("}")
+    // Any skip opened in this list whose end never arrived here is out of date
+    // (either its end moved to another list, or `go` already moved its start outward).
+    while b.around.len() > saved_around {
+        if b.around[b.around.len() - 1] is .Skip { label, .. } {
+            b.out.close("}")
+            if b.opened_here(list, label) {
+                b.drop_skip(label)
+            } else {
+                b.has_new_skip = true
+            }
+        }
         b.around.truncate(b.around.len() - 1)
-        b.drop_skip(label)
     }
     b.lists.truncate(list)
     ends
