@@ -1581,10 +1581,13 @@ test("Stage 2 WASM TLV: mid-run RaiseEvent/EventDone (BeforeSave Cancel + chaine
         return { ok: { kind: "empty" } };
       },
       releaseHandle(h) {
-        live.delete(keyOf(h));
+        const k = keyOf(h);
+        assert.equal(live.has(k), true, `double-released handle ${k}`);
+        live.delete(k);
       },
     };
 
+    live.add(keyOf(DOC_H));
     const opened = vb.openProjectHosted(
       [{ name: "ThisDocument", kind: "document", hostType: "Word.Document", source: src }],
       host,
@@ -1607,7 +1610,7 @@ test("Stage 2 WASM TLV: mid-run RaiseEvent/EventDone (BeforeSave Cancel + chaine
     assert.equal(rPing.status, STATUS.OK, rPing.diagnostics);
     assert.equal(rPing.output, "pong\n");
 
-    // 2. Refused RaiseEvent (Err 449 missing required args) still returns EXTRA_H in Finished.freed!
+    // 2. Refused RaiseEvent (Err 449 missing required args) frees EXTRA_H exactly once (no double-release on next call or close).
     mode = "refused_arity";
     const r2 = opened.session.call("ThisDocument.RunWithOuterOnError");
     assert.equal(r2.status, STATUS.VBA_ERROR);
@@ -1615,6 +1618,10 @@ test("Stage 2 WASM TLV: mid-run RaiseEvent/EventDone (BeforeSave Cancel + chaine
     assert.equal(r2.ended, false);
     assert.equal(sawEventDone, false);
     assert.equal(live.has(keyOf(EXTRA_H)), false, "EXTRA_H freed on refused RaiseEvent");
+
+    const rPing2 = opened.session.call("ThisDocument.Ping");
+    assert.equal(rPing2.status, STATUS.OK, rPing2.diagnostics);
+    assert.equal(rPing2.output, "pong\n");
 
     assert.equal(opened.session.close(), true);
     assert.equal(live.size, 0, "all handles freed on close");
