@@ -340,3 +340,54 @@ priv fn deserialize_udt_field(prog: Program, fi: UdtFieldInfo, buf: [u8], mut cu
         _ => .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic"))),
     }
 }
+
+priv fn udt_has_managed_refs(prog: Program, udt_id: u16, depth: u32) -> bool {
+    if depth > 64u32 || udt_id.to_u64() >= prog.udts.len() {
+        return true
+    }
+    let uinfo = prog.udts[udt_id.to_u64()]
+    for fi in uinfo.fields {
+        if fi.is_dynamic_array {
+            return true
+        }
+        match fi.ty {
+            .Variant | .Object => return true,
+            .Str => if fi.fixed_len == 0u32 { return true },
+            .Udt => if udt_has_managed_refs(prog, fi.udt_id, depth + 1u32) { return true },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Copies packed little-endian bytes from UDT Var register `src` into UDT Var register `dst` (`LSet`).
+fn Vm.lset_udt(mut vm: Vm, prog: Program, dst: u16, src: u16) -> Result<(), Fault> {
+    let base = vm.frames[vm.top].bases.vars
+    let dst_val = vm.vars[base + dst.to_u64()].clone()
+    let src_val = vm.vars[base + src.to_u64()].clone()
+    let dst_id = match dst_val {
+        .Udt(du) => du.view().type_id,
+        _ => return .Err(vba_fault(VbaRuntimeErr.new(13i32, "Type mismatch"))),
+    }
+    let src_id = match src_val {
+        .Udt(su) => su.view().type_id,
+        _ => return .Err(vba_fault(VbaRuntimeErr.new(13i32, "Type mismatch"))),
+    }
+    if udt_has_managed_refs(prog, dst_id, 0u32) || udt_has_managed_refs(prog, src_id, 0u32) {
+        return .Err(vba_fault(VbaRuntimeErr.new(13i32, "Type mismatch")))
+    }
+    let dst_bytes: Vec<u8> = []
+    let src_bytes: Vec<u8> = []
+    serialize_put_value(prog, dst_val, true, 0u32, mut dst_bytes)?
+    serialize_put_value(prog, src_val, true, 0u32, mut src_bytes)?
+    let n = if src_bytes.len() < dst_bytes.len() { src_bytes.len() } else { dst_bytes.len() }
+    for i in 0..n {
+        dst_bytes[i] = src_bytes[i]
+    }
+    let cur: u64 = 0
+    let out_opt = deserialize_udt_packed(prog, dst_id, dst_bytes.view_of(), mut cur, true)?
+    let .Some(out_val) = out_opt else {
+        return .Err(vba_fault(VbaRuntimeErr.new(13i32, "Type mismatch")))
+    }
+    vm.store_var(base + dst.to_u64(), move out_val)
+}

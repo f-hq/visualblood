@@ -236,6 +236,7 @@ EXPECTED_CASES = {
     "errors.error-zero-arg-and-erl",
     "strings.byte-string-functions",
     "classes.implements-byref-and-member-erase",
+    "types.lset-rset-and-weekday",
 }
 
 

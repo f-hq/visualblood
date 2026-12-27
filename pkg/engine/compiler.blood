@@ -1902,6 +1902,7 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
         .Assign { name, value } => c.bind_assign(m, name, value, span),
         .AssignElem { name, index, value } => c.bind_elem_assign(m, name, index, value, span),
         .MidAssign { target, start, length, value, is_bytes } => c.bind_mid_assign(m, target, start, length, value, is_bytes, span),
+        .LSet { target, value, is_right } => c.bind_lset(m, target, value, is_right, span),
         .DebugPrint { items } => c.bind_print(m, items.view_of()),
         .DebugAssert { expr } => {
             if c.bind_expr(m, expr, .None) is .Some(v) {
@@ -2315,6 +2316,90 @@ priv fn Compiler.bind_mid_assign(
     }
 }
 
+/// Binds `LSet target = value` and `RSet target = value` for strings and UDTs.
+priv fn Compiler.bind_lset(mut c: Compiler, m: Module, target: u32, value: u32, is_right: bool, span: Span) {
+    let .Some(cur) = c.bind_expr(m, target, .None) else { return }
+    let updated: Value = if cur.ty == .Udt {
+        if is_right {
+            c.invalid("VB2108", "'RSet' cannot assign to a user-defined type", span)
+            return
+        }
+        let .Some(rhs) = c.bind_expr(m, value, .None) else { return }
+        if rhs.ty != .Udt {
+            c.invalid("VB2108", "'LSet' requires both sides to be user-defined types", span)
+            return
+        }
+        let dst = c.copy_to_temp(cur)
+        c.emit(.LSetUdt { dst: dst.reg, src: rhs.reg })
+        dst
+    } else {
+        let op: Builtin = if is_right { .RSetStr } else { .LSetStr }
+        let args: Vec<u32> = [target, value]
+        let .Some(res) = c.bind_library_function_ordered(m, op, .Str, args.view_of(), .None) else { return }
+        res
+    }
+    match m.exprs[target.to_u64()].kind {
+        .Name { name } => {
+            let .Some(v) = c.use_variable(name) else {
+                c.report_unknown(name, false, span)
+                return
+            }
+            let stored = if v.ty == .Udt { updated } else { c.convert(updated, v.ty, .None) }
+            c.store_place(v, stored)
+        },
+        .Call { name, args: idx_args } => {
+            let .Some(v) = c.indexed_variable(name) else {
+                c.report_unknown(name, false, span)
+                return
+            }
+            if v.ty == .Object && !v.is_array() {
+                c.bind_default_put(m, .Variable { v }, idx_args.view_of(), NewValue { id: value, bound: .Some(updated) }, false, span)
+            } else {
+                let converted = if v.ty == .Udt { updated } else { c.convert(updated, v.ty, .None) }
+                let .Some(index) = c.bind_put_indices(m, ItemChain { v: c.shadowed(name, v), name: name.clone(), groups: [idx_args.clone()] }, value, span) else { return }
+                c.emit_on(v, .StoreElem { array: SOME_ARRAY, index, rank: idx_args.len().to_u8(), src: converted.reg, ty: v.ty })
+            }
+        },
+        .Member { object, name, args: margs } => {
+            if c.udt_chain(m, target) is .Some(uchain) && uchain.trailing.is_empty() {
+                let UdtChain { root_var, root_name, root_elem_args, path, leaf_ty, leaf_udt_id, leaf_is_array, leaf_fixed, .. } = move uchain
+                let root_info = UdtChain { root_var, root_name, root_elem_args, path: [], leaf_ty, leaf_udt_id, leaf_is_array: false, trailing: [], leaf_fixed }
+                let .Some(root) = c.udt_chain_root(m, root_info, span) else { return }
+                let arg_start = c.emit_udt_path_args(path.view_of())
+                let depth = path.len().to_u8()
+                let store_ty: VbaArrayElemKind = if leaf_is_array { .Variant } else { leaf_ty }
+                let stored = if store_ty == .Udt { updated } else { c.convert(updated, store_ty, .None) }
+                c.emit(.StoreUdtPath { root, arg_start, depth, src: stored.reg, ty: store_ty })
+                return
+            }
+            let new = NewValue { id: value, bound: .Some(updated) }
+            match c.owner_of(m, whole(object)) {
+                .Module { module } => {
+                    let symbol = c.module_symbol(module, name)
+                    if symbol is .Some(Symbol { kind: .Var { var }, .. }) && margs.is_empty() {
+                        let stored = if var.ty == .Udt { updated } else { c.convert(updated, var.ty, .None) }
+                        c.store_place(var, stored)
+                    } else {
+                        c.bind_property_put(m, symbol, name, .Own, margs.view_of(), new, false, span)
+                    }
+                },
+                .Object { class } if class != NO_CLASS => {
+                    let symbol = c.class_symbol(class, name)
+                    if symbol is .Some(Symbol { kind: .Var { var }, .. }) && margs.is_empty() {
+                        c.bind_field_put(m, whole(object), class, var, new, false, span)
+                    } else {
+                        c.bind_property_put(m, symbol, name, whole(object), margs.view_of(), new, false, span)
+                    }
+                },
+                _ => {
+                    let _ = c.bind_late(m, whole(object), name, margs.view_of(), .Let, .Some(new))
+                },
+            }
+        },
+        _ => c.invalid("VB2108", "'LSet'/'RSet' statement needs a writable variable", span),
+    }
+}
+
 fn parse_line_number(name: str) -> Option<i32> {
     if name.is_empty() || name.len() > 10 {
         return .None
@@ -2481,7 +2566,7 @@ priv fn Compiler.store_file_target(mut c: Compiler, m: Module, target: u32, val:
         .Name { name } => {
             if c.find_or_declare(name) is .Some(dst) {
                 if dst.is_array() {
-                    c.store_place(dst, val)
+                    c.store_place(dst.whole(), val)
                 } else {
                     c.write_variable(dst, val)
                 }
@@ -2492,7 +2577,7 @@ priv fn Compiler.store_file_target(mut c: Compiler, m: Module, target: u32, val:
         .Call { name, args } => {
             if c.indexed_variable(name) is .Some(v) {
                 if args.is_empty() && v.is_array() {
-                    c.store_place(v, val)
+                    c.store_place(v.whole(), val)
                     return
                 }
                 if c.check_holds_array(v, name, span) {

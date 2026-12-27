@@ -125,6 +125,10 @@ pub enum Builtin {
     MidAssign,
     /// Internal target for the `MidB(target, start[, len]) = repl` statement.
     MidBAssign,
+    /// Internal target for `LSet dst = src` on strings.
+    LSetStr,
+    /// Internal target for `RSet dst = src` on strings.
+    RSetStr,
 }
 
 /// Host-routed library calls that require clock or UI services (`caps: []` engine).
@@ -212,7 +216,7 @@ pub fn host_builtin_result_type(id: HostBuiltin) -> VbaArrayElemKind {
 /// Fewest and most arguments a function takes.
 pub fn builtin_arity(id: Builtin) -> (u64, u64) {
     match id {
-        .Left | .Right | .LeftB | .RightB | .StringOf | .Like | .Weekday => (2, 2),
+        .Left | .Right | .LeftB | .RightB | .StringOf | .Like | .LSetStr | .RSetStr => (2, 2),
         .Mid | .MidB => (2, 3),
         .InStr | .InStrB | .InStrRev | .Filter => (2, 4),
         .Split => (1, 4),
@@ -222,7 +226,7 @@ pub fn builtin_arity(id: Builtin) -> (u64, u64) {
         .Format => (1, 4),
         .DateDiff => (3, 5),
         .DatePart => (2, 4),
-        .Join | .Round | .MonthName | .FormatDateTime => (1, 2),
+        .Join | .Round | .MonthName | .FormatDateTime | .Weekday => (1, 2),
         .WeekdayName => (1, 3),
         .FormatNumber | .FormatCurrency | .FormatPercent => (1, 5),
         .Choose | .Switch => (2, 254),
@@ -393,7 +397,7 @@ pub fn builtin_result_type(id: Builtin, arg: VbaArrayElemKind, declared: VbaArra
         .ErrGetHelpFile => .Str,
         .ErrGetHelpContext => .Long,
         .SLN | .SYD | .DDB | .PV | .FV | .PMT | .NPer | .IPmt | .PPmt | .NPV | .Rate | .IRR => .Double,
-        .MidAssign | .MidBAssign | .MonthName | .WeekdayName | .FormatNumber | .FormatCurrency | .FormatPercent | .FormatDateTime => .Str,
+        .MidAssign | .MidBAssign | .LSetStr | .RSetStr | .MonthName | .WeekdayName | .FormatNumber | .FormatCurrency | .FormatPercent | .FormatDateTime => .Str,
         .Int | .Fix | .Abs => match arg {
             .Byte => .Byte,
             .Long => .Long,
@@ -898,6 +902,25 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark:
                 return .Str(vba_midb_assign(target_s, start, length, repl_s)?)
             }
             return .Str(vba_mid_assign(target_s, start, length, repl_s)?)
+        },
+        .LSetStr | .RSetStr => {
+            let t_made = made_text(first)?
+            let r_made = made_text(args[1])?
+            let dst_s = if first is .Str(s) { s.clone() } else { t_made }
+            let src_s = if args[1] is .Str(s) { s.clone() } else { r_made }
+            let dst_len = vba_len(dst_s)
+            if dst_len == 0i32 {
+                return .Str("")
+            }
+            let src_len = vba_len(src_s)
+            if src_len >= dst_len {
+                return .Str(vba_left(src_s, dst_len)?)
+            }
+            let pad = vba_space(dst_len - src_len)?
+            if id == .RSetStr {
+                return .Str("$pad$src_s")
+            }
+            return .Str("$src_s$pad")
         },
         .Val => {
             if first is .Null {
