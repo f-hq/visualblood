@@ -28,7 +28,9 @@ fn Parser.refuse_in_script(mut p: Parser, what: str, span: Span) -> bool {
 }
 
 /// Statement words of VBA that VBScript does not know.
-priv const NO_SCRIPT_WORDS: str = " close declare end event get global gosub goto implements let lset open print put raiseevent resume return rset static stop write "
+priv const NO_SCRIPT_WORDS: str = " declare end event global gosub goto implements let lset raiseevent resume return rset static stop "
+/// VBA file-I/O statement words that VBScript allows as user procedure/method names unless followed by `#`.
+priv const FILE_SCRIPT_WORDS: str = " close get open print put write "
 
 /// Refuses a statement that starts like VBA. Labels do not exist, so `name:` is a call.
 fn Parser.refuse_statement(mut p: Parser) -> bool {
@@ -38,7 +40,8 @@ fn Parser.refuse_statement(mut p: Parser) -> bool {
         return p.refuse_in_script("'Debug'", span)
     }
     let is_directive = p.kind() == .Hash
-    if word_in(NO_SCRIPT_WORDS, word) || p.kind() == .IntLit || is_directive {
+    let is_file_stmt = word_in(FILE_SCRIPT_WORDS, word) && p.kind_at(1) == .Hash
+    if word_in(NO_SCRIPT_WORDS, word) || is_file_stmt || p.kind() == .IntLit || is_directive {
         let shown = p.toks[p.pos].lexeme.clone()
         return p.refuse_in_script("a statement with '$shown'", span)
     }
@@ -113,6 +116,17 @@ priv fn Parser.parse_script_item(mut p: Parser) {
             p.module.default_member = p.toks[p.index_at(at)].lexeme.clone()
         }
         p.parse_proc(is_public, start)
+        return
+    }
+    if !p.is_class && has_modifier && p.eat_word("const") {
+        let decls: Vec<ConstDecl> = []
+        let ok = p.parse_const_list(mut decls)
+        for decl in move decls {
+            p.module.consts.push(ModuleConst { decl: move decl, is_public })
+        }
+        if !ok {
+            p.skip_line()
+        }
         return
     }
     if is_default || !(has_modifier || (p.is_class && p.eat_word("dim"))) {

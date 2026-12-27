@@ -7,6 +7,9 @@ pub struct Session {
     priv vm: Vm,
     /// Set after a policy stop or a defect, which can leave a call half done.
     priv has_ended: bool,
+    /// Pinned `.Host` objects for owned handles attached to empty document modules
+    /// (which have no compiled `ClassInfo` singleton). Released once on `terminate()`.
+    priv empty_doc_objs: Map<str, ObjRef> = Map.new(),
 }
 
 /// What was still alive when a session closed.
@@ -113,6 +116,7 @@ pub fn Session.terminate(mut s: Session) -> (Vec<HostHandle>, Vec<FsHandle>) {
     s.vm.abandon(s.program.program, s.program.linked)
     s.has_ended = true
     s.vm.cancelled = false
+    s.empty_doc_objs = Map.new()
     let host_handles = s.vm.drain_handles()
     let fs_handles = s.vm.files.drain_handles()
     (move host_handles, move fs_handles)
@@ -182,7 +186,36 @@ pub fn Session.attach_host_object(mut s: Session, host_root: str, handle: HostHa
         s.vm.host_ids.insert(handle_key(handle), obj_ref.index)
     }
     if matched == 0 {
-        return .Err(run_diag(prog.module_name, 1u32, .InvalidSource, "VB2134", "the program has no document/form module for host root '$host_root'"))
+        let has_empty_doc = for mi in prog.modules {
+            if mi.is_empty_document && ascii_eq_ignore_case(mi.name, host_root) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_empty_doc {
+            return .Err(run_diag(prog.module_name, 1u32, .InvalidSource, "VB2134", "the program has no document/form module for host root '$host_root'"))
+        }
+        let key = ascii_lower(host_root)
+        if s.empty_doc_objs.lookup(key) is .Some(old_ref) {
+            let old_idx = old_ref.index.to_u64()
+            if old_idx < s.vm.objects.len() && s.vm.objects[old_idx].is_alive && handles_same_object(s.vm.objects[old_idx].handle, handle) {
+                return .Ok(())
+            }
+            let _ = s.empty_doc_objs.remove(key)
+            s.vm.release(.Obj(old_ref))
+            while !s.vm.dying.is_empty() {
+                let _ = s.vm.settle_next(prog, s.program.linked, false)
+            }
+        }
+        if owns {
+            let obj_ref = match s.vm.host_object(handle) {
+                .Ok(r) => r,
+                .Err(fault) => return .Err(s.vm.stop_diag(prog, prog.procs.len().to_u32(), 1u32, fault)),
+            }
+            s.vm.retain(.Obj(obj_ref))
+            s.empty_doc_objs.insert(key, obj_ref)
+        }
     }
     .Ok(())
 }

@@ -1627,3 +1627,98 @@ test("Stage 2 WASM TLV: mid-run RaiseEvent/EventDone (BeforeSave Cancel + chaine
     assert.equal(live.size, 0, "all handles freed on close");
   }
 });
+
+const WORD_EMPTY_DOC_DOCM = Buffer.from(
+  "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",
+  "base64"
+);
+
+test("openOfficeHosted accepts docHandles for empty ThisDocument, frees handle once on close, and rejects unknown roots with VB2134", () => {
+  const SID = 919n;
+  const DOC_H = { sessionId: SID, objectId: 1, generation: 1 };
+  const keyOf = (h) => `${h.sessionId}:${h.objectId}:${h.generation}`;
+  const live = new Set([keyOf(DOC_H)]);
+  let releaseCount = 0;
+
+  const host = {
+    sessionId: SID,
+    roots: ["ActiveDocument", "ThisDocument", "Application", "Selection"],
+    getRoot(name) {
+      const low = name.toLowerCase();
+      if (low === "thisdocument" || low === "activedocument") {
+        return DOC_H;
+      }
+      return { err: { kind: "unknown_root", name } };
+    },
+    invoke(receiver, member) {
+      if (receiver.objectId === 1 && member.toLowerCase() === "name") {
+        return { kind: "string", value: "EmptyDoc.docm" };
+      }
+      return { err: { kind: "unknown_member", name: member } };
+    },
+    releaseHandle(h) {
+      const k = keyOf(h);
+      assert.equal(live.has(k), true, `double-released handle ${k}`);
+      live.delete(k);
+      releaseCount += 1;
+    },
+  };
+
+  // Unknown root still fails with VB2134.
+  const bad = vb.openOfficeHosted(WORD_EMPTY_DOC_DOCM, host, {
+    typelibs: TYPELIB.WORD,
+    sessionId: SID,
+    docHandles: { NoSuchModule: DOC_H },
+  });
+  assert.equal(bad.status, STATUS.INVALID);
+  assert.match(bad.diagnostics, /VB2134/);
+
+  // Empty ThisDocument accepts docHandles cleanly.
+  const opened = vb.openOfficeHosted(WORD_EMPTY_DOC_DOCM, host, {
+    typelibs: TYPELIB.WORD,
+    sessionId: SID,
+    docHandles: { ThisDocument: DOC_H },
+  });
+  assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+  const sess = opened.session;
+
+  assert.equal(sess.hasListener(DOC_H, "Open"), false);
+  const res = sess.call("Mod1.CheckDoc");
+  assert.equal(res.status, STATUS.OK, res.diagnostics);
+  assert.equal(res.output, "EmptyDoc.docm|True\n");
+  assert.equal(releaseCount, 0, "pinned empty ThisDocument handle stays live while session is open");
+
+  assert.equal(sess.close(), true);
+  assert.equal(releaseCount, 1, "empty ThisDocument handle freed exactly once on close");
+  assert.equal(live.size, 0, "zero handles leaked after close");
+});

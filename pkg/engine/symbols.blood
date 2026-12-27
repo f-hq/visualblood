@@ -304,6 +304,19 @@ fn Compiler.const_value(c: Compiler, m: Module, id: u32) -> Result<VbaValue, Con
         .Paren { inner } => c.const_value(m, inner),
         .Name { name } => c.named_const(ascii_lower(name)) ?? .Err(.NotConstant),
         .Member { object, name, args } => {
+            if args.len() == 1 && name == "Evaluate" && m.exprs[args[0].to_u64()].kind is .StrLit { val: bracket_name } {
+                if m.exprs[object.to_u64()].kind is .Name { name: owner } {
+                    if c.find_enum(owner) is .Some(eid) {
+                        if c.enums[eid.to_u64()].members.lookup(ascii_lower(bracket_name)) is .Some(val) {
+                            return .Ok(.Long(val))
+                        }
+                    } else if ascii_eq_ignore_case(owner, "application") {
+                        if c.named_const(ascii_lower(bracket_name)) is .Some(res) {
+                            return res
+                        }
+                    }
+                }
+            }
             if args.is_empty() {
                 if m.exprs[object.to_u64()].kind is .Name { name: owner } {
                     if c.find_enum(owner) is .Some(eid) {
@@ -487,8 +500,10 @@ fn Compiler.eval_const(mut c: Compiler, m: Module, decl: ConstDecl) -> VbaValue 
 }
 
 /// Evaluates a module-level constant after the ones it names, in whatever module and
-/// order they stand.
-priv fn Compiler.resolve_const(mut c: Compiler, modules: [Module], index: u32, depth: u32) {
+/// order they stand. When `defer_unresolved` is true, constants that are not yet resolvable
+/// (for example because they refer to an Enum member declared later in Pass 2) are left
+/// `.Unseen` without reporting an error so a second pass after Enum registration can finish them.
+priv fn Compiler.resolve_const(mut c: Compiler, modules: [Module], index: u32, depth: u32, defer_unresolved: bool) {
     let i = index.to_u64()
     if c.consts[i].state == .Done {
         return
@@ -506,13 +521,19 @@ priv fn Compiler.resolve_const(mut c: Compiler, modules: [Module], index: u32, d
     let used: Vec<u32> = []
     c.collect_consts(m, decl.value, mut used)
     for other in used {
-        c.resolve_const(modules, other, depth + 1u32)
+        c.resolve_const(modules, other, depth + 1u32, defer_unresolved)
     }
     if c.consts[i].state == .Done {
         // A cycle has already been reported.
         return
     }
     c.select_module(module)
+    if defer_unresolved {
+        if c.const_value(m, decl.value) is .Err(.NotConstant) {
+            c.consts[i].state = .Unseen
+            return
+        }
+    }
     c.consts[i].value = c.eval_const(m, decl)
     c.consts[i].state = .Done
 }
@@ -974,7 +995,7 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
     }
     c.publish()
     for index in 0..c.consts.len() {
-        c.resolve_const(modules, index.to_u32(), 0u32)
+        c.resolve_const(modules, index.to_u32(), 0u32, true)
     }
     // Register Enum declarations and their members as Long constants.
     for i in 0..modules.len {
@@ -1015,26 +1036,26 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
                     continue
                 }
                 c.enums[eid.to_u64()].members.insert(mkey.clone(), val)
-                let is_hidden = !mem.name.is_empty() && mem.name.byte(0) == 0x5Fu8
-                if !is_hidden {
-                    let existing_enum_mem = match c.scopes[i].names.lookup(mkey) {
-                        .Some(sid) => c.symbols[sid.to_u64()].is_enum_member,
-                        .None => false,
-                    }
-                    if !existing_enum_mem {
-                        let cidx = c.consts.len().to_u32()
-                        c.consts.push(ConstSlot { module: i.to_u32(), decl: 0, state: .Done, value: .Long(val) })
-                        let before = c.symbols.len()
-                        c.add_symbol(mem.name, en.is_public, .Const { index: cidx }, "VB2104", "declaration of enum member", mem.span)
-                        if c.symbols.len() > before {
-                            c.symbols[before].is_enum_member = true
-                        }
+                let existing_enum_mem = match c.scopes[i].names.lookup(mkey) {
+                    .Some(sid) => c.symbols[sid.to_u64()].is_enum_member,
+                    .None => false,
+                }
+                if !existing_enum_mem {
+                    let cidx = c.consts.len().to_u32()
+                    c.consts.push(ConstSlot { module: i.to_u32(), decl: 0, state: .Done, value: .Long(val) })
+                    let before = c.symbols.len()
+                    c.add_symbol(mem.name, en.is_public, .Const { index: cidx }, "VB2104", "declaration of enum member", mem.span)
+                    if c.symbols.len() > before {
+                        c.symbols[before].is_enum_member = true
                     }
                 }
             }
         }
     }
     c.publish()
+    for index in 0..c.consts.len() {
+        c.resolve_const(modules, index.to_u32(), 0u32, false)
+    }
     // Register UDT names first so nested UDT fields resolve regardless of declaration order.
     for i in 0..modules.len {
         c.select_module(i.to_u32())

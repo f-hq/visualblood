@@ -499,3 +499,95 @@ test "r1+r2: regressions for Decimal/DateAdd/FormatNumber/FileCopy/Get-2D/Random
     }
     let _ = wsess.close()
 }
+
+test "stage2: Write # and Input # round-trip CVErr as #ERROR n#" {
+    let src = std.text.join([
+        "Option Explicit",
+        "Sub Main()",
+        "  Open \"C:\\errs.csv\" For Output As #1",
+        "  Write #1, CVErr(5), CVErr(2042), True, Null",
+        "  Close #1",
+        "  Dim raw As String",
+        "  Open \"C:\\errs.csv\" For Input As #1",
+        "  Line Input #1, raw",
+        "  Close #1",
+        "  Dim a As Variant, b As Variant, c As Variant, d As Variant",
+        "  Open \"C:\\errs.csv\" For Input As #1",
+        "  Input #1, a, b, c, d",
+        "  Close #1",
+        "  Debug.Print raw",
+        "  Debug.Print IsError(a) & \",\" & CStr(a) & \",\" & IsError(b) & \",\" & CStr(b) & \",\" & c & \",\" & IsNull(d)",
+        "End Sub",
+    ], "\n")
+    let (out, fs_after) = run_fs_macro(src, MemoryFileSystem.new())
+    assert fs_after.open_count == 0
+    match out {
+        .Completed { output, .. } => {
+            assert output == "#ERROR 5#,#ERROR 2042#,#TRUE#,#NULL#\nTrue,Error 5,True,Error 2042,True,True\n"
+        },
+        .Failed { .. } => assert false,
+    }
+}
+
+test "stage2: attach_host_object accepts empty document module with exact-once release and keeps VB2134 for unknown roots" {
+    let empty_doc = "Attribute VB_Name = \"ThisDocument\"\nAttribute VB_PredeclaredId = True\n"
+    let mod_src = "Option Explicit\nPublic Sub Check()\n  Debug.Print (ThisDocument Is ActiveDocument)\nEnd Sub\n"
+    let mods = [
+        engine.ModuleSource { label: "Mod1.bas", kind: .Standard, bytes: std.bytes.of_str(mod_src) },
+        engine.ModuleSource { label: "ThisDocument", kind: .Class, bytes: std.bytes.of_str(empty_doc), is_document: true, is_empty_document: true, host_type: "Word.Document" },
+    ]
+    let prof = engine.Profile { type_libraries: word_type_libraries(), ..engine.Profile.default() }
+    let .Ok(vp) = engine.compile_project_for_host(mods, ["ThisDocument", "ActiveDocument"], prof, engine.Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(sess) = engine.Session.open_hosted(move vp, engine.Limits.default(), ["ThisDocument", "ActiveDocument"]) else {
+        assert false
+        return
+    }
+    let h1 = engine.HostHandle { session_id: 7, object_id: 1u32, generation: 1u32 }
+    let h2 = engine.HostHandle { session_id: 7, object_id: 2u32, generation: 1u32 }
+    // Unknown root still fails with VB2134.
+    match sess.attach_host_object("UnknownRoot", h1, true) {
+        .Err(diag) => assert diag.code == "VB2134",
+        .Ok(()) => assert false,
+    }
+    // Empty ThisDocument accepts handle; idempotent reattach is a no-op.
+    assert sess.attach_host_object("ThisDocument", h1, true).is_ok()
+    assert sess.attach_host_object("ThisDocument", h1, true).is_ok()
+    assert sess.take_freed_host_handles().is_empty()
+    // Replacing with h2 queues h1 for release once.
+    assert sess.attach_host_object("ThisDocument", h2, true).is_ok()
+    let replaced = sess.take_freed_host_handles()
+    assert replaced.len() == 1 && replaced[0].object_id == 1u32
+    // Calling Check resolves ThisDocument and ActiveDocument to the same pinned handle without releasing h2.
+    assert sess.begin_host_call("Mod1.Check", []).is_ok()
+    let freed_during: u64 = 0
+    let out_text = ""
+    loop {
+        match sess.step_host_call() {
+            .Request { request, freed } => {
+                freed_during = freed_during + freed.len()
+                match request {
+                    .Root { .. } => sess.supply_host_reply(.Ok(.Obj(h2))),
+                    _ => assert false,
+                }
+            },
+            .Finished { outcome, freed, .. } => {
+                freed_during = freed_during + freed.len()
+                match outcome {
+                    .Completed { output, .. } => out_text = output,
+                    .Failed { .. } => assert false,
+                }
+                break
+            },
+            _ => assert false,
+        }
+    }
+    assert out_text == "True\n"
+    assert freed_during == 0
+    // Terminate releases h2 exactly once.
+    let (final_handles, _) = sess.terminate()
+    assert final_handles.len() == 1 && final_handles[0].object_id == 2u32
+    let _ = sess.close()
+}
