@@ -1506,4 +1506,117 @@ test("Stage 2 WASM TLV: mid-run RaiseEvent/EventDone (BeforeSave Cancel + chaine
     assert.equal(opened.session.close(), true);
     assert.equal(openHandles.size, 0, "open FsHandle drained on Shell policy stop");
   }
+
+  // Mid-run RaiseEvent error + refused-RaiseEvent handle release guarantees.
+  {
+    const SID = 2004n;
+    const APP_H = { sessionId: SID, objectId: 1, generation: 1 };
+    const DOC_H = { sessionId: SID, objectId: 2, generation: 1 };
+    const EXTRA_H = { sessionId: SID, objectId: 9, generation: 1 };
+    const keyOf = (h) => `${h.sessionId}:${h.objectId}:${h.generation}`;
+
+    const src = [
+      "Option Explicit",
+      "Public WithEvents App As Word.Application",
+      "Private Sub App_DocumentBeforeSave(ByVal Doc As Word.Document, ByRef SaveAsUI As Boolean, ByRef Cancel As Boolean)",
+      "  Err.Raise 1234, , \"boom in handler\"",
+      "End Sub",
+      "Public Sub RunWithOuterOnError()",
+      "  On Error GoTo OuterCaught",
+      "  Set App = Application",
+      "  ActiveDocument.Save",
+      "  Debug.Print \"after-save\"",
+      "  Exit Sub",
+      "OuterCaught:",
+      "  Debug.Print \"outer-caught\"",
+      "End Sub",
+      "Public Sub Ping()",
+      "  Debug.Print \"pong\"",
+      "End Sub",
+    ].join("\n");
+
+    const live = new Set();
+    let mode = "unhandled";
+    let sawEventDone = false;
+    const host = {
+      sessionId: SID,
+      roots: ["Application", "ActiveDocument", "ThisDocument"],
+      getRoot(name) {
+        const l = name.toLowerCase();
+        if (l === "application") { live.add(keyOf(APP_H)); return APP_H; }
+        if (l === "activedocument" || l === "thisdocument") { live.add(keyOf(DOC_H)); return DOC_H; }
+        return { err: { kind: "unknown_root", name } };
+      },
+      invoke(_recv, member) {
+        if (member.toLowerCase() === "save") {
+          live.add(keyOf(EXTRA_H));
+          if (mode === "unhandled") {
+            return {
+              raise: {
+                source: APP_H,
+                eventName: "DocumentBeforeSave",
+                args: [
+                  { kind: "object", handle: EXTRA_H },
+                  { kind: "bool", value: false },
+                  { kind: "bool", value: false },
+                ],
+              },
+            };
+          }
+          // Too few required arguments (1 instead of 3) -> refused with VBA Err 449; EXTRA_H must still be released!
+          return {
+            raise: {
+              source: APP_H,
+              eventName: "DocumentBeforeSave",
+              args: [
+                { kind: "object", handle: EXTRA_H },
+              ],
+            },
+          };
+        }
+        return { err: { kind: "unknown_member", name: member } };
+      },
+      onEventDone() {
+        sawEventDone = true;
+        return { ok: { kind: "empty" } };
+      },
+      releaseHandle(h) {
+        live.delete(keyOf(h));
+      },
+    };
+
+    const opened = vb.openProjectHosted(
+      [{ name: "ThisDocument", kind: "document", hostType: "Word.Document", source: src }],
+      host,
+      { typelibs: TYPELIB.WORD, sessionId: SID, docHandles: { ThisDocument: DOC_H } },
+    );
+    assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+
+    // 1. Unhandled VBA error in mid-run handler -> Finished (STATUS_VBA_ERROR, ended=false), never EventDone, never OuterCaught.
+    mode = "unhandled";
+    const r1 = opened.session.call("ThisDocument.RunWithOuterOnError");
+    assert.equal(r1.status, STATUS.VBA_ERROR);
+    assert.equal(r1.vbaErrorNumber, 1234);
+    assert.equal(r1.ended, false);
+    assert.equal(r1.output, "");
+    assert.equal(sawEventDone, false);
+    assert.equal(live.has(keyOf(EXTRA_H)), false, "EXTRA_H freed on unhandled handler error");
+
+    // Session stays alive and callable after handler VBA error.
+    const rPing = opened.session.call("ThisDocument.Ping");
+    assert.equal(rPing.status, STATUS.OK, rPing.diagnostics);
+    assert.equal(rPing.output, "pong\n");
+
+    // 2. Refused RaiseEvent (Err 449 missing required args) still returns EXTRA_H in Finished.freed!
+    mode = "refused_arity";
+    const r2 = opened.session.call("ThisDocument.RunWithOuterOnError");
+    assert.equal(r2.status, STATUS.VBA_ERROR);
+    assert.equal(r2.vbaErrorNumber, 449);
+    assert.equal(r2.ended, false);
+    assert.equal(sawEventDone, false);
+    assert.equal(live.has(keyOf(EXTRA_H)), false, "EXTRA_H freed on refused RaiseEvent");
+
+    assert.equal(opened.session.close(), true);
+    assert.equal(live.size, 0, "all handles freed on close");
+  }
 });

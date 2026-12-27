@@ -778,6 +778,21 @@ priv fn append_handles(mut dst: Vec<engine.HostHandle>, src: [engine.HostHandle]
     }
 }
 
+priv fn append_unique_handles(mut dst: Vec<engine.HostHandle>, src: [engine.HostHandle]) {
+    for h in src {
+        let seen = for cur in dst {
+            if cur == h {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            dst.push(h)
+        }
+    }
+}
+
 priv fn append_fs_handles(mut dst: Vec<engine.FsHandle>, src: [engine.FsHandle]) {
     for h in src {
         dst.push(h)
@@ -1237,6 +1252,20 @@ priv fn step_running_session(
                 advance_active(mut live, [], [])
             },
             .Ok(.RaiseEvent { source, event_name, args }) => {
+                if paused == .AttachDocs {
+                    let seen: Vec<engine.HostHandle> = []
+                    for a in args {
+                        collect_host_handles(a, mut seen)
+                    }
+                    return fail_step_and_terminate(
+                        mut live,
+                        "VB4003",
+                        .UnsupportedFeature,
+                        "unexpected RaiseEvent (0x02) while attaching document roots",
+                        move seen,
+                        [],
+                    )
+                }
                 let orig_args = args.clone()
                 match live.session.supply_host_raise(source, event_name, move args) {
                     .Ok(0) => {
@@ -1252,10 +1281,23 @@ priv fn step_running_session(
                     },
                     .Ok(_) => advance_active(mut live, [], []),
                     .Err(outcome) => {
-                        let (term_freed, term_fs) = live.session.terminate()
+                        let arg_handles: Vec<engine.HostHandle> = []
+                        for a in orig_args {
+                            collect_host_handles(a, mut arg_handles)
+                        }
+                        let ended = match outcome {
+                            .Failed { diagnostics, .. } => diagnostics.is_empty() || diagnostics[0].kind != .VbaError,
+                            _ => false,
+                        }
+                        let (freed, fs_freed) = if ended {
+                            live.session.terminate()
+                        } else {
+                            (live.session.take_freed_host_handles(), live.session.take_freed_fs_handles())
+                        }
+                        append_unique_handles(mut freed, arg_handles.view_of())
                         live.active = .None
                         live.paused = .None
-                        encode_step_finished(outcome, term_freed.view_of(), term_fs.view_of(), true, [])
+                        encode_step_finished(outcome, freed.view_of(), fs_freed.view_of(), ended, [])
                     },
                 }
             },
