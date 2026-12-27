@@ -9,18 +9,22 @@ pub struct HostSession<H> {
 
 /// What a caller handles next while driving a hosted session step by step.
 pub enum HostStep {
-    /// The VM paused to ask the host for a root or member call. Answer with `supply_host_reply`.
+    /// The VM paused to ask the host for a root or member call. Answer with `supply_host_reply` or `supply_host_raise`.
     Request { request: HostRequest, freed: Vec<HostHandle> },
+    /// A mid-run host event raised via `supply_host_raise` finished; the outer host request is still open.
+    EventDone { args: Vec<HostValue>, handlers_run: u64, freed: Vec<HostHandle> },
     /// The call finished or failed. Release `freed`; when `ended` is true, no more VBA code runs.
     Finished { outcome: RunOutcome, freed: Vec<HostHandle>, ended: bool },
 }
 
 /// What a caller handles next while driving a session with an attached `FileSystem`.
 pub enum IoStep {
-    /// The VM paused to ask the Office host for a root or member call. Answer with `supply_host_reply`.
+    /// The VM paused to ask the Office host for a root or member call. Answer with `supply_host_reply` or `supply_host_raise`.
     HostRequest { request: HostRequest, freed: Vec<HostHandle> },
     /// The VM paused to ask the `FileSystem` host for a file operation. Answer with `supply_file_reply`.
     FileRequest { request: FileRequest, freed: Vec<HostHandle> },
+    /// A mid-run host event raised via `supply_host_raise` finished; the outer host request is still open.
+    EventDone { args: Vec<HostValue>, handlers_run: u64, freed: Vec<HostHandle> },
     /// The call finished or failed. Release `freed`; when `ended` is true, no more VBA code runs.
     Finished { outcome: RunOutcome, freed: Vec<HostHandle>, ended: bool },
 }
@@ -61,14 +65,14 @@ pub fn Session.begin_host_call(mut s: Session, entry: str, move args: Vec<VbaVal
     s.begin(entry, move args)
 }
 
-/// Advances a hosted call until the next host request or completion.
+/// Advances a hosted call until the next host request, mid-run event completion, or completion.
 pub fn Session.step_host_call(mut s: Session) -> HostStep {
     match s.step_io_call() {
         .HostRequest { request, freed } => .Request { request: move request, freed: move freed },
+        .EventDone { args, handlers_run, freed } => .EventDone { args: move args, handlers_run, freed: move freed },
         .FileRequest { freed, .. } => {
             let outcome = project_failure(s.program.program, .PolicyStop, .Run, "VB4001", "file/OS access is denied by sandbox")
-            s.has_ended = true
-            let rest = s.vm.drain_handles()
+            let (rest, _) = s.terminate()
             for h in rest {
                 freed.push(h)
             }
@@ -78,7 +82,7 @@ pub fn Session.step_host_call(mut s: Session) -> HostStep {
     }
 }
 
-/// Advances a session until the next host request, `FileSystem` request, or completion.
+/// Advances a session until the next host request, `FileSystem` request, mid-run event completion, or completion.
 pub fn Session.step_io_call(mut s: Session) -> IoStep {
     let none: Vec<LentText> = []
     let progress = vm_advance(mut s.vm, s.program, mut none)
@@ -88,8 +92,12 @@ pub fn Session.step_io_call(mut s: Session) -> IoStep {
             match std.mem.take(mut s.vm.host_request) {
                 .Some(request) => .HostRequest { request: move request, freed: move freed },
                 .None => {
-                    s.vm.host_reply = .Some(.Ok(.Empty))
-                    .HostRequest { request: .Root { name: "" }, freed: move freed }
+                    let outcome = project_failure(s.program.program, .InternalDefect, .Run, "VB5906", "VM paused without a pending host request")
+                    let (rest, _) = s.terminate()
+                    for h in rest {
+                        freed.push(h)
+                    }
+                    .Finished { outcome: move outcome, freed: move freed, ended: true }
                 },
             }
         },
@@ -97,18 +105,26 @@ pub fn Session.step_io_call(mut s: Session) -> IoStep {
             match std.mem.take(mut s.vm.files.request) {
                 .Some(request) => .FileRequest { request: move request, freed: move freed },
                 .None => {
-                    s.vm.files.reply = .Some(.Err(.PermissionDenied))
-                    .FileRequest { request: .Metadata { path: "" }, freed: move freed }
+                    let outcome = project_failure(s.program.program, .InternalDefect, .Run, "VB5906", "VM paused without a pending file request")
+                    let (rest, _) = s.terminate()
+                    for h in rest {
+                        freed.push(h)
+                    }
+                    .Finished { outcome: move outcome, freed: move freed, ended: true }
                 },
             }
         },
+        .Ok(.EventDone { args, handlers_run }) => .EventDone { args: move args, handlers_run, freed: move freed },
         .Ok(.Done { result }) => .Finished { outcome: s.finish(.Ok(result.clone())), freed: move freed, ended: s.has_ended },
         .Err(diag) => {
             let outcome = s.finish(.Err(diag.clone()))
             if s.has_ended {
-                let rest = s.vm.drain_handles()
+                let (rest, fs_rest) = s.terminate()
                 for h in rest {
                     freed.push(h)
+                }
+                for fh in fs_rest {
+                    s.vm.files.freed_handles.push(fh)
                 }
             }
             .Finished { outcome: move outcome, freed: move freed, ended: s.has_ended }
@@ -203,6 +219,12 @@ priv fn HostSession.drive_host_loop<H: Host>(mut s: HostSession<H>) -> RunOutcom
                 }
                 let reply = s.answer(move request)
                 s.session.supply_host_reply(move reply)
+            },
+            .EventDone { freed, .. } => {
+                for handle in freed {
+                    s.host.release(handle)
+                }
+                s.session.supply_host_reply(.Ok(.Empty))
             },
             .Finished { outcome, freed, .. } => {
                 for handle in freed {
@@ -315,6 +337,9 @@ pub fn FsSession.call_entry<F: FileSystem>(mut s: FsSession<F>, entry: str, move
                 let name = request_name(request)
                 s.session.supply_host_reply(.Err(.UnknownRoot { name }))
             },
+            .EventDone { .. } => {
+                s.session.supply_host_reply(.Ok(.Empty))
+            },
             .Finished { outcome, ended, .. } => {
                 let freed_fs = std.mem.take(mut s.session.vm.files.freed_handles)
                 for fh in freed_fs {
@@ -373,6 +398,12 @@ pub fn FileHostSession.call_entry<H: Host, F: FileSystem>(mut s: FileHostSession
                 }
                 let reply = dispatch_file_request(mut s.fs, move request)
                 s.inner.session.supply_file_reply(move reply)
+            },
+            .EventDone { freed, .. } => {
+                for handle in freed {
+                    s.inner.host.release(handle)
+                }
+                s.inner.session.supply_host_reply(.Ok(.Empty))
             },
             .Finished { outcome, freed, ended } => {
                 for handle in freed {

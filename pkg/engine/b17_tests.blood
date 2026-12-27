@@ -91,7 +91,9 @@ priv struct B17DocHost {
     session_id: u64,
     doc_handle: HostHandle,
     app_handle: HostHandle,
-    live: i32,
+    doc_live: bool,
+    app_live: bool,
+    double_releases: i32,
     received_same_doc: bool,
 }
 
@@ -104,11 +106,12 @@ impl Host for B17DocHost {
     }
     fn resolve_root(mut b: Self, name: str) -> Result<HostHandle, HostError> {
         let key = ascii_lower(name)
-        b.live = b.live + 1
         if key == "thisdocument" || key == "activedocument" {
+            b.doc_live = true
             return .Ok(b.doc_handle)
         }
         if key == "application" {
+            b.app_live = true
             return .Ok(b.app_handle)
         }
         .Err(.UnknownRoot { name: name.clone() })
@@ -131,7 +134,13 @@ impl Host for B17DocHost {
         .Err(.InvalidArgs { message: "named args unused" })
     }
     fn release(mut b: Self, handle: HostHandle) {
-        b.live = b.live - 1
+        if handles_same_object(handle, b.doc_handle) {
+            if !b.doc_live { b.double_releases = b.double_releases + 1 }
+            b.doc_live = false
+        } else if handles_same_object(handle, b.app_handle) {
+            if !b.app_live { b.double_releases = b.double_releases + 1 }
+            b.app_live = false
+        }
     }
 }
 
@@ -161,7 +170,7 @@ test "b17: unified document host identity and idle-session raise_event share ByR
 
     let doc_h = HostHandle { session_id: 7, object_id: 1u32, generation: 1u32 }
     let app_h = HostHandle { session_id: 7, object_id: 2u32, generation: 1u32 }
-    let host = B17DocHost { session_id: 7, doc_handle: doc_h, app_handle: app_h, live: 0, received_same_doc: false }
+    let host = B17DocHost { session_id: 7, doc_handle: doc_h, app_handle: app_h, doc_live: false, app_live: false, double_releases: 0, received_same_doc: false }
     let .Ok(hs) = Session.open_with_host(move vp, Limits.default(), move host) else {
         assert false
         return
@@ -192,6 +201,8 @@ test "b17: unified document host identity and idle-session raise_event share ByR
     }
 
     let (report, done_host) = hs.close()
-    assert done_host.live == 0
+    assert !done_host.doc_live
+    assert !done_host.app_live
+    assert done_host.double_releases == 0
     assert report.live_objects == 0
 }

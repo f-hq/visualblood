@@ -44,6 +44,8 @@ pub enum HostValue {
     Array2D { rows: u32, cols: u32, lower_row: i32, lower_col: i32, items: Vec<HostValue> },
     Nothing,
     Missing,
+    /// VBA `CVErr` / Excel cell error code (e.g. `2042` for `#N/A`, `2007` for `#DIV/0!`).
+    Error(i32),
 }
 
 /// Why a host did not do what the program asked. Only `VbaError` reaches `On Error`;
@@ -128,7 +130,7 @@ fn request_name(r: HostRequest) -> str {
 }
 
 /// One number for a handle of this session.
-priv fn handle_key(h: HostHandle) -> u64 {
+fn handle_key(h: HostHandle) -> u64 {
     (h.object_id.to_u64() << 32) | h.generation.to_u64()
 }
 
@@ -144,8 +146,18 @@ fn Vm.ask_host(mut vm: Vm, move request: HostRequest, dst: u16) -> Result<(), Fa
     .Ok(())
 }
 
+/// Records a handle to be released to the host, deduplicating identical handles.
+fn Vm.push_freed_handle(mut vm: Vm, handle: HostHandle) {
+    for existing in vm.freed_handles {
+        if handles_same_object(existing, handle) {
+            return
+        }
+    }
+    vm.freed_handles.push(handle)
+}
+
 /// Releases any handles inside a host reply that the VM cannot accept (for example,
-/// when the instruction limit triggers right after a host callback).
+/// when the instruction limit triggers right after a host callback, or conversion fails midway).
 fn Vm.release_unaccepted_reply(mut vm: Vm, reply: Result<HostValue, HostError>) {
     if reply is .Ok(val) {
         vm.release_unaccepted_value(val, 0u32)
@@ -160,11 +172,11 @@ priv fn Vm.release_unaccepted_value(mut vm: Vm, hv: HostValue, depth: u32) {
         .Obj(handle) => {
             if vm.host_ids.lookup(handle_key(handle)) is .Some(index) {
                 let i = index.to_u64()
-                if handles_same_object(vm.objects[i].handle, handle) {
+                if vm.objects[i].is_alive && handles_same_object(vm.objects[i].handle, handle) {
                     return
                 }
             }
-            vm.freed_handles.push(handle)
+            vm.push_freed_handle(handle)
         },
         .Array(items) | .Array2D { items, .. } => {
             for item in items {
@@ -175,14 +187,39 @@ priv fn Vm.release_unaccepted_value(mut vm: Vm, hv: HostValue, depth: u32) {
     }
 }
 
+/// Frees any newly created `.Host` objects that still have `refcount == 0` after a failed
+/// reply/event-arg conversion, then releases any remaining unimported handles in `hv`.
+fn Vm.rollback_failed_host_value(mut vm: Vm, hv: HostValue) {
+    for i in 0..vm.objects.len() {
+        if vm.objects[i].is_alive && vm.objects[i].kind == .Host && vm.objects[i].refs == 0u32 {
+            vm.free_object(i)
+        }
+    }
+    vm.release_unaccepted_value(hv, 0u32)
+}
+
 /// Finishes the instruction that left the request.
 fn Vm.accept_reply(mut vm: Vm, reply: Result<HostValue, HostError>) -> Result<(), Fault> {
     let at = vm.frames[vm.top].bases.vars + vm.host_dst.to_u64()
     let v = match reply {
-        .Ok(val) => vm.host_to_vba_value(val, 0u32)?,
+        .Ok(val) => match vm.host_to_vba_value(val, 0u32) {
+            .Ok(converted) => move converted,
+            .Err(fault) => {
+                vm.rollback_failed_host_value(val)
+                return .Err(move fault)
+            },
+        },
         .Err(e) => return .Err(host_fault(e)),
     }
-    vm.store_var(at, move v)
+    if vm.store_var(at, move v) is .Err(fault) {
+        for i in 0..vm.objects.len() {
+            if vm.objects[i].is_alive && vm.objects[i].kind == .Host && vm.objects[i].refs == 0u32 {
+                vm.free_object(i)
+            }
+        }
+        return .Err(move fault)
+    }
+    .Ok(())
 }
 
 priv const MAX_HOST_ARRAY_DEPTH: u32 = 16u32
@@ -199,11 +236,15 @@ fn Vm.host_to_vba_value(mut vm: Vm, hv: HostValue, depth: u32) -> Result<VbaValu
         .Integer(n) => .Ok(.Integer(n)),
         .Long(n) => .Ok(.Long(n)),
         .Currency(raw) => .Ok(.Currency(raw)),
-        .Date(d) => .Ok(.Date(d)),
+        .Date(d) => match checked_date_serial(d) {
+            .Ok(valid) => .Ok(.Date(valid)),
+            .Err(e) => .Err(vba_fault(e)),
+        },
         .Double(x) => .Ok(.Double(x)),
         .Str(s) => .Ok(.Str(s.clone())),
         .Nothing => .Ok(.Obj(NOTHING)),
         .Missing => .Ok(MISSING.clone()),
+        .Error(code) => .Ok(.ErrVal(code)),
         .Obj(handle) => .Ok(.Obj(vm.host_object(handle)?)),
         .Array(items) => {
             let count = items.len()
@@ -219,6 +260,14 @@ fn Vm.host_to_vba_value(mut vm: Vm, hv: HostValue, depth: u32) -> Result<VbaValu
             .Ok(.Arr(VbaArray.from_values(.Variant, move elems)))
         },
         .Array2D { rows, cols, lower_row, lower_col, items } => {
+            if rows == 0u32 || cols == 0u32 {
+                return .Err(host_stop(.UnsupportedFeature, "VB4003", "host 2D array dimensions must be non-zero"))
+            }
+            let r_end = lower_row.to_i64() + rows.to_i64() - 1
+            let c_end = lower_col.to_i64() + cols.to_i64() - 1
+            if !fits_long(r_end) || !fits_long(c_end) {
+                return .Err(host_stop(.UnsupportedFeature, "VB4003", "host 2D array bounds overflow 32-bit Long"))
+            }
             let expected = rows.to_u64() * cols.to_u64()
             if expected != items.len() {
                 return .Err(host_stop(.UnsupportedFeature, "VB4003", "host 2D array element count does not match dimensions"))
@@ -241,7 +290,7 @@ fn Vm.host_to_vba_value(mut vm: Vm, hv: HostValue, depth: u32) -> Result<VbaValu
 fn Vm.host_object(mut vm: Vm, handle: HostHandle) -> Result<ObjRef, Fault> {
     if vm.host_ids.lookup(handle_key(handle)) is .Some(index) {
         let i = index.to_u64()
-        if handles_same_object(vm.objects[i].handle, handle) {
+        if vm.objects[i].is_alive && handles_same_object(vm.objects[i].handle, handle) {
             return .Ok(ObjRef { index, generation: vm.objects[i].generation })
         }
     }
@@ -321,7 +370,10 @@ priv fn Vm.host_value_depth(vm: Vm, v: VbaValue, depth: u32) -> Result<HostValue
         .Long(n) => .Ok(.Long(n)),
         .Currency(raw) => .Ok(.Currency(raw)),
         .Decimal(dec) => .Ok(.Double(dec.view().to_f64())),
-        .Date(d) => .Ok(.Date(d)),
+        .Date(d) => match checked_date_serial(d) {
+            .Ok(valid) => .Ok(.Date(valid)),
+            .Err(e) => .Err(vba_fault(e)),
+        },
         .Double(x) => .Ok(.Double(x)),
         .Single(x) => .Ok(.Double(x.to_f64())),
         .Arr(a) => {
@@ -359,7 +411,7 @@ priv fn Vm.host_value_depth(vm: Vm, v: VbaValue, depth: u32) -> Result<HostValue
         },
         .Str(s) => .Ok(.Str(s.clone())),
         .ErrVal(code) if code == MISSING_CODE => .Ok(.Missing),
-        .ErrVal(_) => .Err(host_stop(.UnsupportedFeature, "VB4003", "an error value cannot go to a host object")),
+        .ErrVal(code) => .Ok(.Error(code)),
         .Obj(r) => {
             if r.is_nothing() {
                 return .Ok(.Nothing)
@@ -373,16 +425,26 @@ priv fn Vm.host_value_depth(vm: Vm, v: VbaValue, depth: u32) -> Result<HostValue
     }
 }
 
-/// Takes every handle that the program still holds. No VBA code may run after this.
+/// Takes every handle that the program still holds (including pending unaccepted replies).
+/// No VBA code may run after this.
 fn Vm.drain_handles(mut vm: Vm) -> Vec<HostHandle> {
-    let left = std.mem.take(mut vm.freed_handles)
+    if std.mem.take(mut vm.host_reply) is .Some(pending) {
+        vm.release_unaccepted_reply(pending)
+    }
+    let paused = std.mem.take(mut vm.paused_host_calls)
+    for p in paused {
+        let idx = p.cell_ref.index.to_u64()
+        if idx < vm.objects.len() && vm.objects[idx].is_alive {
+            vm.free_object(idx)
+        }
+    }
     for i in 0..vm.objects.len() {
         if vm.objects[i].is_alive && (vm.objects[i].kind == .Host || (vm.objects[i].has_host && vm.objects[i].owns_handle)) {
             vm.objects[i].is_alive = false
             vm.objects[i].owns_handle = false
-            left.push(vm.objects[i].handle)
+            vm.push_freed_handle(vm.objects[i].handle)
         }
     }
     vm.host_ids = Map.new()
-    left
+    std.mem.take(mut vm.freed_handles)
 }

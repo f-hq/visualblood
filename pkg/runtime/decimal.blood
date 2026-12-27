@@ -34,15 +34,15 @@ priv fn u96_mul10(lo: u64, hi: u32) -> Option<(u64, u32)> {
     .Some(((w0 & 0xFFFFFFFFu64) | ((w1 & 0xFFFFFFFFu64) << 32), w2.to_u32()))
 }
 
-/// Adds a small digit (0..9) to a 96-bit unsigned magnitude. Returns `.None` on overflow.
+/// Adds a small digit (0..9) to a 96-bit unsigned magnitude without trapping on u64 overflow.
 priv fn u96_add_digit(lo: u64, hi: u32, digit: u64) -> Option<(u64, u32)> {
-    let new_lo = lo + digit
-    let carry: u64 = if new_lo < lo { 1u64 } else { 0u64 }
-    let new_hi = hi.to_u64() + carry
-    if new_hi > 0xFFFFFFFFu64 {
+    let w0 = (lo & 0xFFFFFFFFu64) + digit
+    let w1 = (lo >> 32) + (w0 >> 32)
+    let w2 = hi.to_u64() + (w1 >> 32)
+    if w2 > 0xFFFFFFFFu64 {
         return .None
     }
-    .Some((new_lo, new_hi.to_u32()))
+    .Some(((w0 & 0xFFFFFFFFu64) | ((w1 & 0xFFFFFFFFu64) << 32), w2.to_u32()))
 }
 
 /// Divides a 96-bit unsigned magnitude `(lo, hi)` by 10, returning `(lo, hi, rem)`.
@@ -58,23 +58,31 @@ priv fn u96_div10(lo: u64, hi: u32) -> (u64, u32, u32) {
     ((q1 << 32) | q0, q2.to_u32(), r0.to_u32())
 }
 
-/// Adds two 96-bit unsigned magnitudes. Returns `.None` on overflow.
+/// Adds two 96-bit unsigned magnitudes without trapping on u64 overflow.
 priv fn u96_add(a_lo: u64, a_hi: u32, b_lo: u64, b_hi: u32) -> Option<(u64, u32)> {
-    let lo = a_lo + b_lo
-    let carry: u64 = if lo < a_lo { 1u64 } else { 0u64 }
-    let hi = a_hi.to_u64() + b_hi.to_u64() + carry
-    if hi > 0xFFFFFFFFu64 {
+    let w0 = (a_lo & 0xFFFFFFFFu64) + (b_lo & 0xFFFFFFFFu64)
+    let w1 = (a_lo >> 32) + (b_lo >> 32) + (w0 >> 32)
+    let w2 = a_hi.to_u64() + b_hi.to_u64() + (w1 >> 32)
+    if w2 > 0xFFFFFFFFu64 {
         return .None
     }
-    .Some((lo, hi.to_u32()))
+    .Some(((w0 & 0xFFFFFFFFu64) | ((w1 & 0xFFFFFFFFu64) << 32), w2.to_u32()))
 }
 
-/// Subtracts `b` from `a` assuming `a >= b`.
+/// Subtracts `b` from `a` assuming `a >= b`, without trapping on u64 underflow.
 priv fn u96_sub(a_lo: u64, a_hi: u32, b_lo: u64, b_hi: u32) -> (u64, u32) {
-    let borrow: u64 = if a_lo < b_lo { 1u64 } else { 0u64 }
-    let lo = a_lo - b_lo
-    let hi = (a_hi.to_u64() - b_hi.to_u64() - borrow).to_u32()
-    (lo, hi)
+    let a0 = (a_lo & 0xFFFFFFFFu64).to_i64()
+    let b0 = (b_lo & 0xFFFFFFFFu64).to_i64()
+    let d0 = a0 - b0
+    let borrow0: i64 = if d0 < 0 { 1 } else { 0 }
+    let r0 = (if d0 < 0 { d0 + 4_294_967_296 } else { d0 }).to_u64()
+    let a1 = (a_lo >> 32).to_i64()
+    let b1 = (b_lo >> 32).to_i64()
+    let d1 = a1 - b1 - borrow0
+    let borrow1: i64 = if d1 < 0 { 1 } else { 0 }
+    let r1 = (if d1 < 0 { d1 + 4_294_967_296 } else { d1 }).to_u64()
+    let r2 = (a_hi.to_i64() - b_hi.to_i64() - borrow1).to_u32()
+    (r0 | (r1 << 32), r2)
 }
 
 /// Compares two 96-bit unsigned magnitudes: `-1`, `0`, or `1`.

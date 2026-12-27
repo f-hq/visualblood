@@ -28,19 +28,31 @@ pub struct MemoryFileSystem {
     priv handles: Vec<MemOpenHandle>,
     priv denied_prefixes: Vec<str>,
     priv next_gen: u32,
+    pub max_total_bytes: u64,
+    pub max_nodes: u64,
+    pub total_bytes: u64,
     pub open_count: u64,
     pub total_opened: u64,
     pub total_closed: u64,
 }
 
 priv fn MemoryFileSystem.put_node(mut fs: MemoryFileSystem, move key: str, move node: MemNode) {
-    if fs.nodes.lookup(key).is_none() {
-        fs.keys.push(key.clone())
+    let added = node.data.len()
+    let prev = match fs.nodes.lookup(key) {
+        .Some(old) => old.data.len(),
+        .None => {
+            fs.keys.push(key.clone())
+            0
+        },
     }
+    fs.total_bytes = fs.total_bytes + added - prev
     fs.nodes.insert(move key, move node)
 }
 
 priv fn MemoryFileSystem.del_node(mut fs: MemoryFileSystem, key: str) {
+    if fs.nodes.lookup(key) is .Some(old) {
+        fs.total_bytes = fs.total_bytes - old.data.len()
+    }
     let _ = fs.nodes.remove(key)
     let next: Vec<str> = Vec.with_capacity(fs.keys.len())
     for k in fs.keys {
@@ -51,21 +63,24 @@ priv fn MemoryFileSystem.del_node(mut fs: MemoryFileSystem, key: str) {
     fs.keys = move next
 }
 
+/// UTF-8-safe ASCII case folding + slash normalization (preserves multi-byte UTF-8 sequences verbatim).
 priv fn fs_lower(s: str) -> str {
-    let out = ""
+    let bytes: Vec<u8> = Vec.with_capacity(s.len())
     for i in 0..s.len() {
         let b = s.byte(i)
         if b >= 0x41u8 && b <= 0x5Au8 {
-            out.push_byte(b + 32u8)
+            bytes.push(b + 32u8)
         } else if b == 0x2Fu8 {
-            out.push_byte(0x5Cu8)
-        } else if b < 0x80u8 {
-            out.push_byte(b)
+            bytes.push(0x5Cu8)
         } else {
-            out.push(s[i..i + 1])
+            bytes.push(b)
         }
     }
-    out
+    let decoded: Option<str> = try std.text.from_utf8(bytes)
+    match decoded {
+        .Some(out) => move out,
+        .None => s.clone(),
+    }
 }
 
 priv fn trim_trailing_slash(norm: str) -> str {
@@ -124,6 +139,9 @@ pub fn MemoryFileSystem.new() -> MemoryFileSystem {
         handles: [],
         denied_prefixes: [],
         next_gen: 1u32,
+        max_total_bytes: 16 * 1024 * 1024,
+        max_nodes: 4096,
+        total_bytes: 0,
         open_count: 0,
         total_opened: 0,
         total_closed: 0,
@@ -243,6 +261,9 @@ impl engine.FileSystem for MemoryFileSystem {
             }
         }
         let existing = fs.nodes.lookup(key)
+        if existing.is_none() && fs.keys.len() >= fs.max_nodes {
+            return .Err(.IoError("virtual filesystem node quota exceeded"))
+        }
         match mode {
             .Read => match existing {
                 .Some(node) if node.is_dir => return .Err(.IsDirectory),
@@ -273,13 +294,24 @@ impl engine.FileSystem for MemoryFileSystem {
         }
         let gen = fs.next_gen
         fs.next_gen = fs.next_gen + 1u32
-        let id = fs.handles.len().to_u32()
         let can_read = mode == .Read || mode == .ReadWrite || mode == .ReadWriteCreate
         let can_write = mode != .Read
-        fs.handles.push(MemOpenHandle { key: move key, generation: gen, is_open: true, can_read, can_write })
+        let slot_id = fs.handles.len().to_u32()
+        let reused = for i in 0..fs.handles.len() {
+            if !fs.handles[i].is_open {
+                fs.handles[i] = MemOpenHandle { key: key.clone(), generation: gen, is_open: true, can_read, can_write }
+                slot_id = i.to_u32()
+                break true
+            }
+        } else {
+            false
+        }
+        if !reused {
+            fs.handles.push(MemOpenHandle { key: move key, generation: gen, is_open: true, can_read, can_write })
+        }
         fs.open_count = fs.open_count + 1
         fs.total_opened = fs.total_opened + 1
-        .Ok(engine.FsHandle { id, generation: gen })
+        .Ok(engine.FsHandle { id: slot_id, generation: gen })
     }
 
     fn read_at(mut fs: MemoryFileSystem, handle: engine.FsHandle, offset: u64, len: u64) -> Result<Vec<u8>, engine.FsError> {
@@ -307,15 +339,24 @@ impl engine.FileSystem for MemoryFileSystem {
             return .Err(.PermissionDenied)
         }
         let .Some(node) = fs.nodes.lookup(slot.key) else { return .Err(.NotFound) }
-        let buf = node.data.clone()
+        let old_len = node.data.len()
+        if offset > fs.max_total_bytes || data.len > fs.max_total_bytes - offset {
+            return .Err(.IoError("virtual filesystem byte quota exceeded"))
+        }
         let end = offset + data.len
+        let new_len = std.num.max(old_len, end)
+        let delta = new_len - old_len
+        if delta > fs.max_total_bytes || fs.total_bytes > fs.max_total_bytes - delta {
+            return .Err(.IoError("virtual filesystem byte quota exceeded"))
+        }
+        let buf = node.data.clone()
         if end > buf.len() {
             buf.resize_u8(end, 0u8)
         }
         for i in 0..data.len {
             buf[offset + i] = data[i]
         }
-        fs.nodes.insert(slot.key.clone(), MemNode { data: move buf, ..node })
+        fs.put_node(slot.key.clone(), MemNode { data: move buf, ..node })
         .Ok(())
     }
 
@@ -326,13 +367,20 @@ impl engine.FileSystem for MemoryFileSystem {
             return .Err(.PermissionDenied)
         }
         let .Some(node) = fs.nodes.lookup(slot.key) else { return .Err(.NotFound) }
+        let old_len = node.data.len()
+        if len > old_len {
+            let delta = len - old_len
+            if delta > fs.max_total_bytes || fs.total_bytes > fs.max_total_bytes - delta {
+                return .Err(.IoError("virtual filesystem byte quota exceeded"))
+            }
+        }
         let buf = node.data.clone()
         if buf.len() > len {
             buf.truncate(len)
         } else if len > buf.len() {
             buf.resize_u8(len, 0u8)
         }
-        fs.nodes.insert(slot.key.clone(), MemNode { data: move buf, ..node })
+        fs.put_node(slot.key.clone(), MemNode { data: move buf, ..node })
         .Ok(())
     }
 
@@ -370,7 +418,7 @@ impl engine.FileSystem for MemoryFileSystem {
         }
         let entries: Vec<engine.FsEntry> = []
         for k in fs.keys {
-            if k == dir_key {
+            if k == dir_key || fs.is_denied(k) {
                 continue
             }
             let .Some(node) = fs.nodes.lookup(k) else { continue }
@@ -421,6 +469,25 @@ impl engine.FileSystem for MemoryFileSystem {
                 _ => return .Err(.PathNotFound),
             }
         }
+        if node.is_dir {
+            let prefix = "$old_key\\"
+            let to_move: Vec<(str, str)> = []
+            for k in fs.keys {
+                if k.starts_with(prefix) {
+                    if fs.nodes.lookup(k) is .Some(child) {
+                        let tail = child.path[old_norm.len()..child.path.len()].clone()
+                        to_move.push((k.clone(), "$new_norm$tail"))
+                    }
+                }
+            }
+            for pair in to_move {
+                if fs.nodes.lookup(pair.0) is .Some(child) {
+                    fs.del_node(pair.0)
+                    let nk = fs_lower(pair.1)
+                    fs.put_node(move nk, MemNode { path: pair.1.clone(), ..child })
+                }
+            }
+        }
         fs.del_node(old_key)
         fs.put_node(move new_key, MemNode { path: move new_norm, ..node })
         .Ok(())
@@ -434,6 +501,9 @@ impl engine.FileSystem for MemoryFileSystem {
         }
         if fs.nodes.lookup(key).is_some() {
             return .Err(.AlreadyExists)
+        }
+        if fs.keys.len() >= fs.max_nodes {
+            return .Err(.IoError("virtual filesystem node quota exceeded"))
         }
         if parent_of(norm) is .Some(par) {
             match fs.nodes.lookup(fs_lower(par)) {

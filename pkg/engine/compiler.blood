@@ -2405,6 +2405,26 @@ priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u
             let .Some(r_raw) = c.bind_expr(m, args[1], .None) else { return }
             c.convert(c.plain(m, args[1], r_raw, .Operand), .Variant, .None).reg
         }
+        // For `Get #f, rec, arr(i1, i2, ...)`, evaluate index expressions ONCE into a contiguous
+        // Long register block and reuse that exact block for both prototype load and writeback.
+        if m.exprs[args[2].to_u64()].kind is .Call { name: arr_name, args: idx_args } && !idx_args.is_empty() {
+            if c.indexed_variable(arr_name) is .Some(v) && c.check_holds_array(v, arr_name, span) {
+                let .Some(idx_first) = c.bind_contiguous_indices(m, idx_args.view_of()) else { return }
+                let arr_var = c.shadowed(arr_name, v)
+                let proto_slot = c.temp_of(v.ty)
+                c.emit_on(arr_var, .LoadElem { dst: proto_slot.reg, array: SOME_ARRAY, index: idx_first, rank: idx_args.len().to_u8(), ty: v.ty })
+                let proto_reg = c.convert(proto_slot, .Variant, .None).reg
+                let arg_start = c.call_arg_regs.len().to_u32()
+                c.call_arg_regs.push(f_reg)
+                c.call_arg_regs.push(rec_reg)
+                c.call_arg_regs.push(proto_reg)
+                let dst = c.temp(.Var)
+                c.emit(.FileCall { op: .Get, dst, arg_start, arg_count: 3u8 })
+                let elem = c.convert(Value { ty: .Variant, reg: dst }, v.ty, .None)
+                c.emit_on(arr_var, .StoreElem { array: SOME_ARRAY, index: idx_first, rank: idx_args.len().to_u8(), src: elem.reg, ty: v.ty })
+                return
+            }
+        }
         let .Some(proto_val) = c.bind_file_target_proto(m, args[2], span) else { return }
         let proto_reg = c.convert(proto_val, .Variant, .None).reg
         let arg_start = c.call_arg_regs.len().to_u32()
@@ -2423,6 +2443,22 @@ priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u
         return
     }
     let _ = c.bind_file_op(m, op, args, .None, span)
+}
+
+/// Evaluates `idx_args` into a contiguous block of Long registers so `LoadElem`/`StoreElem`
+/// never read intermediate expression temporaries.
+priv fn Compiler.bind_contiguous_indices(mut c: Compiler, m: Module, idx_args: [u32]) -> Option<u16> {
+    let evaluated: Vec<Value> = Vec.with_capacity(idx_args.len)
+    for aid in idx_args {
+        let .Some(iv) = c.bind_as(m, aid, .Long) else { return .None }
+        evaluated.push(iv)
+    }
+    let first = c.banks.longs.next.to_u16()
+    for iv in evaluated {
+        let slot = c.temp(.Long)
+        c.emit_move(Value { ty: .Long, reg: slot }, iv)
+    }
+    .Some(first)
 }
 
 /// Evaluates the current value of a `Get #` target (including whole arrays) so `FileCall.Get`
@@ -2461,12 +2497,7 @@ priv fn Compiler.store_file_target(mut c: Compiler, m: Module, target: u32, val:
                 }
                 if c.check_holds_array(v, name, span) {
                     let elem = c.convert(val, v.ty, .None)
-                    let idx_first = c.banks.longs.next.to_u16()
-                    for aid in args {
-                        let .Some(iv) = c.bind_as(m, aid, .Long) else { return }
-                        let slot = c.temp(.Long)
-                        c.emit_move(Value { ty: .Long, reg: slot }, iv)
-                    }
+                    let .Some(idx_first) = c.bind_contiguous_indices(m, args.view_of()) else { return }
                     c.emit_on(c.shadowed(name, v), .StoreElem { array: SOME_ARRAY, index: idx_first, rank: args.len().to_u8(), src: elem.reg, ty: v.ty })
                     return
                 }
@@ -3270,7 +3301,7 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
         let default: Option<VbaValue> = if sig.is_optional { .Some(c.left_out_value(proc_id, i)) } else { .None }
         param_defaults.push(move default)
         param_names.push(if c.class != NO_CLASS { c.member_name(param.name) } else { POSITIONAL_ARG })
-        param_types.push(ParamType { ty: if sig.is_array { .Variant } else { sig.ty }, class: if sig.is_array { NO_CLASS } else { sig.class } })
+        param_types.push(ParamType { ty: if sig.is_array { .Variant } else { sig.ty }, class: if sig.is_array { NO_CLASS } else { sig.class }, is_optional: sig.is_optional })
         let reg = c.new_slot(kind)
         let place: Place = if sig.by_ref { .Ref { reg } } else { .Reg { reg } }
         let array: ArrayShape = if sig.is_array { .Dynamic } else { .Scalar }

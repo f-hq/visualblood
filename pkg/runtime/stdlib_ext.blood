@@ -335,6 +335,9 @@ priv fn add_months_clamped(yr: i64, mo: i64, dy: i64, delta_months: i64, hr: i64
 }
 
 priv fn add_seconds_to_serial(serial: f64, delta_secs: i64) -> Result<f64, VbaRuntimeErr> {
+    if delta_secs > 400_000_000_000 || delta_secs < -400_000_000_000 {
+        return .Err(VbaRuntimeErr.overflow())
+    }
     let (yr, mo, dy, hr, mn, sc) = unpack_ole_date(serial)
     let ole_day = days_from_civil(yr, mo, dy) + DATE_EPOCH_DAYS
     let base_secs = ole_day * 86_400 + hr * 3600 + mn * 60 + sc
@@ -354,13 +357,34 @@ pub fn vba_date_add(interval: str, number: f64, date_val: VbaValue) -> Result<Vb
     let n = bankers_round_f64(number)?
     let (yr, mo, dy, hr, mn, sc) = unpack_ole_date(serial)
     let result = match ascii_lower(interval) {
-        "yyyy" => add_months_clamped(yr, mo, dy, n * 12, hr, mn, sc)?,
-        "q" => add_months_clamped(yr, mo, dy, n * 3, hr, mn, sc)?,
-        "m" => add_months_clamped(yr, mo, dy, n, hr, mn, sc)?,
-        "y" | "d" | "w" => add_seconds_to_serial(serial, n * 86_400)?,
-        "ww" => add_seconds_to_serial(serial, n * 7 * 86_400)?,
-        "h" => add_seconds_to_serial(serial, n * 3600)?,
-        "n" => add_seconds_to_serial(serial, n * 60)?,
+        "yyyy" => {
+            if n > 20_000 || n < -20_000 { return .Err(VbaRuntimeErr.overflow()) }
+            add_months_clamped(yr, mo, dy, n * 12, hr, mn, sc)?
+        },
+        "q" => {
+            if n > 80_000 || n < -80_000 { return .Err(VbaRuntimeErr.overflow()) }
+            add_months_clamped(yr, mo, dy, n * 3, hr, mn, sc)?
+        },
+        "m" => {
+            if n > 240_000 || n < -240_000 { return .Err(VbaRuntimeErr.overflow()) }
+            add_months_clamped(yr, mo, dy, n, hr, mn, sc)?
+        },
+        "y" | "d" | "w" => {
+            if n > 4_000_000 || n < -4_000_000 { return .Err(VbaRuntimeErr.overflow()) }
+            add_seconds_to_serial(serial, n * 86_400)?
+        },
+        "ww" => {
+            if n > 600_000 || n < -600_000 { return .Err(VbaRuntimeErr.overflow()) }
+            add_seconds_to_serial(serial, n * 7 * 86_400)?
+        },
+        "h" => {
+            if n > 100_000_000 || n < -100_000_000 { return .Err(VbaRuntimeErr.overflow()) }
+            add_seconds_to_serial(serial, n * 3600)?
+        },
+        "n" => {
+            if n > 6_000_000_000 || n < -6_000_000_000 { return .Err(VbaRuntimeErr.overflow()) }
+            add_seconds_to_serial(serial, n * 60)?
+        },
         "s" => add_seconds_to_serial(serial, n)?,
         _ => return .Err(VbaRuntimeErr.invalid_procedure_call()),
     }
@@ -1181,7 +1205,7 @@ pub fn vba_format_with_mode(
     if expr is .Null {
         return .Err(VbaRuntimeErr.invalid_use_of_null())
     }
-    if num_digits < -1i32 {
+    if num_digits < -1i32 || num_digits > 99i32 {
         return .Err(VbaRuntimeErr.invalid_procedure_call())
     }
     let digits: u64 = if num_digits == -1i32 { 2 } else { num_digits.to_u64() }

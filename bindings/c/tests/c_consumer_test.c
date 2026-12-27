@@ -1497,6 +1497,13 @@ static void test_alpha_abi_features(void) {
     CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB5004"));
     CHECK(state.ping_count == 3);
     vb_result_free(&r);
+    /* A cancelled mid-run session is terminated: later calls fail cleanly with VB5005. */
+    state.cancel_target = NULL;
+    r = vb_session_call(s, bytes("Main"), 4, NULL, 0);
+    CHECK(vb_result_status(r) == VB_STATUS_LIMIT);
+    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB5005"));
+    CHECK(state.ping_count == 3);
+    vb_result_free(&r);
     vb_session_close(&s);
     CHECK(s == NULL && state.live_mask == 0u);
 

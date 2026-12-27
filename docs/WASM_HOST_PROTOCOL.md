@@ -106,8 +106,9 @@ All multi-byte integers are little-endian. Any call may grow linear memory; call
 
 ### Hard bounds
 - `TLV_VERSION = 1`
-- `TLV_MAX_DEPTH = 16` (maximum nested `Array` depth)
-- `TLV_MAX_ARRAY_LEN = 65536` (maximum elements per `Array`)
+- `TLV_MAX_DEPTH = 16` (maximum nested `Array` / `Array2D` depth)
+- `TLV_MAX_ARRAY_LEN = 65536` (maximum elements per `Array` or `Array2D`; oversized values are rejected with `VB4003`, never silently truncated)
+- `TLV_MAX_TOTAL_NODES = 131072` (maximum total `HostValue` nodes in one message)
 - `TLV_MAX_ARGS = 64` (maximum arguments in `EventArgsInput`)
 - `TLV_MAX_STRING_BYTES = 33554432` (32 MiB, also capped by session `string_bytes` limit)
 - Trailing bytes after any message are rejected.
@@ -138,6 +139,8 @@ All multi-byte integers are little-endian. Any call may grow linear memory; call
 | `0x0B` | `Array` | `count: u32 LE` \| `HostValue[count]` |
 | `0x0C` | `Nothing` | none |
 | `0x0D` | `Missing` | none |
+| `0x0E` | `Array2D` | `rows: u32 LE` \| `cols: u32 LE` \| `lower_row: i32 LE` \| `lower_col: i32 LE` \| `HostValue[rows * cols]` (row-major; `rows > 0`, `cols > 0`, `rows * cols <= 65536`, upper bounds fit VBA `Long`) |
+| `0x0F` | `Error` | `code: i32 LE` (VBA `CVErr` / Excel cell error value, e.g. `2042` for `#N/A`) |
 
 ### `HostError` (`tag: u8` + payload)
 | Tag | Variant | Payload | Reaches `On Error`? |

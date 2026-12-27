@@ -1,0 +1,306 @@
+/// Text file formatting and parsing for `Print #`, `Write #`, `Input #`, and `Line Input #`.
+namespace engine
+
+// ---- Text formatting (`Print #`, `Write #`, `Input #`) ------------------
+
+/// Formats one value as string using VBA `CStr` fallback.
+fn fs_val_to_str(v: VbaValue) -> str {
+    match vba_cstr(v) {
+        .Ok(s) => move s,
+        .Err(_) => "",
+    }
+}
+
+/// Formats one value for `Print #` (matching VBA's `Debug.Print` / `Print #` spacing).
+fn format_print_value(v: VbaValue) -> str {
+    match v {
+        .Empty => "",
+        .Null => "Null",
+        .Bool(b) => if b { "True" } else { "False" },
+        .Str(s) => s.clone(),
+        .Byte(n) => " $n ",
+        .Integer(n) => if n < 0i16 { "$n " } else { " $n " },
+        .Long(n) => if n < 0i32 { "$n " } else { " $n " },
+        .LongLong(n) => if n < 0 { "$n " } else { " $n " },
+        .Single(x) => {
+            let s = fs_val_to_str(.Single(x))
+            if x < 0.0f32 { "$s " } else { " $s " }
+        },
+        .Double(x) => {
+            let s = fs_val_to_str(.Double(x))
+            if x < 0.0 { "$s " } else { " $s " }
+        },
+        .Currency(raw) => {
+            let s = format_vba_currency(raw)
+            if raw < 0 { "$s " } else { " $s " }
+        },
+        .Decimal(_) => {
+            let s = fs_val_to_str(v)
+            if s.starts_with("-") { "$s " } else { " $s " }
+        },
+        .Date(serial) => "${format_vba_date(serial, .EnUs)} ",
+        _ => fs_val_to_str(v),
+    }
+}
+
+/// Formats one value for `Write #` (comma-separated, strings quoted, booleans `#TRUE#`/`#FALSE#`).
+fn format_write_value(v: VbaValue) -> str {
+    match v {
+        .Empty => "##",
+        .Null => "#NULL#",
+        .Bool(b) => if b { "#TRUE#" } else { "#FALSE#" },
+        .Str(s) => "\"$s\"",
+        .Byte(n) => "$n",
+        .Integer(n) => "$n",
+        .Long(n) => "$n",
+        .LongLong(n) => "$n",
+        .Single(x) => fs_val_to_str(.Single(x)),
+        .Double(x) => fs_val_to_str(.Double(x)),
+        .Currency(raw) => format_vba_currency(raw),
+        .Decimal(_) => fs_val_to_str(v),
+        .Date(serial) => {
+            let whole_days = std.f64.trunc(serial).to_i64()
+            let frac = std.f64.abs(serial - std.f64.trunc(serial))
+            let total_secs = std.f64.round_ties_even(frac * 86_400.0).to_i64()
+            if total_secs == 86_400 {
+                total_secs = 0
+                whole_days = whole_days + (if serial < 0.0 { -1 } else { 1 })
+            }
+            let (yr, mo, dy) = civil_from_days(whole_days - DATE_EPOCH_OFFSET)
+            let m = pad2(mo)
+            let d = pad2(dy)
+            if total_secs > 0 {
+                let hh = pad2(total_secs / 3600)
+                let mm = pad2((total_secs % 3600) / 60)
+                let ss = pad2(total_secs % 60)
+                "#$yr-$m-$d $hh:$mm:$ss#"
+            } else {
+                "#$yr-$m-$d#"
+            }
+        },
+        _ => "\"${fs_val_to_str(v)}\"",
+    }
+}
+
+/// Converts a `str` to raw bytes (`Vec<u8>`).
+fn str_to_raw_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+/// Converts raw bytes to a `str` (valid UTF-8 preserved; Latin-1 bytes mapped cleanly to Unicode).
+fn raw_bytes_to_str(bytes: [u8]) -> str {
+    let owned: Vec<u8> = Vec.with_capacity(bytes.len)
+    for b in bytes {
+        owned.push(b)
+    }
+    let decoded: Option<str> = try std.text.from_utf8(owned)
+    if decoded is .Some(s) {
+        return s
+    }
+    let out = ""
+    for b in bytes {
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else if std.text.Char.check(b.to_u32()) is .Some(ch) {
+            out.push_char(ch)
+        }
+    }
+    out
+}
+
+/// Parses one token for `Input #n, var` from `buf`, returning `(value, bytes_consumed)` or `.None` if more bytes are needed.
+fn parse_input_token(buf: [u8], at_eof: bool) -> Option<(VbaValue, u64)> {
+    let n = buf.len
+    let i: u64 = 0
+    // Skip leading spaces, tabs, CR, LF
+    while i < n && (buf[i] == 0x20u8 || buf[i] == 0x09u8 || buf[i] == 0x0Du8 || buf[i] == 0x0Au8) {
+        i = i + 1
+    }
+    if i >= n {
+        return .None
+    }
+    let first = buf[i]
+    if first == 0x22u8 {
+        // Quoted string: `"..."`
+        let start = i + 1
+        let j = start
+        while j < n && buf[j] != 0x22u8 {
+            j = j + 1
+        }
+        if j >= n {
+            if !at_eof {
+                return .None
+            }
+            let text = raw_bytes_to_str(buf[start..n])
+            return .Some((.Str(move text), n))
+        }
+        let text = raw_bytes_to_str(buf[start..j])
+        let next = j + 1
+        while next < n && (buf[next] == 0x20u8 || buf[next] == 0x09u8) {
+            next = next + 1
+        }
+        if next < n && buf[next] == 0x2Cu8 {
+            next = next + 1
+        } else if next < n && buf[next] == 0x0Du8 {
+            next = next + 1
+            if next < n && buf[next] == 0x0Au8 {
+                next = next + 1
+            } else if next == n && !at_eof {
+                return .None
+            }
+        } else if next < n && buf[next] == 0x0Au8 {
+            next = next + 1
+        } else if next == n && !at_eof {
+            return .None
+        }
+        return .Some((.Str(move text), next))
+    }
+    // Unquoted token: reads until `,`, `\r`, or `\n`
+    let start = i
+    let j = start
+    while j < n && buf[j] != 0x2Cu8 && buf[j] != 0x0Du8 && buf[j] != 0x0Au8 {
+        j = j + 1
+    }
+    if j >= n && !at_eof {
+        return .None
+    }
+    let end = j
+    while end > start && (buf[end - 1] == 0x20u8 || buf[end - 1] == 0x09u8) {
+        end = end - 1
+    }
+    let raw = raw_bytes_to_str(buf[start..end])
+    let next = j
+    if next < n && buf[next] == 0x2Cu8 {
+        next = next + 1
+    } else if next < n && buf[next] == 0x0Du8 {
+        next = next + 1
+        if next < n && buf[next] == 0x0Au8 {
+            next = next + 1
+        } else if next == n && !at_eof {
+            return .None
+        }
+    } else if next < n && buf[next] == 0x0Au8 {
+        next = next + 1
+    }
+    let val = parse_input_scalar(raw)
+    .Some((move val, next))
+}
+
+priv fn parse_input_scalar(raw: str) -> VbaValue {
+    let up = ascii_lower(raw)
+    if up == "#true#" {
+        return .Bool(true)
+    }
+    if up == "#false#" {
+        return .Bool(false)
+    }
+    if up == "#null#" {
+        return .Null
+    }
+    if up == "##" || raw.is_empty() {
+        return .Empty
+    }
+    if raw.len() >= 2 && raw.byte(0) == 0x23u8 && raw.byte(raw.len() - 1) == 0x23u8 {
+        let inner = raw[1..raw.len() - 1].clone()
+        if parse_vba_date_str(inner) is .Ok(serial) {
+            return .Date(serial)
+        }
+    }
+    // Numeric parse (integer -> Long, float -> Double, else String)
+    if parse_i64_decimal(raw) is .Some(n) {
+        if n >= -32768 && n <= 32767 {
+            return .Integer(n.to_i16())
+        }
+        if fits_long(n) {
+            return .Long(n.to_i32())
+        }
+        return .Double(n.to_f64())
+    }
+    if parse_f64_decimal(raw) is .Some(x) {
+        return .Double(x)
+    }
+    .Str(raw.clone())
+}
+
+priv fn parse_i64_decimal(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    let neg = false
+    if s.byte(0) == 0x2Du8 {
+        neg = true
+        i = 1
+    } else if s.byte(0) == 0x2Bu8 {
+        i = 1
+    }
+    if i >= s.len() {
+        return .None
+    }
+    let acc: i64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        let d = (b - 0x30u8).to_i64()
+        if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) {
+            return .None
+        }
+        acc = acc * 10 + d
+        i = i + 1
+    }
+    .Some(if neg { 0 - acc } else { acc })
+}
+
+priv fn parse_f64_decimal(s: str) -> Option<f64> {
+    if s.is_empty() {
+        return .None
+    }
+    let has_digit = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 0x30u8 && b <= 0x39u8) || b == 0x2Eu8 || b == 0x2Du8 || b == 0x2Bu8 || b == 0x45u8 || b == 0x65u8
+        if !ok {
+            return .None
+        }
+        if b >= 0x30u8 && b <= 0x39u8 {
+            has_digit = true
+        }
+    }
+    if !has_digit {
+        return .None
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(s)
+    parsed
+}
+
+
+/// Tries to satisfy a `Line Input #` directly from `buf` starting at `rel_off`.
+/// Returns `.Some((line_text, bytes_consumed))` when a complete line or EOF is available.
+fn scan_line_in_buf(buf: [u8], rel_off: u64, at_eof: bool) -> Option<(str, u64)> {
+    let i = rel_off
+    while i < buf.len {
+        let b = buf[i]
+        if b == 0x0Au8 {
+            return .Some((raw_bytes_to_str(buf[rel_off..i]), i - rel_off + 1))
+        }
+        if b == 0x0Du8 {
+            if i + 1 < buf.len {
+                let consumed = if buf[i + 1] == 0x0Au8 { i - rel_off + 2 } else { i - rel_off + 1 }
+                return .Some((raw_bytes_to_str(buf[rel_off..i]), consumed))
+            } else if at_eof {
+                return .Some((raw_bytes_to_str(buf[rel_off..i]), i - rel_off + 1))
+            }
+        }
+        i = i + 1
+    }
+    if at_eof && rel_off < buf.len {
+        return .Some((raw_bytes_to_str(buf[rel_off..buf.len]), buf.len - rel_off))
+    }
+    .None
+}

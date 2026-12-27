@@ -1,0 +1,1093 @@
+/// Stepped VM execution and resumption for `Instr.FileCall` operations.
+namespace engine
+
+// ---- VM stepped FileCall execution --------------------------------------
+
+priv fn Vm.ask_file(mut vm: Vm, move req: FileRequest) -> Result<(), Fault> {
+    // Mandatory `.Close` cleanup runs outside the guest request budget so handles never leak.
+    let is_close = req is .Close { .. }
+    if !is_close {
+        let max = vm.limits.max_host_requests
+        if vm.host_requests >= max {
+            return .Err(host_stop(.PolicyStop, "VB5006", "host request count exceeds limit of $max"))
+        }
+        vm.host_requests = vm.host_requests + 1
+    }
+    // Re-point IP at this `FileCall` so the instruction resumes when `file_reply` arrives.
+    vm.frames[vm.top].ip = vm.frames[vm.top].ip - 1u32
+    vm.files.request = .Some(move req)
+    .Ok(())
+}
+
+priv fn Vm.check_file_num(v: VbaValue) -> Result<i32, Fault> {
+    let n = match vba_clng(v) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(vba_fault(e)),
+    }
+    if n < 1i32 || n > 511i32 {
+        return .Err(vba_fault(VbaRuntimeErr.new(52i32, "Bad file name or number")))
+    }
+    .Ok(n)
+}
+
+priv fn Vm.require_open_file(vm: Vm, file_num: i32) -> Result<OpenFileSlot, Fault> {
+    match vm.files.open_files.lookup(file_num) {
+        .Some(slot) => .Ok(slot),
+        .None => .Err(vba_fault(VbaRuntimeErr.new(52i32, "Bad file name or number"))),
+    }
+}
+
+priv fn Vm.store_file_dst(mut vm: Vm, dst: u16, move val: VbaValue) -> Result<(), Fault> {
+    let at = vm.frames[vm.top].bases.vars + dst.to_u64()
+    if vm.vars[at] is .Arr(old_a) && old_a.info.view().declared == .Fixed {
+        if val is .Arr(new_a) && new_a.info.view().elem_kind == old_a.info.view().elem_kind && new_a.item_len() == old_a.item_len() {
+            let locked = old_a.info.view().lock_count > 0u32
+            if locked {
+                return .Err(vba_fault(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked")))
+            }
+            let updated = new_a.clone()
+            updated.set_declared(.Fixed)
+            updated.set_locks(0u32)
+            let size = value_text_bytes(.Arr(updated.clone()))
+            let old = swap_value(mut vm.vars, at, .Arr(move updated))
+            vm.live_bytes = vm.live_bytes + size - value_text_bytes(old)
+            vm.release(old)
+            return .Ok(())
+        }
+    }
+    vm.store_var(at, move val)
+}
+
+/// Resumes a waiting `FileCall` instruction once `reply` arrives from the `FileSystem` host.
+priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: FilePending, move reply: FileReply) -> Result<(), Fault> {
+    match pending {
+        .OpenWaitHandle { file_num, path, mode, access, rec_len } => {
+            let handle = match reply {
+                .Handle(h) => h,
+                .Err(e) => return .Err(fs_error_fault(e)),
+                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+            }
+            if mode == VBA_OPEN_OUTPUT {
+                vm.files.open_files.insert(file_num, OpenFileSlot { handle, mode, access, pos: 0, len: 0, rec_len, col: 0, width: 0 })
+                vm.files.open_paths.insert(file_num, ascii_lower(path))
+                return .Ok(())
+            }
+            vm.files.pending = .Some(.OpenWaitMeta { file_num, path: path.clone(), handle, mode, access, rec_len })
+            vm.ask_file(.Metadata { path })
+        },
+        .OpenWaitMeta { file_num, path, handle, mode, access, rec_len } => {
+            let size: u64 = match reply {
+                .Meta(m) => m.size,
+                .Err(e) => {
+                    vm.files.freed_handles.push(handle)
+                    return .Err(fs_error_fault(e))
+                },
+                _ => 0,
+            }
+            let pos = if mode == VBA_OPEN_APPEND { size } else { 0 }
+            vm.files.open_files.insert(file_num, OpenFileSlot { handle, mode, access, pos, len: size, rec_len, col: 0, width: 0 })
+            vm.files.open_paths.insert(file_num, ascii_lower(path))
+            .Ok(())
+        },
+        .CloseList { remaining } => {
+            if remaining.is_empty() {
+                return .Ok(())
+            }
+            let next_h = remaining[0]
+            let rest: Vec<FsHandle> = []
+            for i in 1..remaining.len() {
+                rest.push(remaining[i])
+            }
+            vm.files.pending = .Some(.CloseList { remaining: move rest })
+            vm.ask_file(.Close { handle: next_h })
+        },
+        .WriteWait { file_num, new_pos, written_end, new_col } => {
+            if reply is .Err(e) {
+                return .Err(fs_error_fault(e))
+            }
+            let _ = vm.files.read_bufs.remove(file_num)
+            if vm.files.open_files.lookup(file_num) is .Some(slot) {
+                let updated = OpenFileSlot {
+                    pos: new_pos,
+                    len: std.num.max(slot.len, written_end),
+                    col: new_col,
+                    ..slot
+                }
+                vm.files.open_files.insert(file_num, updated)
+            }
+            .Ok(())
+        },
+        .LineInputRead { file_num, start_pos, buf } => {
+            let chunk = match reply {
+                .Bytes(b) => move b,
+                .Err(e) => return .Err(fs_error_fault(e)),
+                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+            }
+            vm.charge_bytes(chunk.len())
+            let got = chunk.len()
+            for byte in chunk {
+                buf.push(byte)
+            }
+            let at_eof = got < FS_CHUNK_SIZE
+            if scan_line_in_buf(buf.view_of(), 0, at_eof) is .Some((line, consumed)) {
+                if vm.files.open_files.lookup(file_num) is .Some(slot) {
+                    vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + consumed, ..slot })
+                }
+                // Cache the remainder of this chunk so subsequent lines skip host calls!
+                if consumed < buf.len() || at_eof {
+                    vm.files.read_bufs.insert(file_num, FileReadBuf { offset: start_pos, data: move buf, at_eof })
+                }
+                return vm.store_file_dst(dst, .Str(move line))
+            }
+            if at_eof {
+                return .Err(vba_fault(VbaRuntimeErr.new(62i32, "Input past end of file")))
+            }
+            vm.reserve(buf.len())?
+            let slot = vm.require_open_file(file_num)?
+            let next_off = start_pos + buf.len()
+            vm.files.pending = .Some(.LineInputRead { file_num, start_pos, buf: move buf })
+            vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: FS_CHUNK_SIZE })
+        },
+        .InputTokenRead { file_num, start_pos, buf } => {
+            let chunk = match reply {
+                .Bytes(b) => move b,
+                .Err(e) => return .Err(fs_error_fault(e)),
+                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+            }
+            vm.charge_bytes(chunk.len())
+            let got = chunk.len()
+            for byte in chunk {
+                buf.push(byte)
+            }
+            let at_eof = got < FS_CHUNK_SIZE
+            if parse_input_token(buf.view_of(), at_eof) is .Some((val, consumed)) {
+                if vm.files.open_files.lookup(file_num) is .Some(slot) {
+                    vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + consumed, ..slot })
+                }
+                if consumed < buf.len() || at_eof {
+                    vm.files.read_bufs.insert(file_num, FileReadBuf { offset: start_pos, data: move buf, at_eof })
+                }
+                return vm.store_file_dst(dst, move val)
+            }
+            if at_eof {
+                return .Err(vba_fault(VbaRuntimeErr.new(62i32, "Input past end of file")))
+            }
+            vm.reserve(buf.len())?
+            let slot = vm.require_open_file(file_num)?
+            let next_off = start_pos + buf.len()
+            vm.files.pending = .Some(.InputTokenRead { file_num, start_pos, buf: move buf })
+            vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: FS_CHUNK_SIZE })
+        },
+        .InputCharsRead { file_num, want, is_bytes } => {
+            let bytes = match reply {
+                .Bytes(b) => move b,
+                .Err(e) => return .Err(fs_error_fault(e)),
+                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+            }
+            vm.charge_bytes(bytes.len())
+            if bytes.len() < want {
+                return .Err(vba_fault(VbaRuntimeErr.new(62i32, "Input past end of file")))
+            }
+            if vm.files.open_files.lookup(file_num) is .Some(slot) {
+                vm.files.open_files.insert(file_num, OpenFileSlot { pos: slot.pos + bytes.len(), ..slot })
+            }
+            if is_bytes {
+                let arr = VbaArray.from_bytes(move bytes)
+                return vm.store_file_dst(dst, .Arr(move arr))
+            }
+            vm.store_file_dst(dst, .Str(raw_bytes_to_str(bytes.view_of())))
+        },
+        .GetRead { file_num, start_pos, want_bytes, proto } => {
+            let bytes = match reply {
+                .Bytes(b) => move b,
+                .Err(e) => return .Err(fs_error_fault(e)),
+                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+            }
+            vm.charge_bytes(bytes.len())
+            let val = deserialize_get_fixed(proto, bytes.view_of())?
+            if vm.files.open_files.lookup(file_num) is .Some(slot) {
+                let advance = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { want_bytes }
+                vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + advance, ..slot })
+            }
+            vm.store_file_dst(dst, move val)
+        },
+        .GetUdtRead { file_num, start_pos, udt_id, max_bytes, buf } => {
+            let chunk = match reply {
+                .Bytes(b) => move b,
+                .Err(e) => return .Err(fs_error_fault(e)),
+                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+            }
+            vm.charge_bytes(chunk.len())
+            let got = chunk.len()
+            for byte in chunk {
+                if max_bytes == 0 || buf.len() < max_bytes {
+                    buf.push(byte)
+                }
+            }
+            let hit_record_cap = max_bytes > 0 && buf.len() >= max_bytes
+            let at_eof = got < FS_CHUNK_SIZE || hit_record_cap
+            let cursor: u64 = 0
+            if deserialize_udt_packed(prog, udt_id, buf.view_of(), mut cursor, at_eof)? is .Some(val) {
+                if max_bytes > 0 && cursor > max_bytes {
+                    return .Err(vba_fault(VbaRuntimeErr.new(59i32, "Bad record length")))
+                }
+                if vm.files.open_files.lookup(file_num) is .Some(slot) {
+                    let advance = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { cursor }
+                    vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + advance, ..slot })
+                }
+                return vm.store_file_dst(dst, move val)
+            }
+            vm.reserve(buf.len())?
+            let slot = vm.require_open_file(file_num)?
+            let next_off = start_pos + buf.len()
+            let ask_len = if max_bytes > 0 { std.num.min(FS_CHUNK_SIZE, max_bytes - buf.len()) } else { FS_CHUNK_SIZE }
+            vm.files.pending = .Some(.GetUdtRead { file_num, start_pos, udt_id, max_bytes, buf: move buf })
+            vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: ask_len })
+        },
+        .PutWrite { file_num, new_pos, written_end } => {
+            if reply is .Err(e) {
+                return .Err(fs_error_fault(e))
+            }
+            let _ = vm.files.read_bufs.remove(file_num)
+            if vm.files.open_files.lookup(file_num) is .Some(slot) {
+                let updated = OpenFileSlot {
+                    pos: new_pos,
+                    len: std.num.max(slot.len, written_end),
+                    ..slot
+                }
+                vm.files.open_files.insert(file_num, updated)
+            }
+            .Ok(())
+        },
+        .DirList { pattern, attr_mask } => {
+            let entries = match reply {
+                .Entries(list) => move list,
+                .Err(.NotFound | .PathNotFound) => {
+                    vm.files.dir_entries = []
+                    vm.files.dir_cursor = 0
+                    return vm.store_file_dst(dst, .Str(""))
+                },
+                .Err(e) => return .Err(fs_error_fault(e)),
+                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+            }
+            let matched: Vec<str> = []
+            for e in entries {
+                if e.is_dir && (attr_mask & VB_ATTR_DIRECTORY) == 0i32 {
+                    continue
+                }
+                if e.hidden && (attr_mask & VB_ATTR_HIDDEN) == 0i32 {
+                    continue
+                }
+                if e.system && (attr_mask & VB_ATTR_SYSTEM) == 0i32 {
+                    continue
+                }
+                if wildcard_match_ci(pattern, e.name) {
+                    matched.push(e.name.clone())
+                }
+            }
+            // Deterministic insertion sort by lowercased name
+            for i in 1..matched.len() {
+                let j = i
+                while j > 0 && ascii_lower(matched[j]) < ascii_lower(matched[j - 1]) {
+                    let tmp = matched[j].clone()
+                    matched[j] = matched[j - 1].clone()
+                    matched[j - 1] = move tmp
+                    j = j - 1
+                }
+            }
+            vm.files.dir_entries = move matched
+            vm.files.dir_cursor = 0
+            if vm.files.dir_entries.is_empty() {
+                return vm.store_file_dst(dst, .Str(""))
+            }
+            let first = vm.files.dir_entries[0].clone()
+            vm.files.dir_cursor = 1
+            vm.store_file_dst(dst, .Str(move first))
+        },
+        .FileLenMeta => match reply {
+            .Meta(m) => vm.store_file_dst(dst, .Long(m.size.to_i32())),
+            .Err(e) => .Err(fs_error_fault(e)),
+            _ => .Err(vba_fault(VbaRuntimeErr.new(53i32, "File not found"))),
+        },
+        .FileDateTimeMeta => match reply {
+            .Meta(m) => vm.store_file_dst(dst, .Str(format_vba_date(m.mtime_serial, .EnUs))),
+            .Err(e) => .Err(fs_error_fault(e)),
+            _ => .Err(vba_fault(VbaRuntimeErr.new(53i32, "File not found"))),
+        },
+        .GetAttrMeta => match reply {
+            .Meta(m) => vm.store_file_dst(dst, .Integer(metadata_to_vba_attrs(m).to_i16())),
+            .Err(e) => .Err(fs_error_fault(e)),
+            _ => .Err(vba_fault(VbaRuntimeErr.new(53i32, "File not found"))),
+        },
+        .ChDirMeta { drive, path } => match reply {
+            .Meta(m) => {
+                if !m.is_dir {
+                    return .Err(vba_fault(VbaRuntimeErr.new(76i32, "Path not found")))
+                }
+                vm.files.drive_dirs.insert(drive, move path)
+                .Ok(())
+            },
+            .Err(.NotFound) => .Err(vba_fault(VbaRuntimeErr.new(76i32, "Path not found"))),
+            .Err(e) => .Err(fs_error_fault(e)),
+            _ => .Err(vba_fault(VbaRuntimeErr.new(76i32, "Path not found"))),
+        },
+        .UnitOp => match reply {
+            .Unit => .Ok(()),
+            .Err(e) => .Err(fs_error_fault(e)),
+            _ => .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+        },
+        .CopyOpenSrc { dst_path } => {
+            let src = match reply {
+                .Handle(h) => h,
+                .Err(e) => return .Err(fs_error_fault(e)),
+                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+            }
+            vm.files.pending = .Some(.CopyOpenDst { src })
+            vm.ask_file(.Open { path: move dst_path, mode: .WriteTruncate })
+        },
+        .CopyOpenDst { src } => {
+            let dst_h = match reply {
+                .Handle(h) => h,
+                .Err(e) => {
+                    vm.files.pending = .Some(.CopyCloseDst { err: .Some(fs_error_fault(e)) })
+                    return vm.ask_file(.Close { handle: src })
+                },
+                _ => {
+                    vm.files.pending = .Some(.CopyCloseDst { err: .Some(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))) })
+                    return vm.ask_file(.Close { handle: src })
+                },
+            }
+            vm.files.pending = .Some(.CopyRead { src, dst: dst_h, offset: 0 })
+            vm.ask_file(.ReadAt { handle: src, offset: 0, len: FS_CHUNK_SIZE })
+        },
+        .CopyRead { src, dst: dst_h, offset } => {
+            let bytes = match reply {
+                .Bytes(b) => move b,
+                .Err(e) => {
+                    vm.files.pending = .Some(.CopyCloseSrc { dst: dst_h, err: .Some(fs_error_fault(e)) })
+                    return vm.ask_file(.Close { handle: src })
+                },
+                _ => {
+                    vm.files.pending = .Some(.CopyCloseSrc { dst: dst_h, err: .Some(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))) })
+                    return vm.ask_file(.Close { handle: src })
+                },
+            }
+            if bytes.is_empty() {
+                vm.files.pending = .Some(.CopyCloseSrc { dst: dst_h, err: .None })
+                return vm.ask_file(.Close { handle: src })
+            }
+            let n = bytes.len()
+            vm.charge_bytes(n)
+            vm.files.pending = .Some(.CopyWrite { src, dst: dst_h, offset, wrote: n })
+            vm.ask_file(.WriteAt { handle: dst_h, offset, data: move bytes })
+        },
+        .CopyWrite { src, dst: dst_h, offset, wrote } => {
+            if reply is .Err(e) {
+                vm.files.pending = .Some(.CopyCloseSrc { dst: dst_h, err: .Some(fs_error_fault(e)) })
+                return vm.ask_file(.Close { handle: src })
+            }
+            let next_off = offset + wrote
+            if wrote < FS_CHUNK_SIZE {
+                vm.files.pending = .Some(.CopyCloseSrc { dst: dst_h, err: .None })
+                return vm.ask_file(.Close { handle: src })
+            }
+            vm.files.pending = .Some(.CopyRead { src, dst: dst_h, offset: next_off })
+            vm.ask_file(.ReadAt { handle: src, offset: next_off, len: FS_CHUNK_SIZE })
+        },
+        .CopyCloseSrc { dst: dst_h, err } => {
+            vm.files.pending = .Some(.CopyCloseDst { err: move err })
+            vm.ask_file(.Close { handle: dst_h })
+        },
+        .CopyCloseDst { err } => match err {
+            .Some(f) => .Err(move f),
+            .None => .Ok(()),
+        },
+    }
+}
+
+/// Executes a `FileCall` instruction.
+///
+/// Always-denied OS/system ops (`Shell`, `Environ`, `GetSetting`, `GetObject`, `AddressOf`,
+/// `VarPtr`, etc.) stop with uncatchable `VB4001`.
+/// When no `FileSystem` host is attached (`!vm.files.has_fs`), only `FreeFile`, `Reset`,
+/// and bare `Close` succeed; every other file op stops with uncatchable `VB4001`.
+priv fn Vm.file_arg(vm: Vm, args: [u16], i: u64) -> VbaValue {
+    vm.vars[vm.frames[vm.top].bases.vars + args[i].to_u64()].clone()
+}
+
+fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args: [u16]) -> Result<(), Fault> {
+    if std.mem.take(mut vm.files.reply) is .Some(reply) {
+        if std.mem.take(mut vm.files.pending) is .Some(pending) {
+            return vm.resume_file_call(prog, dst, move pending, move reply)
+        }
+    }
+    // FreeFile works identically with or without a FileSystem attached
+    if op == .FreeFile {
+        let range: i32 = if args.len == 0 {
+            0i32
+        } else if args.len == 1 {
+            match vba_clng(vm.file_arg(args, 0)) {
+                .Ok(n) => n,
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+        } else {
+            return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+        }
+        let lo: i32 = if range == 0i32 { 1i32 } else if range == 1i32 { 256i32 } else {
+            return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+        }
+        let hi: i32 = if range == 0i32 { 255i32 } else { 511i32 }
+        for cand in lo..hi + 1i32 {
+            if vm.files.open_files.lookup(cand).is_none() {
+                return vm.store_file_dst(dst, .Integer(cand.to_i16()))
+            }
+        }
+        return .Err(vba_fault(VbaRuntimeErr.new(67i32, "Too many files")))
+    }
+    // Always-denied System / Process / Registry / COM / NativeCode ops (never granted by FileSystem)
+    match op {
+        .Shell | .Environ | .GetSetting | .SaveSetting | .DeleteSetting | .GetAllSettings
+        | .GetObject | .SendKeys | .AppActivate | .MacScript
+        | .AddressOf | .VarPtr | .StrPtr | .ObjPtr => {
+            return .Err(.Stop { kind: .PolicyStop, code: "VB4001", message: "file/OS access is denied by sandbox" })
+        },
+        _ => {},
+    }
+    // Without an attached FileSystem, Reset and bare Close are no-ops; all other file ops stop VB4001.
+    if !vm.files.has_fs {
+        match op {
+            .Reset => return .Ok(()),
+            .Close if args.len == 0 => return .Ok(()),
+            _ => return .Err(.Stop { kind: .PolicyStop, code: "VB4001", message: "file/OS access is denied by sandbox" }),
+        }
+    }
+    match op {
+        .Open => {
+            if args.len < 3 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let raw_path = fs_val_to_str(vm.file_arg(args, 0))
+            let file_num = Vm.check_file_num(vm.file_arg(args, 1))?
+            if vm.files.open_files.lookup(file_num).is_some() {
+                return .Err(vba_fault(VbaRuntimeErr.new(55i32, "File already open")))
+            }
+            let mode = match vba_clng(vm.file_arg(args, 2)) {
+                .Ok(m) => m,
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+            let rec_len: u64 = if args.len >= 4 {
+                match vba_clng(vm.file_arg(args, 3)) {
+                    .Ok(n) if n > 0i32 => n.to_u64(),
+                    .Ok(_) => if mode == VBA_OPEN_RANDOM { 128 } else { 1 },
+                    .Err(e) => return .Err(vba_fault(e)),
+                }
+            } else {
+                if mode == VBA_OPEN_RANDOM { 128 } else { 1 }
+            }
+            let access_arg: i32 = if args.len >= 5 {
+                match vba_clng(vm.file_arg(args, 4)) {
+                    .Ok(a) => a,
+                    .Err(e) => return .Err(vba_fault(e)),
+                }
+            } else {
+                0i32
+            }
+            let access: i32 = if access_arg != 0i32 {
+                access_arg
+            } else {
+                match mode {
+                    1i32 => 1i32,
+                    2i32 | 3i32 => 2i32,
+                    _ => 3i32,
+                }
+            }
+            let (_, path) = vm.files.resolve_path(raw_path)?
+            let fs_mode: FsOpenMode = match mode {
+                1i32 => .Read,
+                2i32 => .WriteTruncate,
+                3i32 => .WriteAppend,
+                _ => if access == 1i32 { .Read } else { .ReadWriteCreate },
+            }
+            vm.files.pending = .Some(.OpenWaitHandle { file_num, path: path.clone(), mode, access, rec_len })
+            vm.ask_file(.Open { path: move path, mode: fs_mode })
+        },
+        .Close => {
+            let handles: Vec<FsHandle> = []
+            if args.len == 0 {
+                for n in 1i32..512i32 {
+                    if vm.files.open_files.lookup(n) is .Some(slot) {
+                        handles.push(slot.handle)
+                    }
+                }
+                vm.files.open_files = Map.new()
+                vm.files.open_paths = Map.new()
+                vm.files.read_bufs = Map.new()
+            } else {
+                // Validate ALL file numbers before mutating open_files so a bad number never leaks earlier handles.
+                let nums: Vec<i32> = Vec.with_capacity(args.len)
+                for i in 0..args.len {
+                    nums.push(Vm.check_file_num(vm.file_arg(args, i))?)
+                }
+                for fnum in nums {
+                    if vm.files.open_files.lookup(fnum) is .Some(slot) {
+                        handles.push(slot.handle)
+                        let _ = vm.files.open_files.remove(fnum)
+                        let _ = vm.files.open_paths.remove(fnum)
+                        let _ = vm.files.read_bufs.remove(fnum)
+                    }
+                }
+            }
+            if handles.is_empty() {
+                return .Ok(())
+            }
+            let first = handles[0]
+            let rest: Vec<FsHandle> = []
+            for i in 1..handles.len() {
+                rest.push(handles[i])
+            }
+            vm.files.pending = .Some(.CloseList { remaining: move rest })
+            vm.ask_file(.Close { handle: first })
+        },
+        .Reset => {
+            let handles: Vec<FsHandle> = []
+            for n in 1i32..512i32 {
+                if vm.files.open_files.lookup(n) is .Some(slot) {
+                    handles.push(slot.handle)
+                }
+            }
+            vm.files.open_files = Map.new()
+            vm.files.open_paths = Map.new()
+            vm.files.read_bufs = Map.new()
+            if handles.is_empty() {
+                return .Ok(())
+            }
+            let first = handles[0]
+            let rest: Vec<FsHandle> = []
+            for i in 1..handles.len() {
+                rest.push(handles[i])
+            }
+            vm.files.pending = .Some(.CloseList { remaining: move rest })
+            vm.ask_file(.Close { handle: first })
+        },
+        .Print => {
+            if args.len < 1 {
+                return .Err(vba_fault(VbaRuntimeErr.new(52i32, "Bad file name or number")))
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let slot = vm.require_open_file(file_num)?
+            if (slot.mode != VBA_OPEN_OUTPUT && slot.mode != VBA_OPEN_APPEND) || (slot.access & 2i32) == 0i32 {
+                return .Err(vba_fault(VbaRuntimeErr.new(54i32, "Bad file mode")))
+            }
+            let out = ""
+            let col = slot.col
+            let idx: u64 = 1
+            while idx + 1 < args.len {
+                let tag = match vba_clng(vm.file_arg(args, idx)) {
+                    .Ok(t) => t,
+                    .Err(_) => PRINT_TAG_VALUE,
+                }
+                let val = vm.file_arg(args, idx + 1)
+                idx = idx + 2
+                if tag == PRINT_TAG_VALUE {
+                    let txt = format_print_value(val)
+                    vm.reserve(out.len() + txt.len())?
+                    out.push(txt)
+                    col = col + txt.len()
+                } else if tag == PRINT_TAG_COMMA {
+                    let spaces = 14 - (col % 14)
+                    vm.reserve(out.len() + spaces)?
+                    out.push(std.text.repeat(" ", spaces))
+                    col = col + spaces
+                } else if tag == PRINT_TAG_SEMI {
+                    // no gap
+                } else if tag == PRINT_TAG_SPC {
+                    let cnt = match vba_clng(val) {
+                        .Ok(n) if n > 0i32 => n.to_u64(),
+                        _ => 0,
+                    }
+                    vm.reserve(out.len() + cnt)?
+                    out.push(std.text.repeat(" ", cnt))
+                    col = col + cnt
+                } else if tag == PRINT_TAG_TAB {
+                    let t = match vba_clng(val) {
+                        .Ok(n) if n > 0i32 => (n - 1i32).to_u64(),
+                        _ => 0,
+                    }
+                    if col > t {
+                        vm.reserve(out.len() + 2 + t)?
+                        out.push("\r\n")
+                        out.push(std.text.repeat(" ", t))
+                    } else {
+                        vm.reserve(out.len() + (t - col))?
+                        out.push(std.text.repeat(" ", t - col))
+                    }
+                    col = t
+                } else if tag == PRINT_TAG_NEWLINE {
+                    vm.reserve(out.len() + 2)?
+                    out.push("\r\n")
+                    col = 0
+                }
+            }
+            let bytes = str_to_raw_bytes(out)
+            let nbytes = bytes.len()
+            vm.reserve(nbytes)?
+            vm.charge_bytes(nbytes)
+            vm.files.pending = .Some(.WriteWait { file_num, new_pos: slot.pos + nbytes, written_end: slot.pos + nbytes, new_col: col })
+            vm.ask_file(.WriteAt { handle: slot.handle, offset: slot.pos, data: move bytes })
+        },
+        .Write => {
+            if args.len < 1 {
+                return .Err(vba_fault(VbaRuntimeErr.new(52i32, "Bad file name or number")))
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let slot = vm.require_open_file(file_num)?
+            if (slot.mode != VBA_OPEN_OUTPUT && slot.mode != VBA_OPEN_APPEND) || (slot.access & 2i32) == 0i32 {
+                return .Err(vba_fault(VbaRuntimeErr.new(54i32, "Bad file mode")))
+            }
+            let out = ""
+            for i in 1..args.len {
+                if i > 1 {
+                    out.push(",")
+                }
+                let piece = format_write_value(vm.file_arg(args, i))
+                vm.reserve(out.len() + piece.len())?
+                out.push(piece)
+            }
+            out.push("\r\n")
+            let bytes = str_to_raw_bytes(out)
+            let nbytes = bytes.len()
+            vm.reserve(nbytes)?
+            vm.charge_bytes(nbytes)
+            vm.files.pending = .Some(.WriteWait { file_num, new_pos: slot.pos + nbytes, written_end: slot.pos + nbytes, new_col: 0 })
+            vm.ask_file(.WriteAt { handle: slot.handle, offset: slot.pos, data: move bytes })
+        },
+        .LineInput => {
+            if args.len < 1 {
+                return .Err(vba_fault(VbaRuntimeErr.new(52i32, "Bad file name or number")))
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let slot = vm.require_open_file(file_num)?
+            if slot.mode != VBA_OPEN_INPUT || (slot.access & 1i32) == 0i32 {
+                return .Err(vba_fault(VbaRuntimeErr.new(54i32, "Bad file mode")))
+            }
+            // Serve from the open file's cached chunk when possible (zero host request).
+            if vm.files.read_bufs.lookup(file_num) is .Some(rbuf) {
+                let buf_end = rbuf.offset + rbuf.data.len()
+                if slot.pos >= rbuf.offset && slot.pos <= buf_end {
+                    let rel = slot.pos - rbuf.offset
+                    if rel == rbuf.data.len() && rbuf.at_eof {
+                        return .Err(vba_fault(VbaRuntimeErr.new(62i32, "Input past end of file")))
+                    }
+                    if scan_line_in_buf(rbuf.data.view_of(), rel, rbuf.at_eof) is .Some((line, consumed)) {
+                        vm.files.open_files.insert(file_num, OpenFileSlot { pos: slot.pos + consumed, ..slot })
+                        return vm.store_file_dst(dst, .Str(move line))
+                    }
+                }
+            }
+            vm.files.pending = .Some(.LineInputRead { file_num, start_pos: slot.pos, buf: [] })
+            vm.ask_file(.ReadAt { handle: slot.handle, offset: slot.pos, len: FS_CHUNK_SIZE })
+        },
+        .Input => {
+            if args.len < 1 {
+                return .Err(vba_fault(VbaRuntimeErr.new(52i32, "Bad file name or number")))
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let slot = vm.require_open_file(file_num)?
+            if slot.mode != VBA_OPEN_INPUT || (slot.access & 1i32) == 0i32 {
+                return .Err(vba_fault(VbaRuntimeErr.new(54i32, "Bad file mode")))
+            }
+            if vm.files.read_bufs.lookup(file_num) is .Some(rbuf) {
+                let buf_end = rbuf.offset + rbuf.data.len()
+                if slot.pos >= rbuf.offset && slot.pos <= buf_end {
+                    let rel = slot.pos - rbuf.offset
+                    if parse_input_token(rbuf.data.view_of()[rel..rbuf.data.len()], rbuf.at_eof) is .Some((val, consumed)) {
+                        vm.files.open_files.insert(file_num, OpenFileSlot { pos: slot.pos + consumed, ..slot })
+                        return vm.store_file_dst(dst, move val)
+                    }
+                    if rbuf.at_eof {
+                        return .Err(vba_fault(VbaRuntimeErr.new(62i32, "Input past end of file")))
+                    }
+                }
+            }
+            vm.files.pending = .Some(.InputTokenRead { file_num, start_pos: slot.pos, buf: [] })
+            vm.ask_file(.ReadAt { handle: slot.handle, offset: slot.pos, len: FS_CHUNK_SIZE })
+        },
+        .InputChars | .InputBytes => {
+            if args.len != 2 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let count = match vba_clng(vm.file_arg(args, 0)) {
+                .Ok(n) if n >= 0i32 => n.to_u64(),
+                .Ok(_) => return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call())),
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 1))?
+            let slot = vm.require_open_file(file_num)?
+            if slot.mode != VBA_OPEN_INPUT && slot.mode != VBA_OPEN_BINARY {
+                return .Err(vba_fault(VbaRuntimeErr.new(54i32, "Bad file mode")))
+            }
+            vm.reserve(count)?
+            if count == 0 {
+                if op == .InputBytes {
+                    return vm.store_file_dst(dst, .Arr(VbaArray.from_bytes([])))
+                }
+                return vm.store_file_dst(dst, .Str(""))
+            }
+            vm.files.pending = .Some(.InputCharsRead { file_num, want: count, is_bytes: op == .InputBytes })
+            vm.ask_file(.ReadAt { handle: slot.handle, offset: slot.pos, len: count })
+        },
+        .Put => {
+            if args.len < 3 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let slot = vm.require_open_file(file_num)?
+            if slot.mode != VBA_OPEN_BINARY && slot.mode != VBA_OPEN_RANDOM {
+                return .Err(vba_fault(VbaRuntimeErr.new(54i32, "Bad file mode")))
+            }
+            if (slot.access & 2i32) == 0i32 {
+                return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error")))
+            }
+            let write_pos = slot.pos
+            let rec_arg = vm.file_arg(args, 1)
+            if !(rec_arg is .ErrVal(code) && code == MISSING_CODE) {
+                let rec = match vba_clng(rec_arg) {
+                    .Ok(n) if n >= 1i32 => n.to_u64(),
+                    .Ok(_) => return .Err(vba_fault(VbaRuntimeErr.new(63i32, "Bad record number"))),
+                    .Err(e) => return .Err(vba_fault(e)),
+                }
+                write_pos = if slot.mode == VBA_OPEN_RANDOM { (rec - 1) * slot.rec_len } else { rec - 1 }
+            }
+            let data: Vec<u8> = []
+            serialize_put_value(prog, vm.file_arg(args, 2), false, 0u32, mut data)?
+            if slot.mode == VBA_OPEN_RANDOM && data.len() > slot.rec_len {
+                return .Err(vba_fault(VbaRuntimeErr.new(59i32, "Bad record length")))
+            }
+            let nbytes = data.len()
+            vm.reserve(nbytes)?
+            vm.charge_bytes(nbytes)
+            let written_end = write_pos + nbytes
+            let new_pos = if slot.mode == VBA_OPEN_RANDOM { write_pos + slot.rec_len } else { written_end }
+            vm.files.pending = .Some(.PutWrite { file_num, new_pos, written_end })
+            vm.ask_file(.WriteAt { handle: slot.handle, offset: write_pos, data: move data })
+        },
+        .Get => {
+            if args.len < 3 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let slot = vm.require_open_file(file_num)?
+            if slot.mode != VBA_OPEN_BINARY && slot.mode != VBA_OPEN_RANDOM {
+                return .Err(vba_fault(VbaRuntimeErr.new(54i32, "Bad file mode")))
+            }
+            if (slot.access & 1i32) == 0i32 {
+                return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error")))
+            }
+            let read_pos = slot.pos
+            let rec_arg = vm.file_arg(args, 1)
+            if !(rec_arg is .ErrVal(code) && code == MISSING_CODE) {
+                let rec = match vba_clng(rec_arg) {
+                    .Ok(n) if n >= 1i32 => n.to_u64(),
+                    .Ok(_) => return .Err(vba_fault(VbaRuntimeErr.new(63i32, "Bad record number"))),
+                    .Err(e) => return .Err(vba_fault(e)),
+                }
+                read_pos = if slot.mode == VBA_OPEN_RANDOM { (rec - 1) * slot.rec_len } else { rec - 1 }
+            }
+            let proto = vm.file_arg(args, 2)
+            if proto is .Udt(u) {
+                let udt_id = u.view().type_id
+                let max_bytes: u64 = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { 0 }
+                let ask_len = if max_bytes > 0 { std.num.min(FS_CHUNK_SIZE, max_bytes) } else { FS_CHUNK_SIZE }
+                vm.files.pending = .Some(.GetUdtRead { file_num, start_pos: read_pos, udt_id, max_bytes, buf: [] })
+                return vm.ask_file(.ReadAt { handle: slot.handle, offset: read_pos, len: ask_len })
+            }
+            let .Some(want_bytes) = fixed_get_byte_size(proto) else {
+                return .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic")))
+            }
+            if slot.mode == VBA_OPEN_RANDOM && want_bytes > slot.rec_len {
+                return .Err(vba_fault(VbaRuntimeErr.new(59i32, "Bad record length")))
+            }
+            vm.reserve(want_bytes)?
+            if want_bytes == 0 {
+                return vm.store_file_dst(dst, move proto)
+            }
+            vm.files.pending = .Some(.GetRead { file_num, start_pos: read_pos, want_bytes, proto: move proto })
+            vm.ask_file(.ReadAt { handle: slot.handle, offset: read_pos, len: want_bytes })
+        },
+        .Eof => {
+            if args.len != 1 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let slot = vm.require_open_file(file_num)?
+            vm.store_file_dst(dst, .Bool(slot.pos >= slot.len))
+        },
+        .Lof => {
+            if args.len != 1 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let slot = vm.require_open_file(file_num)?
+            vm.store_file_dst(dst, .Long(slot.len.to_i32()))
+        },
+        .Loc => {
+            if args.len != 1 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let slot = vm.require_open_file(file_num)?
+            let loc_val: u64 = if slot.mode == VBA_OPEN_BINARY {
+                slot.pos
+            } else if slot.mode == VBA_OPEN_RANDOM {
+                slot.pos / slot.rec_len
+            } else {
+                slot.pos / 128
+            }
+            vm.store_file_dst(dst, .Long(loc_val.to_i32()))
+        },
+        .SeekFn => {
+            if args.len != 1 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let slot = vm.require_open_file(file_num)?
+            let pos_1based: u64 = if slot.mode == VBA_OPEN_RANDOM {
+                slot.pos / slot.rec_len + 1
+            } else {
+                slot.pos + 1
+            }
+            vm.store_file_dst(dst, .Long(pos_1based.to_i32()))
+        },
+        .SeekStmt => {
+            if args.len != 2 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let slot = vm.require_open_file(file_num)?
+            let target = match vba_clng(vm.file_arg(args, 1)) {
+                .Ok(n) if n >= 1i32 => n.to_u64(),
+                .Ok(_) => return .Err(vba_fault(VbaRuntimeErr.new(63i32, "Bad record number"))),
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+            let new_pos = if slot.mode == VBA_OPEN_RANDOM { (target - 1) * slot.rec_len } else { target - 1 }
+            vm.files.open_files.insert(file_num, OpenFileSlot { pos: new_pos, ..slot })
+            .Ok(())
+        },
+        .FileAttr => {
+            if args.len < 1 || args.len > 2 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let slot = vm.require_open_file(file_num)?
+            let ret_type: i32 = if args.len == 2 {
+                match vba_clng(vm.file_arg(args, 1)) {
+                    .Ok(n) => n,
+                    .Err(e) => return .Err(vba_fault(e)),
+                }
+            } else {
+                1i32
+            }
+            if ret_type == 1i32 {
+                let code: i32 = match slot.mode {
+                    1i32 => 1i32,
+                    2i32 => 2i32,
+                    3i32 => 8i32,
+                    4i32 => 32i32,
+                    _ => 4i32,
+                }
+                return vm.store_file_dst(dst, .Long(code))
+            }
+            if ret_type == 2i32 {
+                return vm.store_file_dst(dst, .Long(slot.handle.id.to_i32()))
+            }
+            .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+        },
+        .Width => {
+            if args.len != 2 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let slot = vm.require_open_file(file_num)?
+            let w = match vba_clng(vm.file_arg(args, 1)) {
+                .Ok(n) if n >= 0i32 && n <= 255i32 => n.to_u64(),
+                _ => return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call())),
+            }
+            vm.files.open_files.insert(file_num, OpenFileSlot { width: w, ..slot })
+            .Ok(())
+        },
+        .Lock | .Unlock => {
+            if args.len < 1 {
+                return .Err(vba_fault(VbaRuntimeErr.new(52i32, "Bad file name or number")))
+            }
+            let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let _ = vm.require_open_file(file_num)?
+            // In-process virtual filesystem is single-session; lock/unlock validate the handle.
+            .Ok(())
+        },
+        .CurDir => {
+            let drive = if args.len == 0 {
+                vm.files.current_drive
+            } else {
+                let s = fs_val_to_str(vm.file_arg(args, 0))
+                if s.is_empty() {
+                    vm.files.current_drive
+                } else {
+                    match ascii_upper_letter(s.byte(0)) {
+                        .Some(d) => d,
+                        .None => return .Err(vba_fault(VbaRuntimeErr.new(68i32, "Device unavailable"))),
+                    }
+                }
+            }
+            vm.store_file_dst(dst, .Str(vm.files.cur_dir_for(drive)))
+        },
+        .ChDrive => {
+            if args.len != 1 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let s = fs_val_to_str(vm.file_arg(args, 0))
+            if s.is_empty() {
+                return .Ok(())
+            }
+            let .Some(d) = ascii_upper_letter(s.byte(0)) else {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            vm.files.current_drive = d
+            if vm.files.drive_dirs.lookup(d).is_none() {
+                let root = ""
+                if d < 0x80u8 { root.push_byte(d) }
+                root.push(":\\")
+                vm.files.drive_dirs.insert(d, move root)
+            }
+            .Ok(())
+        },
+        .ChDir => {
+            if args.len != 1 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let (drive, path) = vm.files.resolve_path(fs_val_to_str(vm.file_arg(args, 0)))?
+            vm.files.pending = .Some(.ChDirMeta { drive, path: path.clone() })
+            vm.ask_file(.Metadata { path: move path })
+        },
+        .Dir => {
+            if args.len == 0 {
+                if vm.files.dir_cursor >= vm.files.dir_entries.len() {
+                    return vm.store_file_dst(dst, .Str(""))
+                }
+                let next = vm.files.dir_entries[vm.files.dir_cursor].clone()
+                vm.files.dir_cursor = vm.files.dir_cursor + 1
+                return vm.store_file_dst(dst, .Str(move next))
+            }
+            let raw = fs_val_to_str(vm.file_arg(args, 0))
+            let attr_mask: i32 = if args.len >= 2 {
+                match vba_clng(vm.file_arg(args, 1)) {
+                    .Ok(n) => n,
+                    .Err(e) => return .Err(vba_fault(e)),
+                }
+            } else {
+                0i32
+            }
+            if raw.is_empty() {
+                return vm.store_file_dst(dst, .Str(""))
+            }
+            let (_, norm) = vm.files.resolve_path(raw)?
+            let (dir_path, pattern) = if raw.ends_with("\\") || raw.ends_with("/") {
+                (norm, "*")
+            } else {
+                split_dir_pattern(norm)
+            }
+            vm.files.pending = .Some(.DirList { pattern: move pattern, attr_mask })
+            vm.ask_file(.List { dir_path: move dir_path })
+        },
+        .FileLen => {
+            if args.len != 1 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let (_, path) = vm.files.resolve_path(fs_val_to_str(vm.file_arg(args, 0)))?
+            vm.files.pending = .Some(.FileLenMeta)
+            vm.ask_file(.Metadata { path: move path })
+        },
+        .FileDateTime => {
+            if args.len != 1 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let (_, path) = vm.files.resolve_path(fs_val_to_str(vm.file_arg(args, 0)))?
+            vm.files.pending = .Some(.FileDateTimeMeta)
+            vm.ask_file(.Metadata { path: move path })
+        },
+        .GetAttr => {
+            if args.len != 1 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let (_, path) = vm.files.resolve_path(fs_val_to_str(vm.file_arg(args, 0)))?
+            vm.files.pending = .Some(.GetAttrMeta)
+            vm.ask_file(.Metadata { path: move path })
+        },
+        .SetAttr => {
+            if args.len != 2 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let (_, path) = vm.files.resolve_path(fs_val_to_str(vm.file_arg(args, 0)))?
+            let attrs = match vba_clng(vm.file_arg(args, 1)) {
+                .Ok(n) => n,
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+            vm.files.pending = .Some(.UnitOp)
+            vm.ask_file(.SetAttributes { path: move path, attrs })
+        },
+        .Kill => {
+            if args.len != 1 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let (_, path) = vm.files.resolve_path(fs_val_to_str(vm.file_arg(args, 0)))?
+            vm.files.pending = .Some(.UnitOp)
+            vm.ask_file(.RemoveFile { path: move path })
+        },
+        .MkDir => {
+            if args.len != 1 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let (_, path) = vm.files.resolve_path(fs_val_to_str(vm.file_arg(args, 0)))?
+            vm.files.pending = .Some(.UnitOp)
+            vm.ask_file(.CreateFolder { path: move path })
+        },
+        .RmDir => {
+            if args.len != 1 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let (_, path) = vm.files.resolve_path(fs_val_to_str(vm.file_arg(args, 0)))?
+            vm.files.pending = .Some(.UnitOp)
+            vm.ask_file(.RemoveFolder { path: move path })
+        },
+        .Name => {
+            if args.len != 2 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let (_, old_path) = vm.files.resolve_path(fs_val_to_str(vm.file_arg(args, 0)))?
+            let (_, new_path) = vm.files.resolve_path(fs_val_to_str(vm.file_arg(args, 1)))?
+            vm.files.pending = .Some(.UnitOp)
+            vm.ask_file(.Rename { old_path: move old_path, new_path: move new_path })
+        },
+        .FileCopy => {
+            if args.len != 2 {
+                return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
+            }
+            let (_, src_path) = vm.files.resolve_path(fs_val_to_str(vm.file_arg(args, 0)))?
+            let (_, dst_path) = vm.files.resolve_path(fs_val_to_str(vm.file_arg(args, 1)))?
+            let src_low = ascii_lower(src_path)
+            let dst_low = ascii_lower(dst_path)
+            if src_low == dst_low {
+                return .Err(vba_fault(VbaRuntimeErr.new(70i32, "Permission denied")))
+            }
+            for n in 1i32..512i32 {
+                if vm.files.open_paths.lookup(n) is .Some(open_low) {
+                    if open_low == src_low || open_low == dst_low {
+                        return .Err(vba_fault(VbaRuntimeErr.new(70i32, "Permission denied")))
+                    }
+                }
+            }
+            vm.files.pending = .Some(.CopyOpenSrc { dst_path: move dst_path })
+            vm.ask_file(.Open { path: move src_path, mode: .Read })
+        },
+        _ => .Err(.Stop { kind: .PolicyStop, code: "VB4001", message: "file/OS access is denied by sandbox" }),
+    }
+}

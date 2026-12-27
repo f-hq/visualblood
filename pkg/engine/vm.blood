@@ -2344,6 +2344,7 @@ enum Progress {
     /// The VM left a `HostRequest` and goes on once it has `host_reply`.
     Waiting,
     WaitingFile,
+    EventDone { args: Vec<HostValue>, handlers_run: u64 },
 }
 
 /// Runs one procedure to its end. Module-level variables keep their values for the
@@ -2367,6 +2368,10 @@ fn vm_run_to_end(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>) -> Re
             let line = vm.line_of(vp.program, vp.linked, vm.frames[vm.top].ip)
             .Err(run_diag(vp.program.label_of(vm.frames[vm.top].proc_id), line, .PolicyStop, "VB4001", "file/OS access is denied by sandbox"))
         },
+        .EventDone { .. } => {
+            let line = vm.line_of(vp.program, vp.linked, vm.frames[vm.top].ip)
+            .Err(run_diag(vp.program.label_of(vm.frames[vm.top].proc_id), line, .InternalDefect, "VB5906", "unexpected mid-run event completion in standalone run"))
+        },
     }
 }
 
@@ -2384,16 +2389,42 @@ fn vm_close_event_cells(mut vm: Vm, cell_idx: u64) -> Vec<HostValue> {
     updated
 }
 
-/// Pushes a mid-run event listener frame with `ByRef` parameters bound to `cell_ref`.
-priv fn vm_push_event_handler(mut vm: Vm, prog: Program, linked: Linked, listener_ref: ObjRef, proc_id: u32, cell_ref: ObjRef) -> Result<(), Fault> {
+/// Reports whether `r` still points to a live, non-ending object of the exact generation.
+fn vm_listener_alive(vm: Vm, r: ObjRef) -> bool {
+    let idx = r.index.to_u64()
+    if idx >= vm.objects.len() {
+        return false
+    }
+    let obj = vm.objects[idx]
+    obj.is_alive && obj.generation == r.generation && !obj.is_ending
+}
+
+/// Counts required (non-Optional) parameters of `proc`, excluding `Me` at index 0.
+priv fn count_required_event_params(proc: ProcCode) -> u64 {
+    let req: u64 = 0
+    for i in 1..proc.param_types.len() {
+        if !proc.param_types[i].is_optional {
+            req = i
+        }
+    }
+    req
+}
+
+/// Pushes an event listener frame with required-arity validation and `ByRef` parameters bound to `cell_ref`.
+fn vm_push_event_handler(mut vm: Vm, prog: Program, linked: Linked, listener_ref: ObjRef, proc_id: u32, cell_ref: ObjRef) -> Result<(), Fault> {
     let cell_idx = cell_ref.index.to_u64()
+    let proc = prog.procs[proc_id.to_u64()]
+    let arg_count = vm.objects[cell_idx].fields.len()
+    let required = count_required_event_params(proc)
+    if arg_count < required {
+        return .Err(vba_fault(VbaRuntimeErr.new(449i32, "Argument not optional")))
+    }
     vm.enter(prog, linked, proc_id, false, 0u16)?
     vm.frames[vm.top].stops_errors = true
     let to = vm.frames[vm.top].bases
     vm.store_var(to.vars, .Obj(listener_ref))?
-    let proc = prog.procs[proc_id.to_u64()]
     let p_to = to.after_one(.Var)
-    let max_p = std.num.min(vm.objects[cell_idx].fields.len(), proc.param_kinds.len() - 1)
+    let max_p = std.num.min(arg_count, proc.param_kinds.len() - 1)
     for p in 0..max_p {
         let p_ty = proc.param_types[1 + p].ty
         if proc.param_kinds[1 + p] == .Ref {
@@ -2418,18 +2449,6 @@ priv fn vm_push_event_handler(mut vm: Vm, prog: Program, linked: Linked, listene
     .Ok(())
 }
 
-/// Releases any pending host replies and temporary event cell objects stored in `paused_host_calls`.
-priv fn vm_clear_paused_host_calls(mut vm: Vm) {
-    let paused = std.mem.take(mut vm.paused_host_calls)
-    for p in paused {
-        vm.release_unaccepted_reply(p.final_reply)
-        let idx = p.cell_ref.index.to_u64()
-        if idx < vm.objects.len() && vm.objects[idx].is_alive {
-            vm.free_object(idx)
-        }
-    }
-}
-
 /// Runs until the procedure ends, or until it needs the host. `lent` has the texts that
 /// slots may stand for.
 fn vm_advance(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>) -> Result<Progress, Diagnostic> {
@@ -2444,28 +2463,37 @@ fn vm_advance(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>) -> Resul
         let has_error = reply.is_none() && !has_file_reply && !is_settling && vm.pending.len() > 0 && vm.pending[vm.pending.len() - 1].top == vm.top
         if reply.is_none() && !has_file_reply && !is_settling && !has_error {
             // If a mid-run host event handler just returned to its outer waiting frame,
-            // either launch the next listener or deliver the outer host call's final reply.
+            // either launch the next alive listener or yield `EventDone` leaving the
+            // outer host request open so the host can inspect updated ByRef args (e.g. Cancel),
+            // raise another event, or supply the final reply.
             if !vm.paused_host_calls.is_empty() {
                 let last_idx = vm.paused_host_calls.len() - 1
                 if vm.top == vm.paused_host_calls[last_idx].resume_top {
-                    let next_i = vm.paused_host_calls[last_idx].next_idx
-                    if next_i < vm.paused_host_calls[last_idx].listeners.len() {
+                    vm.paused_host_calls[last_idx].handlers_run = vm.paused_host_calls[last_idx].handlers_run + 1
+                    let started_next = false
+                    while vm.paused_host_calls[last_idx].next_idx < vm.paused_host_calls[last_idx].listeners.len() {
+                        let next_i = vm.paused_host_calls[last_idx].next_idx
                         let next_l = vm.paused_host_calls[last_idx].listeners[next_i]
-                        let cell_ref = vm.paused_host_calls[last_idx].cell_ref
                         vm.paused_host_calls[last_idx].next_idx = next_i + 1
+                        if !vm_listener_alive(vm, next_l.0) {
+                            continue
+                        }
+                        let cell_ref = vm.paused_host_calls[last_idx].cell_ref
                         if vm_push_event_handler(mut vm, prog, linked, next_l.0, next_l.1, cell_ref) is .Err(fault) {
-                            vm_clear_paused_host_calls(mut vm)
                             vm.abandon(prog, linked)
                             return .Err(vm.stop_diag(prog, next_l.1, 1u32, fault))
                         }
+                        started_next = true
+                        break
+                    }
+                    if started_next {
                         continue
                     }
                     let done = vm.paused_host_calls[last_idx].clone()
                     vm.paused_host_calls.truncate(last_idx)
-                    vm.last_mid_event_args = vm_close_event_cells(mut vm, done.cell_ref.index.to_u64())
+                    let updated = vm_close_event_cells(mut vm, done.cell_ref.index.to_u64())
                     vm.host_dst = done.host_dst
-                    vm.host_reply = .Some(move done.final_reply)
-                    continue
+                    return .Ok(.EventDone { args: move updated, handlers_run: done.handlers_run })
                 }
             }
             if vm.top == 0 && vm.is_script && vm.end_next_object(prog, linked) {
@@ -2488,14 +2516,14 @@ fn vm_advance(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>) -> Resul
             if reply is .Some(answer) {
                 vm.release_unaccepted_reply(answer)
             }
-            vm_clear_paused_host_calls(mut vm)
+            vm.abandon(prog, linked)
             return .Err(run_diag(prog.label_of(id), line, .PolicyStop, "VB5004", "execution cancelled"))
         }
         if vm.steps >= vm.limits.max_instructions {
             if reply is .Some(answer) {
                 vm.release_unaccepted_reply(answer)
             }
-            vm_clear_paused_host_calls(mut vm)
+            vm.abandon(prog, linked)
             return .Err(run_diag(
                 prog.label_of(id),
                 line,
@@ -2532,7 +2560,6 @@ fn vm_advance(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>) -> Resul
             .Failed { fault: .Vba { err: raised } } => {
                 let p = vm.pending_error(raised)
                 if !vm.is_handled() {
-                    vm_clear_paused_host_calls(mut vm)
                     vm.abandon(prog, linked)
                     return .Err(uncaught_diag(prog.label_of(id), line, p.err))
                 }
@@ -2541,11 +2568,7 @@ fn vm_advance(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>) -> Resul
             .Failed { fault: .EndRun } => {
                 let out = std.mem.take(mut vm.output)
                 let val = std.mem.take(mut vm.result)
-                vm_clear_paused_host_calls(mut vm)
                 vm.abandon(prog, linked)
-                vm.loans.clear()
-                vm.host_request = .None
-                vm.host_reply = .None
                 let fs_left = vm.files.drain_handles()
                 for fh in fs_left {
                     vm.files.freed_handles.push(fh)
@@ -2558,7 +2581,7 @@ fn vm_advance(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>) -> Resul
                 } })
             },
             .Failed { fault } => {
-                vm_clear_paused_host_calls(mut vm)
+                vm.abandon(prog, linked)
                 return .Err(vm.stop_diag(prog, id, line, fault))
             },
         }

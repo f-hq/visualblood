@@ -65,7 +65,8 @@ test "b19: standard VBA library submodule qualifiers, duplicate Option Explicit,
 priv struct B19Host {
     session_id: u64,
     doc_h: HostHandle,
-    live: i32,
+    doc_live: bool,
+    double_releases: i32,
 }
 
 impl Host for B19Host {
@@ -76,7 +77,7 @@ impl Host for B19Host {
         ["ThisDocument", "ActiveDocument"]
     }
     fn resolve_root(mut b: Self, name: str) -> Result<HostHandle, HostError> {
-        b.live = b.live + 1
+        b.doc_live = true
         .Ok(b.doc_h)
     }
     fn invoke(mut b: Self, receiver: HostHandle, member: str, call_kind: InvokeKind, args: [HostValue]) -> Result<HostValue, HostError> {
@@ -89,7 +90,10 @@ impl Host for B19Host {
         .Err(.InvalidArgs { message: "unused" })
     }
     fn release(mut b: Self, handle: HostHandle) {
-        b.live = b.live - 1
+        if handles_same_object(handle, b.doc_h) {
+            if !b.doc_live { b.double_releases = b.double_releases + 1 }
+            b.doc_live = false
+        }
     }
 }
 
@@ -115,7 +119,7 @@ test "b19: stepped hosted event handlers can call host objects and update ByRef 
         return
     }
     let doc_h = HostHandle { session_id: 11, object_id: 1u32, generation: 1u32 }
-    let host = B19Host { session_id: 11, doc_h, live: 0 }
+    let host = B19Host { session_id: 11, doc_h, doc_live: false, double_releases: 0 }
     let .Ok(hs) = Session.open_with_host(move vp, Limits.default(), move host) else {
         assert false
         return
@@ -128,6 +132,7 @@ test "b19: stepped hosted event handlers can call host objects and update ByRef 
         .Failed { .. } => assert false,
     }
     let (report, done_host) = hs.close()
-    assert done_host.live == 0
+    assert !done_host.doc_live
+    assert done_host.double_releases == 0
     assert report.live_objects == 0
 }

@@ -263,26 +263,8 @@ priv const SESSION_POISONED: u32 = 2u32
 priv const TRACKER_HEADER_BYTES: u64 = 48u64
 priv const HOST_HANDLE_BYTES: u64 = 16u64
 
-/// Makes untrusted names safe to emit in diagnostics: control and bidi formatting characters
-/// become `<U+XXXX>` so they cannot forge diagnostic lines.
 priv fn printable(name: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(name.len())
-    for c in name.chars() {
-        let is_control = c < 0x20u32 || (c >= 0x7Fu32 && c < 0xA0u32) || c == 0x2028u32 || c == 0x2029u32
-        let is_direction = (c >= 0x200Eu32 && c <= 0x200Fu32) || (c >= 0x202Au32 && c <= 0x202Eu32) ||
-            (c >= 0x2066u32 && c <= 0x2069u32)
-        if is_control || is_direction {
-            out.push_str("<U+")
-            for shift in [12u32, 8u32, 4u32, 0u32] {
-                let digit = ((c >> shift) & 0xFu32).to_u8()
-                out.push_byte(if digit < 10u8 { 0x30u8 + digit } else { 0x37u8 + digit })
-            }
-            out.push_str(">")
-        } else {
-            let _ = out.push_scalar(c)
-        }
-    }
-    out.into_str_lossy()
+    office.printable(name)
 }
 
 priv fn tracker_new(user_data: u64, release_handle: u64, session_id: u64) -> u64 needs { CMemory, std.Unsafe } {
@@ -626,20 +608,8 @@ priv fn parse_vba_error_number(d: engine.Diagnostic) -> i32 {
     if d.kind != .VbaError {
         return 0i32
     }
-    let marker = " (Error "
-    let msg = d.message
-    if msg.ends_with(")") && msg.len() > marker.len() + 1 {
-        let end = msg.len() - 1
-        let pos = end
-        while pos > marker.len() {
-            if msg[pos - marker.len()..pos] == marker {
-                if parse_ascii_i32(msg[pos..end]) is .Some(n) {
-                    return n
-                }
-                break
-            }
-            pos = pos - 1
-        }
+    if d.vba_error_number != 0i32 {
+        return d.vba_error_number
     }
     if d.code.len() == 6 && d.code.starts_with("VB4") && d.code != "VB4999" {
         if parse_ascii_i32(d.code[3..6]) is .Some(n) {
@@ -718,133 +688,8 @@ fn open_live(modules: [engine.ModuleSource], limits: engine.Limits) -> Result<Li
     }
 }
 
-priv fn push_json_str(mut out: str, s: str) {
-    out.push("\"")
-    for c in s.chars() {
-        match c {
-            0x22u32 => out.push("\\\""),
-            0x5Cu32 => out.push("\\\\"),
-            0x08u32 => out.push("\\b"),
-            0x0Cu32 => out.push("\\f"),
-            0x0Au32 => out.push("\\n"),
-            0x0Du32 => out.push("\\r"),
-            0x09u32 => out.push("\\t"),
-            _ if c < 0x20u32 => {
-                out.push("\\u00")
-                let hi = ((c >> 4u32) & 0xFu32).to_u8()
-                let lo = (c & 0xFu32).to_u8()
-                let buf = std.bytes.Bytes.with_capacity(2)
-                buf.push_byte(if hi < 10u8 { 0x30u8 + hi } else { 0x57u8 + hi })
-                buf.push_byte(if lo < 10u8 { 0x30u8 + lo } else { 0x57u8 + lo })
-                out.push(buf.into_str_lossy())
-            },
-            _ => {
-                let buf = std.bytes.Bytes.with_capacity(4)
-                let _ = buf.push_scalar(c)
-                out.push(buf.into_str_lossy())
-            },
-        }
-    }
-    out.push("\"")
-}
-
-priv fn cap_kind_name(kind: engine.CapabilityKind) -> str {
-    match kind {
-        .Clock => "Clock",
-        .Dialogs => "Dialogs",
-        .FileSystem => "FileSystem",
-        .Process => "Process",
-        .Environment => "Environment",
-        .Settings => "Settings",
-        .ComActivation => "ComActivation",
-        .NativeCode => "NativeCode",
-    }
-}
-
 priv fn program_info_json(info: engine.ProgramInfo) -> str {
-    let out = "{\"capabilities\":["
-    for i: u64 in 0u64..info.capabilities.len() {
-        if i > 0 {
-            out.push(",")
-        }
-        let cap = info.capabilities[i]
-        out.push("{\"kind\":")
-        push_json_str(mut out, cap_kind_name(cap.kind))
-        out.push(",\"module\":")
-        push_json_str(mut out, cap.module)
-        out.push(",\"line\":${cap.line},\"detail\":")
-        push_json_str(mut out, cap.detail)
-        out.push("}")
-    }
-    out.push("],\"handlers\":[")
-    for i: u64 in 0u64..info.handlers.len() {
-        if i > 0 {
-            out.push(",")
-        }
-        let h = info.handlers[i]
-        out.push("{\"module\":")
-        push_json_str(mut out, h.module)
-        out.push(",\"source\":")
-        push_json_str(mut out, h.source)
-        out.push(",\"event\":")
-        push_json_str(mut out, h.event)
-        out.push(",\"proc\":")
-        push_json_str(mut out, h.proc_name)
-        out.push("}")
-    }
-    out.push("],\"macros\":[")
-    for i: u64 in 0u64..info.macros.len() {
-        if i > 0 {
-            out.push(",")
-        }
-        let m = info.macros[i]
-        out.push("{\"module\":")
-        push_json_str(mut out, m.module)
-        out.push(",\"name\":")
-        push_json_str(mut out, m.name)
-        out.push("}")
-    }
-    out.push("]}")
-    out
-}
-
-priv fn host_type_for_office_module(text: str, name: str, is_form: bool, is_document: bool) -> str {
-    if is_form {
-        return "MSForms.UserForm"
-    }
-    if !is_document {
-        return ""
-    }
-    for line in text.lines() {
-        let lower = engine.ascii_lower(line.trim())
-        if lower.starts_with("attribute vb_base") {
-            let rest = lower[17..lower.len()].trim()
-            if rest.starts_with("=") {
-                if rest.contains("00020906") || rest.contains("1normal") || rest.contains("word.document") {
-                    return "Word.Document"
-                }
-                if rest.contains("00020819") || rest.contains("excel.workbook") {
-                    return "Excel.Workbook"
-                }
-                if rest.contains("00020820") || rest.contains("excel.worksheet") {
-                    return "Excel.Worksheet"
-                }
-                if rest.contains("00020821") || rest.contains("excel.chart") {
-                    return "Excel.Chart"
-                }
-                if rest.contains("00020812") || rest.contains("msforms") {
-                    return "MSForms.UserForm"
-                }
-            }
-        }
-    }
-    if engine.ascii_eq_ignore_case(name, "ThisDocument") {
-        return "Word.Document"
-    }
-    if engine.ascii_eq_ignore_case(name, "ThisWorkbook") {
-        return "Excel.Workbook"
-    }
-    "Excel.Worksheet"
+    office.program_info_json_cabi(info)
 }
 
 priv fn align8(n: u64) -> u64 {
@@ -942,6 +787,10 @@ priv fn write_event_value_into_block(
         },
         .Missing => {
             std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_MISSING)
+            cursor
+        },
+        .Error(_) => {
+            std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_EMPTY)
             cursor
         },
         .Array(items) | .Array2D { items, .. } => {
@@ -1237,7 +1086,9 @@ priv fn write_c_value_at(
             std.ffi.MutPtr.from_raw<u32>(addr).write(HOST_VAL_MISSING)
             true
         },
-        .Array(items) | .Array2D { items, .. } => {
+        .Error(_) => false,
+        .Array2D { .. } => false,
+        .Array(items) => {
             if depth >= MAX_HOST_ARRAY_DEPTH || items.len() > MAX_HOST_ARRAY_ELEMS {
                 return false
             }
@@ -1539,13 +1390,11 @@ priv fn call_hosted(
     }
     loop {
         if take_session_cancelled(session_box) {
-            session.cancel()
-            let rest = session.drain_host_handles()
+            let (rest, _) = session.terminate()
             for h in rest {
                 tracker_remove(host.tracker_ptr, h)
                 release_c_handle(host, h)
             }
-            session.reset_cancel()
             return refuse_coded(STATUS_POLICY, "VB5004", "session call was cancelled")
         }
         match session.step_host_call() {
@@ -1555,17 +1404,22 @@ priv fn call_hosted(
                     release_c_handle(host, h)
                 }
                 if take_session_cancelled(session_box) {
-                    session.cancel()
-                    let rest = session.drain_host_handles()
+                    let (rest, _) = session.terminate()
                     for h in rest {
                         tracker_remove(host.tracker_ptr, h)
                         release_c_handle(host, h)
                     }
-                    session.reset_cancel()
                     return refuse_coded(STATUS_POLICY, "VB5004", "session call was cancelled")
                 }
                 let reply = answer_c_request(host, move request)
                 session.supply_host_reply(move reply)
+            },
+            .EventDone { freed, .. } => {
+                for h in freed {
+                    tracker_remove(host.tracker_ptr, h)
+                    release_c_handle(host, h)
+                }
+                session.supply_host_reply(.Ok(.Empty))
             },
             .Finished { outcome, freed, .. } => {
                 for h in freed {
@@ -1601,10 +1455,34 @@ priv fn raise_hosted_event(
                     release_c_handle(host, h)
                 }
                 if take_session_cancelled(session_box) {
-                    session.cancel()
+                    let (rest, _) = session.terminate()
+                    for h in rest {
+                        tracker_remove(host.tracker_ptr, h)
+                        release_c_handle(host, h)
+                    }
+                    let diag = engine.Diagnostic {
+                        kind: .PolicyStop,
+                        stage: .Run,
+                        code: "VB5004",
+                        message: "session event was cancelled",
+                        module_name: "",
+                        span: engine.Span {},
+                    }
+                    return engine.EventResult {
+                        outcome: .Failed { diagnostics: [move diag], output: "" },
+                        updated_args: [],
+                        handlers_run: 0u64,
+                    }
                 }
                 let reply = answer_c_request(host, move request)
                 session.supply_host_reply(move reply)
+            },
+            .EventDone { freed, .. } => {
+                for h in freed {
+                    tracker_remove(host.tracker_ptr, h)
+                    release_c_handle(host, h)
+                }
+                session.supply_host_reply(.Ok(.Empty))
             },
             .Finished { outcome, freed, .. } => {
                 for h in freed {
@@ -1624,131 +1502,26 @@ priv fn raise_hosted_event(
 }
 
 priv fn load_type_libraries(mask: u32) -> Vec<engine.TypeLibrary> {
-    let out: Vec<engine.TypeLibrary> = []
-    if (mask & TYPELIB_WORD) != 0u32 {
-        for lib in host.word_type_libraries() {
-            out.push(lib.clone())
-        }
-    }
-    if (mask & TYPELIB_EXCEL) != 0u32 {
-        for lib in host.excel_type_libraries() {
-            let found = false
-            for i: u64 in 0u64..out.len() {
-                if out[i].name == lib.name {
-                    found = true
-                    if lib.globals.len() > out[i].globals.len() {
-                        out[i] = lib.clone()
-                    }
-                }
-            }
-            if !found {
-                out.push(lib.clone())
-            }
-        }
-    }
-    move out
+    office.load_type_libraries(mask)
 }
 
-priv fn has_office_code(text: str) -> bool {
-    for line in text.lines() {
-        let word = engine.ascii_lower(line.trim())
-        if !word.is_empty() && !word.starts_with("attribute ") && !word.starts_with("option ") && !word.starts_with("'") {
-            return true
-        }
+priv fn office_error_status(k: office.ErrorKind) -> u32 {
+    match k {
+        .Invalid => STATUS_INVALID,
+        .Limit => STATUS_POLICY,
+        .Unsupported => STATUS_UNSUPPORTED,
     }
-    false
-}
-
-priv fn ensure_form_attributes(name: str, text: str) -> str {
-    let has_vb_name = false
-    let has_predeclared = false
-    for line in text.lines() {
-        let lower = engine.ascii_lower(line.trim())
-        if lower.starts_with("attribute vb_name") {
-            let rest = lower[17..lower.len()].trim()
-            if rest.starts_with("=") {
-                has_vb_name = true
-            }
-        } else if lower.starts_with("attribute vb_predeclaredid") {
-            let rest = lower[26..lower.len()].trim()
-            if rest.starts_with("=") {
-                has_predeclared = true
-            }
-        }
-    }
-    if has_vb_name && has_predeclared {
-        return text.clone()
-    }
-    let prefix = ""
-    if !has_vb_name {
-        prefix.push("Attribute VB_Name = \"${name}\"\r\n")
-    }
-    if !has_predeclared {
-        prefix.push("Attribute VB_PredeclaredId = True\r\n")
-    }
-    prefix.push(text)
-    move prefix
 }
 
 priv fn extract_office_modules(data: [u8]) -> Result<(Vec<engine.ModuleSource>, Vec<engine.CondConst>, Vec<str>), Report> {
-    let is_compound = data.len >= 4 && data[0] == 0xD0 && data[1] == 0xCF && data[2] == 0x11 && data[3] == 0xE0
-    let limits = ovba.Limits {}
-    let options = ovba.ExtractOptions { allow_view_locked: true }
-    let project = try {
-        if is_compound {
-            ovba.extract_vba_project_with_options(data, limits, options)?
-        } else {
-            ovba.extract_office_file_with_options(data, limits, options)?
-        }
-    } catch {
-        e => return .Err(refuse(status_of(e), "$e\n")),
+    let loaded = match office.load_project(data, office.LoadOptions {}) {
+        .Ok(l) => move l,
+        .Err(e) => return .Err(refuse(office_error_status(e.kind), e.message)),
     }
-    let modules: Vec<engine.ModuleSource> = []
-    let has_runnable = false
-    for m in project.modules {
-        let is_standard = m.kind == .Standard
-        let is_class = m.kind == .Class
-        let is_document = m.kind == .Document
-        let is_form = m.kind == .Form
-        if !is_standard && !is_class && !is_document && !is_form {
-            continue
-        }
-        let .Some(raw_text) = m.text else {
-            return .Err(refuse(STATUS_UNSUPPORTED, "source of '${printable(m.name)}' uses code page ${project.code_page}, which cannot be decoded yet"))
-        }
-        let is_empty_document = is_document && !has_office_code(raw_text)
-        let controls: Vec<str> = []
-        if is_form || is_document {
-            for fc in m.controls {
-                controls.push(fc.name.clone())
-            }
-        }
-        let host_type = host_type_for_office_module(raw_text, m.name, is_form, is_document)
-        let text = if is_form || is_document { ensure_form_attributes(m.name, raw_text) } else { raw_text.clone() }
-        has_runnable = has_runnable || is_standard || (is_document && !is_empty_document) || is_form
-        modules.push(engine.ModuleSource {
-            label: m.name.clone(),
-            kind: if is_class || is_form || is_document { .Class } else { .Standard },
-            bytes: std.bytes.of_str(text),
-            is_form,
-            is_document,
-            controls: move controls,
-            is_empty_document,
-            host_type: move host_type,
-        })
-    }
-    if !has_runnable {
+    if !loaded.has_runnable {
         return .Err(refuse(STATUS_INVALID, "file has no standard module"))
     }
-    let constants: Vec<engine.CondConst> = []
-    for constant in project.constants {
-        constants.push(engine.CondConst { name: constant.name.clone(), value: constant.value })
-    }
-    let references: Vec<str> = []
-    for reference in project.references {
-        references.push(reference.clone())
-    }
-    .Ok((move modules, move constants, move references))
+    .Ok((move loaded.modules, move loaded.constants, move loaded.references))
 }
 
 priv fn read_host_options(options_ptr: Option<std.ffi.Ptr<CHostOptions>>) -> Result<(u32, u64), Report> needs { std.Unsafe } {

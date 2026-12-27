@@ -1,0 +1,95 @@
+/// Fast extreme-value and boundary regression suite ensuring hostile numeric, date,
+/// decimal, and formatting inputs produce clean VBA runtime errors (never traps/OOM).
+namespace engine
+
+priv fn run_extreme(src: str) -> RunOutcome {
+    run_buffer("Extreme.bas", std.bytes.of_str(src), .None, Profile.default(), Limits.default())
+}
+
+test "extreme: Decimal 2^64 boundary and overflow never trap" {
+    let src: Vec<str> = [
+        "Sub Main()",
+        "  Dim a As Variant, b As Variant",
+        "  a = CDec(\"18446744073709551615\")",
+        "  Debug.Print CStr(a + 1)",
+        "  Debug.Print CStr(a - 1)",
+        "  b = CDec(\"18446744073709551616\")",
+        "  Debug.Print CStr(b - 1)",
+        "  On Error Resume Next",
+        "  Dim m As Variant",
+        "  m = CDec(\"79228162514264337593543950335\")",
+        "  m = m + 1",
+        "  Debug.Print \"ovf=\" & Err.Number",
+        "  Err.Clear",
+        "  m = CDec(\"99999999999999999999999999999999999\")",
+        "  Debug.Print \"parse=\" & Err.Number",
+        "End Sub",
+    ]
+    let .Completed { output, .. } = run_extreme(std.text.join(src, "\n")) else {
+        assert false
+        return
+    }
+    assert output == "18446744073709551616\n18446744073709551614\n18446744073709551615\novf=6\nparse=6\n"
+}
+
+test "extreme: DateAdd, DateDiff, and date arithmetic extremes raise Error 6 cleanly" {
+    let src: Vec<str> = [
+        "Sub Main()",
+        "  On Error Resume Next",
+        "  Dim d As Date",
+        "  d = #1/1/2024#",
+        "  Dim r As Variant",
+        "  r = DateAdd(\"d\", 1E+15, d): Debug.Print \"da1=\" & Err.Number: Err.Clear",
+        "  r = DateAdd(\"s\", 1E+15, d): Debug.Print \"da2=\" & Err.Number: Err.Clear",
+        "  r = DateAdd(\"yyyy\", 1E+15, d): Debug.Print \"da3=\" & Err.Number: Err.Clear",
+        "  r = d + 1E+300: Debug.Print \"add=\" & Err.Number: Err.Clear",
+        "  r = d - 1E+10: Debug.Print \"sub=\" & Err.Number: Err.Clear",
+        "  Debug.Print \"dd=\" & CStr(DateDiff(\"s\", #1/1/100#, #12/31/9999#))",
+        "End Sub",
+    ]
+    let .Completed { output, .. } = run_extreme(std.text.join(src, "\n")) else {
+        assert false
+        return
+    }
+    assert output == "da1=6\nda2=6\nda3=6\nadd=6\nsub=6\ndd=312413673600\n"
+}
+
+test "extreme: FormatNumber, FormatCurrency, FormatPercent reject huge digit counts cleanly" {
+    let src: Vec<str> = [
+        "Sub Main()",
+        "  On Error Resume Next",
+        "  Dim s As String",
+        "  s = FormatNumber(1, 100000000): Debug.Print \"fn=\" & Err.Number: Err.Clear",
+        "  s = FormatCurrency(1, 100000000): Debug.Print \"fc=\" & Err.Number: Err.Clear",
+        "  s = FormatPercent(1, 100000000): Debug.Print \"fp=\" & Err.Number: Err.Clear",
+        "  s = FormatNumber(1, -2): Debug.Print \"fn2=\" & Err.Number: Err.Clear",
+        "  Debug.Print Format(1.5, \"0.\" & String(19, \"0\"))",
+        "End Sub",
+    ]
+    let .Completed { output, .. } = run_extreme(std.text.join(src, "\n")) else {
+        assert false
+        return
+    }
+    assert output == "fn=5\nfc=5\nfp=5\nfn2=5\n1.5000000000000000000\n"
+}
+
+test "extreme: CInt, CLng, CSng, CDbl, CCur, CByte boundary errors never trap" {
+    let src: Vec<str> = [
+        "Sub Main()",
+        "  On Error Resume Next",
+        "  Dim x As Variant",
+        "  x = CByte(-1): Debug.Print \"cb1=\" & Err.Number: Err.Clear",
+        "  x = CByte(256): Debug.Print \"cb2=\" & Err.Number: Err.Clear",
+        "  x = CInt(32768): Debug.Print \"ci=\" & Err.Number: Err.Clear",
+        "  x = CLng(2147483648#): Debug.Print \"cl=\" & Err.Number: Err.Clear",
+        "  x = CSng(1E+300): Debug.Print \"cs=\" & Err.Number: Err.Clear",
+        "  x = CCur(1E+20): Debug.Print \"cc=\" & Err.Number: Err.Clear",
+        "  x = -(&H80000000): Debug.Print \"neg=\" & Err.Number: Err.Clear",
+        "End Sub",
+    ]
+    let .Completed { output, .. } = run_extreme(std.text.join(src, "\n")) else {
+        assert false
+        return
+    }
+    assert output == "cb1=6\ncb2=6\nci=6\ncl=6\ncs=6\ncc=6\nneg=6\n"
+}

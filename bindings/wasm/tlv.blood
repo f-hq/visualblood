@@ -7,6 +7,7 @@ namespace vb_wasm
 pub const TLV_VERSION: u8 = 1u8
 pub const TLV_MAX_DEPTH: u32 = 16u32
 pub const TLV_MAX_ARRAY_LEN: u32 = 65_536u32
+pub const TLV_MAX_TOTAL_NODES: u32 = 131_072u32
 pub const TLV_MAX_ARGS: u32 = 64u32
 pub const TLV_MAX_STRING_BYTES: u64 = 33_554_432
 
@@ -32,6 +33,8 @@ pub const TLV_VAL_OBJ: u8 = 0x0Au8
 pub const TLV_VAL_ARRAY: u8 = 0x0Bu8
 pub const TLV_VAL_NOTHING: u8 = 0x0Cu8
 pub const TLV_VAL_MISSING: u8 = 0x0Du8
+pub const TLV_VAL_ARRAY_2D: u8 = 0x0Eu8
+pub const TLV_VAL_ERROR: u8 = 0x0Fu8
 
 // InvokeKind tags.
 pub const TLV_INV_METHOD: u8 = 0x00u8
@@ -116,7 +119,49 @@ priv fn put_invoke_kind(mut out: Vec<u8>, kind: engine.InvokeKind) {
     }
 }
 
-priv fn put_host_value(mut out: Vec<u8>, v: engine.HostValue, depth: u32) {
+priv fn put_str_checked(mut out: Vec<u8>, s: str) -> Result<(), str> {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() > TLV_MAX_STRING_BYTES {
+        return .Err("TLV string length ${bytes.len()} exceeds limit of $TLV_MAX_STRING_BYTES")
+    }
+    put_u32_le(mut out, bytes.len().to_u32())
+    for i: u64 in 0u64..bytes.len() {
+        out.push(bytes[i])
+    }
+    .Ok(())
+}
+
+priv fn fits_long_upper(lower: i32, count: u32) -> bool {
+    if count == 0u32 {
+        return false
+    }
+    let upper = lower.to_i64() + count.to_i64() - 1i64
+    upper >= -2_147_483_648i64 && upper <= 2_147_483_647i64
+}
+
+/// Collects every `HostHandle` nested inside a `HostValue` so unexpected replies never leak handles.
+pub fn collect_host_handles(v: engine.HostValue, mut out: Vec<engine.HostHandle>) {
+    match v {
+        .Obj(h) => out.push(h),
+        .Array(items) => {
+            for item in items {
+                collect_host_handles(item, mut out)
+            }
+        },
+        .Array2D { items, .. } => {
+            for item in items {
+                collect_host_handles(item, mut out)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn put_host_value(mut out: Vec<u8>, v: engine.HostValue, depth: u32, mut total_nodes: u32) -> Result<(), str> {
+    if total_nodes >= TLV_MAX_TOTAL_NODES {
+        return .Err("TLV value node count exceeds limit of $TLV_MAX_TOTAL_NODES")
+    }
+    total_nodes = total_nodes + 1u32
     match v {
         .Empty => put_u8(mut out, TLV_VAL_EMPTY),
         .Null => put_u8(mut out, TLV_VAL_NULL),
@@ -150,93 +195,102 @@ priv fn put_host_value(mut out: Vec<u8>, v: engine.HostValue, depth: u32) {
         },
         .Str(s) => {
             put_u8(mut out, TLV_VAL_STR)
-            put_str(mut out, s)
+            put_str_checked(mut out, s)?
         },
         .Obj(h) => {
             put_u8(mut out, TLV_VAL_OBJ)
             put_handle(mut out, h)
         },
         .Array(items) => {
-            put_u8(mut out, TLV_VAL_ARRAY)
             if depth >= TLV_MAX_DEPTH {
-                put_u32_le(mut out, 0u32)
-            } else {
-                let count = if items.len() > TLV_MAX_ARRAY_LEN.to_u64() { TLV_MAX_ARRAY_LEN.to_u64() } else { items.len() }
-                put_u32_le(mut out, count.to_u32())
-                for i: u64 in 0u64..count {
-                    put_host_value(mut out, items[i], depth + 1u32)
-                }
+                return .Err("TLV array nesting exceeds limit of $TLV_MAX_DEPTH")
+            }
+            if items.len() > TLV_MAX_ARRAY_LEN.to_u64() {
+                return .Err("TLV array length ${items.len()} exceeds limit of $TLV_MAX_ARRAY_LEN")
+            }
+            put_u8(mut out, TLV_VAL_ARRAY)
+            put_u32_le(mut out, items.len().to_u32())
+            for item in items {
+                put_host_value(mut out, item, depth + 1u32, mut total_nodes)?
             }
         },
         .Nothing => put_u8(mut out, TLV_VAL_NOTHING),
         .Missing => put_u8(mut out, TLV_VAL_MISSING),
         .Array2D { rows, cols, lower_row, lower_col, items } => {
-            put_u8(mut out, 0x0Eu8)
             if depth >= TLV_MAX_DEPTH {
-                put_u32_le(mut out, 0u32)
-                put_u32_le(mut out, 0u32)
-                put_u32_le(mut out, lower_row.to_u32())
-                put_u32_le(mut out, lower_col.to_u32())
-            } else {
-                let total = items.len()
-                if total > TLV_MAX_ARRAY_LEN.to_u64() {
-                    put_u32_le(mut out, 0u32)
-                    put_u32_le(mut out, 0u32)
-                    put_u32_le(mut out, lower_row.to_u32())
-                    put_u32_le(mut out, lower_col.to_u32())
-                } else {
-                    put_u32_le(mut out, rows)
-                    put_u32_le(mut out, cols)
-                    put_u32_le(mut out, lower_row.to_u32())
-                    put_u32_le(mut out, lower_col.to_u32())
-                    for i: u64 in 0u64..total {
-                        put_host_value(mut out, items[i], depth + 1u32)
-                    }
-                }
+                return .Err("TLV array nesting exceeds limit of $TLV_MAX_DEPTH")
+            }
+            if rows == 0u32 || cols == 0u32 {
+                return .Err("TLV 2D array dimensions must be positive")
+            }
+            if !fits_long_upper(lower_row, rows) || !fits_long_upper(lower_col, cols) {
+                return .Err("TLV 2D array upper bound overflows VBA Long")
+            }
+            let total = rows.to_u64() * cols.to_u64()
+            if total > TLV_MAX_ARRAY_LEN.to_u64() {
+                return .Err("TLV 2D array length $total exceeds limit of $TLV_MAX_ARRAY_LEN")
+            }
+            if items.len() != total {
+                return .Err("TLV 2D array item count ${items.len()} does not match ${rows}x${cols}")
+            }
+            put_u8(mut out, TLV_VAL_ARRAY_2D)
+            put_u32_le(mut out, rows)
+            put_u32_le(mut out, cols)
+            put_i32_le(mut out, lower_row)
+            put_i32_le(mut out, lower_col)
+            for item in items {
+                put_host_value(mut out, item, depth + 1u32, mut total_nodes)?
             }
         },
+        .Error(code) => {
+            put_u8(mut out, TLV_VAL_ERROR)
+            put_i32_le(mut out, code)
+        },
     }
+    .Ok(())
 }
 
 /// Encodes a paused `HostStep.Request` + `freed` handles into binary TLV.
-pub fn encode_step_request(request: engine.HostRequest, freed: [engine.HostHandle]) -> Vec<u8> {
+/// Returns `.Err(msg)` instead of silently truncating oversized or over-deep values.
+pub fn encode_step_request(request: engine.HostRequest, freed: [engine.HostHandle]) -> Result<Vec<u8>, str> {
     let out: Vec<u8> = Vec.with_capacity(64)
+    let total_nodes = 0u32
     put_u8(mut out, TLV_VERSION)
     match request {
         .Root { name } => {
             put_u8(mut out, TLV_MSG_GET_ROOT)
             put_freed(mut out, freed)
-            put_str(mut out, name)
+            put_str_checked(mut out, name)?
         },
         .Invoke { receiver, member, call_kind, args } => {
             put_u8(mut out, TLV_MSG_INVOKE)
             put_freed(mut out, freed)
             put_handle(mut out, receiver)
-            put_str(mut out, member)
+            put_str_checked(mut out, member)?
             put_invoke_kind(mut out, call_kind)
             put_u32_le(mut out, args.len().to_u32())
             for arg in args {
-                put_host_value(mut out, arg, 0u32)
+                put_host_value(mut out, arg, 0u32, mut total_nodes)?
             }
         },
         .InvokeNamed { receiver, member, call_kind, positional, named } => {
             put_u8(mut out, TLV_MSG_INVOKE_NAMED)
             put_freed(mut out, freed)
             put_handle(mut out, receiver)
-            put_str(mut out, member)
+            put_str_checked(mut out, member)?
             put_invoke_kind(mut out, call_kind)
             put_u32_le(mut out, positional.len().to_u32())
             for arg in positional {
-                put_host_value(mut out, arg, 0u32)
+                put_host_value(mut out, arg, 0u32, mut total_nodes)?
             }
             put_u32_le(mut out, named.len().to_u32())
             for na in named {
-                put_str(mut out, na.name)
-                put_host_value(mut out, na.value, 0u32)
+                put_str_checked(mut out, na.name)?
+                put_host_value(mut out, na.value, 0u32, mut total_nodes)?
             }
         },
     }
-    move out
+    .Ok(move out)
 }
 
 priv fn parse_ascii_i32(digits: str) -> Option<i32> {
@@ -267,34 +321,15 @@ priv fn parse_ascii_i32(digits: str) -> Option<i32> {
     .Some(signed.to_i32())
 }
 
-/// Parses a VBA error number from a `VB4xxx` code or `Err.Number` text (mirrors C ABI).
+/// Extracts the exact signed VBA `Err.Number` from an uncaught `Diagnostic`.
 priv fn parse_vba_error_number(diag: engine.Diagnostic) -> i32 {
     if diag.kind != .VbaError {
         return 0i32
     }
-    // Custom Err.Raise uses code "VB4999" and message "run-time error N: ...".
-    if diag.code == "VB4999" {
-        let prefix = "run-time error "
-        if diag.message.starts_with(prefix) {
-            let rest = diag.message[prefix.len()..diag.message.len()]
-            let bytes = std.bytes.of_str(rest)
-            let end: u64 = 0
-            for i: u64 in 0u64..bytes.len() {
-                let b = bytes[i]
-                if (i == 0 && b == 0x2Du8) || (b >= 0x30u8 && b <= 0x39u8) {
-                    end = i + 1
-                } else {
-                    break
-                }
-            }
-            if end > 0 {
-                if parse_ascii_i32(rest[0..end]) is .Some(n) {
-                    return n
-                }
-            }
-        }
+    if diag.vba_error_number != 0i32 {
+        return diag.vba_error_number
     }
-    if diag.code.starts_with("VB4") && diag.code.len() == 6 {
+    if diag.code.starts_with("VB4") && diag.code.len() == 6 && diag.code != "VB4999" {
         if parse_ascii_i32(diag.code[3..6]) is .Some(n) {
             return n
         }
@@ -344,21 +379,44 @@ pub fn encode_step_finished(
         },
     }
 
-    let out: Vec<u8> = Vec.with_capacity(64)
+    let encoded_args: Vec<u8> = Vec.with_capacity(32)
+    let arg_nodes = 0u32
+    let args_ok = true
+    let args_err = ""
+    put_u32_le(mut encoded_args, updated_args.len.to_u32())
+    for arg in updated_args {
+        if put_host_value(mut encoded_args, arg, 0u32, mut arg_nodes) is .Err(msg) {
+            args_ok = false
+            args_err = msg
+            break
+        }
+    }
+    if !args_ok {
+        status = STATUS_UNSUPPORTED
+        error_code = "VB4003"
+        error_line = 0u32
+        vba_err_num = 0i32
+        diag_text.push("[run/VB4003] $args_err\n")
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(64 + encoded_args.len())
     put_u8(mut out, TLV_VERSION)
     put_u8(mut out, TLV_MSG_FINISHED)
     put_u8(mut out, if ended { 1u8 } else { 0u8 })
-    put_u8(mut out, if has_value { 1u8 } else { 0u8 })
-    put_i32_le(mut out, value_type)
+    put_u8(mut out, if has_value && args_ok { 1u8 } else { 0u8 })
+    put_i32_le(mut out, if args_ok { value_type } else { 0i32 })
     put_u32_le(mut out, error_line)
     put_i32_le(mut out, vba_err_num)
     put_str(mut out, output)
-    put_str(mut out, value_text)
+    put_str(mut out, if args_ok { value_text } else { "" })
     put_str(mut out, error_code)
     put_freed(mut out, freed)
-    put_u32_le(mut out, updated_args.len.to_u32())
-    for arg in updated_args {
-        put_host_value(mut out, arg, 0u32)
+    if args_ok {
+        for b in encoded_args {
+            out.push(b)
+        }
+    } else {
+        put_u32_le(mut out, 0u32)
     }
     (status, move out, move diag_text)
 }
@@ -445,11 +503,16 @@ priv fn TlvReader.read_host_value(
     expected_sid: u64,
     max_str_bytes: u64,
     depth: u32,
+    mut total_nodes: u32,
     mut seen_handles: Vec<engine.HostHandle>,
 ) -> Result<engine.HostValue, str> {
     if depth > TLV_MAX_DEPTH {
         return .Err("TLV array nesting exceeds limit of $TLV_MAX_DEPTH")
     }
+    if total_nodes >= TLV_MAX_TOTAL_NODES {
+        return .Err("TLV value node count exceeds limit of $TLV_MAX_TOTAL_NODES")
+    }
+    total_nodes = total_nodes + 1u32
     let tag = r.read_u8(data)?
     match tag {
         0x00u8 => .Ok(.Empty),
@@ -489,7 +552,7 @@ priv fn TlvReader.read_host_value(
             }
             let items: Vec<engine.HostValue> = Vec.with_capacity(count.to_u64())
             for _: u32 in 0u32..count {
-                items.push(r.read_host_value(data, expected_sid, max_str_bytes, depth + 1u32, mut seen_handles)?)
+                items.push(r.read_host_value(data, expected_sid, max_str_bytes, depth + 1u32, mut total_nodes, mut seen_handles)?)
             }
             .Ok(.Array(move items))
         },
@@ -503,16 +566,23 @@ priv fn TlvReader.read_host_value(
             let cols = r.read_u32_le(data)?
             let lower_row = r.read_u32_le(data)?.to_i32()
             let lower_col = r.read_u32_le(data)?.to_i32()
+            if rows == 0u32 || cols == 0u32 {
+                return .Err("TLV 2D array dimensions must be positive")
+            }
+            if !fits_long_upper(lower_row, rows) || !fits_long_upper(lower_col, cols) {
+                return .Err("TLV 2D array upper bound overflows VBA Long")
+            }
             let total = rows.to_u64() * cols.to_u64()
             if total > TLV_MAX_ARRAY_LEN.to_u64() {
                 return .Err("TLV 2D array length $total exceeds limit of $TLV_MAX_ARRAY_LEN")
             }
             let items: Vec<engine.HostValue> = Vec.with_capacity(total)
             for _: u64 in 0u64..total {
-                items.push(r.read_host_value(data, expected_sid, max_str_bytes, depth + 1u32, mut seen_handles)?)
+                items.push(r.read_host_value(data, expected_sid, max_str_bytes, depth + 1u32, mut total_nodes, mut seen_handles)?)
             }
             .Ok(.Array2D { rows, cols, lower_row, lower_col, items: move items })
         },
+        0x0Fu8 => .Ok(.Error(r.read_u32_le(data)?.to_i32())),
         _ => .Err("unknown TLV HostValue tag $tag"),
     }
 }
@@ -527,6 +597,7 @@ pub fn decode_host_reply(
 ) -> Result<Result<engine.HostValue, engine.HostError>, (str, Vec<engine.HostHandle>)> {
     let r = TlvReader {}
     let seen: Vec<engine.HostHandle> = []
+    let total_nodes = 0u32
     let ver = match r.read_u8(data) {
         .Ok(v) => v,
         .Err(m) => return .Err((m, move seen)),
@@ -539,7 +610,7 @@ pub fn decode_host_reply(
         .Err(m) => return .Err((m, move seen)),
     }
     let result: Result<Result<engine.HostValue, engine.HostError>, str> = match tag {
-        0x00u8 => match r.read_host_value(data, expected_sid, max_str_bytes, 0u32, mut seen) {
+        0x00u8 => match r.read_host_value(data, expected_sid, max_str_bytes, 0u32, mut total_nodes, mut seen) {
             .Ok(v) => .Ok(.Ok(move v)),
             .Err(m) => .Err(m),
         },
@@ -619,8 +690,9 @@ pub fn decode_event_args(
         return .Err(("event argument count $count exceeds limit of $TLV_MAX_ARGS", move seen))
     }
     let args: Vec<engine.HostValue> = Vec.with_capacity(count.to_u64())
+    let total_nodes = 0u32
     for _: u32 in 0u32..count {
-        match r.read_host_value(data, expected_sid, max_str_bytes, 0u32, mut seen) {
+        match r.read_host_value(data, expected_sid, max_str_bytes, 0u32, mut total_nodes, mut seen) {
             .Ok(v) => args.push(move v),
             .Err(m) => return .Err((m, move seen)),
         }

@@ -38,6 +38,7 @@ export const TLV = Object.freeze({
   VERSION: 1,
   MAX_DEPTH: 16,
   MAX_ARRAY_LEN: 65536,
+  MAX_TOTAL_NODES: 131072,
   MAX_ARGS: 64,
   MSG_GET_ROOT: 0x01,
   MSG_INVOKE: 0x02,
@@ -58,6 +59,8 @@ export const TLV = Object.freeze({
   VAL_ARRAY: 0x0b,
   VAL_NOTHING: 0x0c,
   VAL_MISSING: 0x0d,
+  VAL_ARRAY_2D: 0x0e,
+  VAL_ERROR: 0x0f,
   REPLY_OK: 0x00,
   REPLY_ERR: 0x01,
   ERR_DENIED: 0x01,
@@ -182,10 +185,18 @@ function packModules(modules, allowOfficeKinds = false) {
 
 // ---- Binary TLV v1 reference codec ----
 
+function checkIntRange(value, min, max, label) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new RangeError(`${label} must be an integer in [${min}, ${max}]`);
+  }
+  return value;
+}
+
 class TlvWriter {
   #buf = new Uint8Array(128);
   #view = new DataView(this.#buf.buffer);
   #len = 0;
+  #nodes = 0;
 
   #ensure(extra) {
     const need = this.#len + extra;
@@ -255,6 +266,10 @@ class TlvWriter {
 
   value(v, depth = 0) {
     if (depth > TLV.MAX_DEPTH) throw new RangeError(`TLV array nesting exceeds limit of ${TLV.MAX_DEPTH}`);
+    if (this.#nodes >= TLV.MAX_TOTAL_NODES) {
+      throw new RangeError(`TLV value node count exceeds limit of ${TLV.MAX_TOTAL_NODES}`);
+    }
+    this.#nodes++;
     if (!v || typeof v !== "object" || typeof v.kind !== "string") {
       throw new TypeError("HostValue must be an object with a string `kind`");
     }
@@ -271,15 +286,15 @@ class TlvWriter {
         break;
       case "byte":
         this.u8(TLV.VAL_BYTE);
-        this.u8(v.value);
+        this.u8(checkIntRange(v.value, 0, 255, "byte"));
         break;
       case "integer":
         this.u8(TLV.VAL_INT);
-        this.i16(v.value);
+        this.i16(checkIntRange(v.value, -32768, 32767, "integer"));
         break;
       case "long":
         this.u8(TLV.VAL_LONG);
-        this.i32(v.value);
+        this.i32(checkIntRange(v.value, -2147483648, 2147483647, "long"));
         break;
       case "currency":
         this.u8(TLV.VAL_CURRENCY);
@@ -317,6 +332,33 @@ class TlvWriter {
       case "missing":
         this.u8(TLV.VAL_MISSING);
         break;
+      case "array2d": {
+        if (depth >= TLV.MAX_DEPTH) throw new RangeError(`TLV array nesting exceeds limit of ${TLV.MAX_DEPTH}`);
+        const rows = checkIntRange(v.rows, 1, TLV.MAX_ARRAY_LEN, "array2d.rows");
+        const cols = checkIntRange(v.cols, 1, TLV.MAX_ARRAY_LEN, "array2d.cols");
+        const lowerRow = checkIntRange(v.lowerRow ?? v.lower_row ?? 1, -2147483648, 2147483647, "array2d.lowerRow");
+        const lowerCol = checkIntRange(v.lowerCol ?? v.lower_col ?? 1, -2147483648, 2147483647, "array2d.lowerCol");
+        if (lowerRow + rows - 1 > 2147483647 || lowerCol + cols - 1 > 2147483647) {
+          throw new RangeError("TLV 2D array upper bound overflows VBA Long");
+        }
+        const total = rows * cols;
+        if (total > TLV.MAX_ARRAY_LEN) throw new RangeError(`TLV 2D array length ${total} exceeds limit`);
+        const items = v.items;
+        if (!Array.isArray(items) || items.length !== total) {
+          throw new RangeError(`array2d items length must equal rows * cols (${total})`);
+        }
+        this.u8(TLV.VAL_ARRAY_2D);
+        this.u32(rows);
+        this.u32(cols);
+        this.i32(lowerRow);
+        this.i32(lowerCol);
+        for (const item of items) this.value(item, depth + 1);
+        break;
+      }
+      case "error":
+        this.u8(TLV.VAL_ERROR);
+        this.i32(checkIntRange(v.code, -2147483648, 2147483647, "error.code"));
+        break;
       default:
         throw new TypeError(`unknown HostValue kind "${v.kind}"`);
     }
@@ -331,6 +373,7 @@ class TlvReader {
   #bytes;
   #view;
   #at = 0;
+  #nodes = 0;
 
   constructor(bytes) {
     this.#bytes = bytes;
@@ -409,6 +452,10 @@ class TlvReader {
 
   value(depth = 0) {
     if (depth > TLV.MAX_DEPTH) throw new RangeError(`TLV array nesting exceeds limit of ${TLV.MAX_DEPTH}`);
+    if (this.#nodes >= TLV.MAX_TOTAL_NODES) {
+      throw new RangeError(`TLV value node count exceeds limit of ${TLV.MAX_TOTAL_NODES}`);
+    }
+    this.#nodes++;
     const tag = this.u8();
     switch (tag) {
       case TLV.VAL_EMPTY:
@@ -448,6 +495,24 @@ class TlvReader {
         return { kind: "nothing" };
       case TLV.VAL_MISSING:
         return { kind: "missing" };
+      case TLV.VAL_ARRAY_2D: {
+        if (depth >= TLV.MAX_DEPTH) throw new RangeError(`TLV array nesting exceeds limit of ${TLV.MAX_DEPTH}`);
+        const rows = this.u32();
+        const cols = this.u32();
+        const lowerRow = this.i32();
+        const lowerCol = this.i32();
+        if (rows === 0 || cols === 0) throw new RangeError("TLV 2D array dimensions must be positive");
+        if (lowerRow + rows - 1 > 2147483647 || lowerCol + cols - 1 > 2147483647) {
+          throw new RangeError("TLV 2D array upper bound overflows VBA Long");
+        }
+        const total = rows * cols;
+        if (total > TLV.MAX_ARRAY_LEN) throw new RangeError(`TLV 2D array length ${total} exceeds limit`);
+        const items = [];
+        for (let i = 0; i < total; i++) items.push(this.value(depth + 1));
+        return { kind: "array2d", rows, cols, lowerRow, lowerCol, items };
+      }
+      case TLV.VAL_ERROR:
+        return { kind: "error", code: this.i32() };
       default:
         throw new RangeError(`unknown TLV HostValue tag ${tag}`);
     }
@@ -929,6 +994,29 @@ export class VisualBlood {
         vbaErrorNumber: fin.vbaErrorNumber,
       };
     };
+    let inFlight = false;
+    let pendingClose = false;
+    let closed = false;
+    const closeNow = () => {
+      if (closed) return false;
+      closed = true;
+      const raw = this.#callRaw([], () => this.#exports.vb_wasm_session_close_hosted(handle));
+      if (raw.status !== 1) return false;
+      if (raw.outBytes.length > 0) {
+        const closedMsg = decodeStepMessage(raw.outBytes);
+        releaseAll(host, closedMsg.freed);
+      }
+      return true;
+    };
+    const safeEncodeReply = (reply) => {
+      try {
+        return encodeHostReply(reply);
+      } catch (err) {
+        return encodeHostReply({
+          err: { kind: "invalid_args", message: err instanceof Error ? err.message : String(err) },
+        });
+      }
+    };
     const driver = {
       programInfo: () => {
         const res = this.#call([], () => this.#exports.vb_wasm_session_program_info(handle));
@@ -957,24 +1045,44 @@ export class VisualBlood {
           this.#exports.vb_wasm_session_begin_event(handle, sid, (source.objectId ?? source.object_id ?? 0) >>> 0, (source.generation ?? 0) >>> 0, evPtr, evLen, argPtr, argLen)
         );
       },
-      step: (reply) => this.#callRaw([encodeHostReply(reply)], (ptr, len) => this.#exports.vb_wasm_session_step(handle, ptr, len)),
+      step: (reply) => this.#callRaw([safeEncodeReply(reply)], (ptr, len) => this.#exports.vb_wasm_session_step(handle, ptr, len)),
       runSync: (startFn) => {
-        let raw = startFn();
-        while (raw.status === STEP_NEED_HOST) {
-          const msg = decodeStepMessage(raw.outBytes);
-          const reply = dispatchHostSync(host, msg);
-          raw = driver.step(reply);
+        if (inFlight) throw new Error("HostedSession already has a call or event in flight");
+        inFlight = true;
+        try {
+          let raw = startFn();
+          while (raw.status === STEP_NEED_HOST) {
+            const msg = decodeStepMessage(raw.outBytes);
+            const reply = dispatchHostSync(host, msg);
+            raw = driver.step(reply);
+          }
+          return finalize(raw);
+        } finally {
+          inFlight = false;
+          if (pendingClose) {
+            pendingClose = false;
+            closeNow();
+          }
         }
-        return finalize(raw);
       },
       runAsync: async (startFn) => {
-        let raw = startFn();
-        while (raw.status === STEP_NEED_HOST) {
-          const msg = decodeStepMessage(raw.outBytes);
-          const reply = await dispatchHostAsync(host, msg);
-          raw = driver.step(reply);
+        if (inFlight) throw new Error("HostedSession already has a call or event in flight");
+        inFlight = true;
+        try {
+          let raw = startFn();
+          while (raw.status === STEP_NEED_HOST) {
+            const msg = decodeStepMessage(raw.outBytes);
+            const reply = await dispatchHostAsync(host, msg);
+            raw = driver.step(reply);
+          }
+          return finalize(raw);
+        } finally {
+          inFlight = false;
+          if (pendingClose) {
+            pendingClose = false;
+            closeNow();
+          }
         }
-        return finalize(raw);
       },
       cancel: () => {
         this.#assertAlive();
@@ -986,13 +1094,14 @@ export class VisualBlood {
         }
       },
       close: () => {
-        const raw = this.#callRaw([], () => this.#exports.vb_wasm_session_close_hosted(handle));
-        if (raw.status !== 1) return false;
-        if (raw.outBytes.length > 0) {
-          const closed = decodeStepMessage(raw.outBytes);
-          releaseAll(host, closed.freed);
+        if (closed) return false;
+        if (inFlight) {
+          if (pendingClose) return false;
+          pendingClose = true;
+          driver.cancel();
+          return true;
         }
-        return true;
+        return closeNow();
       },
     };
     return { ...result, session: new HostedSession(driver) };

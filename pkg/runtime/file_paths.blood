@@ -1,0 +1,169 @@
+/// VBA drive/path normalization, wildcard matching, and file attribute mapping.
+namespace engine
+
+/// Returns the uppercased ASCII letter if `b` is A..Z or a..z.
+fn ascii_upper_letter(b: u8) -> Option<u8> {
+    if b >= 0x41u8 && b <= 0x5Au8 {
+        .Some(b)
+    } else if b >= 0x61u8 && b <= 0x7Au8 {
+        .Some(b - 32u8)
+    } else {
+        .None
+    }
+}
+
+/// Current directory for `drive` (defaults to `<D>:\`).
+fn VmFileState.cur_dir_for(st: VmFileState, drive: u8) -> str {
+    if st.drive_dirs.lookup(drive) is .Some(dir) {
+        return dir.clone()
+    }
+    let out = ""
+    if drive < 0x80u8 {
+        out.push_byte(drive)
+    }
+    out.push(":\\")
+    out
+}
+
+/// Normalizes a VBA path against the session's current drive & directory, collapsing `.` and `..`.
+pub fn normalize_vba_path(raw: str, current_drive: u8, drive_dir: str) -> Result<(u8, str), Fault> {
+    let trimmed = raw
+    if trimmed.is_empty() {
+        return .Err(.Vba { err: VbaRuntimeErr.new(52i32, "Bad file name or number") })
+    }
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == 0u8 {
+            return .Err(.Vba { err: VbaRuntimeErr.new(52i32, "Bad file name or number") })
+        }
+    }
+    let drive = current_drive
+    let rest_start: u64 = 0
+    let is_abs = false
+    if trimmed.len() >= 2 && trimmed.byte(1) == 0x3Au8 {
+        let .Some(d) = ascii_upper_letter(trimmed.byte(0)) else {
+            return .Err(.Vba { err: VbaRuntimeErr.new(52i32, "Bad file name or number") })
+        }
+        drive = d
+        rest_start = 2
+    }
+    if rest_start < trimmed.len() && (trimmed.byte(rest_start) == 0x5Cu8 || trimmed.byte(rest_start) == 0x2Fu8) {
+        is_abs = true
+    }
+    let combined = ""
+    if is_abs {
+        combined.push(trimmed[rest_start..trimmed.len()])
+    } else {
+        // Strip leading `X:` from drive_dir
+        let base_start: u64 = if drive_dir.len() >= 2 && drive_dir.byte(1) == 0x3Au8 { 2 } else { 0 }
+        combined.push(drive_dir[base_start..drive_dir.len()])
+        if !combined.ends_with("\\") && !combined.ends_with("/") {
+            combined.push("\\")
+        }
+        combined.push(trimmed[rest_start..trimmed.len()])
+    }
+    let parts: Vec<str> = []
+    let seg_start: u64 = 0
+    for i in 0..combined.len() + 1 {
+        let at_sep = i == combined.len() || combined.byte(i) == 0x5Cu8 || combined.byte(i) == 0x2Fu8
+        if !at_sep {
+            continue
+        }
+        if i > seg_start {
+            let seg = combined[seg_start..i].clone()
+            if seg == "." {
+                // ignore
+            } else if seg == ".." {
+                if !parts.is_empty() {
+                    parts.truncate(parts.len() - 1)
+                }
+            } else {
+                parts.push(move seg)
+            }
+        }
+        seg_start = i + 1
+    }
+    let norm = ""
+    if drive < 0x80u8 {
+        norm.push_byte(drive)
+    }
+    norm.push(":\\")
+    for idx in 0..parts.len() {
+        if idx > 0 {
+            norm.push("\\")
+        }
+        norm.push(parts[idx])
+    }
+    .Ok((drive, move norm))
+}
+
+fn VmFileState.resolve_path(st: VmFileState, raw: str) -> Result<(u8, str), Fault> {
+    let drive = st.current_drive
+    if raw.len() >= 2 && raw.byte(1) == 0x3Au8 {
+        if ascii_upper_letter(raw.byte(0)) is .Some(d) {
+            drive = d
+        }
+    }
+    normalize_vba_path(raw, st.current_drive, st.cur_dir_for(drive))
+}
+
+/// Splits a normalized path like `C:\a\b\*.txt` into `(dir_path, pattern)`.
+fn split_dir_pattern(norm: str) -> (str, str) {
+    let last_sep: u64 = 0
+    let found = false
+    for i in 0..norm.len() {
+        if norm.byte(i) == 0x5Cu8 {
+            last_sep = i
+            found = true
+        }
+    }
+    if !found {
+        return ("C:\\", norm.clone())
+    }
+    let dir = if last_sep <= 2 { norm[0..last_sep + 1].clone() } else { norm[0..last_sep].clone() }
+    let pat = if last_sep + 1 < norm.len() { norm[last_sep + 1..norm.len()].clone() } else { "*" }
+    (move dir, move pat)
+}
+
+/// Case-insensitive Windows wildcard match (`*` and `?`) for `Dir()`.
+fn wildcard_match_ci(pattern: str, text: str) -> bool {
+    let p = ascii_lower(pattern)
+    let s = ascii_lower(text)
+    if p == "*" || p == "*.*" {
+        return true
+    }
+    let pi: u64 = 0
+    let si: u64 = 0
+    let star_p: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let star_s: u64 = 0
+    while si < s.len() {
+        if pi < p.len() && (p.byte(pi) == 0x3Fu8 || p.byte(pi) == s.byte(si)) {
+            pi = pi + 1
+            si = si + 1
+        } else if pi < p.len() && p.byte(pi) == 0x2Au8 {
+            star_p = pi
+            star_s = si
+            pi = pi + 1
+        } else if star_p != 0xFFFF_FFFF_FFFF_FFFFu64 {
+            pi = star_p + 1
+            star_s = star_s + 1
+            si = star_s
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p.byte(pi) == 0x2Au8 {
+        pi = pi + 1
+    }
+    pi == p.len()
+}
+
+/// Extracts metadata attributes bitmask for `GetAttr`.
+fn metadata_to_vba_attrs(m: FsMetadata) -> i32 {
+    let bits: i32 = 0i32
+    if m.read_only { bits = bits | VB_ATTR_READONLY }
+    if m.hidden { bits = bits | VB_ATTR_HIDDEN }
+    if m.system { bits = bits | VB_ATTR_SYSTEM }
+    if m.is_dir { bits = bits | VB_ATTR_DIRECTORY }
+    if m.archive { bits = bits | VB_ATTR_ARCHIVE }
+    bits
+}

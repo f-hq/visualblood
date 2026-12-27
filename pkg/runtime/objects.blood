@@ -299,7 +299,7 @@ fn Vm.free_object(mut vm: Vm, index: u64) {
         .Host => {
             let handle = vm.objects[index].handle
             let _ = vm.host_ids.remove(handle_key(handle))
-            vm.freed_handles.push(handle)
+            vm.push_freed_handle(handle)
         },
         .ErrObj => {},
         .Instance => {
@@ -308,7 +308,9 @@ fn Vm.free_object(mut vm: Vm, index: u64) {
                 vm.move_listener(index, field.to_u64(), held, .Empty)
             }
             if vm.objects[index].has_host && vm.objects[index].owns_handle {
-                vm.freed_handles.push(vm.objects[index].handle)
+                let handle = vm.objects[index].handle
+                let _ = vm.host_ids.remove(handle_key(handle))
+                vm.push_freed_handle(handle)
                 vm.objects[index].owns_handle = false
             }
         },
@@ -329,9 +331,21 @@ fn Vm.free_object(mut vm: Vm, index: u64) {
     vm.live_bytes = vm.live_bytes - freed
 }
 
-/// Ends every open frame without running more code.
+/// Ends every open frame and clears paused host/event state without running more code.
 fn Vm.abandon(mut vm: Vm, prog: Program, linked: Linked) {
     vm.pending.clear()
+    vm.loans.clear()
+    vm.host_request = .None
+    if std.mem.take(mut vm.host_reply) is .Some(rep) {
+        vm.release_unaccepted_reply(rep)
+    }
+    let paused = std.mem.take(mut vm.paused_host_calls)
+    for p in paused {
+        let idx = p.cell_ref.index.to_u64()
+        if idx < vm.objects.len() && vm.objects[idx].is_alive {
+            vm.free_object(idx)
+        }
+    }
     while vm.top > 0 {
         vm.unwind(prog)
     }

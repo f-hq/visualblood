@@ -1,0 +1,63 @@
+/// Unit tests for the shared pure `pkg/office` loader and ProgramInfo serializer.
+namespace office
+
+test "office: printable escapes control and bidi formatting scalars" {
+    assert printable("ok") == "ok"
+    assert printable("a\nb\u{202e}c") == "a<U+000A>b<U+202E>c"
+}
+
+test "office: host_type_for_module prefers VB_Base over name and path hints" {
+    let word_doc = "Attribute VB_Base = \"1Normal.ThisDocument\"\r\nSub A()\r\nEnd Sub\r\n"
+    let xl_sheet = "Attribute VB_Base = \"0{00020820-0000-0000-C000-000000000046}\"\r\n"
+    let xl_book = "Attribute VB_Base = \"0{00020819-0000-0000-C000-000000000046}\"\r\n"
+    let xl_chart = "Attribute VB_Base = \"0{00020821-0000-0000-C000-000000000046}\"\r\n"
+
+    assert host_type_for_module(word_doc, "CustomDoc", "book.xlsm", .Document) == "Word.Document"
+    assert host_type_for_module(xl_sheet, "Sheet1", "doc.docm", .Document) == "Excel.Worksheet"
+    assert host_type_for_module(xl_book, "ThisWorkbook", "", .Document) == "Excel.Workbook"
+    assert host_type_for_module(xl_chart, "Chart1", "", .Document) == "Excel.Chart"
+    assert host_type_for_module("", "UserForm1", "", .Form) == "MSForms.UserForm"
+    assert host_type_for_module("", "Mod1", "", .Standard) == ""
+    assert host_type_for_module("", "ThisDocument", "", .Document) == "Word.Document"
+    assert host_type_for_module("", "CustomDoc", "report.docm", .Document) == "Word.Document"
+    assert host_type_for_module("", "Sheet2", "", .Document) == "Excel.Worksheet"
+}
+
+test "office: ensure_predeclared_attributes adds missing headers without duplicating existing ones" {
+    let bare = "Sub Run()\r\nEnd Sub\r\n"
+    let wrapped = ensure_predeclared_attributes("Sheet1", bare)
+    assert wrapped.starts_with("Attribute VB_Name = \"Sheet1\"\r\nAttribute VB_PredeclaredId = True\r\n")
+    assert ensure_predeclared_attributes("Sheet1", wrapped) == wrapped
+}
+
+test "office: load_type_libraries combines Word and Excel without losing either set of globals" {
+    let both = load_type_libraries(TYPELIB_WORD | TYPELIB_EXCEL)
+    let has_word = false
+    let has_excel = false
+    for lib in both {
+        if lib.name == "Word" { has_word = true }
+        if lib.name == "Excel" { has_excel = true }
+    }
+    assert has_word && has_excel
+}
+
+test "office: program_info_json and program_info_json_cabi agree on capabilities, handlers, and macros" {
+    let src = "Public Sub Greet()\nDebug.Print Now\nEnd Sub\nPublic Function Add(ByVal x As Long) As Long\nAdd = x + 1\nEnd Function\n"
+    let .Ok(vp) = engine.compile_project(
+        [engine.ModuleSource { label: "M.bas", kind: .Standard, bytes: std.bytes.of_str(src) }],
+        engine.Profile.default(),
+        engine.Limits.default(),
+    ) else {
+        assert false
+        return
+    }
+    let info = engine.program_info(vp)
+    let wasm_json = program_info_json(info)
+    let cabi_json = program_info_json_cabi(info)
+    assert wasm_json.contains("\"kind\":\"Clock\"")
+    assert wasm_json.contains("\"name\":\"Greet\",\"arity\":0,\"is_function\":false")
+    assert wasm_json.contains("\"name\":\"Add\",\"arity\":1,\"is_function\":true")
+    assert cabi_json.contains("\"kind\":\"Clock\"")
+    assert cabi_json.contains("\"name\":\"Greet\"}")
+    assert cabi_json.contains("\"name\":\"Add\"}")
+}

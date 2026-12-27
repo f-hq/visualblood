@@ -142,13 +142,15 @@ struct PendingError {
 }
 
 /// State of a host call paused while mid-run host event handler(s) execute on top of it.
+/// The outer host request remains open until `EventDone` returns to the host and the host
+/// supplies its final reply (or raises another event).
 struct PausedHostCall {
     resume_top: u64,
     host_dst: u16,
-    final_reply: Result<HostValue, HostError>,
     cell_ref: ObjRef,
     listeners: Vec<(ObjRef, u32)>,
     next_idx: u64,
+    handlers_run: u64,
 }
 
 /// Why an instruction did not complete.
@@ -232,8 +234,6 @@ struct Vm {
     freed_handles: Vec<HostHandle>,
     /// Stack of outer host calls paused while mid-run host event handlers run on top of them.
     paused_host_calls: Vec<PausedHostCall>,
-    /// Most recent updated `ByRef` arguments produced by a completed mid-run host event.
-    last_mid_event_args: Vec<HostValue>,
     /// Virtual filesystem state (only active when `files.has_fs == true`).
     files: VmFileState,
 }
@@ -268,7 +268,8 @@ fn uncaught_diag(module_name: str, line: u32, err: VbaRuntimeErr) -> Diagnostic 
     } else {
         "VB4$n"
     }
-    run_diag(module_name, line, .VbaError, code, "${err.message} (Error $n)")
+    let d = run_diag(module_name, line, .VbaError, code, "${err.message} (Error $n)")
+    Diagnostic { vba_error_number: n, ..d }
 }
 
 /// Refuses growth by `added` bytes that would pass the storage limit.
@@ -828,8 +829,11 @@ fn Vm.enter(mut vm: Vm, prog: Program, linked: Linked, callee_id: u32, has_dst: 
         return .Err(vm.depth_stop())
     }
     let bases = vm.next_bases(layout_of(prog, linked, vm.frames[vm.top].proc_id))
+    let callee = prog.procs[callee_id.to_u64()]
+    // Check frame storage BEFORE advancing `vm.top` so a StorageStop never leaves `vm.top >= vm.frames.len()`.
+    vm.reserve(frame_bytes(callee))?
     vm.top = vm.top + 1
-    vm.open_frame(prog.procs[callee_id.to_u64()], linked.shapes[callee_id.to_u64()].entry, callee_id, bases, has_dst, dst, prog.udts.view_of())
+    vm.open_frame(callee, linked.shapes[callee_id.to_u64()].entry, callee_id, bases, has_dst, dst, prog.udts.view_of())
 }
 
 fn Vm.call(
@@ -1238,7 +1242,6 @@ fn new_vm(limits: Limits) -> Vm {
         host_ids: Map.new(),
         freed_handles: [],
         paused_host_calls: [],
-        last_mid_event_args: [],
         files: VmFileState.new(),
     }
 }
@@ -1287,6 +1290,15 @@ fn Vm.start(mut vm: Vm, vp: VerifiedProgram, proc_id: u32, move args: Vec<VbaVal
             .InternalDefect,
             "VB5902",
             "entry procedure '${entry_proc.name}' expects ${entry_proc.param_kinds.len()} args, got ${args.len()}",
+        ))
+    }
+    if vm.top > 0 || !vm.paused_host_calls.is_empty() {
+        return .Err(run_diag(
+            mod_name,
+            1u32,
+            .PolicyStop,
+            "VB5005",
+            "the session already has an active call",
         ))
     }
     vm.steps = 0

@@ -1,0 +1,511 @@
+/// Shared pure Office container loader, TypeLibrary resolver, diagnostic sanitizer,
+/// and ProgramInfo JSON serializer used by CLI, C ABI, and WASM bindings.
+///
+/// Zero ambient IO capabilities (`caps: []`).
+namespace office
+
+pub const TYPELIB_NONE: u32 = 0u32
+pub const TYPELIB_WORD: u32 = 1u32
+pub const TYPELIB_EXCEL: u32 = 2u32
+pub const TYPELIB_ALL_MASK: u32 = 3u32
+
+/// Makes an untrusted name or diagnostic safe to print: control and text-direction
+/// characters, which could forge output lines, become `<U+000A>` and the like.
+pub fn printable(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for c in name.chars() {
+        let is_control = c < 0x20u32 || (c >= 0x7Fu32 && c < 0xA0u32) || c == 0x2028u32 || c == 0x2029u32
+        let is_direction = (c >= 0x200Eu32 && c <= 0x200Fu32) || (c >= 0x202Au32 && c <= 0x202Eu32) ||
+            (c >= 0x2066u32 && c <= 0x2069u32)
+        if is_control || is_direction {
+            out.push_str("<U+")
+            for shift in [12u32, 8u32, 4u32, 0u32] {
+                let digit = ((c >> shift) & 0xFu32).to_u8()
+                out.push_byte(if digit < 10u8 { 0x30u8 + digit } else { 0x37u8 + digit })
+            }
+            out.push_str(">")
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Appends a JSON-escaped quoted string to `out`.
+pub fn push_json_str(mut out: str, text: str) {
+    out.push("\"")
+    for c in text.chars() {
+        match c {
+            0x22u32 => out.push("\\\""),
+            0x5Cu32 => out.push("\\\\"),
+            0x08u32 => out.push("\\b"),
+            0x0Cu32 => out.push("\\f"),
+            0x0Au32 => out.push("\\n"),
+            0x0Du32 => out.push("\\r"),
+            0x09u32 => out.push("\\t"),
+            _ if c < 0x20u32 => {
+                out.push("\\u00")
+                let hi = ((c >> 4) & 0xFu32).to_u8()
+                let lo = (c & 0xFu32).to_u8()
+                let buf = std.bytes.Bytes.with_capacity(2)
+                buf.push_byte(if hi < 10u8 { 0x30u8 + hi } else { 0x57u8 + hi })
+                buf.push_byte(if lo < 10u8 { 0x30u8 + lo } else { 0x57u8 + lo })
+                out.push(buf.into_str_lossy())
+            },
+            _ => {
+                let buf = std.bytes.Bytes.with_capacity(4)
+                let _ = buf.push_scalar(c)
+                out.push(buf.into_str_lossy())
+            },
+        }
+    }
+    out.push("\"")
+}
+
+pub fn cap_kind_name(kind: engine.CapabilityKind) -> str {
+    match kind {
+        .Clock => "Clock",
+        .Dialogs => "Dialogs",
+        .FileSystem => "FileSystem",
+        .Process => "Process",
+        .Environment => "Environment",
+        .Settings => "Settings",
+        .ComActivation => "ComActivation",
+        .NativeCode => "NativeCode",
+    }
+}
+
+priv fn format_program_info_json(info: engine.ProgramInfo, proc_key: str, include_macro_meta: bool) -> str {
+    let out = "{\"capabilities\":["
+    for i: u64 in 0u64..info.capabilities.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let cap = info.capabilities[i]
+        out.push("{\"kind\":")
+        push_json_str(mut out, cap_kind_name(cap.kind))
+        out.push(",\"module\":")
+        push_json_str(mut out, cap.module)
+        out.push(",\"line\":${cap.line},\"detail\":")
+        push_json_str(mut out, cap.detail)
+        out.push("}")
+    }
+    out.push("],\"handlers\":[")
+    for i: u64 in 0u64..info.handlers.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let h = info.handlers[i]
+        out.push("{\"module\":")
+        push_json_str(mut out, h.module)
+        out.push(",\"source\":")
+        push_json_str(mut out, h.source)
+        out.push(",\"event\":")
+        push_json_str(mut out, h.event)
+        out.push(",\"")
+        out.push(proc_key)
+        out.push("\":")
+        push_json_str(mut out, h.proc_name)
+        out.push("}")
+    }
+    out.push("],\"macros\":[")
+    for i: u64 in 0u64..info.macros.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let m = info.macros[i]
+        out.push("{\"module\":")
+        push_json_str(mut out, m.module)
+        out.push(",\"name\":")
+        push_json_str(mut out, m.name)
+        if include_macro_meta {
+            out.push(",\"arity\":${m.arity},\"is_function\":${if m.is_function { "true" } else { "false" }}}")
+        } else {
+            out.push("}")
+        }
+    }
+    out.push("]}")
+    move out
+}
+
+/// Serializes `ProgramInfo` in the WASM v6 schema (`proc_name`, macro `arity` and `is_function`).
+pub fn program_info_json(info: engine.ProgramInfo) -> str {
+    format_program_info_json(info, "proc_name", true)
+}
+
+/// Serializes `ProgramInfo` in the C ABI v1 schema (`proc`, `{ module, name }` macros).
+pub fn program_info_json_cabi(info: engine.ProgramInfo) -> str {
+    format_program_info_json(info, "proc", false)
+}
+
+/// Loads official Microsoft Office/COM type libraries for a `TYPELIB_*` bitmask.
+pub fn load_type_libraries(mask: u32) -> Vec<engine.TypeLibrary> {
+    let out: Vec<engine.TypeLibrary> = []
+    if (mask & TYPELIB_WORD) != 0u32 {
+        for lib in host.word_type_libraries() {
+            out.push(lib.clone())
+        }
+    }
+    if (mask & TYPELIB_EXCEL) != 0u32 {
+        for lib in host.excel_type_libraries() {
+            let found = false
+            for i: u64 in 0u64..out.len() {
+                if out[i].name == lib.name {
+                    found = true
+                    if lib.globals.len() > out[i].globals.len() {
+                        out[i] = lib.clone()
+                    }
+                }
+            }
+            if !found {
+                out.push(lib.clone())
+            }
+        }
+    }
+    move out
+}
+
+/// Loads `TYPELIB_*` libraries and merges secondary globals referenced by the Office project.
+pub fn merge_type_libraries(mask: u32, references: [str]) -> Vec<engine.TypeLibrary> {
+    let loaded = load_type_libraries(mask)
+    if !references.is_empty() && !loaded.is_empty() {
+        host.merge_referenced_globals(loaded.view_of(), references)
+    } else {
+        move loaded
+    }
+}
+
+/// Whether a module has more than the attribute/option/comment lines that empty document modules carry.
+pub fn has_office_code(text: str) -> bool {
+    for line in text.lines() {
+        let word = engine.ascii_lower(line.trim())
+        if !word.is_empty() && !word.starts_with("attribute ") && !word.starts_with("option ") && !word.starts_with("'") {
+            return true
+        }
+    }
+    false
+}
+
+/// Ensures a UserForm or document module declares `VB_Name` and `VB_PredeclaredId = True`
+/// so default-instance calls, `WithEvents`, and `Me` resolve cleanly while preserving any
+/// existing `Attribute VB_Name` / `VB_PredeclaredId` lines.
+pub fn ensure_predeclared_attributes(name: str, text: str) -> str {
+    let has_vb_name = false
+    let has_predeclared = false
+    for line in text.lines() {
+        let lower = engine.ascii_lower(line.trim())
+        if lower.starts_with("attribute vb_name") {
+            let rest = lower[17..lower.len()].trim()
+            if rest.starts_with("=") {
+                has_vb_name = true
+            }
+        } else if lower.starts_with("attribute vb_predeclaredid") {
+            let rest = lower[26..lower.len()].trim()
+            if rest.starts_with("=") {
+                has_predeclared = true
+            }
+        }
+    }
+    if has_vb_name && has_predeclared {
+        return text.clone()
+    }
+    let prefix = ""
+    if !has_vb_name {
+        prefix.push("Attribute VB_Name = \"${name}\"\r\n")
+    }
+    if !has_predeclared {
+        prefix.push("Attribute VB_PredeclaredId = True\r\n")
+    }
+    prefix.push(text)
+    move prefix
+}
+
+/// Derives the COM `host_type` for a document, sheet, or form module from `Attribute VB_Base`,
+/// falling back to the module name and optional path hint when absent or unrecognized.
+pub fn host_type_for_module(text: str, name: str, path_hint: str, kind: ovba.ModuleKind) -> str {
+    if kind == .Form {
+        return "MSForms.UserForm"
+    }
+    if kind != .Document {
+        return ""
+    }
+    for line in text.lines() {
+        let lower = engine.ascii_lower(line.trim())
+        if lower.starts_with("attribute vb_base") {
+            let rest = lower[17..lower.len()].trim()
+            if rest.starts_with("=") {
+                if rest.contains("00020906") || rest.contains("1normal") || rest.contains("word.document") {
+                    return "Word.Document"
+                }
+                if rest.contains("00020819") || rest.contains("excel.workbook") {
+                    return "Excel.Workbook"
+                }
+                if rest.contains("00020820") || rest.contains("excel.worksheet") {
+                    return "Excel.Worksheet"
+                }
+                if rest.contains("00020821") || rest.contains("excel.chart") {
+                    return "Excel.Chart"
+                }
+                if rest.contains("00020812") || rest.contains("msforms") {
+                    return "MSForms.UserForm"
+                }
+            }
+        }
+    }
+    let lower_path = engine.ascii_lower(path_hint)
+    if engine.ascii_eq_ignore_case(name, "ThisDocument") || lower_path.ends_with(".docm") || lower_path.ends_with(".dotm") {
+        return "Word.Document"
+    }
+    if engine.ascii_eq_ignore_case(name, "ThisWorkbook") {
+        return "Excel.Workbook"
+    }
+    "Excel.Worksheet"
+}
+
+pub fn module_kind_name(kind: ovba.ModuleKind) -> str {
+    match kind {
+        .Standard => "standard",
+        .Class => "class",
+        .Document => "document",
+        .Form => "form",
+        .Unlisted => "unlisted",
+    }
+}
+
+pub fn is_compound_file(data: [u8]) -> bool {
+    data.len >= 4 && data[0] == 0xD0 && data[1] == 0xCF && data[2] == 0x11 && data[3] == 0xE0
+}
+
+pub fn collect_control_names(m: ovba.ExtractedModule) -> Vec<str> {
+    let controls: Vec<str> = []
+    if m.kind == .Form || m.kind == .Document {
+        for fc in m.controls {
+            controls.push(fc.name.clone())
+        }
+    }
+    controls
+}
+
+pub fn describe_ovba_note(d: ovba.Diagnostic) -> str {
+    match d {
+        .SourceOnly => "only source text was read; Office may run cached compiled code that differs from it",
+        .CompiledCodeIgnored { module, bytes } => "$bytes bytes of cached compiled code ignored in ${printable(module)}",
+        .ReferenceNotLoaded { name } => "reference not loaded: ${printable(name)}",
+        .FormNotSupported { module } => "form layout not read: ${printable(module)}",
+        .SourceNotDecoded { module, code_page } => "source not decoded from code page $code_page: ${printable(module)}",
+        .ModuleListMismatch { module } => "project records disagree about module ${printable(module)}",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Invalid,
+    Limit,
+    Unsupported,
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind,
+    pub message: str,
+}
+
+pub fn describe_ovba_error(e: ovba.OvbaError) -> Error {
+    match e {
+        .InputTooLarge { limit, .. } => Error { kind: .Limit, message: "file exceeds limit of $limit bytes" },
+        .ExpandedTooLarge { limit } => Error { kind: .Limit, message: "unpacked data exceeds limit of $limit bytes" },
+        .SourceTooLarge { limit } => Error { kind: .Limit, message: "module source exceeds limit of $limit bytes" },
+        .TooManyReferences { limit } => Error { kind: .Limit, message: "VBA project exceeds limit of $limit references" },
+        .TooManyModules { limit } => Error { kind: .Limit, message: "VBA project exceeds limit of $limit modules" },
+        .Cfb { error: .TooManyEntries { limit, .. } } => Error { kind: .Limit, message: "VBA project exceeds limit of $limit streams" },
+        .Cfb { error: .NotCompoundFile } => Error { kind: .Invalid, message: "not a VBA project file" },
+        .Cfb { error: .UnsupportedVersion { major } } => Error { kind: .Unsupported, message: "compound file version $major is not supported" },
+        .ProtectedProject => Error { kind: .Unsupported, message: "VBA project is protected with a password or locked for viewing" },
+        .UnsupportedCodePage { code_page } => Error { kind: .Unsupported, message: "code page $code_page is not supported" },
+        .Package { error } => match error {
+            .EncryptedOrLegacyFile => Error { kind: .Unsupported, message: "encrypted files and pre-2007 Office files are not supported" },
+            .MissingRelationship => Error { kind: .Invalid, message: "file contains no VBA project" },
+            .Zip { error: .TooManyEntries { limit, .. } } => Error { kind: .Limit, message: "package exceeds limit of $limit parts" },
+            .Zip { error: .ArchiveTooLarge { limit, .. } } | .Zip { error: .EntryTooLarge { limit, .. } }
+            | .Zip { error: .AggregateTooLarge { limit, .. } } | .Zip { error: .InflatedTooLarge { limit } } => {
+                Error { kind: .Limit, message: "unpacked data exceeds limit of $limit bytes" }
+            },
+            .Zip { error: .Unsupported { .. } } => Error { kind: .Unsupported, message: "package uses a ZIP feature that is not supported" },
+            .Zip { error } => Error { kind: .Invalid, message: "not a readable Office package ($error)" },
+            _ => Error { kind: .Invalid, message: "damaged Office package ($error)" },
+        },
+        _ => Error { kind: .Invalid, message: "damaged VBA project ($e)" },
+    }
+}
+
+pub struct ModuleView {
+    pub name: str,
+    pub kind_name: str,
+    pub host_type: str,
+    pub controls: Vec<str>,
+    pub source: Option<str>,
+}
+
+pub struct LoadedProject {
+    pub view_locked: bool,
+    pub code_page: u16,
+    pub project_name: str,
+    pub modules: Vec<engine.ModuleSource>,
+    pub raw_modules: Vec<ModuleView>,
+    pub has_runnable: bool,
+    pub runnable_names: Vec<str>,
+    pub constants: Vec<engine.CondConst>,
+    pub references: Vec<str>,
+    pub warnings: Vec<str>,
+    pub notes: Vec<str>,
+}
+
+pub struct LoadOptions {
+    pub path_label: str = "",
+    pub only_module: Option<str> = .None,
+    pub allow_view_locked: bool = true,
+    pub force_vba_bin: bool = false,
+    pub auto_detect_bin: bool = true,
+}
+
+/// Extracts and normalizes an Office container (`.docm`, `.dotm`, `.xlsm`, `.xlam`) or bare
+/// `vbaProject.bin` using one canonical module-ordering and `host_type` rule across CLI, C, and WASM.
+pub fn load_project(data: [u8], options: LoadOptions) -> Result<LoadedProject, Error> {
+    let limits = ovba.Limits {}
+    let extract_options = ovba.ExtractOptions { allow_view_locked: options.allow_view_locked }
+    let project = try {
+        if options.force_vba_bin || (options.auto_detect_bin && is_compound_file(data)) {
+            ovba.extract_vba_project_with_options(data, limits, extract_options)?
+        } else {
+            ovba.extract_office_file_with_options(data, limits, extract_options)?
+        }
+    } catch {
+        e => return .Err(describe_ovba_error(e)),
+    }
+
+    let modules: Vec<engine.ModuleSource> = []
+    let empty_docs: Vec<engine.ModuleSource> = []
+    let raw_modules: Vec<ModuleView> = []
+    let warnings: Vec<str> = []
+    let runnable_names: Vec<str> = []
+    let has_runnable = false
+
+    for m in project.modules {
+        let safe_name = printable(m.name)
+        let is_standard = m.kind == .Standard
+        let is_class = m.kind == .Class
+        let is_document = m.kind == .Document
+        let is_form = m.kind == .Form
+        let controls = collect_control_names(m)
+        let host_type = match m.text {
+            .Some(raw_text) => host_type_for_module(raw_text, m.name, options.path_label, m.kind),
+            .None => if is_form { "MSForms.UserForm" } else { "" },
+        }
+        raw_modules.push(ModuleView {
+            name: m.name.clone(),
+            kind_name: module_kind_name(m.kind),
+            host_type: host_type.clone(),
+            controls: controls.clone(),
+            source: if project.is_view_locked { .None } else { m.text.clone() },
+        })
+        if is_standard {
+            runnable_names.push(safe_name.clone())
+        }
+        let is_wanted = if options.only_module is .Some(chosen) {
+            engine.ascii_eq_ignore_case(m.name, chosen)
+        } else {
+            true
+        }
+        if !is_wanted {
+            continue
+        }
+        if !is_standard && !is_class && !is_document && !is_form {
+            if options.only_module.is_some() {
+                return .Err(Error {
+                    kind: .Unsupported,
+                    message: "module '$safe_name' is a ${module_kind_name(m.kind)} module, which cannot run yet",
+                })
+            }
+            if has_office_code(m.text ?? "x") {
+                warnings.push("${module_kind_name(m.kind)} module '$safe_name' is left out")
+            }
+            continue
+        }
+        let .Some(raw_text) = m.text else {
+            return .Err(Error {
+                kind: .Unsupported,
+                message: "source of '$safe_name' uses code page ${project.code_page}, which cannot be decoded yet",
+            })
+        }
+        let is_empty_document = false
+        if is_document {
+            if !has_office_code(raw_text) {
+                if options.only_module.is_some() {
+                    return .Err(Error {
+                        kind: .Unsupported,
+                        message: "document module '$safe_name' has no code",
+                    })
+                }
+                is_empty_document = true
+            } else {
+                runnable_names.push(safe_name.clone())
+            }
+        }
+        let text = if is_form || is_document {
+            ensure_predeclared_attributes(m.name, raw_text)
+        } else {
+            raw_text.clone()
+        }
+        has_runnable = has_runnable || is_standard || (is_document && !is_empty_document) || is_form
+        let label = if options.path_label.is_empty() { m.name.clone() } else { "${options.path_label}!$safe_name" }
+        let src = engine.ModuleSource {
+            label: move label,
+            kind: if is_class || is_form || is_document { .Class } else { .Standard },
+            bytes: std.bytes.of_str(text),
+            is_form,
+            is_document,
+            controls: move controls,
+            is_empty_document,
+            host_type: move host_type,
+        }
+        if is_empty_document {
+            empty_docs.push(move src)
+        } else {
+            modules.push(move src)
+        }
+        for d in project.diagnostics {
+            if d is .ModuleListMismatch { module: listed } && listed == m.name {
+                warnings.push(describe_ovba_note(d))
+            }
+        }
+    }
+    for doc in move empty_docs {
+        modules.push(move doc)
+    }
+
+    let constants: Vec<engine.CondConst> = []
+    for constant in project.constants {
+        constants.push(engine.CondConst { name: constant.name.clone(), value: constant.value })
+    }
+    let references: Vec<str> = []
+    for reference in project.references {
+        references.push(reference.clone())
+    }
+    let notes: Vec<str> = []
+    for d in project.diagnostics {
+        notes.push(printable("$d"))
+    }
+    .Ok(LoadedProject {
+        view_locked: project.is_view_locked,
+        code_page: project.code_page,
+        project_name: project.name.clone(),
+        modules: move modules,
+        raw_modules: move raw_modules,
+        has_runnable,
+        runnable_names: move runnable_names,
+        constants: move constants,
+        references: move references,
+        warnings: move warnings,
+        notes: move notes,
+    })
+}

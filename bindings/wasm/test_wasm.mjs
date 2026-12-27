@@ -505,6 +505,7 @@ function normalizeVectorValue(v) {
     };
   }
   if (v.kind === "array") return { kind: "array", items: v.items.map(normalizeVectorValue) };
+  if (v.kind === "array2d") return { ...v, items: v.items.map(normalizeVectorValue) };
   return v;
 }
 
@@ -821,4 +822,426 @@ test("stepped hosted project covers Missing, InvokeNamed, _NewEnum Array, VbaErr
   assert.equal(cancelled.ended, true);
   assert.equal(cancelSess.close(), true);
   assert.equal(live.size, 0, "all handles released after cancel + close");
+});
+
+test("R3 WASM TLV: bidirectional Array2D, CVErr Error(2042), exact vbaErrorNumber 4608, 65536 pass vs 65537 VB4003, and ThisDocument release discipline", () => {
+  const SID = 909n;
+  const SHEET_H = { sessionId: SID, objectId: 1, generation: 1 };
+  const RANGE_H = { sessionId: SID, objectId: 2, generation: 1 };
+  const DOC_H = { sessionId: SID, objectId: 3, generation: 1 };
+  const keyOf = (h) => `${h.sessionId}:${h.objectId}:${h.generation}`;
+  const live = new Set();
+  const releases = [];
+  let writtenMatrix = null;
+  let writtenErr = null;
+  let setCount = 0;
+
+  const src = [
+    "Public Sub MatrixAndErr()",
+    "  Dim v As Variant",
+    "  v = ActiveSheet.Range(\"A1:C2\").Value",
+    "  Debug.Print LBound(v, 1) & \":\" & UBound(v, 1) & \",\" & LBound(v, 2) & \":\" & UBound(v, 2)",
+    "  Debug.Print v(2, -1) & \"|\" & v(2, 0) & \"|\" & IsError(v(2, 1)) & \"|\" & CStr(v(2, 1))",
+    "  Dim out(1 To 2, 1 To 3) As Variant",
+    "  out(1, 1) = 100: out(1, 2) = \"hi\": out(1, 3) = CVErr(2042)",
+    "  out(2, 1) = True: out(2, 2) = Empty: out(2, 3) = 2.5",
+    "  ActiveSheet.Range(\"A1:C2\").Value = out",
+    "  ActiveSheet.Range(\"D1\").Value = CVErr(2007)",
+    "End Sub",
+    "Public Sub UncaughtHostErr()",
+    "  Debug.Print ActiveSheet.Boom",
+    "End Sub",
+    "Public Sub ExactLimit()",
+    "  Dim a(1 To 65536) As Long",
+    "  a(65536) = 77",
+    "  ActiveSheet.Accept a",
+    "End Sub",
+    "Public Sub OverLimit()",
+    "  Dim a(1 To 65537) As Long",
+    "  ActiveSheet.Accept a",
+    "End Sub",
+  ].join("\n");
+
+  const host = {
+    sessionId: SID,
+    roots: ["ActiveSheet"],
+    getRoot(name) {
+      if (name.toLowerCase() === "activesheet") {
+        live.add(keyOf(SHEET_H));
+        return SHEET_H;
+      }
+      return { err: { kind: "unknown_root", name } };
+    },
+    invoke(receiver, member, invokeKind, args) {
+      const m = member.toLowerCase();
+      if (receiver.objectId === 1 && m === "range") {
+        live.add(keyOf(RANGE_H));
+        return { kind: "object", handle: RANGE_H };
+      }
+      if (receiver.objectId === 2 && m === "value" && invokeKind === INVOKE_KIND.PROPERTY_GET) {
+        return {
+          kind: "array2d",
+          rows: 2,
+          cols: 3,
+          lowerRow: 2,
+          lowerCol: -1,
+          items: [
+            { kind: "long", value: 10 },
+            { kind: "string", value: "x" },
+            { kind: "error", code: 2042 },
+            { kind: "bool", value: true },
+            { kind: "empty" },
+            { kind: "double", value: 1.5 },
+          ],
+        };
+      }
+      if (receiver.objectId === 2 && m === "value" && invokeKind === INVOKE_KIND.PROPERTY_LET) {
+        if (args[0].kind === "array2d") writtenMatrix = args[0];
+        if (args[0].kind === "error") writtenErr = args[0];
+        return { kind: "empty" };
+      }
+      if (receiver.objectId === 1 && m === "boom") {
+        return { err: { kind: "vba", number: 4608, message: "Out of range" } };
+      }
+      if (receiver.objectId === 1 && m === "accept") {
+        setCount++;
+        return { kind: "long", value: args[0].items.length };
+      }
+      return { err: { kind: "unknown_member", name: member } };
+    },
+    releaseHandle(h) {
+      releases.push(keyOf(h));
+      live.delete(keyOf(h));
+    },
+  };
+
+  const opened = vb.openProjectHosted([{ name: "Mod1.bas", kind: "standard", source: src }], host, {
+    typelibs: TYPELIB.EXCEL,
+    sessionId: SID,
+    limits: { stringBytes: 64 * 1024 * 1024 },
+  });
+  assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+  const sess = opened.session;
+
+  const r1 = sess.call("MatrixAndErr");
+  assert.equal(r1.status, STATUS.OK, r1.diagnostics);
+  assert.equal(r1.output, "2:3,-1:1\n10|x|True|Error 2042\n");
+  assert.deepEqual(writtenMatrix, {
+    kind: "array2d",
+    rows: 2,
+    cols: 3,
+    lowerRow: 1,
+    lowerCol: 1,
+    items: [
+      { kind: "integer", value: 100 },
+      { kind: "string", value: "hi" },
+      { kind: "error", code: 2042 },
+      { kind: "bool", value: true },
+      { kind: "empty" },
+      { kind: "double", value: 2.5 },
+    ],
+  });
+  assert.deepEqual(writtenErr, { kind: "error", code: 2007 });
+
+  // Uncaught host VBA error 4608 must report exact vbaErrorNumber 4608 (not 999).
+  const rErr = sess.call("UncaughtHostErr");
+  assert.equal(rErr.status, STATUS.VBA_ERROR);
+  assert.equal(rErr.errorCode, "VB4999");
+  assert.equal(rErr.vbaErrorNumber, 4608);
+
+  // Exact 65,536 array passes cleanly.
+  const rOk = sess.call("ExactLimit");
+  assert.equal(rOk.status, STATUS.OK, rOk.diagnostics);
+  assert.equal(setCount, 1);
+
+  // 65,537 array is refused with VB4003 (never silently truncated, host never called).
+  const rOver = sess.call("OverLimit");
+  assert.equal(rOver.status, STATUS.UNSUPPORTED);
+  assert.equal(rOver.errorCode, "VB4003");
+  assert.equal(rOver.ended, true);
+  assert.equal(setCount, 1);
+  assert.equal(sess.close(), true);
+  assert.equal(live.size, 0);
+
+  // ThisDocument identity must NOT release DOC_H early on ActiveDocument read, and releases once on close.
+  const docLive = new Set([keyOf(DOC_H)]);
+  const docReleases = [];
+  const docHost = {
+    sessionId: SID,
+    roots: ["ActiveDocument", "ThisDocument", "Application"],
+    getRoot(name) {
+      const l = name.toLowerCase();
+      if (l === "activedocument" || l === "thisdocument") {
+        docLive.add(keyOf(DOC_H));
+        return DOC_H;
+      }
+      return { err: { kind: "unknown_root", name } };
+    },
+    invoke(receiver, member) {
+      if (receiver.objectId === 3 && member.toLowerCase() === "name") {
+        return { kind: "string", value: "DocOK" };
+      }
+      return { err: { kind: "unknown_member", name: member } };
+    },
+    releaseHandle(h) {
+      docReleases.push(keyOf(h));
+      docLive.delete(keyOf(h));
+    },
+  };
+  const docOpen = vb.openOfficeHosted(WORD_EVENT_DOCM, docHost, {
+    typelibs: TYPELIB.WORD,
+    sessionId: SID,
+    docHandles: { ThisDocument: DOC_H },
+  });
+  assert.equal(docOpen.status, STATUS.OK, docOpen.diagnostics);
+  const idRes = docOpen.session.call("ThisDocument.CheckIdentity");
+  assert.equal(idRes.status, STATUS.OK, idRes.diagnostics);
+  assert.equal(idRes.output, "DocOK|True\n");
+  assert.equal(docReleases.length, 0, "ThisDocument handle must not be released while session is open");
+  assert.equal(docOpen.session.close(), true);
+  assert.equal(docReleases.length, 1, "ThisDocument handle must be released exactly once on close");
+  assert.equal(docLive.size, 0);
+});
+
+test("R3/R4 WASM: async close barrier, bad host reply recovery, and real ExcelScenarios.bas + WordScenarios.bas end-to-end", async () => {
+  // 1. Async close barrier: calling close() mid-await cancels cleanly and drains all handles on settle.
+  {
+    const SID = 1001n;
+    const DOC_H = { sessionId: SID, objectId: 1, generation: 1 };
+    const keyOf = (h) => `${h.sessionId}:${h.objectId}:${h.generation}`;
+    const live = new Set();
+    let sess = null;
+    const host = {
+      sessionId: SID,
+      roots: ["ActiveDocument"],
+      getRoot(name) {
+        if (name.toLowerCase() === "activedocument") {
+          live.add(keyOf(DOC_H));
+          return DOC_H;
+        }
+        return { err: { kind: "unknown_root", name } };
+      },
+      async invoke(receiver, member) {
+        if (member.toLowerCase() === "slow") {
+          await Promise.resolve();
+          assert.equal(sess.close(), true, "close() during in-flight async call defers cleanly");
+          assert.equal(sess.close(), false, "duplicate deferred close() returns false");
+          return { kind: "string", value: "late" };
+        }
+        return { err: { kind: "unknown_member", name: member } };
+      },
+      releaseHandle(h) {
+        live.delete(keyOf(h));
+      },
+    };
+    const opened = vb.openProjectHosted(
+      [{ name: "M.bas", kind: "standard", source: "Public Sub Go()\nDebug.Print ActiveDocument.Slow\nDebug.Print ActiveDocument.Slow\nEnd Sub\n" }],
+      host,
+      { typelibs: TYPELIB.WORD, sessionId: SID }
+    );
+    assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+    sess = opened.session;
+    const res = await sess.callAsync("Go");
+    assert.equal(res.status, STATUS.LIMIT);
+    assert.equal(res.errorCode, "VB5004");
+    assert.equal(sess.close(), false, "deferred close already ran on settle");
+    assert.equal(live.size, 0, "all handles drained after async close barrier");
+  }
+
+  // 2. Host returning an unencodable JS HostValue settles cleanly with VB4003 (session not stuck).
+  {
+    const SID = 1002n;
+    const DOC_H = { sessionId: SID, objectId: 1, generation: 1 };
+    const keyOf = (h) => `${h.sessionId}:${h.objectId}:${h.generation}`;
+    const live = new Set();
+    const host = {
+      sessionId: SID,
+      roots: ["ActiveDocument"],
+      getRoot(name) {
+        if (name.toLowerCase() === "activedocument") {
+          live.add(keyOf(DOC_H));
+          return DOC_H;
+        }
+        return { err: { kind: "unknown_root", name } };
+      },
+      invoke() {
+        return { kind: "byte", value: 999 }; // invalid byte range -> safeEncodeReply sends invalid_args
+      },
+      releaseHandle(h) {
+        live.delete(keyOf(h));
+      },
+    };
+    const opened = vb.openProjectHosted(
+      [{ name: "M.bas", kind: "standard", source: "Public Sub Bad()\nDebug.Print ActiveDocument.X\nEnd Sub\n" }],
+      host,
+      { typelibs: TYPELIB.WORD, sessionId: SID }
+    );
+    assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+    const res = opened.session.call("Bad");
+    assert.equal(res.status, STATUS.UNSUPPORTED);
+    assert.equal(res.errorCode, "VB4003");
+    assert.equal(opened.session.close(), true);
+    assert.equal(live.size, 0);
+  }
+
+  // 3. Real tests/host/excel/ExcelScenarios.bas running end-to-end through target/visualblood.wasm!
+  {
+    const SID = 1003n;
+    const excelSrc = repo("tests/host/excel/ExcelScenarios.bas");
+    const colToNum = (letters) => [...letters.toUpperCase()].reduce((n, ch) => n * 26 + (ch.charCodeAt(0) - 64), 0);
+    const numToCol = (n) => {
+      let s = "";
+      while (n > 0) {
+        const rem = (n - 1) % 26;
+        s = String.fromCharCode(65 + rem) + s;
+        n = Math.floor((n - 1) / 26);
+      }
+      return s;
+    };
+    const parseA1 = (addr) => {
+      const parts = addr.split(":");
+      const one = (p) => {
+        const m = /^\$?([A-Za-z]+)\$?(\d+)$/.exec(p.trim());
+        return [Number(m[2]), colToNum(m[1])];
+      };
+      const [r1, c1] = one(parts[0]);
+      const [r2, c2] = parts.length === 2 ? one(parts[1]) : [r1, c1];
+      return { r1: Math.min(r1, r2), c1: Math.min(c1, c2), r2: Math.max(r1, r2), c2: Math.max(c1, c2) };
+    };
+    const runExcelScenario = (entry) => {
+      const cells = new Map();
+      const objs = new Map();
+      let nextId = 10;
+      const live = new Set();
+      const keyOf = (h) => `${h.sessionId}:${h.objectId}:${h.generation}`;
+      const makeHandle = (obj) => {
+        const id = nextId++;
+        const h = { sessionId: SID, objectId: id, generation: 1 };
+        objs.set(id, obj);
+        live.add(keyOf(h));
+        return h;
+      };
+      const SHEET_H = makeHandle({ kind: "sheet", name: "Sheet1" });
+      const APP_H = makeHandle({ kind: "app" });
+      const getCell = (r, c) => cells.get(`${r},${c}`) ?? { kind: "empty" };
+      const setCell = (r, c, v) => cells.set(`${r},${c}`, v);
+      const formatAddr = (rg, rowAbs = true, colAbs = true) => {
+        const fmt = (r, c) => `${colAbs ? "$" : ""}${numToCol(c)}${rowAbs ? "$" : ""}${r}`;
+        return rg.r1 === rg.r2 && rg.c1 === rg.c2 ? fmt(rg.r1, rg.c1) : `${fmt(rg.r1, rg.c1)}:${fmt(rg.r2, rg.c2)}`;
+      };
+      const host = {
+        sessionId: SID,
+        roots: ["ActiveSheet", "ActiveWorkbook", "Worksheets", "Sheets", "Application", "Range"],
+        getRoot(name) {
+          const l = name.toLowerCase();
+          if (l === "activesheet") { live.add(keyOf(SHEET_H)); return SHEET_H; }
+          if (l === "application") { live.add(keyOf(APP_H)); return APP_H; }
+          return { err: { kind: "unknown_root", name } };
+        },
+        invoke(receiver, member, invokeKind, args) {
+          const obj = objs.get(receiver.objectId);
+          const m = member.toLowerCase();
+          if (!obj) return { err: { kind: "stale_handle" } };
+          if (obj.kind === "sheet") {
+            if (m === "range" && args.length === 1 && args[0].kind === "string") {
+              return { kind: "object", handle: makeHandle({ kind: "range", ...parseA1(args[0].value) }) };
+            }
+            if (m === "cells" && args.length === 2) {
+              const r = args[0].value;
+              const c = args[1].kind === "string" ? colToNum(args[1].value) : args[1].value;
+              if (r < 1 || c < 1) return { err: { kind: "vba", number: 1004, message: "Application-defined or object-defined error" } };
+              return { kind: "object", handle: makeHandle({ kind: "range", r1: r, c1: c, r2: r, c2: c }) };
+            }
+            if (m === "evaluate" && args.length === 1 && args[0].kind === "string") {
+              return { kind: "object", handle: makeHandle({ kind: "range", ...parseA1(args[0].value) }) };
+            }
+          }
+          if (obj.kind === "app" && m === "evaluate" && args.length === 1 && args[0].kind === "string") {
+            if (args[0].value === "1+2*3") return { kind: "double", value: 7 };
+            return { kind: "object", handle: makeHandle({ kind: "range", ...parseA1(args[0].value) }) };
+          }
+          if (obj.kind === "range") {
+            if (m === "value" && invokeKind === INVOKE_KIND.PROPERTY_LET) {
+              const val = args[0];
+              if (val.kind === "array2d") {
+                for (let r = 0; r < val.rows; r++) {
+                  for (let c = 0; c < val.cols; c++) {
+                    setCell(obj.r1 + r, obj.c1 + c, val.items[r * val.cols + c]);
+                  }
+                }
+              } else {
+                for (let r = obj.r1; r <= obj.r2; r++) {
+                  for (let c = obj.c1; c <= obj.c2; c++) setCell(r, c, val);
+                }
+              }
+              return { kind: "empty" };
+            }
+            if (m === "value" && invokeKind === INVOKE_KIND.PROPERTY_GET) {
+              if (obj.r1 === obj.r2 && obj.c1 === obj.c2) return getCell(obj.r1, obj.c1);
+              const rows = obj.r2 - obj.r1 + 1;
+              const cols = obj.c2 - obj.c1 + 1;
+              const items = [];
+              for (let r = obj.r1; r <= obj.r2; r++) {
+                for (let c = obj.c1; c <= obj.c2; c++) items.push(getCell(r, c));
+              }
+              return { kind: "array2d", rows, cols, lowerRow: 1, lowerCol: 1, items };
+            }
+            if (m === "row") return { kind: "long", value: obj.r1 };
+            if (m === "column") return { kind: "long", value: obj.c1 };
+            if (m === "count") return { kind: "long", value: (obj.r2 - obj.r1 + 1) * (obj.c2 - obj.c1 + 1) };
+            if (m === "rows") return { kind: "object", handle: makeHandle({ kind: "dim", count: obj.r2 - obj.r1 + 1 }) };
+            if (m === "columns") return { kind: "object", handle: makeHandle({ kind: "dim", count: obj.c2 - obj.c1 + 1 }) };
+            if (m === "address") {
+              const rowAbs = args.length >= 1 && args[0].kind === "bool" ? args[0].value : true;
+              const colAbs = args.length >= 2 && args[1].kind === "bool" ? args[1].value : true;
+              return { kind: "string", value: formatAddr(obj, rowAbs, colAbs) };
+            }
+            if (m === "_newenum") {
+              const items = [];
+              for (let r = obj.r1; r <= obj.r2; r++) {
+                for (let c = obj.c1; c <= obj.c2; c++) {
+                  items.push({ kind: "object", handle: makeHandle({ kind: "range", r1: r, c1: c, r2: r, c2: c }) });
+                }
+              }
+              return { kind: "array", items };
+            }
+            if (m === "offset" && args.length === 2) {
+              const dr = args[0].value;
+              const dc = args[1].value;
+              if (obj.r1 + dr < 1 || obj.c1 + dc < 1) {
+                return { err: { kind: "vba", number: 1004, message: "Application-defined or object-defined error" } };
+              }
+              return { kind: "object", handle: makeHandle({ kind: "range", r1: obj.r1 + dr, c1: obj.c1 + dc, r2: obj.r2 + dr, c2: obj.c2 + dc }) };
+            }
+          }
+          if (obj.kind === "dim" && m === "count") return { kind: "long", value: obj.count };
+          return { err: { kind: "unknown_member", name: member } };
+        },
+        releaseHandle(h) {
+          live.delete(keyOf(h));
+        },
+      };
+      const opened = vb.openProjectHosted([{ name: "ExcelScenarios.bas", kind: "standard", source: excelSrc }], host, {
+        typelibs: TYPELIB.EXCEL,
+        sessionId: SID,
+      });
+      assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+      const out = opened.session.call(entry);
+      assert.equal(out.status, STATUS.OK, `${entry}: ${out.diagnostics}`);
+      assert.equal(opened.session.close(), true);
+      live.delete(keyOf(SHEET_H));
+      live.delete(keyOf(APP_H));
+      assert.equal(live.size, 0, `${entry} leaked handles: ${[...live].join(", ")}`);
+      return out.value?.text ?? "";
+    };
+
+    assert.equal(runExcelScenario("WriteAndReadCell"), "42;hello;True;3.5;");
+    assert.equal(runExcelScenario("RangeValue2DArray"), "1:2x1:2;10,20,30,40;x|8;");
+    assert.equal(runExcelScenario("RangeGeometry"), "2,2;12,4,3;$B$2:$D$5;B2:D5;$C$3;");
+    assert.equal(runExcelScenario("ForEachRangeOrder"), "A1=1;B1=2;A2=3;B2=4;");
+    assert.equal(runExcelScenario("EvaluateAndBracket"), "7;15;15;");
+    assert.equal(runExcelScenario("OffsetOutOfBounds"), "err=1004;");
+    assert.equal(runExcelScenario("CellsZeroIndexError"), "err=1004;");
+    assert.equal(runExcelScenario("EmptyCellCoercion"), "True,0,5,[];");
+  }
 });

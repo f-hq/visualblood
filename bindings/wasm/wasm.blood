@@ -762,14 +762,41 @@ priv fn append_handles(mut dst: Vec<engine.HostHandle>, src: [engine.HostHandle]
     }
 }
 
+priv fn encode_request_or_fail(
+    mut live: WasmSession,
+    request: engine.HostRequest,
+    move acc_freed: Vec<engine.HostHandle>,
+) -> (u32, Vec<u8>, str) {
+    match encode_step_request(request, acc_freed.view_of()) {
+        .Ok(tlv) => (STEP_NEED_HOST, move tlv, ""),
+        .Err(msg) => {
+            let (term_freed, _) = live.session.terminate()
+            append_handles(mut acc_freed, term_freed.view_of())
+            live.active = .None
+            let diag = engine.Diagnostic {
+                kind: .UnsupportedFeature,
+                stage: .Run,
+                code: "VB4003",
+                message: msg,
+                module_name: "",
+                span: engine.Span {},
+            }
+            encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, acc_freed.view_of(), true, [])
+        },
+    }
+}
+
 priv fn advance_active(mut live: WasmSession, move pending_freed: Vec<engine.HostHandle>) -> (u32, Vec<u8>, str) {
     let acc_freed = move pending_freed
     loop {
         match live.session.step_host_call() {
             .Request { request, freed } => {
                 append_handles(mut acc_freed, freed.view_of())
-                let tlv = encode_step_request(request, acc_freed.view_of())
-                return (STEP_NEED_HOST, move tlv, "")
+                return encode_request_or_fail(mut live, request, move acc_freed)
+            },
+            .EventDone { freed, .. } => {
+                append_handles(mut acc_freed, freed.view_of())
+                live.session.supply_host_reply(.Ok(.Empty))
             },
             .Finished { outcome, freed, ended } => {
                 append_handles(mut acc_freed, freed.view_of())
@@ -783,7 +810,10 @@ priv fn advance_active(mut live: WasmSession, move pending_freed: Vec<engine.Hos
                                 // Loop to advance the next listener, carrying acc_freed forward!
                             },
                             .Err(ev_done) => {
-                                return encode_step_finished(ev_done.outcome, acc_freed.view_of(), ended, ev_done.updated_args.view_of())
+                                let extra_freed = live.session.take_freed_host_handles()
+                                append_handles(mut acc_freed, extra_freed.view_of())
+                                let is_ended = ended || live.session.is_ended()
+                                return encode_step_finished(ev_done.outcome, acc_freed.view_of(), is_ended, ev_done.updated_args.view_of())
                             },
                         }
                     },
@@ -843,8 +873,7 @@ priv fn begin_pending_or_attach(mut live: WasmSession, move start: PendingStart)
             rem.push(live.doc_roots[i].clone())
         }
         live.active = .AttachDocs { remaining: move rem, current: first.clone(), after: move start }
-        let tlv = encode_step_request(.Root { name: move first }, [])
-        return (STEP_NEED_HOST, move tlv, "")
+        return encode_request_or_fail(mut live, .Root { name: move first }, [])
     }
     start_pending(mut live, move start, [])
 }
@@ -974,6 +1003,7 @@ pub fn vb_wasm_session_step(
         let (status, out_tlv, diag_text) = match move cur {
             .AttachDocs { remaining, current, after } => {
                 let extra_freed: Vec<engine.HostHandle> = []
+                let attach_fatal: Option<engine.Diagnostic> = .None
                 match move decoded {
                     .Ok(.Ok(.Obj(handle))) => {
                         if live.session.attach_host_object(current, handle, true) is .Err(_) {
@@ -981,35 +1011,53 @@ pub fn vb_wasm_session_step(
                         }
                     },
                     .Ok(.Ok(other)) => {
-                        // Release any handles inside an unexpected non-Obj reply.
-                        if other is .Array(_) {
-                            let _ = other
-                        }
+                        collect_host_handles(other, mut extra_freed)
                     },
-                    .Ok(.Err(_)) => {},
-                    .Err((msg, seen)) => {
-                        let diag = engine.Diagnostic {
+                    .Ok(.Err(.Denied { message })) => {
+                        attach_fatal = .Some(engine.Diagnostic {
+                            kind: .PolicyStop,
+                            stage: .Run,
+                            code: "VB4001",
+                            message,
+                            module_name: "",
+                            span: engine.Span {},
+                        })
+                    },
+                    .Ok(.Err(.StaleHandle)) => {
+                        attach_fatal = .Some(engine.Diagnostic {
                             kind: .PolicyStop,
                             stage: .Run,
                             code: "VB4002",
-                            message: msg.clone(),
+                            message: "host handle is stale or belongs to another session",
                             module_name: "",
                             span: engine.Span {},
-                        }
-                        let (st, tlv, dt) = encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, seen.view_of(), false, [])
-                        std.hot.box_put<WasmSession>(session, move live)
-                        return publish_bytes(st, tlv.view_of(), dt)
+                        })
+                    },
+                    .Ok(.Err(_)) => {},
+                    .Err((msg, seen)) => {
+                        append_handles(mut extra_freed, seen.view_of())
+                        attach_fatal = .Some(engine.Diagnostic {
+                            kind: .PolicyStop,
+                            stage: .Run,
+                            code: "VB4002",
+                            message: msg,
+                            module_name: "",
+                            span: engine.Span {},
+                        })
                     },
                 }
-                if !remaining.is_empty() {
+                if attach_fatal is .Some(diag) {
+                    let (term_freed, _) = live.session.terminate()
+                    append_handles(mut extra_freed, term_freed.view_of())
+                    encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, extra_freed.view_of(), true, [])
+                } else if !remaining.is_empty() {
                     let next = remaining[0].clone()
                     let rest: Vec<str> = []
                     for i: u64 in 1u64..remaining.len() {
                         rest.push(remaining[i].clone())
                     }
                     live.active = .AttachDocs { remaining: move rest, current: next.clone(), after: move after }
-                    let tlv = encode_step_request(.Root { name: move next }, extra_freed.view_of())
-                    (STEP_NEED_HOST, move tlv, "")
+                    encode_request_or_fail(mut live, .Root { name: move next }, move extra_freed)
                 } else {
                     live.doc_hosts_attached = true
                     live.doc_roots = []
@@ -1083,7 +1131,7 @@ pub fn vb_wasm_session_close_hosted(session: u64) -> u32 {
         let .Some(live) = std.hot.try_box_into_inner<WasmSession>(session) else {
             return 0u32
         }
-        let handles = live.session.drain_host_handles()
+        let (handles, _) = live.session.terminate()
         let tlv = encode_close_freed(handles.view_of())
         let _ = live.session.close()
         let _ = publish_bytes(STATUS_OK, tlv.view_of(), "")

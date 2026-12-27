@@ -250,6 +250,7 @@ test "stage2b: mid-run Worksheet_Change event fires during Range.Value write and
     assert sess.begin_host_call("Main", []).is_ok()
     let final_output = ""
     let change_triggers: u64 = 0
+    let pending_replies: Vec<Result<engine.HostValue, engine.HostError>> = []
     loop {
         match sess.step_host_call() {
             .Request { request, freed } => {
@@ -274,10 +275,24 @@ test "stage2b: mid-run Worksheet_Change event fires during Range.Value write and
                 }
                 if target_handle is .Some(th) && reply.is_ok() {
                     change_triggers = change_triggers + 1
-                    assert sess.supply_host_raise(sheet_h, "Change", [.Obj(th)], move reply).is_ok()
+                    match sess.supply_host_raise(sheet_h, "Change", [.Obj(th)]) {
+                        .Ok(n) if n > 0 => pending_replies.push(move reply),
+                        .Ok(_) => sess.supply_host_reply(move reply),
+                        .Err(_) => assert false,
+                    }
                 } else {
                     sess.supply_host_reply(move reply)
                 }
+            },
+            .EventDone { freed, handlers_run, .. } => {
+                for h in freed {
+                    engine.Host.release(mut mock, h)
+                }
+                assert handlers_run == 1
+                let idx = pending_replies.len() - 1
+                let rep = pending_replies[idx].clone()
+                pending_replies.truncate(idx)
+                sess.supply_host_reply(move rep)
             },
             .Finished { outcome, freed, .. } => {
                 for h in freed {
@@ -297,4 +312,190 @@ test "stage2b: mid-run Worksheet_Change event fires during Range.Value write and
     let _ = sess.close()
     assert change_triggers == 2
     assert final_output == "on-change:$$A$$1=21\non-change:$$B$$1=42\nafter:21,42\n"
+}
+
+test "r1+r2: regressions for Decimal/DateAdd/FormatNumber/FileCopy/Get-2D/Random/café/Close-leak/DocumentBeforeSave-Cancel/ThisDocument-identity" {
+    // 1. Decimal 2^64 +/- 1, DateAdd("d", 1E15, d), FormatNumber(1, 100000000) never trap
+    let math_src = std.text.join([
+        "Option Explicit",
+        "Sub Main()",
+        "  Debug.Print CStr(CDec(\"18446744073709551615\") + 1)",
+        "  Debug.Print CStr(CDec(\"18446744073709551616\") - 1)",
+        "  On Error Resume Next",
+        "  Dim x",
+        "  x = DateAdd(\"d\", 1E+15, #1/1/2024#)",
+        "  Debug.Print \"dateadd=\" & Err.Number",
+        "  Err.Clear",
+        "  x = FormatNumber(1, 100000000)",
+        "  Debug.Print \"fmt=\" & Err.Number",
+        "End Sub",
+    ], "\n")
+    let .Ok(mvp) = engine.compile_buffer("r1_math.bas", std.bytes.of_str(math_src), engine.Profile.default(), engine.Limits.default()) else {
+        assert false
+        return
+    }
+    match engine.run_entry(mvp, "Main", [], engine.Limits.default()) {
+        .Completed { output, .. } => assert output == "18446744073709551616\n18446744073709551615\ndateadd=6\nfmt=5\n",
+        .Failed { .. } => assert false,
+    }
+
+    // 2. File regressions: café path, FileCopy a->A, Get 2D a(i+1,i+2), Get side-effect index once,
+    //    Random record boundary Error 59, Access Read Error 75, Input # big int, Close #1,#999 0 leaks,
+    //    and 1500-line sequential read within default 1000 host-request limit (buffered!).
+    let fs_src = std.text.join([
+        "Option Explicit",
+        "Private calls As Long",
+        "Private Function NextIdx() As Long",
+        "  calls = calls + 1",
+        "  NextIdx = calls",
+        "End Function",
+        "Sub Main()",
+        "  Open \"C:\\caf\u{00e9}.txt\" For Output As #1",
+        "  Print #1, \"9223372036854775809\"",
+        "  Close #1",
+        "  Dim big As Variant",
+        "  Open \"C:\\caf\u{00e9}.txt\" For Input As #1",
+        "  Input #1, big",
+        "  Close #1",
+        "  Debug.Print \"cafe=\" & TypeName(big)",
+        "  On Error Resume Next",
+        "  FileCopy \"C:\\caf\u{00e9}.txt\", \"C:\\CAF\u{00e9}.TXT\"",
+        "  Debug.Print \"selfcopy=\" & Err.Number & \",len=\" & FileLen(\"C:\\caf\u{00e9}.txt\")",
+        "  Err.Clear",
+        "  Dim a(3, 3) As Long, i As Long: i = 1",
+        "  Open \"C:\\arr.bin\" For Binary As #1",
+        "  Put #1, 1, CLng(42)",
+        "  Get #1, 1, a(i + 1, i + 2)",
+        "  Close #1",
+        "  Debug.Print \"cell=\" & a(2, 2) & \",\" & a(2, 3)",
+        "  Dim b(1 To 3) As Long",
+        "  Open \"C:\\arr.bin\" For Binary As #1",
+        "  Get #1, 1, b(NextIdx())",
+        "  Close #1",
+        "  Debug.Print \"once=\" & calls & \",\" & b(1) & \",\" & b(2)",
+        "  Open \"C:\\rand.bin\" For Random As #1 Len = 2",
+        "  Put #1, 1, CInt(1): Put #1, 2, CInt(1)",
+        "  Dim badLng As Long",
+        "  Err.Clear",
+        "  Get #1, 1, badLng",
+        "  Debug.Print \"rand=\" & Err.Number",
+        "  Close #1",
+        "  Err.Clear",
+        "  Open \"C:\\arr.bin\" For Binary Access Read As #1",
+        "  Put #1, 1, CLng(99)",
+        "  Debug.Print \"ro=\" & Err.Number",
+        "  Err.Clear",
+        "  Close #1, #999",
+        "  Debug.Print \"badclose=\" & Err.Number",
+        "  Close #1",
+        "  Err.Clear",
+        "  Dim n As Long, ln As String, cnt As Long",
+        "  Open \"C:\\big.txt\" For Input As #1",
+        "  Do While Not EOF(1)",
+        "    Line Input #1, ln",
+        "    cnt = cnt + 1",
+        "  Loop",
+        "  Close #1",
+        "  Debug.Print \"lines=\" & cnt",
+        "End Sub",
+    ], "\n")
+    let fs = MemoryFileSystem.new()
+    let big_txt = std.text.repeat("row\r\n", 1500)
+    fs.seed_text("C:\\big.txt", big_txt)
+    let (fs_out, fs_after) = run_fs_macro(fs_src, move fs)
+    assert fs_after.open_count == 0
+    assert fs_after.total_opened == fs_after.total_closed
+    match fs_out {
+        .Completed { output, .. } => {
+            assert output == "cafe=Double\nselfcopy=70,len=21\ncell=0,42\nonce=1,42,0\nrand=59\nro=75\nbadclose=52\nlines=1500\n"
+        },
+        .Failed { .. } => assert false,
+    }
+
+    // 3. DocumentBeforeSave with EventDone: handler flips Cancel = True, host sees Cancel BEFORE deciding!
+    let doc_src = std.text.join([
+        "Attribute VB_Name = \"ThisDocument\"",
+        "Attribute VB_PredeclaredId = True",
+        "Option Explicit",
+        "Private Sub Document_BeforeSave(ByRef Cancel As Boolean)",
+        "  Debug.Print \"veto-save\"",
+        "  Cancel = True",
+        "End Sub",
+    ], "\n")
+    let save_main = "Option Explicit\nSub Main()\n  Debug.Print \"same=\" & (ThisDocument Is ActiveDocument)\n  ThisDocument.Save\n  Debug.Print \"done\"\nEnd Sub\n"
+    let wmods = [
+        engine.ModuleSource { label: "ThisDocument.cls", kind: .Class, bytes: std.bytes.of_str(doc_src), is_document: true, host_type: "Word.Document" },
+        engine.ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(save_main) },
+    ]
+    let wprof = engine.Profile { type_libraries: word_type_libraries(), ..engine.Profile.default() }
+    let .Ok(wvp) = engine.compile_project_for_host(wmods, ["ThisDocument", "ActiveDocument"], wprof, engine.Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(wsess) = engine.Session.open_hosted(move wvp, engine.Limits.default(), ["ThisDocument", "ActiveDocument"]) else {
+        assert false
+        return
+    }
+    let doc_h = engine.HostHandle { session_id: 99, object_id: 1u32, generation: 1u32 }
+    assert wsess.attach_host_object("ThisDocument", doc_h, true).is_ok()
+    assert wsess.attach_host_object("UnknownRoot", doc_h, true).is_err()
+    assert wsess.begin_host_call("Main", []).is_ok()
+    let save_cancelled = false
+    let freed_doc_count: u64 = 0
+    let w_output = ""
+    loop {
+        match wsess.step_host_call() {
+            .Request { request, freed } => {
+                for h in freed {
+                    if h.object_id == 1u32 { freed_doc_count = freed_doc_count + 1 }
+                }
+                match request {
+                    .Root { name } if name == "ThisDocument" || name == "ActiveDocument" => {
+                        wsess.supply_host_reply(.Ok(.Obj(doc_h)))
+                    },
+                    .Invoke { member, .. } if member == "Save" => {
+                        let n = wsess.supply_host_raise(doc_h, "BeforeSave", [.Bool(false)])
+                        assert n is .Ok(1)
+                    },
+                    _ => wsess.supply_host_reply(.Ok(.Empty)),
+                }
+            },
+            .EventDone { args, handlers_run, freed } => {
+                for h in freed {
+                    if h.object_id == 1u32 { freed_doc_count = freed_doc_count + 1 }
+                }
+                assert handlers_run == 1
+                assert args.len() == 1
+                save_cancelled = args[0] == .Bool(true)
+                // Host sees Cancel = True BEFORE committing save and returns cleanly
+                wsess.supply_host_reply(.Ok(.Empty))
+            },
+            .Finished { outcome, freed, .. } => {
+                for h in freed {
+                    if h.object_id == 1u32 { freed_doc_count = freed_doc_count + 1 }
+                }
+                match outcome {
+                    .Completed { output, .. } => w_output = output,
+                    .Failed { .. } => assert false,
+                }
+                break
+            },
+        }
+    }
+    // ThisDocument handle must NOT have been released early while session is still open!
+    assert freed_doc_count == 0
+    assert save_cancelled
+    assert w_output == "same=True\nveto-save\ndone\n"
+    let (final_host_handles, _) = wsess.terminate()
+    for h in final_host_handles {
+        if h.object_id == 1u32 { freed_doc_count = freed_doc_count + 1 }
+    }
+    // Released EXACTLY ONCE on terminate!
+    assert freed_doc_count == 1
+    // Subsequent call after terminate returns VB5005
+    match wsess.call_entry("Main", []) {
+        .Failed { diagnostics, .. } => assert diagnostics[0].code == "VB5005",
+        .Completed { .. } => assert false,
+    }
+    let _ = wsess.close()
 }
