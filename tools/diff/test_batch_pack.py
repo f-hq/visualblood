@@ -239,6 +239,8 @@ EXPECTED_CASES = {
     "types.lset-rset-and-weekday",
     "profile.cond-chain-and-cmp-aliases",
     "classes.variant-default-put",
+    "types.redim-declared-udt-and-enum",
+    "errors.line-number-and-named-label",
 }
 
 
