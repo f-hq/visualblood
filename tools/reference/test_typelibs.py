@@ -27,6 +27,13 @@ REQUIRED_FILES = {
     "stdole.json": "stdole",
     "mshtml.json": "MSHTML",
     "dao.json": "DAO",
+    "outlook16.json": "Outlook",
+    "powerpoint16.json": "PowerPoint",
+    "access16.json": "Access",
+    "adox.json": "ADOX",
+    "speechlib.json": "SpeechLib",
+    "wbemscripting.json": "WbemScripting",
+    "wia.json": "WIA",
 }
 FORBIDDEN_TOKENS = ("c:\\", "/home/", "/users/", "appdata\\local")
 

@@ -35,6 +35,13 @@ SOURCES = (
     ("stdole.json", "STDOLE"),
     ("mshtml.json", "MSHTML"),
     ("dao.json", "DAO"),
+    ("outlook16.json", "OUTLOOK"),
+    ("powerpoint16.json", "POWERPOINT"),
+    ("access16.json", "ACCESS"),
+    ("adox.json", "ADOX"),
+    ("speechlib.json", "SPEECHLIB"),
+    ("wbemscripting.json", "WBEMSCRIPTING"),
+    ("wia.json", "WIA"),
 )
 
 EXTRA_SOURCES: dict[str, tuple[str, ...]] = {
@@ -44,6 +51,9 @@ EXTRA_SOURCES: dict[str, tuple[str, ...]] = {
 EXTRA_GLOBALS: dict[str, tuple[tuple[str, str], ...]] = {
     "WORD": (("ThisDocument", "Document"),),
 }
+
+OPT_IN_GLOBALS = frozenset({"DAO", "OUTLOOK", "POWERPOINT", "ACCESS"})
+OPT_IN_ENUMS = frozenset({"ACCESS"})
 
 SHARED_ORDER = (
     "OFFICE",
@@ -61,6 +71,13 @@ SHARED_ORDER = (
     "STDOLE",
     "MSHTML",
     "DAO",
+    "OUTLOOK",
+    "POWERPOINT",
+    "ACCESS",
+    "ADOX",
+    "SPEECHLIB",
+    "WBEMSCRIPTING",
+    "WIA",
 )
 
 FORBIDDEN_DELIMS = set(",:;=\r\n\"\\$`")
@@ -210,14 +227,21 @@ def generate_library_consts(
     return consts_block, lib_name, len(types), len(globals_items), len(enum_lines), const_count, len(str_const_lines)
 
 
-def _spec_expr(lib_name: str, prefix: str, include_globals: bool = True, has_str_consts: bool = False) -> str:
+def _spec_expr(
+    lib_name: str,
+    prefix: str,
+    include_globals: bool = True,
+    include_enums: bool = True,
+    has_str_consts: bool = False,
+) -> str:
     globals_expr = f"{prefix}_GLOBALS" if include_globals else '""'
+    enums_expr = f"{prefix}_ENUMS" if include_enums else '""'
     base = (
         f"engine.TypeLibrary.from_compact(engine.TypeLibSpec {{\n"
         f'    name: "{lib_name}",\n'
         f"    types: {prefix}_TYPES,\n"
         f"    globals: {globals_expr},\n"
-        f"    enums: {prefix}_ENUMS,\n"
+        f"    enums: {enums_expr},\n"
         f"}})"
     )
     if has_str_consts:
@@ -273,12 +297,24 @@ def render() -> str:
 
     word_specs = [_spec_expr(lib_names["WORD"], "WORD", include_globals=True, has_str_consts=has_str_consts["WORD"])]
     for prefix in SHARED_ORDER:
-        word_specs.append(_spec_expr(lib_names[prefix], prefix, include_globals=(prefix != "DAO"), has_str_consts=has_str_consts[prefix]))
+        word_specs.append(_spec_expr(
+            lib_names[prefix],
+            prefix,
+            include_globals=(prefix not in OPT_IN_GLOBALS),
+            include_enums=(prefix not in OPT_IN_ENUMS),
+            has_str_consts=has_str_consts[prefix],
+        ))
     word_specs.append(_spec_expr(lib_names["EXCEL"], "EXCEL", include_globals=False, has_str_consts=has_str_consts["EXCEL"]))
 
     excel_specs = [_spec_expr(lib_names["EXCEL"], "EXCEL", include_globals=True, has_str_consts=has_str_consts["EXCEL"])]
     for prefix in SHARED_ORDER:
-        excel_specs.append(_spec_expr(lib_names[prefix], prefix, include_globals=(prefix != "DAO"), has_str_consts=has_str_consts[prefix]))
+        excel_specs.append(_spec_expr(
+            lib_names[prefix],
+            prefix,
+            include_globals=(prefix not in OPT_IN_GLOBALS),
+            include_enums=(prefix not in OPT_IN_ENUMS),
+            has_str_consts=has_str_consts[prefix],
+        ))
     excel_specs.append(_spec_expr(lib_names["WORD"], "WORD", include_globals=False, has_str_consts=has_str_consts["WORD"]))
 
     lines = [
@@ -301,8 +337,9 @@ def render() -> str:
         excel_specs,
     )
     lines.extend([
-        "/// Upgrades secondary host/optional libraries (Excel, Word, DAO) with their global roots when",
-        "/// a VBA project explicitly lists them in its project references, preserving primary host order.",
+        "/// Upgrades secondary host/optional libraries (Excel, Word, DAO, Outlook, PowerPoint,",
+        "/// Access) with their global roots (and opt-in enums for Access) when a VBA project",
+        "/// explicitly lists them in its project references, preserving primary host order.",
         "pub fn merge_referenced_globals(libs: [engine.TypeLibrary], references: [str]) -> Vec<engine.TypeLibrary> {",
         "    let out: Vec<engine.TypeLibrary> = []",
         "    if libs.len == 0 {",
@@ -311,6 +348,9 @@ def render() -> str:
         "    let want_excel = false",
         "    let want_word = false",
         "    let want_dao = false",
+        "    let want_outlook = false",
+        "    let want_powerpoint = false",
+        "    let want_access = false",
         "    for ref_name in references {",
         '        if engine.ascii_eq_ignore_case(ref_name, "Excel") {',
         "            want_excel = true",
@@ -318,6 +358,12 @@ def render() -> str:
         "            want_word = true",
         '        } else if engine.ascii_eq_ignore_case(ref_name, "DAO") {',
         "            want_dao = true",
+        '        } else if engine.ascii_eq_ignore_case(ref_name, "Outlook") {',
+        "            want_outlook = true",
+        '        } else if engine.ascii_eq_ignore_case(ref_name, "PowerPoint") {',
+        "            want_powerpoint = true",
+        '        } else if engine.ascii_eq_ignore_case(ref_name, "Access") {',
+        "            want_access = true",
         "        }",
         "    }",
         "    for lib in libs {",
@@ -341,6 +387,27 @@ def render() -> str:
         "                types: DAO_TYPES,",
         "                globals: DAO_GLOBALS,",
         "                enums: DAO_ENUMS,",
+        "            }))",
+        '        } else if want_outlook && lib.globals.is_empty() && engine.ascii_eq_ignore_case(lib.name, "Outlook") {',
+        "            out.push(engine.TypeLibrary.from_compact(engine.TypeLibSpec {",
+        '                name: "Outlook",',
+        "                types: OUTLOOK_TYPES,",
+        "                globals: OUTLOOK_GLOBALS,",
+        "                enums: OUTLOOK_ENUMS,",
+        "            }))",
+        '        } else if want_powerpoint && lib.globals.is_empty() && engine.ascii_eq_ignore_case(lib.name, "PowerPoint") {',
+        "            out.push(engine.TypeLibrary.from_compact(engine.TypeLibSpec {",
+        '                name: "PowerPoint",',
+        "                types: POWERPOINT_TYPES,",
+        "                globals: POWERPOINT_GLOBALS,",
+        "                enums: POWERPOINT_ENUMS,",
+        "            }))",
+        '        } else if want_access && lib.globals.is_empty() && engine.ascii_eq_ignore_case(lib.name, "Access") {',
+        "            out.push(engine.TypeLibrary.from_compact(engine.TypeLibSpec {",
+        '                name: "Access",',
+        "                types: ACCESS_TYPES,",
+        "                globals: ACCESS_GLOBALS,",
+        "                enums: ACCESS_ENUMS,",
         "            }))",
         "        } else {",
         "            out.push(lib.clone())",
