@@ -236,3 +236,61 @@ test "b23: interface downcast, TypeLib-shadowed Implements, cross-enum member na
     let stdole_res = compile_buffer("stdole_pic.bas", std.bytes.of_str(stdole_src), stdole_prof, Limits.default())
     assert stdole_res.is_ok()
 }
+
+test "b23: empty document module type annotation and indexed default-member put on 0-arg Variant property" {
+    let doc_src = "Option Explicit\n"
+    let mgr_src = "Option Explicit\nPublic Sub Inspect(ByVal doc As ThisDocument)\n  Dim s As String: s = doc.Name\nEnd Sub\n"
+    let mods = [
+        ModuleSource { label: "ThisDocument", kind: .Class, bytes: std.bytes.of_str(doc_src), is_document: true, is_empty_document: true, host_type: "Word.Document" },
+        ModuleSource { label: "Mgr.cls", kind: .Class, bytes: std.bytes.of_str(mgr_src) },
+    ]
+    assert compile_project(mods, Profile.default(), Limits.default()).is_ok()
+
+    let bag_cls = std.text.join([
+        "Option Explicit",
+        "Private mVal As String",
+        "Public Property Get Item(ByVal k As String) As String",
+        "Attribute Item.VB_UserMemId = 0",
+        "  Item = k & \"=\" & mVal",
+        "End Property",
+        "Public Property Let Item(ByVal k As String, ByVal v As String)",
+        "  mVal = k & \":\" & v",
+        "End Property",
+    ], "\n")
+    let holder_cls = std.text.join([
+        "Option Explicit",
+        "Private mLast As Variant",
+        "Public Property Get LastValue() As Variant",
+        "  If IsObject(mLast) Then Set LastValue = mLast Else LastValue = mLast",
+        "End Property",
+        "Public Property Let LastValue(ByVal v As Variant)",
+        "  mLast = v",
+        "End Property",
+        "Public Property Set LastValue(ByVal v As Variant)",
+        "  Set mLast = v",
+        "End Property",
+    ], "\n")
+    let main_src = std.text.join([
+        "Option Explicit",
+        "Sub Main()",
+        "  Dim h As New Holder, b As New Bag",
+        "  Set h.LastValue = b",
+        "  h.LastValue(\"id\") = \"42\"",
+        "  Debug.Print h.LastValue(\"id\")",
+        "End Sub",
+    ], "\n")
+    let p_mods = [
+        ModuleSource { label: "Bag.cls", kind: .Class, bytes: std.bytes.of_str(bag_cls) },
+        ModuleSource { label: "Holder.cls", kind: .Class, bytes: std.bytes.of_str(holder_cls) },
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main_src) },
+    ]
+    let .Ok(vp) = compile_project(p_mods, Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    let out = match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => output,
+        .Failed { diagnostics, .. } => diagnostics[0].code.clone(),
+    }
+    assert out == "id=id:42\n"
+}

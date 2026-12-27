@@ -389,7 +389,8 @@ fn Compiler.bind_type_of(mut c: Compiler, m: Module, operand: u32, class_name: s
     let .Some(v) = c.bind_object(m, operand, NO_CLASS) else { return .None }
     let has_user_class = c.module_ids.lookup(ascii_lower(class_name)) is .Some(module) && c.scopes[module.to_u64()].class != NO_CLASS
     if !has_user_class && !ascii_eq_ignore_case(class_name, "collection") {
-        if c.profile.resolve_typelib_type(class_name) is .Some(.Object) {
+        let is_empty_doc = c.module_ids.lookup(ascii_lower(class_name)) is .Some(em) && c.scopes[em.to_u64()].is_empty_document
+        if is_empty_doc || c.profile.resolve_typelib_type(class_name) is .Some(.Object) {
             let dst = c.dest(.Bool, want)
             c.emit(.RequireObject { src: v.reg })
             c.emit(.ConstBool { dst, val: false })
@@ -1339,15 +1340,17 @@ priv fn Compiler.bind_result_put(mut c: Compiler, m: Module, target: u32, args: 
     let proc_id = match c.symbol_of(m, target) {
         .Some(Symbol { kind: .Proc { proc_id }, .. }) => proc_id,
         .Some(Symbol { kind: .Property { get_proc: .Some(proc_id), let_proc, set_proc }, .. }) => {
-            if (if is_set { set_proc } else { let_proc }).is_some() {
-                return false
+            if (if is_set { set_proc } else { let_proc }) is .Some(setter) {
+                if args.len == 0 || c.sigs[setter.to_u64()].params.len() > 1 {
+                    return false
+                }
             }
             proc_id
         },
         _ => return false,
     }
     let sig = c.sigs[proc_id.to_u64()]
-    if !sig.is_function || sig.result != .Object {
+    if !sig.is_function || (sig.result != .Object && sig.result != .Variant) {
         return false
     }
     let new = NewValue { id: value }
@@ -1355,7 +1358,7 @@ priv fn Compiler.bind_result_put(mut c: Compiler, m: Module, target: u32, args: 
         c.bind_default_put(m, .Expr { id: target, is_bare: true }, args, new, is_set, span)
         return true
     }
-    if is_set {
+    if is_set || sig.result != .Object {
         return false
     }
     c.bind_default_put(m, whole(target), [], new, false, span)
