@@ -15,6 +15,8 @@ pub const TLV_MAX_STRING_BYTES: u64 = 33_554_432
 pub const TLV_MSG_GET_ROOT: u8 = 0x01u8
 pub const TLV_MSG_INVOKE: u8 = 0x02u8
 pub const TLV_MSG_INVOKE_NAMED: u8 = 0x03u8
+pub const TLV_MSG_FILE_REQUEST: u8 = 0x04u8
+pub const TLV_MSG_EVENT_DONE: u8 = 0x05u8
 pub const TLV_MSG_FINISHED: u8 = 0x10u8
 pub const TLV_MSG_CLOSED: u8 = 0x11u8
 
@@ -42,9 +44,51 @@ pub const TLV_INV_GET: u8 = 0x01u8
 pub const TLV_INV_LET: u8 = 0x02u8
 pub const TLV_INV_SET: u8 = 0x03u8
 
-// HostReply tags.
+// Step input reply tags.
 pub const TLV_REPLY_OK: u8 = 0x00u8
 pub const TLV_REPLY_ERR: u8 = 0x01u8
+pub const TLV_REPLY_RAISE_EVENT: u8 = 0x02u8
+pub const TLV_REPLY_FILE: u8 = 0x03u8
+
+// FileRequest op tags (12 stateless operations).
+pub const TLV_FS_OPEN: u8 = 0x01u8
+pub const TLV_FS_CLOSE: u8 = 0x02u8
+pub const TLV_FS_READ_AT: u8 = 0x03u8
+pub const TLV_FS_WRITE_AT: u8 = 0x04u8
+pub const TLV_FS_SET_LENGTH: u8 = 0x05u8
+pub const TLV_FS_METADATA: u8 = 0x06u8
+pub const TLV_FS_LIST: u8 = 0x07u8
+pub const TLV_FS_CREATE_FOLDER: u8 = 0x08u8
+pub const TLV_FS_REMOVE_FOLDER: u8 = 0x09u8
+pub const TLV_FS_REMOVE_FILE: u8 = 0x0Au8
+pub const TLV_FS_RENAME: u8 = 0x0Bu8
+pub const TLV_FS_SET_ATTRIBUTES: u8 = 0x0Cu8
+
+// FsOpenMode tags.
+pub const TLV_FS_MODE_READ: u8 = 0x00u8
+pub const TLV_FS_MODE_WRITE_TRUNCATE: u8 = 0x01u8
+pub const TLV_FS_MODE_WRITE_APPEND: u8 = 0x02u8
+pub const TLV_FS_MODE_READ_WRITE: u8 = 0x03u8
+pub const TLV_FS_MODE_READ_WRITE_CREATE: u8 = 0x04u8
+
+// FileReply payload tags.
+pub const TLV_FREPLY_UNIT: u8 = 0x00u8
+pub const TLV_FREPLY_HANDLE: u8 = 0x01u8
+pub const TLV_FREPLY_BYTES: u8 = 0x02u8
+pub const TLV_FREPLY_META: u8 = 0x03u8
+pub const TLV_FREPLY_ENTRIES: u8 = 0x04u8
+pub const TLV_FREPLY_ERR: u8 = 0x05u8
+
+// FsError tags.
+pub const TLV_FSERR_NOT_FOUND: u8 = 0x01u8
+pub const TLV_FSERR_PATH_NOT_FOUND: u8 = 0x02u8
+pub const TLV_FSERR_PERMISSION_DENIED: u8 = 0x03u8
+pub const TLV_FSERR_ALREADY_EXISTS: u8 = 0x04u8
+pub const TLV_FSERR_IS_DIRECTORY: u8 = 0x05u8
+pub const TLV_FSERR_NOT_EMPTY: u8 = 0x06u8
+pub const TLV_FSERR_INVALID_PATH: u8 = 0x07u8
+pub const TLV_FSERR_IO_ERROR: u8 = 0x08u8
+pub const TLV_FSERR_DENIED: u8 = 0x09u8
 
 // HostError tags.
 pub const TLV_ERR_DENIED: u8 = 0x01u8
@@ -107,6 +151,39 @@ priv fn put_freed(mut out: Vec<u8>, freed: [engine.HostHandle]) {
     put_u32_le(mut out, freed.len.to_u32())
     for h in freed {
         put_handle(mut out, h)
+    }
+}
+
+priv fn put_fs_handle(mut out: Vec<u8>, h: engine.FsHandle) {
+    put_u32_le(mut out, h.id)
+    put_u32_le(mut out, h.generation)
+}
+
+priv fn put_fs_freed(mut out: Vec<u8>, freed: [engine.FsHandle]) {
+    put_u32_le(mut out, freed.len.to_u32())
+    for h in freed {
+        put_fs_handle(mut out, h)
+    }
+}
+
+priv fn put_bytes_checked(mut out: Vec<u8>, bytes: [u8]) -> Result<(), str> {
+    if bytes.len > TLV_MAX_STRING_BYTES {
+        return .Err("TLV byte slice length ${bytes.len} exceeds limit of $TLV_MAX_STRING_BYTES")
+    }
+    put_u32_le(mut out, bytes.len.to_u32())
+    for b in bytes {
+        out.push(b)
+    }
+    .Ok(())
+}
+
+priv fn put_fs_mode(mut out: Vec<u8>, mode: engine.FsOpenMode) {
+    match mode {
+        .Read => put_u8(mut out, TLV_FS_MODE_READ),
+        .WriteTruncate => put_u8(mut out, TLV_FS_MODE_WRITE_TRUNCATE),
+        .WriteAppend => put_u8(mut out, TLV_FS_MODE_WRITE_APPEND),
+        .ReadWrite => put_u8(mut out, TLV_FS_MODE_READ_WRITE),
+        .ReadWriteCreate => put_u8(mut out, TLV_FS_MODE_READ_WRITE_CREATE),
     }
 }
 
@@ -293,6 +370,99 @@ pub fn encode_step_request(request: engine.HostRequest, freed: [engine.HostHandl
     .Ok(move out)
 }
 
+/// Encodes a paused `IoStep.FileRequest` + `freed` + `fs_freed` handles into binary TLV (`0x04`).
+pub fn encode_file_request(
+    request: engine.FileRequest,
+    freed: [engine.HostHandle],
+    fs_freed: [engine.FsHandle],
+) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = Vec.with_capacity(64)
+    put_u8(mut out, TLV_VERSION)
+    put_u8(mut out, TLV_MSG_FILE_REQUEST)
+    put_freed(mut out, freed)
+    put_fs_freed(mut out, fs_freed)
+    match request {
+        .Open { path, mode } => {
+            put_u8(mut out, TLV_FS_OPEN)
+            put_str_checked(mut out, path)?
+            put_fs_mode(mut out, mode)
+        },
+        .Close { handle } => {
+            put_u8(mut out, TLV_FS_CLOSE)
+            put_fs_handle(mut out, handle)
+        },
+        .ReadAt { handle, offset, len } => {
+            put_u8(mut out, TLV_FS_READ_AT)
+            put_fs_handle(mut out, handle)
+            put_u64_le(mut out, offset)
+            put_u64_le(mut out, len)
+        },
+        .WriteAt { handle, offset, data } => {
+            put_u8(mut out, TLV_FS_WRITE_AT)
+            put_fs_handle(mut out, handle)
+            put_u64_le(mut out, offset)
+            put_bytes_checked(mut out, data.view_of())?
+        },
+        .SetLength { handle, len } => {
+            put_u8(mut out, TLV_FS_SET_LENGTH)
+            put_fs_handle(mut out, handle)
+            put_u64_le(mut out, len)
+        },
+        .Metadata { path } => {
+            put_u8(mut out, TLV_FS_METADATA)
+            put_str_checked(mut out, path)?
+        },
+        .List { dir_path } => {
+            put_u8(mut out, TLV_FS_LIST)
+            put_str_checked(mut out, dir_path)?
+        },
+        .CreateFolder { path } => {
+            put_u8(mut out, TLV_FS_CREATE_FOLDER)
+            put_str_checked(mut out, path)?
+        },
+        .RemoveFolder { path } => {
+            put_u8(mut out, TLV_FS_REMOVE_FOLDER)
+            put_str_checked(mut out, path)?
+        },
+        .RemoveFile { path } => {
+            put_u8(mut out, TLV_FS_REMOVE_FILE)
+            put_str_checked(mut out, path)?
+        },
+        .Rename { old_path, new_path } => {
+            put_u8(mut out, TLV_FS_RENAME)
+            put_str_checked(mut out, old_path)?
+            put_str_checked(mut out, new_path)?
+        },
+        .SetAttributes { path, attrs } => {
+            put_u8(mut out, TLV_FS_SET_ATTRIBUTES)
+            put_str_checked(mut out, path)?
+            put_i32_le(mut out, attrs)
+        },
+    }
+    .Ok(move out)
+}
+
+/// Encodes a paused mid-run `EventDone` (`0x05`) while the outer host request stays open.
+pub fn encode_event_done(
+    handlers_run: u64,
+    args: [engine.HostValue],
+    freed: [engine.HostHandle],
+    fs_freed: [engine.FsHandle],
+) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = Vec.with_capacity(64)
+    let total_nodes = 0u32
+    put_u8(mut out, TLV_VERSION)
+    put_u8(mut out, TLV_MSG_EVENT_DONE)
+    put_freed(mut out, freed)
+    put_fs_freed(mut out, fs_freed)
+    put_u32_le(mut out, handlers_run.to_u32())
+    put_u32_le(mut out, args.len.to_u32())
+    for arg in args {
+        put_host_value(mut out, arg, 0u32, mut total_nodes)?
+    }
+    .Ok(move out)
+}
+
 priv fn parse_ascii_i32(digits: str) -> Option<i32> {
     let bytes = std.bytes.of_str(digits)
     if bytes.is_empty() {
@@ -337,10 +507,11 @@ priv fn parse_vba_error_number(diag: engine.Diagnostic) -> i32 {
     0i32
 }
 
-/// Encodes a completed or failed step result (plus freed handles and updated event args) into TLV.
+/// Encodes a completed or failed step result (plus freed COM & FS handles and updated event args) into TLV.
 pub fn encode_step_finished(
     outcome: engine.RunOutcome,
     freed: [engine.HostHandle],
+    fs_freed: [engine.FsHandle],
     ended: bool,
     updated_args: [engine.HostValue],
 ) -> (u32, Vec<u8>, str) {
@@ -418,15 +589,17 @@ pub fn encode_step_finished(
     } else {
         put_u32_le(mut out, 0u32)
     }
+    put_fs_freed(mut out, fs_freed)
     (status, move out, move diag_text)
 }
 
-/// Encodes a `vb_wasm_session_close_hosted` payload containing every remaining drained handle.
-pub fn encode_close_freed(freed: [engine.HostHandle]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(8 + freed.len * 16)
+/// Encodes a `vb_wasm_session_close_hosted` payload containing every remaining drained COM and FS handle.
+pub fn encode_close_freed(freed: [engine.HostHandle], fs_freed: [engine.FsHandle]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(12 + freed.len * 16 + fs_freed.len * 8)
     put_u8(mut out, TLV_VERSION)
     put_u8(mut out, TLV_MSG_CLOSED)
     put_freed(mut out, freed)
+    put_fs_freed(mut out, fs_freed)
     move out
 }
 
@@ -495,6 +668,39 @@ priv fn TlvReader.read_handle(mut r: TlvReader, data: [u8]) -> Result<engine.Hos
     let object_id = r.read_u32_le(data)?
     let generation = r.read_u32_le(data)?
     .Ok(engine.HostHandle { session_id, object_id, generation })
+}
+
+priv fn TlvReader.read_fs_handle(mut r: TlvReader, data: [u8]) -> Result<engine.FsHandle, str> {
+    let id = r.read_u32_le(data)?
+    let generation = r.read_u32_le(data)?
+    .Ok(engine.FsHandle { id, generation })
+}
+
+priv fn TlvReader.read_bytes(mut r: TlvReader, data: [u8], max_bytes: u64) -> Result<Vec<u8>, str> {
+    let len = r.read_u32_le(data)?.to_u64()
+    if len > max_bytes || len > TLV_MAX_STRING_BYTES {
+        return .Err("TLV byte slice length $len exceeds limit")
+    }
+    if data.len - r.at < len {
+        return .Err("TLV byte slice truncated")
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i: u64 in r.at..r.at + len {
+        out.push(data[i])
+    }
+    r.at = r.at + len
+    .Ok(move out)
+}
+
+/// Decoded inbound payload supplied to `vb_wasm_session_step`.
+pub enum StepInput {
+    HostReply(Result<engine.HostValue, engine.HostError>),
+    RaiseEvent {
+        source: engine.HostHandle,
+        event_name: str,
+        args: Vec<engine.HostValue>,
+    },
+    FileReply(engine.FileReply),
 }
 
 priv fn TlvReader.read_host_value(
@@ -587,14 +793,74 @@ priv fn TlvReader.read_host_value(
     }
 }
 
-/// Decodes a `HostReply` buffer passed by the host to `vb_wasm_session_step`.
+priv fn TlvReader.read_file_reply(mut r: TlvReader, data: [u8], max_str_bytes: u64) -> Result<engine.FileReply, str> {
+    let tag = r.read_u8(data)?
+    match tag {
+        0x00u8 => .Ok(.Unit),
+        0x01u8 => .Ok(.Handle(r.read_fs_handle(data)?)),
+        0x02u8 => .Ok(.Bytes(r.read_bytes(data, max_str_bytes)?)),
+        0x03u8 => {
+            let size = r.read_u64_le(data)?
+            let flags = r.read_u8(data)?
+            let mtime_serial = std.f64.from_bits(r.read_u64_le(data)?)
+            .Ok(.Meta(engine.FsMetadata {
+                size,
+                is_dir: (flags & 0x01u8) != 0u8,
+                read_only: (flags & 0x02u8) != 0u8,
+                hidden: (flags & 0x04u8) != 0u8,
+                system: (flags & 0x08u8) != 0u8,
+                archive: (flags & 0x10u8) != 0u8,
+                mtime_serial,
+            }))
+        },
+        0x04u8 => {
+            let count = r.read_u32_le(data)?
+            if count > TLV_MAX_ARRAY_LEN {
+                return .Err("TLV directory listing count $count exceeds limit of $TLV_MAX_ARRAY_LEN")
+            }
+            let entries: Vec<engine.FsEntry> = Vec.with_capacity(count.to_u64())
+            for _: u32 in 0u32..count {
+                let name = r.read_str(data, max_str_bytes)?
+                let flags = r.read_u8(data)?
+                entries.push(engine.FsEntry {
+                    name: move name,
+                    is_dir: (flags & 0x01u8) != 0u8,
+                    read_only: (flags & 0x02u8) != 0u8,
+                    hidden: (flags & 0x04u8) != 0u8,
+                    system: (flags & 0x08u8) != 0u8,
+                    archive: (flags & 0x10u8) != 0u8,
+                })
+            }
+            .Ok(.Entries(move entries))
+        },
+        0x05u8 => {
+            let etag = r.read_u8(data)?
+            match etag {
+                0x01u8 => .Ok(.Err(.NotFound)),
+                0x02u8 => .Ok(.Err(.PathNotFound)),
+                0x03u8 => .Ok(.Err(.PermissionDenied)),
+                0x04u8 => .Ok(.Err(.AlreadyExists)),
+                0x05u8 => .Ok(.Err(.IsDirectory)),
+                0x06u8 => .Ok(.Err(.NotEmpty)),
+                0x07u8 => .Ok(.Err(.InvalidPath)),
+                0x08u8 => .Ok(.Err(.IoError(r.read_str(data, max_str_bytes)?))),
+                0x09u8 => .Ok(.Err(.Denied(r.read_str(data, max_str_bytes)?))),
+                _ => .Err("unknown TLV FsError tag $etag"),
+            }
+        },
+        _ => .Err("unknown TLV FileReply tag $tag"),
+    }
+}
+
+/// Decodes any inbound `StepInput` (`ReplyOk`, `ReplyErr`, `RaiseEvent`, or `FileReply`) passed
+/// by the host to `vb_wasm_session_step`.
 /// On error, returns `(error_message, any_same_session_handles_decoded_before_failure)` so the
 /// caller can return those handles in `freed` and avoid leaks.
-pub fn decode_host_reply(
+pub fn decode_step_input(
     data: [u8],
     expected_sid: u64,
     max_str_bytes: u64,
-) -> Result<Result<engine.HostValue, engine.HostError>, (str, Vec<engine.HostHandle>)> {
+) -> Result<StepInput, (str, Vec<engine.HostHandle>)> {
     let r = TlvReader {}
     let seen: Vec<engine.HostHandle> = []
     let total_nodes = 0u32
@@ -609,9 +875,9 @@ pub fn decode_host_reply(
         .Ok(t) => t,
         .Err(m) => return .Err((m, move seen)),
     }
-    let result: Result<Result<engine.HostValue, engine.HostError>, str> = match tag {
+    let result: Result<StepInput, str> = match tag {
         0x00u8 => match r.read_host_value(data, expected_sid, max_str_bytes, 0u32, mut total_nodes, mut seen) {
-            .Ok(v) => .Ok(.Ok(move v)),
+            .Ok(v) => .Ok(.HostReply(.Ok(move v))),
             .Err(m) => .Err(m),
         },
         0x01u8 => {
@@ -621,20 +887,20 @@ pub fn decode_host_reply(
             }
             match etag {
                 0x01u8 => match r.read_str(data, max_str_bytes) {
-                    .Ok(msg) => .Ok(.Err(.Denied { message: move msg })),
+                    .Ok(msg) => .Ok(.HostReply(.Err(.Denied { message: move msg }))),
                     .Err(m) => .Err(m),
                 },
-                0x02u8 => .Ok(.Err(.StaleHandle)),
+                0x02u8 => .Ok(.HostReply(.Err(.StaleHandle))),
                 0x03u8 => match r.read_str(data, max_str_bytes) {
-                    .Ok(name) => .Ok(.Err(.UnknownRoot { name: move name })),
+                    .Ok(name) => .Ok(.HostReply(.Err(.UnknownRoot { name: move name }))),
                     .Err(m) => .Err(m),
                 },
                 0x04u8 => match r.read_str(data, max_str_bytes) {
-                    .Ok(name) => .Ok(.Err(.UnknownMember { name: move name })),
+                    .Ok(name) => .Ok(.HostReply(.Err(.UnknownMember { name: move name }))),
                     .Err(m) => .Err(m),
                 },
                 0x05u8 => match r.read_str(data, max_str_bytes) {
-                    .Ok(msg) => .Ok(.Err(.InvalidArgs { message: move msg })),
+                    .Ok(msg) => .Ok(.HostReply(.Err(.InvalidArgs { message: move msg }))),
                     .Err(m) => .Err(m),
                 },
                 0x06u8 => {
@@ -643,12 +909,44 @@ pub fn decode_host_reply(
                         .Err(m) => return .Err((m, move seen)),
                     }
                     match r.read_str(data, max_str_bytes) {
-                        .Ok(msg) => .Ok(.Err(.VbaError { number: num, message: move msg })),
+                        .Ok(msg) => .Ok(.HostReply(.Err(.VbaError { number: num, message: move msg }))),
                         .Err(m) => .Err(m),
                     }
                 },
                 _ => .Err("unknown TLV HostError tag $etag"),
             }
+        },
+        0x02u8 => {
+            let source = match r.read_handle(data) {
+                .Ok(h) => h,
+                .Err(m) => return .Err((m, move seen)),
+            }
+            if source.session_id != expected_sid {
+                return .Err(("TLV event source handle belongs to another session", move seen))
+            }
+            let event_name = match r.read_str(data, max_str_bytes) {
+                .Ok(s) => move s,
+                .Err(m) => return .Err((m, move seen)),
+            }
+            let count = match r.read_u32_le(data) {
+                .Ok(c) => c,
+                .Err(m) => return .Err((m, move seen)),
+            }
+            if count > TLV_MAX_ARGS {
+                return .Err(("TLV event argument count $count exceeds limit of $TLV_MAX_ARGS", move seen))
+            }
+            let args: Vec<engine.HostValue> = Vec.with_capacity(count.to_u64())
+            for _: u32 in 0u32..count {
+                match r.read_host_value(data, expected_sid, max_str_bytes, 0u32, mut total_nodes, mut seen) {
+                    .Ok(v) => args.push(move v),
+                    .Err(m) => return .Err((m, move seen)),
+                }
+            }
+            .Ok(.RaiseEvent { source, event_name: move event_name, args: move args })
+        },
+        0x03u8 => match r.read_file_reply(data, max_str_bytes) {
+            .Ok(fr) => .Ok(.FileReply(move fr)),
+            .Err(m) => .Err(m),
         },
         _ => .Err("unknown TLV reply tag $tag"),
     }
@@ -661,6 +959,19 @@ pub fn decode_host_reply(
             }
         },
         .Err(m) => .Err((m, move seen)),
+    }
+}
+
+/// Decodes a `HostReply` buffer (tags `0x00`/`0x01`). Retained for unit tests.
+pub fn decode_host_reply(
+    data: [u8],
+    expected_sid: u64,
+    max_str_bytes: u64,
+) -> Result<Result<engine.HostValue, engine.HostError>, (str, Vec<engine.HostHandle>)> {
+    match decode_step_input(data, expected_sid, max_str_bytes) {
+        .Ok(.HostReply(r)) => .Ok(move r),
+        .Ok(_) => .Err(("expected HostReply TLV tag", [])),
+        .Err(e) => .Err(move e),
     }
 }
 

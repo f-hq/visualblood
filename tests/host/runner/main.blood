@@ -173,7 +173,38 @@ priv fn run_excel_scenario(sources: [engine.ModuleSource], entry: str) -> Result
     .Ok(move report)
 }
 
+priv fn run_fileio_suite(sources: [engine.ModuleSource], entry: str) -> Result<str, str> {
+    let limits = engine.Limits { max_host_requests: 50_000, ..engine.Limits.default() }
+    let program = match engine.compile_project(sources, engine.Profile.default(), limits) {
+        .Ok(p) => move p,
+        .Err(diagnostics) => return .Err(diagnostics[0].format()),
+    }
+    let fs = host.MemoryFileSystem.new()
+    fs.seed_dir("C:\\sandbox")
+    let session = match engine.Session.open_with_fs(move program, limits, move fs) {
+        .Ok(s) => move s,
+        .Err(diagnostic) => return .Err(diagnostic.format()),
+    }
+    let out = session.call_entry(entry, [.Str("C:\\sandbox")])
+    let (_, done_fs) = session.close()
+    if done_fs.open_count != 0 {
+        return .Err("leaked ${done_fs.open_count} open FsHandle(s)")
+    }
+    match out {
+        .Completed { value: .Some(v), .. } => .Ok(engine.vba_display(v)),
+        .Completed { output, .. } => .Ok(output),
+        .Failed { diagnostics, .. } => .Err(diagnostics[0].format()),
+    }
+}
+
 priv fn run(args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    if args.len >= 3 && args[0] == "--fileio" {
+        let sources: Vec<engine.ModuleSource> = []
+        for path in args[2..args.len] {
+            sources.push(read_source(path)?)
+        }
+        return run_fileio_suite(sources.view_of(), args[1])
+    }
     if args.len >= 3 && args[0] == "--excel" {
         let sources: Vec<engine.ModuleSource> = []
         for path in args[2..args.len] {

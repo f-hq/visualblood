@@ -43,6 +43,8 @@ export const TLV = Object.freeze({
   MSG_GET_ROOT: 0x01,
   MSG_INVOKE: 0x02,
   MSG_INVOKE_NAMED: 0x03,
+  MSG_FILE_REQUEST: 0x04,
+  MSG_EVENT_DONE: 0x05,
   MSG_FINISHED: 0x10,
   MSG_CLOSED: 0x11,
   VAL_EMPTY: 0x00,
@@ -63,12 +65,46 @@ export const TLV = Object.freeze({
   VAL_ERROR: 0x0f,
   REPLY_OK: 0x00,
   REPLY_ERR: 0x01,
+  REPLY_RAISE_EVENT: 0x02,
+  REPLY_FILE: 0x03,
   ERR_DENIED: 0x01,
   ERR_STALE_HANDLE: 0x02,
   ERR_UNKNOWN_ROOT: 0x03,
   ERR_UNKNOWN_MEMBER: 0x04,
   ERR_INVALID_ARGS: 0x05,
   ERR_VBA: 0x06,
+  FS_OPEN: 0x01,
+  FS_CLOSE: 0x02,
+  FS_READ_AT: 0x03,
+  FS_WRITE_AT: 0x04,
+  FS_SET_LENGTH: 0x05,
+  FS_METADATA: 0x06,
+  FS_LIST: 0x07,
+  FS_CREATE_FOLDER: 0x08,
+  FS_REMOVE_FOLDER: 0x09,
+  FS_REMOVE_FILE: 0x0a,
+  FS_RENAME: 0x0b,
+  FS_SET_ATTRIBUTES: 0x0c,
+  FS_MODE_READ: 0x00,
+  FS_MODE_WRITE_TRUNCATE: 0x01,
+  FS_MODE_WRITE_APPEND: 0x02,
+  FS_MODE_READ_WRITE: 0x03,
+  FS_MODE_READ_WRITE_CREATE: 0x04,
+  FREPLY_UNIT: 0x00,
+  FREPLY_HANDLE: 0x01,
+  FREPLY_BYTES: 0x02,
+  FREPLY_META: 0x03,
+  FREPLY_ENTRIES: 0x04,
+  FREPLY_ERR: 0x05,
+  FSERR_NOT_FOUND: 0x01,
+  FSERR_PATH_NOT_FOUND: 0x02,
+  FSERR_PERMISSION_DENIED: 0x03,
+  FSERR_ALREADY_EXISTS: 0x04,
+  FSERR_IS_DIRECTORY: 0x05,
+  FSERR_NOT_EMPTY: 0x06,
+  FSERR_INVALID_PATH: 0x07,
+  FSERR_IO_ERROR: 0x08,
+  FSERR_DENIED: 0x09,
 });
 
 const VERSION = 6;
@@ -264,6 +300,19 @@ class TlvWriter {
     this.u32(h.generation ?? 0);
   }
 
+  fsHandle(h) {
+    this.u32(h.id ?? 0);
+    this.u32(h.generation ?? 0);
+  }
+
+  bytes(arr) {
+    const u8 = arr instanceof Uint8Array ? arr : new Uint8Array(arr);
+    this.u32(u8.length);
+    this.#ensure(u8.length);
+    this.#buf.set(u8, this.#len);
+    this.#len += u8.length;
+  }
+
   value(v, depth = 0) {
     if (depth > TLV.MAX_DEPTH) throw new RangeError(`TLV array nesting exceeds limit of ${TLV.MAX_DEPTH}`);
     if (this.#nodes >= TLV.MAX_TOTAL_NODES) {
@@ -450,6 +499,25 @@ class TlvReader {
     return out;
   }
 
+  fsHandle() {
+    return { id: this.u32(), generation: this.u32() };
+  }
+
+  fsFreed() {
+    const count = this.u32();
+    const out = [];
+    for (let i = 0; i < count; i++) out.push(this.fsHandle());
+    return out;
+  }
+
+  bytes() {
+    const len = this.u32();
+    if (this.remaining < len) throw new RangeError("TLV byte slice truncated");
+    const slice = this.#bytes.slice(this.#at, this.#at + len);
+    this.#at += len;
+    return slice;
+  }
+
   value(depth = 0) {
     if (depth > TLV.MAX_DEPTH) throw new RangeError(`TLV array nesting exceeds limit of ${TLV.MAX_DEPTH}`);
     if (this.#nodes >= TLV.MAX_TOTAL_NODES) {
@@ -577,7 +645,136 @@ export function encodeEventArgs(args = []) {
   return w.finish();
 }
 
-/** Decodes a step payload (`GetRoot`, `Invoke`, `InvokeNamed`, `Finished`, or `Closed`) from TLV v1 bytes. */
+/** Encodes an inbound `RaiseEvent` (`0x02`) reply for `vb_wasm_session_step`. */
+export function encodeRaiseEvent(source, eventName, args = []) {
+  if (args.length > TLV.MAX_ARGS) throw new RangeError(`event argument count ${args.length} exceeds limit`);
+  const w = new TlvWriter();
+  w.u8(TLV.VERSION);
+  w.u8(TLV.REPLY_RAISE_EVENT);
+  w.handle(source);
+  w.str(eventName);
+  w.u32(args.length);
+  for (const arg of args) w.value(arg, 0);
+  return w.finish();
+}
+
+function encodeFsFlags(obj) {
+  return (
+    (obj.isDir || obj.is_dir ? 0x01 : 0) |
+    (obj.readOnly || obj.read_only ? 0x02 : 0) |
+    (obj.hidden ? 0x04 : 0) |
+    (obj.system ? 0x08 : 0) |
+    (obj.archive ? 0x10 : 0)
+  );
+}
+
+/** Encodes an inbound `FileReply` (`0x03`) for `vb_wasm_session_step`. */
+export function encodeFileReply(reply) {
+  const w = new TlvWriter();
+  w.u8(TLV.VERSION);
+  w.u8(TLV.REPLY_FILE);
+  if (!reply || typeof reply !== "object" || typeof reply.kind !== "string") {
+    throw new TypeError("FileReply must be an object with a string `kind`");
+  }
+  switch (reply.kind) {
+    case "unit":
+      w.u8(TLV.FREPLY_UNIT);
+      break;
+    case "handle":
+      w.u8(TLV.FREPLY_HANDLE);
+      w.fsHandle(reply.handle);
+      break;
+    case "bytes":
+      w.u8(TLV.FREPLY_BYTES);
+      w.bytes(reply.data);
+      break;
+    case "meta":
+      w.u8(TLV.FREPLY_META);
+      w.u64(reply.size ?? 0n);
+      w.u8(encodeFsFlags(reply));
+      w.f64(reply.mtimeSerial ?? reply.mtime_serial ?? 0);
+      break;
+    case "entries": {
+      const entries = reply.entries;
+      if (!Array.isArray(entries)) throw new TypeError("entries FileReply requires `entries` array");
+      if (entries.length > TLV.MAX_ARRAY_LEN) throw new RangeError("TLV entries count exceeds limit");
+      w.u8(TLV.FREPLY_ENTRIES);
+      w.u32(entries.length);
+      for (const e of entries) {
+        w.str(e.name);
+        w.u8(encodeFsFlags(e));
+      }
+      break;
+    }
+    case "err": {
+      w.u8(TLV.FREPLY_ERR);
+      switch (reply.error) {
+        case "not_found": w.u8(TLV.FSERR_NOT_FOUND); break;
+        case "path_not_found": w.u8(TLV.FSERR_PATH_NOT_FOUND); break;
+        case "permission_denied": w.u8(TLV.FSERR_PERMISSION_DENIED); break;
+        case "already_exists": w.u8(TLV.FSERR_ALREADY_EXISTS); break;
+        case "is_directory": w.u8(TLV.FSERR_IS_DIRECTORY); break;
+        case "not_empty": w.u8(TLV.FSERR_NOT_EMPTY); break;
+        case "invalid_path": w.u8(TLV.FSERR_INVALID_PATH); break;
+        case "io_error":
+          w.u8(TLV.FSERR_IO_ERROR);
+          w.str(reply.message ?? "");
+          break;
+        case "denied":
+          w.u8(TLV.FSERR_DENIED);
+          w.str(reply.message ?? "");
+          break;
+        default:
+          throw new TypeError(`unknown FsError "${reply.error}"`);
+      }
+      break;
+    }
+    default:
+      throw new TypeError(`unknown FileReply kind "${reply.kind}"`);
+  }
+  return w.finish();
+}
+
+const FS_MODE_NAMES = Object.freeze(["read", "write_truncate", "write_append", "read_write", "read_write_create"]);
+
+function decodeFileRequest(r, freed, fsFreed) {
+  const op = r.u8();
+  switch (op) {
+    case TLV.FS_OPEN: {
+      const path = r.str();
+      const modeCode = r.u8();
+      const mode = FS_MODE_NAMES[modeCode];
+      if (!mode) throw new RangeError(`unknown FsOpenMode ${modeCode}`);
+      return { kind: "file_request", freed, fsFreed, op: "open", path, mode };
+    }
+    case TLV.FS_CLOSE:
+      return { kind: "file_request", freed, fsFreed, op: "close", handle: r.fsHandle() };
+    case TLV.FS_READ_AT:
+      return { kind: "file_request", freed, fsFreed, op: "read_at", handle: r.fsHandle(), offset: r.u64(), len: r.u64() };
+    case TLV.FS_WRITE_AT:
+      return { kind: "file_request", freed, fsFreed, op: "write_at", handle: r.fsHandle(), offset: r.u64(), data: r.bytes() };
+    case TLV.FS_SET_LENGTH:
+      return { kind: "file_request", freed, fsFreed, op: "set_length", handle: r.fsHandle(), len: r.u64() };
+    case TLV.FS_METADATA:
+      return { kind: "file_request", freed, fsFreed, op: "metadata", path: r.str() };
+    case TLV.FS_LIST:
+      return { kind: "file_request", freed, fsFreed, op: "list", dirPath: r.str() };
+    case TLV.FS_CREATE_FOLDER:
+      return { kind: "file_request", freed, fsFreed, op: "create_folder", path: r.str() };
+    case TLV.FS_REMOVE_FOLDER:
+      return { kind: "file_request", freed, fsFreed, op: "remove_folder", path: r.str() };
+    case TLV.FS_REMOVE_FILE:
+      return { kind: "file_request", freed, fsFreed, op: "remove_file", path: r.str() };
+    case TLV.FS_RENAME:
+      return { kind: "file_request", freed, fsFreed, op: "rename", oldPath: r.str(), newPath: r.str() };
+    case TLV.FS_SET_ATTRIBUTES:
+      return { kind: "file_request", freed, fsFreed, op: "set_attributes", path: r.str(), attrs: r.i32() };
+    default:
+      throw new RangeError(`unknown TLV FileRequest op ${op}`);
+  }
+}
+
+/** Decodes a step payload (`GetRoot`, `Invoke`, `InvokeNamed`, `FileRequest`, `EventDone`, `Finished`, or `Closed`) from TLV v1 bytes. */
 export function decodeStepMessage(bytes) {
   const r = new TlvReader(bytes);
   const version = r.u8();
@@ -613,6 +810,22 @@ export function decodeStepMessage(bytes) {
       msg = { kind: "invoke_named", freed, receiver, member, invokeKind, positional, named };
       break;
     }
+    case TLV.MSG_FILE_REQUEST: {
+      const freed = r.freed();
+      const fsFreed = r.fsFreed();
+      msg = decodeFileRequest(r, freed, fsFreed);
+      break;
+    }
+    case TLV.MSG_EVENT_DONE: {
+      const freed = r.freed();
+      const fsFreed = r.fsFreed();
+      const handlersRun = r.u32();
+      const argCount = r.u32();
+      const args = [];
+      for (let i = 0; i < argCount; i++) args.push(r.value(0));
+      msg = { kind: "event_done", freed, fsFreed, handlersRun, args };
+      break;
+    }
     case TLV.MSG_FINISHED: {
       const ended = r.u8() !== 0;
       const hasValue = r.u8() !== 0;
@@ -626,6 +839,7 @@ export function decodeStepMessage(bytes) {
       const argCount = r.u32();
       const args = [];
       for (let i = 0; i < argCount; i++) args.push(r.value(0));
+      const fsFreed = r.fsFreed();
       msg = {
         kind: "finished",
         ended,
@@ -635,12 +849,13 @@ export function decodeStepMessage(bytes) {
         output,
         errorCode: errorCode.length === 0 ? null : errorCode,
         freed,
+        fsFreed,
         args,
       };
       break;
     }
     case TLV.MSG_CLOSED:
-      msg = { kind: "closed", freed: r.freed() };
+      msg = { kind: "closed", freed: r.freed(), fsFreed: r.fsFreed() };
       break;
     default:
       throw new RangeError(`unknown TLV message kind ${kind}`);
@@ -674,17 +889,45 @@ function serializeConfig(config) {
     if (l.callFrames !== undefined) out.limits.call_frames = String(toU64BigInt(l.callFrames, "limits.callFrames"));
     if (l.maxHostRequests !== undefined) out.limits.max_host_requests = String(toU64BigInt(l.maxHostRequests, "limits.maxHostRequests"));
   }
+  if (config.capabilities !== undefined) {
+    out.capabilities = { filesystem: Boolean(config.capabilities.filesystem) };
+  }
   return JSON.stringify(out);
 }
 
-function releaseAll(host, handles) {
-  if (!host?.releaseHandle || !handles?.length) return;
-  for (const h of handles) host.releaseHandle(h);
+function releaseAll(host, handles, fsHandles) {
+  if (host?.releaseHandle && handles?.length) {
+    for (const h of handles) host.releaseHandle(h);
+  }
+  if (host?.filesystem?.close && fsHandles?.length) {
+    for (const fh of fsHandles) host.filesystem.close(fh);
+  } else if (host?.releaseFsHandle && fsHandles?.length) {
+    for (const fh of fsHandles) host.releaseFsHandle(fh);
+  }
+}
+
+function normalizeStepReply(res) {
+  if (res && typeof res === "object") {
+    if (Object.hasOwn(res, "ok") || Object.hasOwn(res, "err") || Object.hasOwn(res, "raise")) return res;
+  }
+  return { ok: res };
 }
 
 function dispatchHostSync(host, msg) {
-  releaseAll(host, msg.freed);
+  releaseAll(host, msg.freed, msg.fsFreed);
   try {
+    if (msg.kind === "file_request") {
+      if (!host.filesystem || typeof host.filesystem.handle !== "function") {
+        return { file: { kind: "err", error: "denied", message: "filesystem capability not implemented by host" } };
+      }
+      return { file: host.filesystem.handle(msg) };
+    }
+    if (msg.kind === "event_done") {
+      if (typeof host.onEventDone !== "function") {
+        return { ok: { kind: "empty" } };
+      }
+      return normalizeStepReply(host.onEventDone(msg));
+    }
     if (msg.kind === "get_root") {
       const res = host.getRoot(msg.name);
       return res && typeof res === "object" && Object.hasOwn(res, "err")
@@ -692,29 +935,38 @@ function dispatchHostSync(host, msg) {
         : { ok: { kind: "object", handle: res } };
     }
     if (msg.kind === "invoke") {
-      const res = host.invoke(msg.receiver, msg.member, msg.invokeKind, msg.args);
-      return res && typeof res === "object" && (Object.hasOwn(res, "ok") || Object.hasOwn(res, "err"))
-        ? res
-        : { ok: res };
+      return normalizeStepReply(host.invoke(msg.receiver, msg.member, msg.invokeKind, msg.args));
     }
     if (msg.kind === "invoke_named") {
       if (typeof host.invokeNamed !== "function") {
         return { err: { kind: "invalid_args", message: "host does not implement invokeNamed" } };
       }
-      const res = host.invokeNamed(msg.receiver, msg.member, msg.invokeKind, msg.positional, msg.named);
-      return res && typeof res === "object" && (Object.hasOwn(res, "ok") || Object.hasOwn(res, "err"))
-        ? res
-        : { ok: res };
+      return normalizeStepReply(host.invokeNamed(msg.receiver, msg.member, msg.invokeKind, msg.positional, msg.named));
     }
     return { err: { kind: "invalid_args", message: `unexpected request kind ${msg.kind}` } };
   } catch (err) {
+    if (msg.kind === "file_request") {
+      return { file: { kind: "err", error: "io_error", message: err instanceof Error ? err.message : String(err) } };
+    }
     return { err: { kind: "denied", message: err instanceof Error ? err.message : String(err) } };
   }
 }
 
 async function dispatchHostAsync(host, msg) {
-  releaseAll(host, msg.freed);
+  releaseAll(host, msg.freed, msg.fsFreed);
   try {
+    if (msg.kind === "file_request") {
+      if (!host.filesystem || typeof host.filesystem.handle !== "function") {
+        return { file: { kind: "err", error: "denied", message: "filesystem capability not implemented by host" } };
+      }
+      return { file: await host.filesystem.handle(msg) };
+    }
+    if (msg.kind === "event_done") {
+      if (typeof host.onEventDone !== "function") {
+        return { ok: { kind: "empty" } };
+      }
+      return normalizeStepReply(await host.onEventDone(msg));
+    }
     if (msg.kind === "get_root") {
       const res = await host.getRoot(msg.name);
       return res && typeof res === "object" && Object.hasOwn(res, "err")
@@ -722,22 +974,19 @@ async function dispatchHostAsync(host, msg) {
         : { ok: { kind: "object", handle: res } };
     }
     if (msg.kind === "invoke") {
-      const res = await host.invoke(msg.receiver, msg.member, msg.invokeKind, msg.args);
-      return res && typeof res === "object" && (Object.hasOwn(res, "ok") || Object.hasOwn(res, "err"))
-        ? res
-        : { ok: res };
+      return normalizeStepReply(await host.invoke(msg.receiver, msg.member, msg.invokeKind, msg.args));
     }
     if (msg.kind === "invoke_named") {
       if (typeof host.invokeNamed !== "function") {
         return { err: { kind: "invalid_args", message: "host does not implement invokeNamed" } };
       }
-      const res = await host.invokeNamed(msg.receiver, msg.member, msg.invokeKind, msg.positional, msg.named);
-      return res && typeof res === "object" && (Object.hasOwn(res, "ok") || Object.hasOwn(res, "err"))
-        ? res
-        : { ok: res };
+      return normalizeStepReply(await host.invokeNamed(msg.receiver, msg.member, msg.invokeKind, msg.positional, msg.named));
     }
     return { err: { kind: "invalid_args", message: `unexpected request kind ${msg.kind}` } };
   } catch (err) {
+    if (msg.kind === "file_request") {
+      return { file: { kind: "err", error: "io_error", message: err instanceof Error ? err.message : String(err) } };
+    }
     return { err: { kind: "denied", message: err instanceof Error ? err.message : String(err) } };
   }
 }
@@ -912,6 +1161,7 @@ export class VisualBlood {
       typelibs: options.typelibs ?? TYPELIB.NONE,
       docHandles: options.docHandles,
       limits: options.limits,
+      capabilities: options.capabilities ?? (host.filesystem ? { filesystem: true } : undefined),
     };
     const res = this.#call([data, serializeConfig(config)], this.#exports.vb_wasm_session_open_office_hosted);
     return this.#openHosted(res, host);
@@ -925,6 +1175,7 @@ export class VisualBlood {
       typelibs: options.typelibs ?? TYPELIB.NONE,
       docHandles: options.docHandles,
       limits: options.limits,
+      capabilities: options.capabilities ?? (host.filesystem ? { filesystem: true } : undefined),
     };
     const res = this.#call([packModules(modules, true), serializeConfig(config)], this.#exports.vb_wasm_session_open_project_hosted);
     return this.#openHosted(res, host);
@@ -981,7 +1232,7 @@ export class VisualBlood {
         };
       }
       const fin = decodeStepMessage(raw.outBytes);
-      releaseAll(host, fin.freed);
+      releaseAll(host, fin.freed, fin.fsFreed);
       return {
         status: raw.status,
         output: fin.output,
@@ -1004,12 +1255,21 @@ export class VisualBlood {
       if (raw.status !== 1) return false;
       if (raw.outBytes.length > 0) {
         const closedMsg = decodeStepMessage(raw.outBytes);
-        releaseAll(host, closedMsg.freed);
+        releaseAll(host, closedMsg.freed, closedMsg.fsFreed);
       }
       return true;
     };
     const safeEncodeReply = (reply) => {
       try {
+        if (reply && typeof reply === "object") {
+          if (Object.hasOwn(reply, "raise")) {
+            const r = reply.raise;
+            return encodeRaiseEvent(r.source, r.eventName, r.args ?? []);
+          }
+          if (Object.hasOwn(reply, "file")) {
+            return encodeFileReply(reply.file);
+          }
+        }
         return encodeHostReply(reply);
       } catch (err) {
         return encodeHostReply({

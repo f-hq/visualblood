@@ -7,7 +7,9 @@ import { inflateRawSync } from "node:zlib";
 import {
   decodeStepMessage,
   encodeEventArgs,
+  encodeFileReply,
   encodeHostReply,
+  encodeRaiseEvent,
   INVOKE_KIND,
   STATUS,
   STEP_NEED_HOST,
@@ -534,6 +536,15 @@ test("TLV v1 golden vectors match byte-for-byte", () => {
     }
     if (expected.args) expected.args = expected.args.map(normalizeVectorValue);
     assert.deepEqual(decoded, expected, `step_message vector ${vec.name}`);
+  }
+  for (const vec of vectors.raise_events ?? []) {
+    const src = { ...vec.source, sessionId: BigInt(vec.source.sessionId) };
+    const encoded = encodeRaiseEvent(src, vec.eventName, vec.args.map(normalizeVectorValue));
+    assert.equal(Buffer.from(encoded).toString("hex"), vec.hex, `raise_event vector ${vec.name}`);
+  }
+  for (const vec of vectors.file_replies ?? []) {
+    const encoded = encodeFileReply(vec.reply);
+    assert.equal(Buffer.from(encoded).toString("hex"), vec.hex, `file_reply vector ${vec.name}`);
   }
 });
 
@@ -1243,5 +1254,256 @@ test("R3/R4 WASM: async close barrier, bad host reply recovery, and real ExcelSc
     assert.equal(runExcelScenario("OffsetOutOfBounds"), "err=1004;");
     assert.equal(runExcelScenario("CellsZeroIndexError"), "err=1004;");
     assert.equal(runExcelScenario("EmptyCellCoercion"), "True,0,5,[];");
+  }
+});
+
+test("Stage 2 WASM TLV: mid-run RaiseEvent/EventDone (BeforeSave Cancel + chained events) and opt-in sandboxed FileSystem", async () => {
+  // 1. Mid-run DocumentBeforeSave(Cancel=True) + chained SheetChange -> Workbook_SheetChange over WASM TLV.
+  {
+    const SID = 2001n;
+    const DOC_H = { sessionId: SID, objectId: 1, generation: 1 };
+    const APP_H = { sessionId: SID, objectId: 2, generation: 1 };
+    const keyOf = (h) => `${h.sessionId}:${h.objectId}:${h.generation}`;
+    const live = new Set([keyOf(DOC_H)]);
+    let savedToDisk = false;
+    let eventStage = 0;
+
+    const docSrc = [
+      'Attribute VB_Name = "ThisDocument"',
+      "Attribute VB_PredeclaredId = True",
+      "Public WithEvents App As Word.Application",
+      "Private Sub Document_BeforeSave(ByVal SaveAsUI As Boolean, ByRef Cancel As Boolean)",
+      '  Debug.Print "doc-before-save:" & CStr(Cancel)',
+      "  Cancel = True",
+      "End Sub",
+      "Private Sub App_DocumentBeforeSave(ByVal Doc As Word.Document, ByRef SaveAsUI As Boolean, ByRef Cancel As Boolean)",
+      '  Debug.Print "app-before-save:" & CStr(Cancel)',
+      "End Sub",
+      "Public Sub RunSave()",
+      "  Set App = Application",
+      "  ActiveDocument.Save",
+      '  Debug.Print "after-save"',
+      "End Sub",
+    ].join("\n");
+
+    const host = {
+      sessionId: SID,
+      roots: ["ActiveDocument", "ThisDocument", "Application"],
+      getRoot(name) {
+        const l = name.toLowerCase();
+        if (l === "activedocument" || l === "thisdocument") { live.add(keyOf(DOC_H)); return DOC_H; }
+        if (l === "application") { live.add(keyOf(APP_H)); return APP_H; }
+        return { err: { kind: "unknown_root", name } };
+      },
+      invoke(receiver, member) {
+        if (receiver.objectId === 1 && member.toLowerCase() === "save") {
+          eventStage = 1;
+          return {
+            raise: {
+              source: DOC_H,
+              eventName: "BeforeSave",
+              args: [
+                { kind: "bool", value: false },
+                { kind: "bool", value: false },
+              ],
+            },
+          };
+        }
+        return { err: { kind: "unknown_member", name: member } };
+      },
+      onEventDone(msg) {
+        if (eventStage === 1) {
+          assert.equal(msg.handlersRun, 1);
+          assert.deepEqual(msg.args[1], { kind: "bool", value: true }, "Document_BeforeSave flipped Cancel=True");
+          eventStage = 2;
+          // Chain a second event while outer Save is still open!
+          return {
+            raise: {
+              source: APP_H,
+              eventName: "DocumentBeforeSave",
+              args: [
+                { kind: "object", handle: DOC_H },
+                { kind: "bool", value: false },
+                msg.args[1],
+              ],
+            },
+          };
+        }
+        assert.equal(eventStage, 2);
+        assert.equal(msg.handlersRun, 1);
+        assert.deepEqual(msg.args[2], { kind: "bool", value: true });
+        if (!msg.args[2].value) savedToDisk = true;
+        eventStage = 0;
+        return { ok: { kind: "empty" } };
+      },
+      releaseHandle(h) {
+        live.delete(keyOf(h));
+      },
+    };
+
+    const opened = vb.openProjectHosted(
+      [{ name: "ThisDocument", kind: "document", source: docSrc }],
+      host,
+      { typelibs: TYPELIB.WORD, sessionId: SID, docHandles: { ThisDocument: DOC_H } }
+    );
+    assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+    const res = await opened.session.callAsync("ThisDocument.RunSave");
+    assert.equal(res.status, STATUS.OK, res.diagnostics);
+    assert.equal(res.output, "doc-before-save:False\napp-before-save:True\nafter-save\n");
+    assert.equal(savedToDisk, false, "Cancel=True aborted save");
+    assert.equal(opened.session.close(), true);
+    assert.equal(live.size, 0, "all COM handles drained after chained mid-run events");
+  }
+
+  // 2. Opt-in sandboxed virtual FileSystem over WASM TLV (default-deny vs enabled, zero leaked FsHandles).
+  const fsSrc = [
+    "Public Sub UseFiles()",
+    '  Dim f As Integer: f = FreeFile',
+    '  Open "C:\\hello.txt" For Output As #f',
+    '  Print #f, "from-wasm-fs"',
+    "  Close #f",
+    "  f = FreeFile",
+    '  Open "C:\\hello.txt" For Input As #f',
+    "  Dim ln As String",
+    "  Line Input #f, ln",
+    '  Debug.Print ln & "|" & CStr(LOF(f)) & "|" & CStr(EOF(f))',
+    "  Close #f",
+    "  On Error Resume Next",
+    '  Open "C:\\missing.txt" For Input As #1',
+    '  Debug.Print "miss=" & CStr(Err.Number)',
+    "  Err.Clear",
+    '  Debug.Print "dir=" & LCase$(Dir$("C:\\*.txt"))',
+    '  Kill "C:\\hello.txt"',
+    '  Debug.Print "after=[" & Dir$("C:\\*.txt") & "]"',
+    "End Sub",
+    "Public Sub OpenThenShell()",
+    '  Open "C:\\leakcheck.txt" For Output As #1',
+    '  Print #1, "open"',
+    "  On Error Resume Next",
+    '  Shell "calc.exe"',
+    "End Sub",
+  ].join("\n");
+
+  // 2a. Default (no filesystem capability): Open stops with uncatchable VB4001 even under On Error Resume Next.
+  {
+    const denyHost = { sessionId: 2002n, roots: [], getRoot: () => ({ err: { kind: "denied", message: "no" } }), invoke: () => ({ err: { kind: "denied", message: "no" } }) };
+    const opened = vb.openProjectHosted(
+      [{ name: "FsMod.bas", kind: "standard", source: "Public Sub TryOpen()\nOn Error Resume Next\nOpen \"C:\\a.txt\" For Output As #1\nDebug.Print \"escaped\"\nEnd Sub\n" }],
+      denyHost,
+      { sessionId: 2002n }
+    );
+    assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+    const res = opened.session.call("TryOpen");
+    assert.equal(res.status, STATUS.LIMIT);
+    assert.equal(res.errorCode, "VB4001");
+    assert.equal(res.output, "");
+    assert.equal(opened.session.close(), true);
+  }
+
+  // 2b. Enabled in-memory virtual FS over WASM TLV: full round-trip + Shell policy-stop drains open FsHandles!
+  {
+    const files = new Map();
+    const openHandles = new Map();
+    let nextFd = 1;
+    const normKey = (p) => p.toLowerCase();
+    const fsHost = {
+      sessionId: 2003n,
+      roots: [],
+      getRoot: (name) => ({ err: { kind: "unknown_root", name } }),
+      invoke: (_r, m) => ({ err: { kind: "unknown_member", name: m } }),
+      filesystem: {
+        close(h) {
+          openHandles.delete(h.id);
+        },
+        handle(req) {
+          switch (req.op) {
+            case "open": {
+              const k = normKey(req.path);
+              if (req.mode === "read" && !files.has(k)) return { kind: "err", error: "not_found" };
+              if (req.mode === "write_truncate" || !files.has(k)) files.set(k, new Uint8Array(0));
+              const id = nextFd++;
+              openHandles.set(id, { key: k, path: req.path });
+              return { kind: "handle", handle: { id, generation: 1 } };
+            }
+            case "close":
+              openHandles.delete(req.handle.id);
+              return { kind: "unit" };
+            case "read_at": {
+              const slot = openHandles.get(req.handle.id);
+              if (!slot) return { kind: "err", error: "invalid_path" };
+              const data = files.get(slot.key) ?? new Uint8Array(0);
+              const off = Number(req.offset);
+              const len = Number(req.len);
+              return { kind: "bytes", data: off >= data.length ? new Uint8Array(0) : data.slice(off, off + len) };
+            }
+            case "write_at": {
+              const slot = openHandles.get(req.handle.id);
+              if (!slot) return { kind: "err", error: "invalid_path" };
+              const cur = files.get(slot.key) ?? new Uint8Array(0);
+              const off = Number(req.offset);
+              const end = Math.max(cur.length, off + req.data.length);
+              const next = new Uint8Array(end);
+              next.set(cur);
+              next.set(req.data, off);
+              files.set(slot.key, next);
+              return { kind: "unit" };
+            }
+            case "set_length": {
+              const slot = openHandles.get(req.handle.id);
+              if (!slot) return { kind: "err", error: "invalid_path" };
+              const cur = files.get(slot.key) ?? new Uint8Array(0);
+              const next = new Uint8Array(Number(req.len));
+              next.set(cur.subarray(0, Math.min(cur.length, next.length)));
+              files.set(slot.key, next);
+              return { kind: "unit" };
+            }
+            case "metadata": {
+              const k = normKey(req.path);
+              if (k === "c:\\" || k === "c:") return { kind: "meta", size: 0n, isDir: true, mtimeSerial: 0 };
+              const data = files.get(k);
+              if (!data) return { kind: "err", error: "not_found" };
+              return { kind: "meta", size: BigInt(data.length), isDir: false, mtimeSerial: 45293.0 };
+            }
+            case "list": {
+              const prefix = normKey(req.dirPath).replace(/\\?$/, "\\");
+              const entries = [];
+              for (const k of files.keys()) {
+                if (k.startsWith(prefix)) {
+                  const rest = k.slice(prefix.length);
+                  if (!rest.includes("\\")) entries.push({ name: rest, isDir: false });
+                }
+              }
+              return { kind: "entries", entries };
+            }
+            case "remove_file": {
+              const k = normKey(req.path);
+              if (!files.has(k)) return { kind: "err", error: "not_found" };
+              files.delete(k);
+              return { kind: "unit" };
+            }
+            default:
+              return { kind: "err", error: "denied", message: `unhandled op ${req.op}` };
+          }
+        },
+      },
+    };
+
+    const opened = vb.openProjectHosted([{ name: "FsMod.bas", kind: "standard", source: fsSrc }], fsHost, {
+      sessionId: 2003n,
+      capabilities: { filesystem: true },
+    });
+    assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+    const res = opened.session.call("UseFiles");
+    assert.equal(res.status, STATUS.OK, res.diagnostics);
+    assert.equal(res.output, "from-wasm-fs|14|True\nmiss=53\ndir=hello.txt\nafter=[]\n");
+    assert.equal(openHandles.size, 0, "all FsHandles closed after UseFiles");
+
+    // Shell still stops with uncatchable VB4001 AND drains the open #1 FsHandle automatically!
+    const stopped = opened.session.call("OpenThenShell");
+    assert.equal(stopped.status, STATUS.LIMIT);
+    assert.equal(stopped.errorCode, "VB4001");
+    assert.equal(stopped.ended, true);
+    assert.equal(opened.session.close(), true);
+    assert.equal(openHandles.size, 0, "open FsHandle drained on Shell policy stop");
   }
 });

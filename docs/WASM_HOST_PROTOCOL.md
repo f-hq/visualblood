@@ -89,9 +89,13 @@ All multi-byte integers are little-endian. Any call may grow linear memory; call
         "string_bytes": 0,
         "call_frames": 0,
         "max_host_requests": 10000
+      },
+      "capabilities": {
+        "filesystem": false
       }
     }
     ```
+  - `capabilities.filesystem` defaults to `false`: unless explicitly enabled, every file statement stops with uncatchable `VB4001` and `0x04 FileRequest` is never emitted.
   - Providing `doc_handles` upfront attaches `ThisDocument` / `ThisWorkbook` immediately so `vb_wasm_session_has_listener` works in O(1) with zero round-trips. If omitted, the first `begin_call` / `begin_event` lazily emits a `GetRoot("ThisDocument")` step first.
 - `vb_wasm_session_program_info(session: u64) -> u32` — writes `ProgramInfo` JSON to `out`.
 - `vb_wasm_session_attach_host(session: u64, root_ptr: u32, root_len: u32, session_id: u64, object_id: u32, generation: u32, owns: u32) -> u32`
@@ -118,8 +122,13 @@ All multi-byte integers are little-endian. Any call may grow linear memory; call
 
 ### Primitives
 - `Handle` (16 bytes): `session_id: u64 LE` | `object_id: u32 LE` | `generation: u32 LE`
+- `FsHandle` (8 bytes): `id: u32 LE` | `generation: u32 LE`
 - `String`: `len: u32 LE` | `utf8_bytes[len]`
+- `Bytes`: `len: u32 LE` | `raw_bytes[len]`
 - `FreedList`: `count: u32 LE` | `Handle[count]`
+- `FsFreedList`: `count: u32 LE` | `FsHandle[count]`
+- `FsFlags` (`u8` bitmask): `0x01 = is_dir`, `0x02 = read_only`, `0x04 = hidden`, `0x08 = system`, `0x10 = archive`
+- `FsOpenMode` (`u8`): `0x00 = Read`, `0x01 = WriteTruncate`, `0x02 = WriteAppend`, `0x03 = ReadWrite`, `0x04 = ReadWriteCreate`
 - `InvokeKind` (1 byte): `0x00 = Method`, `0x01 = PropertyGet`, `0x02 = PropertyLet`, `0x03 = PropertySet`
 
 ### `HostValue` (`tag: u8` + payload)
@@ -162,16 +171,40 @@ All messages begin with `version: u8 = 1` | `kind: u8`:
   `0x01 | 0x02 | FreedList | Handle(receiver) | String(member) | InvokeKind | arg_count: u32 LE | HostValue[arg_count]`
 - **`0x03` `InvokeNamed`** (status `100`):
   `0x01 | 0x03 | FreedList | Handle(receiver) | String(member) | InvokeKind | pos_count: u32 LE | HostValue[pos_count] | named_count: u32 LE | (String(name) | HostValue)[named_count]`
+- **`0x04` `FileRequest`** (status `100`, only when `capabilities.filesystem == true`):
+  `0x01 | 0x04 | FreedList | FsFreedList | file_op: u8 | payload...`
+  - `0x01 Open`: `String(path) | FsOpenMode`
+  - `0x02 Close`: `FsHandle`
+  - `0x03 ReadAt`: `FsHandle | offset: u64 LE | len: u64 LE`
+  - `0x04 WriteAt`: `FsHandle | offset: u64 LE | Bytes`
+  - `0x05 SetLength`: `FsHandle | len: u64 LE`
+  - `0x06 Metadata`: `String(path)`
+  - `0x07 List`: `String(dir_path)`
+  - `0x08 CreateFolder`: `String(path)`
+  - `0x09 RemoveFolder`: `String(path)`
+  - `0x0A RemoveFile`: `String(path)`
+  - `0x0B Rename`: `String(old_path) | String(new_path)`
+  - `0x0C SetAttributes`: `String(path) | attrs: i32 LE`
+- **`0x05` `EventDone`** (status `100`, after a mid-run `RaiseEvent` completes while the outer host request stays open):
+  `0x01 | 0x05 | FreedList | FsFreedList | handlers_run: u32 LE | arg_count: u32 LE | HostValue[arg_count]`
 - **`0x10` `Finished`** (status `!= 100`):
-  `0x01 | 0x10 | ended: u8 | has_value: u8 | value_type: i32 LE | error_line: u32 LE | vba_error_number: i32 LE | String(output) | String(value_text) | String(error_code) | FreedList | updated_arg_count: u32 LE | HostValue[updated_arg_count]`
+  `0x01 | 0x10 | ended: u8 | has_value: u8 | value_type: i32 LE | error_line: u32 LE | vba_error_number: i32 LE | String(output) | String(value_text) | String(error_code) | FreedList | updated_arg_count: u32 LE | HostValue[updated_arg_count] | FsFreedList`
 - **`0x11` `Closed`** (from `vb_wasm_session_close_hosted`):
-  `0x01 | 0x11 | FreedList`
+  `0x01 | 0x11 | FreedList | FsFreedList`
 
 ### Messages sent by the host (input buffers)
 
-- **`HostReply`** (passed to `vb_wasm_session_step`):
-  - Ok: `0x01 | 0x00 | HostValue`
-  - Err: `0x01 | 0x01 | HostError`
+- **`StepInput`** (passed to `vb_wasm_session_step`):
+  - `0x00` `ReplyOk`: `0x01 | 0x00 | HostValue` (valid when paused on `GetRoot`, `Invoke`, `InvokeNamed`, or `EventDone`)
+  - `0x01` `ReplyErr`: `0x01 | 0x01 | HostError` (valid when paused on `GetRoot`, `Invoke`, `InvokeNamed`, or `EventDone`)
+  - `0x02` `RaiseEvent`: `0x01 | 0x02 | Handle(source) | String(event_name) | arg_count: u32 LE | HostValue[arg_count]` (valid when paused on `Invoke`, `InvokeNamed`, or `EventDone`; runs matching handlers on top of the paused macro and returns `0x05 EventDone` while keeping the outer host request open)
+  - `0x03` `FileReply`: `0x01 | 0x03 | tag: u8 | payload...` (valid ONLY when paused on `0x04 FileRequest`):
+    - `0x00 Unit`
+    - `0x01 Handle`: `FsHandle`
+    - `0x02 Bytes`: `Bytes`
+    - `0x03 Meta`: `size: u64 LE | FsFlags | mtime_serial: f64 LE`
+    - `0x04 Entries`: `count: u32 LE | (String(name) | FsFlags)[count]`
+    - `0x05 Err`: `err_tag: u8` (`0x01 NotFound`, `0x02 PathNotFound`, `0x03 PermissionDenied`, `0x04 AlreadyExists`, `0x05 IsDirectory`, `0x06 NotEmpty`, `0x07 InvalidPath`, `0x08 IoError(String)`, `0x09 Denied(String)`)
 - **`EventArgsInput`** (passed to `vb_wasm_session_begin_event`):
   - `0x01 | count: u32 LE | HostValue[count]` (or empty 0-byte buffer for 0 args)
 

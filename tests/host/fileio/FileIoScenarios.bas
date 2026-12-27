@@ -1,0 +1,510 @@
+Attribute VB_Name = "FileIoScenarios"
+Option Explicit
+
+' Clean-room VBA File I/O ground-truth suite captured against 64-bit Microsoft Excel 7.1
+' and replayed in-memory on Visual Blood's MemoryFileSystem (caps: []).
+' Every scenario operates strictly inside the caller-supplied `root` folder.
+
+Private Type PackedRec
+    b As Byte
+    i As Integer
+    l As Long
+    fl As Boolean
+    c As Currency
+    dt As Date
+    fs As String * 4
+    vs As String
+End Type
+
+Private Type SmallRec
+    id As Long
+    tag As String * 8
+End Type
+
+Private Type TooBigRec
+    a As Long
+    b As Long
+    c As Long
+    d As Long
+    e As Long
+End Type
+
+Private Function ReadAllHex(ByVal path As String) As String
+    Dim f As Integer
+    f = FreeFile
+    Open path For Binary Access Read As #f
+    Dim n As Long
+    n = LOF(f)
+    Dim out As String
+    out = ""
+    If n > 0 Then
+        Dim buf() As Byte
+        ReDim buf(0 To n - 1)
+        Get #f, 1, buf
+        Dim idx As Long
+        For idx = 0 To n - 1
+            Dim h As String
+            h = Hex$(buf(idx))
+            If Len(h) = 1 Then h = "0" & h
+            out = out & h
+        Next idx
+    End If
+    Close #f
+    ReadAllHex = out
+End Function
+
+Private Function ReadAllBytesHexLoop(ByVal path As String) As String
+    Dim f As Integer
+    f = FreeFile
+    Open path For Binary Access Read As #f
+    Dim n As Long
+    n = LOF(f)
+    Dim out As String
+    out = ""
+    Dim idx As Long
+    Dim b As Byte
+    For idx = 1 To n
+        Get #f, idx, b
+        Dim h As String
+        h = Hex$(b)
+        If Len(h) = 1 Then h = "0" & h
+        out = out & h
+    Next idx
+    Close #f
+    ReadAllBytesHexLoop = out
+End Function
+
+Private Sub WriteRawBytes(ByVal path As String, ByVal text As String)
+    Dim f As Integer
+    f = FreeFile
+    Open path For Binary As #f
+    Dim i As Long
+    Dim b As Byte
+    For i = 1 To Len(text)
+        b = Asc(Mid$(text, i, 1))
+        Put #f, i, b
+    Next i
+    Close #f
+End Sub
+
+Public Function PrintSpacingAndZones(ByVal root As String) As String
+    Dim p As String
+    p = root & "\print.txt"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Output As #f
+    Print #f, "A"; 42; -7; True; "B"
+    Print #f, "X", "Y"
+    Print #f, "P"; Spc(3); "Q"; Tab(10); "R";
+    Close #f
+    PrintSpacingAndZones = ReadAllBytesHexLoop(p)
+End Function
+
+Public Function WriteFormatting(ByVal root As String) As String
+    Dim p As String
+    p = root & "\write.txt"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Output As #f
+    Write #f, "hi", 42, -7, 3.5, True, False, Null, Empty, #1/2/2024#
+    Close #f
+    WriteFormatting = ReadAllBytesHexLoop(p)
+End Function
+
+Public Function InputRoundTrip(ByVal root As String) As String
+    Dim p As String
+    p = root & "\rt.txt"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Output As #f
+    Write #f, "hello", 123, -45.5, True, False, Null, #1/2/2024#
+    Close #f
+
+    Dim s As String, n As Long, d As Double, b1 As Boolean, b2 As Boolean
+    Dim vn As Variant, dt As Date
+    f = FreeFile
+    Open p For Input As #f
+    Input #f, s, n, d, b1, b2, vn, dt
+    Dim atEof As Boolean
+    atEof = EOF(f)
+    Close #f
+    InputRoundTrip = s & "|" & CStr(n) & "|" & CStr(d) & "|" & CStr(b1) & "|" & CStr(b2) & "|" & CStr(IsNull(vn)) & "|" & CStr(CLng(dt)) & "|" & CStr(atEof)
+End Function
+
+Public Function InputUnquotedAndEof(ByVal root As String) As String
+    Dim p As String
+    p = root & "\unq.txt"
+    WriteRawBytes p, "123, -45.5, ""hi,there"", #TRUE#, #FALSE#, #NULL#, #2024-01-02#" & vbCrLf
+    Dim v1 As Variant, v2 As Variant, v3 As Variant, v4 As Variant, v5 As Variant, v6 As Variant, v7 As Variant
+    Dim f As Integer
+    f = FreeFile
+    Open p For Input As #f
+    Dim e0 As Boolean
+    e0 = EOF(f)
+    Input #f, v1, v2, v3, v4, v5, v6, v7
+    Dim e1 As Boolean
+    e1 = EOF(f)
+    Close #f
+    InputUnquotedAndEof = CStr(e0) & "|" & CStr(VarType(v1)) & ":" & CStr(v1) & "|" & CStr(VarType(v2)) & ":" & CStr(v2) & "|" & CStr(v3) & "|" & CStr(v4) & "|" & CStr(v5) & "|" & CStr(IsNull(v6)) & "|" & CStr(VarType(v7)) & ":" & CStr(CLng(v7)) & "|" & CStr(e1)
+End Function
+
+Public Function LineInputEndings(ByVal root As String) As String
+    Dim p As String
+    p = root & "\lines.txt"
+    WriteRawBytes p, "one" & vbCrLf & "two" & vbLf & "" & vbCrLf & "last"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Input As #f
+    Dim ln As String, res As String, cnt As Long
+    res = ""
+    cnt = 0
+    Do While Not EOF(f)
+        Line Input #f, ln
+        cnt = cnt + 1
+        ln = Replace$(Replace$(ln, vbCr, "<CR>"), vbLf, "<LF>")
+        res = res & "[" & ln & "]"
+    Loop
+    Close #f
+    LineInputEndings = CStr(cnt) & "|" & res
+End Function
+
+Public Function InputCharsAndPositions(ByVal root As String) As String
+    Dim p As String
+    p = root & "\chars.txt"
+    WriteRawBytes p, "ABCDEFGHIJ"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Input As #f
+    Dim s1 As String, s2 As String
+    Dim lofv As Long, sk1 As Long, e1 As Boolean, e2 As Boolean
+    lofv = LOF(f)
+    s1 = Input$(4, #f)
+    sk1 = Seek(f)
+    e1 = EOF(f)
+    s2 = Input(6, #f)
+    e2 = EOF(f)
+    Close #f
+    InputCharsAndPositions = CStr(lofv) & "|" & s1 & "|" & CStr(sk1) & "|" & CStr(e1) & "|" & s2 & "|" & CStr(e2)
+End Function
+
+Public Function AppendMode(ByVal root As String) As String
+    Dim p As String
+    p = root & "\app.txt"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Output As #f
+    Print #f, "first"
+    Close #f
+    f = FreeFile
+    Open p For Append As #f
+    Print #f, "second"
+    Close #f
+    AppendMode = ReadAllBytesHexLoop(p)
+End Function
+
+Public Function BinaryPutGetScalars(ByVal root As String) As String
+    Dim p As String
+    p = root & "\bin.dat"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Binary As #f
+    Dim b As Byte, i As Integer, l As Long, d As Double, c As Currency, dt As Date, fl As Boolean
+    b = 17: i = 2233: l = 44556677: d = 3.25: c = CCur(1.2345): dt = #1/2/2024#: fl = True
+    Put #f, 1, b
+    Put #f, , i
+    Put #f, , l
+    Put #f, , d
+    Put #f, , c
+    Put #f, , dt
+    Put #f, , fl
+    Dim lofv As Long, skv As Long, locv As Long
+    lofv = LOF(f)
+    skv = Seek(f)
+    locv = Loc(f)
+    Close #f
+
+    Dim b2 As Byte, i2 As Integer, l2 As Long, d2 As Double, c2 As Currency, dt2 As Date, fl2 As Boolean
+    f = FreeFile
+    Open p For Binary As #f
+    Get #f, 1, b2
+    Get #f, , i2
+    Get #f, , l2
+    Get #f, , d2
+    Get #f, , c2
+    Get #f, , dt2
+    Get #f, , fl2
+    Close #f
+    BinaryPutGetScalars = CStr(lofv) & "|" & CStr(skv) & "|" & CStr(locv) & "|" & CStr(b2) & "," & CStr(i2) & "," & CStr(l2) & "," & CStr(d2) & "," & CStr(c2) & "," & CStr(CLng(dt2)) & "," & CStr(fl2) & "|" & ReadAllBytesHexLoop(p)
+End Function
+
+Public Function BinaryPutGetPackedUdt(ByVal root As String) As String
+    Dim p As String
+    p = root & "\udt.dat"
+    Dim r As PackedRec, r2 As PackedRec
+    r.b = 17
+    r.i = 2233
+    r.l = 44556677
+    r.fl = True
+    r.c = CCur(1.2345)
+    r.dt = #1/2/2024#
+    r.fs = "ABCD"
+    r.vs = "xyz"
+
+    Dim f As Integer
+    f = FreeFile
+    Open p For Binary As #f
+    Put #f, 1, r
+    Dim lofv As Long
+    lofv = LOF(f)
+    Close #f
+
+    f = FreeFile
+    Open p For Binary As #f
+    Get #f, 1, r2
+    Close #f
+    BinaryPutGetPackedUdt = CStr(lofv) & "|" & CStr(r2.b) & "," & CStr(r2.i) & "," & CStr(r2.l) & "," & CStr(r2.fl) & "," & CStr(r2.c) & "," & CStr(CLng(r2.dt)) & "," & r2.fs & "," & r2.vs & "|" & ReadAllBytesHexLoop(p)
+End Function
+
+Public Function RandomRecordsAndErrors(ByVal root As String) As String
+    Dim p As String
+    p = root & "\rand.dat"
+    Dim r1 As SmallRec, r3 As SmallRec, g1 As SmallRec, g3 As SmallRec
+    r1.id = 101: r1.tag = "FIRST   "
+    r3.id = 303: r3.tag = "THIRD   "
+
+    Dim f As Integer
+    f = FreeFile
+    Open p For Random As #f Len = 16
+    Put #f, 1, r1
+    Put #f, 3, r3
+    Dim lofv As Long, locv As Long, skv As Long
+    lofv = LOF(f)
+    locv = Loc(f)
+    skv = Seek(f)
+    Get #f, 3, g3
+    Get #f, 1, g1
+
+    On Error Resume Next
+    Dim big As TooBigRec
+    Put #f, 4, big
+    Dim errBig As Long
+    errBig = Err.Number
+    Err.Clear
+    On Error GoTo 0
+    Close #f
+    RandomRecordsAndErrors = CStr(lofv) & "|" & CStr(locv) & "|" & CStr(skv) & "|" & CStr(g1.id) & ":" & Trim$(g1.tag) & "|" & CStr(g3.id) & ":" & Trim$(g3.tag) & "|err=" & CStr(errBig)
+End Function
+
+Public Function FreeFileAndMultiClose(ByVal root As String) As String
+    Dim p1 As String, p2 As String
+    p1 = root & "\ff1.txt"
+    p2 = root & "\ff2.txt"
+    Dim f1 As Integer, f2 As Integer, f3 As Integer, f4 As Integer
+    f1 = FreeFile(0)
+    Open p1 For Output As #f1
+    Dim attr1 As Long
+    attr1 = FileAttr(f1, 1)
+    f2 = FreeFile(0)
+    f3 = FreeFile(1)
+    Open p2 For Binary As #f3
+    Dim attr3 As Long
+    attr3 = FileAttr(f3, 1)
+    Close #f1, #f3
+    f4 = FreeFile(0)
+    Open p1 For Input As #f4
+    Reset
+    Dim f5 As Integer
+    f5 = FreeFile(0)
+    FreeFileAndMultiClose = CStr(f1) & "," & CStr(f2) & "," & CStr(f3) & "," & CStr(f4) & "," & CStr(f5) & "|attr=" & CStr(attr1) & "," & CStr(attr3)
+End Function
+
+Public Function AccessReadAndFileCopyGuards(ByVal root As String) As String
+    Dim p1 As String, p2 As String
+    p1 = root & "\src.txt"
+    p2 = root & "\dst.txt"
+    WriteRawBytes p1, "HELLO"
+
+    Dim f As Integer
+    f = FreeFile
+    Open p1 For Binary Access Read As #f
+    On Error Resume Next
+    Dim b As Byte
+    b = 65
+    Put #f, 1, b
+    Dim errRo As Long
+    errRo = Err.Number
+    Err.Clear
+    FileCopy p1, p2
+    Dim errOpenCopy As Long
+    errOpenCopy = Err.Number
+    Err.Clear
+    On Error GoTo 0
+    Close #f
+
+    FileCopy p1, p2
+    Dim dstHex As String
+    dstHex = ReadAllBytesHexLoop(p2)
+
+    On Error Resume Next
+    FileCopy p1, p1
+    Dim errSame As Long
+    errSame = Err.Number
+    Err.Clear
+    On Error GoTo 0
+    AccessReadAndFileCopyGuards = "ro=" & CStr(errRo) & "|openCopy=" & CStr(errOpenCopy) & "|same=" & CStr(errSame) & "|dst=" & dstHex & "|src=" & ReadAllBytesHexLoop(p1)
+End Function
+
+Public Function DirsCurDirChDir(ByVal root As String) As String
+    Dim sub1 As String
+    sub1 = root & "\worksub"
+    MkDir sub1
+    Dim prev As String
+    prev = CurDir$
+    ChDir sub1
+    WriteRawBytes "rel.txt", "12345"
+    Dim flen As Long
+    flen = FileLen("rel.txt")
+    Kill "rel.txt"
+    ChDir root
+    RmDir sub1
+    ChDir prev
+    DirsCurDirChDir = "len=" & CStr(flen) & "|after=" & Dir$(sub1, vbDirectory)
+End Function
+
+Public Function DirWildcardsAndAttrs(ByVal root As String) As String
+    WriteRawBytes root & "\alpha.txt", "a"
+    WriteRawBytes root & "\beta.log", "b"
+    WriteRawBytes root & "\apex.txt", "c"
+    MkDir root & "\subd"
+
+    Dim names(1 To 4) As String
+    Dim n As Long
+    n = 0
+    Dim hit As String
+    hit = Dir$(root & "\a*.txt")
+    Do While hit <> ""
+        n = n + 1
+        names(n) = LCase$(hit)
+        hit = Dir$()
+    Loop
+    If n = 2 And names(1) > names(2) Then
+        Dim tmp As String
+        tmp = names(1): names(1) = names(2): names(2) = tmp
+    End If
+    Dim logHit As String
+    logHit = LCase$(Dir$(root & "\*.log"))
+    Dim dirHit As String
+    dirHit = LCase$(Dir$(root & "\subd", vbDirectory))
+    Dim dirAttr As Long
+    dirAttr = GetAttr(root & "\subd") And vbDirectory
+
+    SetAttr root & "\alpha.txt", vbReadOnly
+    Dim roAttr As Long
+    roAttr = GetAttr(root & "\alpha.txt") And vbReadOnly
+    SetAttr root & "\alpha.txt", vbNormal
+    Dim normAttr As Long
+    normAttr = GetAttr(root & "\alpha.txt") And vbReadOnly
+
+    DirWildcardsAndAttrs = CStr(n) & ":" & names(1) & "," & names(2) & "|" & logHit & "|" & dirHit & "|d=" & CStr(dirAttr) & "|ro=" & CStr(roAttr) & "," & CStr(normAttr)
+End Function
+
+Public Function NameRenameAndKill(ByVal root As String) As String
+    Dim p1 As String, p2 As String
+    p1 = root & "\old.txt"
+    p2 = root & "\new.txt"
+    WriteRawBytes p1, "OK"
+    Name p1 As p2
+    Dim dOld As String, dNew As String, dAfter As String
+    dOld = Dir$(p1)
+    dNew = LCase$(Dir$(p2))
+    Kill p2
+    dAfter = Dir$(p2)
+    On Error Resume Next
+    Kill p2
+    Dim errMiss As Long
+    errMiss = Err.Number
+    Err.Clear
+    On Error GoTo 0
+    NameRenameAndKill = "[" & dOld & "]|" & dNew & "|[" & dAfter & "]|miss=" & CStr(errMiss)
+End Function
+
+Public Function ErrorCodesMatrix(ByVal root As String) As String
+    Dim eOpenMiss As Long, eCloseUnopen As Long, eBadFile As Long, eAlreadyOpen As Long, eMkDup As Long, eRmNonEmpty As Long
+    On Error Resume Next
+    Open root & "\nope.txt" For Input As #1
+    eOpenMiss = Err.Number: Err.Clear
+
+    Close #99
+    eCloseUnopen = Err.Number: Err.Clear
+
+    Dim s As String
+    Line Input #99, s
+    eBadFile = Err.Number: Err.Clear
+
+    Open root & "\dup.txt" For Output As #1
+    Open root & "\dup2.txt" For Output As #1
+    eAlreadyOpen = Err.Number: Err.Clear
+    Close #1
+
+    MkDir root & "\d1"
+    MkDir root & "\d1"
+    eMkDup = Err.Number: Err.Clear
+
+    WriteRawBytes root & "\d1\inside.txt", "x"
+    RmDir root & "\d1"
+    eRmNonEmpty = Err.Number: Err.Clear
+    On Error GoTo 0
+
+    ErrorCodesMatrix = "miss=" & CStr(eOpenMiss) & "|close99=" & CStr(eCloseUnopen) & "|bad=" & CStr(eBadFile) & "|dup=" & CStr(eAlreadyOpen) & "|mkdup=" & CStr(eMkDup) & "|rmne=" & CStr(eRmNonEmpty)
+End Function
+
+Public Function RunAll(ByVal baseRoot As String) As String
+    Dim names(1 To 16) As String
+    names(1) = "PrintSpacingAndZones"
+    names(2) = "WriteFormatting"
+    names(3) = "InputRoundTrip"
+    names(4) = "InputUnquotedAndEof"
+    names(5) = "LineInputEndings"
+    names(6) = "InputCharsAndPositions"
+    names(7) = "AppendMode"
+    names(8) = "BinaryPutGetScalars"
+    names(9) = "BinaryPutGetPackedUdt"
+    names(10) = "RandomRecordsAndErrors"
+    names(11) = "FreeFileAndMultiClose"
+    names(12) = "AccessReadAndFileCopyGuards"
+    names(13) = "DirsCurDirChDir"
+    names(14) = "DirWildcardsAndAttrs"
+    names(15) = "NameRenameAndKill"
+    names(16) = "ErrorCodesMatrix"
+
+    Dim out As String
+    out = ""
+    Dim i As Long
+    For i = 1 To 16
+        Dim subDir As String
+        subDir = baseRoot & "\s" & CStr(i)
+        MkDir subDir
+        Dim val As String
+        Select Case i
+            Case 1: val = PrintSpacingAndZones(subDir)
+            Case 2: val = WriteFormatting(subDir)
+            Case 3: val = InputRoundTrip(subDir)
+            Case 4: val = InputUnquotedAndEof(subDir)
+            Case 5: val = LineInputEndings(subDir)
+            Case 6: val = InputCharsAndPositions(subDir)
+            Case 7: val = AppendMode(subDir)
+            Case 8: val = BinaryPutGetScalars(subDir)
+            Case 9: val = BinaryPutGetPackedUdt(subDir)
+            Case 10: val = RandomRecordsAndErrors(subDir)
+            Case 11: val = FreeFileAndMultiClose(subDir)
+            Case 12: val = AccessReadAndFileCopyGuards(subDir)
+            Case 13: val = DirsCurDirChDir(subDir)
+            Case 14: val = DirWildcardsAndAttrs(subDir)
+            Case 15: val = NameRenameAndKill(subDir)
+            Case 16: val = ErrorCodesMatrix(subDir)
+        End Select
+        Reset
+        out = out & names(i) & "=" & val & vbLf
+    Next i
+    RunAll = out
+End Function

@@ -313,15 +313,26 @@ priv enum ActiveStep {
     Event { state: engine.EventRunState },
 }
 
+@derive(Copy, Eq)
+priv enum PausedKind {
+    None,
+    AttachDocs,
+    HostRequest,
+    FileRequest,
+    EventDone,
+}
+
 priv struct WasmSession {
     session: engine.Session,
     info_json: str,
     is_hosted: bool = false,
+    allow_filesystem: bool = false,
     session_id: u64 = 0u64,
     max_str_bytes: u64 = 33_554_432,
     doc_roots: Vec<str> = [],
     doc_hosts_attached: bool = true,
     active: ActiveStep = .None,
+    paused: PausedKind = .None,
 }
 
 /// Compiles a non-hosted project and opens a session with it.
@@ -370,6 +381,9 @@ priv fn open_hosted_session(
         .Ok(s) => move s,
         .Err(diag) => return .Err(failed([move diag])),
     }
+    if cfg.allow_filesystem {
+        session.enable_filesystem()
+    }
     let doc_roots: Vec<str> = []
     for m in modules {
         if (m.is_document || m.is_form) && !m.is_empty_document {
@@ -392,11 +406,13 @@ priv fn open_hosted_session(
         session: move session,
         info_json: move info_json,
         is_hosted: true,
+        allow_filesystem: cfg.allow_filesystem,
         session_id: cfg.session_id,
         max_str_bytes: cfg.limits.max_storage_bytes,
         doc_roots: move doc_roots,
         doc_hosts_attached,
         active: .None,
+        paused: .None,
     })
 }
 
@@ -762,63 +778,125 @@ priv fn append_handles(mut dst: Vec<engine.HostHandle>, src: [engine.HostHandle]
     }
 }
 
+priv fn append_fs_handles(mut dst: Vec<engine.FsHandle>, src: [engine.FsHandle]) {
+    for h in src {
+        dst.push(h)
+    }
+}
+
+priv fn fail_step_and_terminate(
+    mut live: WasmSession,
+    code: str,
+    kind: engine.DiagKind,
+    msg: str,
+    move acc_freed: Vec<engine.HostHandle>,
+    move acc_fs_freed: Vec<engine.FsHandle>,
+) -> (u32, Vec<u8>, str) {
+    let (term_freed, term_fs) = live.session.terminate()
+    append_handles(mut acc_freed, term_freed.view_of())
+    append_fs_handles(mut acc_fs_freed, term_fs.view_of())
+    live.active = .None
+    live.paused = .None
+    let diag = engine.Diagnostic {
+        kind,
+        stage: .Run,
+        code: code.clone(),
+        message: msg.clone(),
+        module_name: "",
+        span: engine.Span {},
+    }
+    encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, acc_freed.view_of(), acc_fs_freed.view_of(), true, [])
+}
+
 priv fn encode_request_or_fail(
     mut live: WasmSession,
     request: engine.HostRequest,
     move acc_freed: Vec<engine.HostHandle>,
+    move acc_fs_freed: Vec<engine.FsHandle>,
+    paused_kind: PausedKind,
 ) -> (u32, Vec<u8>, str) {
     match encode_step_request(request, acc_freed.view_of()) {
-        .Ok(tlv) => (STEP_NEED_HOST, move tlv, ""),
-        .Err(msg) => {
-            let (term_freed, _) = live.session.terminate()
-            append_handles(mut acc_freed, term_freed.view_of())
-            live.active = .None
-            let diag = engine.Diagnostic {
-                kind: .UnsupportedFeature,
-                stage: .Run,
-                code: "VB4003",
-                message: msg,
-                module_name: "",
-                span: engine.Span {},
-            }
-            encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, acc_freed.view_of(), true, [])
+        .Ok(tlv) => {
+            live.paused = paused_kind
+            (STEP_NEED_HOST, move tlv, "")
         },
+        .Err(msg) => fail_step_and_terminate(mut live, "VB4003", .UnsupportedFeature, msg, move acc_freed, move acc_fs_freed),
     }
 }
 
-priv fn advance_active(mut live: WasmSession, move pending_freed: Vec<engine.HostHandle>) -> (u32, Vec<u8>, str) {
+priv fn advance_active(
+    mut live: WasmSession,
+    move pending_freed: Vec<engine.HostHandle>,
+    move pending_fs_freed: Vec<engine.FsHandle>,
+) -> (u32, Vec<u8>, str) {
     let acc_freed = move pending_freed
+    let acc_fs_freed = move pending_fs_freed
     loop {
-        match live.session.step_host_call() {
-            .Request { request, freed } => {
+        match live.session.step_io_call() {
+            .HostRequest { request, freed } => {
                 append_handles(mut acc_freed, freed.view_of())
-                return encode_request_or_fail(mut live, request, move acc_freed)
+                return encode_request_or_fail(mut live, request, move acc_freed, move acc_fs_freed, .HostRequest)
             },
-            .EventDone { freed, .. } => {
+            .FileRequest { request, freed } => {
                 append_handles(mut acc_freed, freed.view_of())
-                live.session.supply_host_reply(.Ok(.Empty))
+                append_fs_handles(mut acc_fs_freed, live.session.take_freed_fs_handles().view_of())
+                if !live.allow_filesystem {
+                    return fail_step_and_terminate(
+                        mut live,
+                        "VB4001",
+                        .PolicyStop,
+                        "file/OS access is denied by sandbox",
+                        move acc_freed,
+                        move acc_fs_freed,
+                    )
+                }
+                match encode_file_request(request, acc_freed.view_of(), acc_fs_freed.view_of()) {
+                    .Ok(tlv) => {
+                        live.paused = .FileRequest
+                        return (STEP_NEED_HOST, move tlv, "")
+                    },
+                    .Err(msg) => return fail_step_and_terminate(mut live, "VB4003", .UnsupportedFeature, msg, move acc_freed, move acc_fs_freed),
+                }
+            },
+            .EventDone { args, handlers_run, freed } => {
+                append_handles(mut acc_freed, freed.view_of())
+                append_fs_handles(mut acc_fs_freed, live.session.take_freed_fs_handles().view_of())
+                match encode_event_done(handlers_run, args.view_of(), acc_freed.view_of(), acc_fs_freed.view_of()) {
+                    .Ok(tlv) => {
+                        live.paused = .EventDone
+                        return (STEP_NEED_HOST, move tlv, "")
+                    },
+                    .Err(msg) => return fail_step_and_terminate(mut live, "VB4003", .UnsupportedFeature, msg, move acc_freed, move acc_fs_freed),
+                }
             },
             .Finished { outcome, freed, ended } => {
                 append_handles(mut acc_freed, freed.view_of())
+                append_fs_handles(mut acc_fs_freed, live.session.take_freed_fs_handles().view_of())
                 live.session.reset_cancel()
+                live.paused = .None
                 let cur = std.mem.replace<ActiveStep>(mut live.active, .None)
                 match move cur {
                     .Event { state } => {
                         match live.session.next_host_event(move state, move outcome) {
                             .Ok(next_state) => {
                                 live.active = .Event { state: move next_state }
-                                // Loop to advance the next listener, carrying acc_freed forward!
                             },
                             .Err(ev_done) => {
-                                let extra_freed = live.session.take_freed_host_handles()
-                                append_handles(mut acc_freed, extra_freed.view_of())
+                                append_handles(mut acc_freed, live.session.take_freed_host_handles().view_of())
+                                append_fs_handles(mut acc_fs_freed, live.session.take_freed_fs_handles().view_of())
                                 let is_ended = ended || live.session.is_ended()
-                                return encode_step_finished(ev_done.outcome, acc_freed.view_of(), is_ended, ev_done.updated_args.view_of())
+                                return encode_step_finished(
+                                    ev_done.outcome,
+                                    acc_freed.view_of(),
+                                    acc_fs_freed.view_of(),
+                                    is_ended,
+                                    ev_done.updated_args.view_of(),
+                                )
                             },
                         }
                     },
                     _ => {
-                        return encode_step_finished(outcome, acc_freed.view_of(), ended, [])
+                        return encode_step_finished(outcome, acc_freed.view_of(), acc_fs_freed.view_of(), ended, [])
                     },
                 }
             },
@@ -826,13 +904,17 @@ priv fn advance_active(mut live: WasmSession, move pending_freed: Vec<engine.Hos
     }
 }
 
-priv fn start_pending(mut live: WasmSession, move start: PendingStart, move pending_freed: Vec<engine.HostHandle>) -> (u32, Vec<u8>, str) {
+priv fn start_pending(
+    mut live: WasmSession,
+    move start: PendingStart,
+    move pending_freed: Vec<engine.HostHandle>,
+) -> (u32, Vec<u8>, str) {
     match move start {
         .Call { entry, args } => {
             match live.session.begin_host_call(entry, move args) {
                 .Ok(()) => {
                     live.active = .Call
-                    advance_active(mut live, move pending_freed)
+                    advance_active(mut live, move pending_freed, [])
                 },
                 .Err(outcome) => {
                     let ended = false
@@ -841,7 +923,7 @@ priv fn start_pending(mut live: WasmSession, move start: PendingStart, move pend
                             ended = true
                         }
                     }
-                    encode_step_finished(outcome, pending_freed.view_of(), ended, [])
+                    encode_step_finished(outcome, pending_freed.view_of(), [], ended, [])
                 },
             }
         },
@@ -849,7 +931,7 @@ priv fn start_pending(mut live: WasmSession, move start: PendingStart, move pend
             match live.session.begin_host_event(source, event_name, move args) {
                 .Ok(state) => {
                     live.active = .Event { state: move state }
-                    advance_active(mut live, move pending_freed)
+                    advance_active(mut live, move pending_freed, [])
                 },
                 .Err(ev_done) => {
                     let ended = false
@@ -858,7 +940,7 @@ priv fn start_pending(mut live: WasmSession, move start: PendingStart, move pend
                             ended = true
                         }
                     }
-                    encode_step_finished(ev_done.outcome, pending_freed.view_of(), ended, ev_done.updated_args.view_of())
+                    encode_step_finished(ev_done.outcome, pending_freed.view_of(), [], ended, ev_done.updated_args.view_of())
                 },
             }
         },
@@ -873,7 +955,7 @@ priv fn begin_pending_or_attach(mut live: WasmSession, move start: PendingStart)
             rem.push(live.doc_roots[i].clone())
         }
         live.active = .AttachDocs { remaining: move rem, current: first.clone(), after: move start }
-        return encode_request_or_fail(mut live, .Root { name: move first }, [])
+        return encode_request_or_fail(mut live, .Root { name: move first }, [], [], .AttachDocs)
     }
     start_pending(mut live, move start, [])
 }
@@ -965,7 +1047,7 @@ pub fn vb_wasm_session_begin_event(
                     module_name: "",
                     span: engine.Span {},
                 }
-                let (st, tlv, dt) = encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, seen.view_of(), false, [])
+                let (st, tlv, dt) = encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, seen.view_of(), [], false, [])
                 std.hot.box_put<WasmSession>(session, move live)
                 return publish_bytes(st, tlv.view_of(), dt)
             },
@@ -998,22 +1080,24 @@ pub fn vb_wasm_session_step(
             return publish(refuse(STATUS_INVALID, "session has no active stepped call"))
         }
 
-        let decoded = decode_host_reply(raw_reply.view_of(), live.session_id, live.max_str_bytes)
+        let decoded = decode_step_input(raw_reply.view_of(), live.session_id, live.max_str_bytes)
+        let paused = live.paused
+        live.paused = .None
         let cur = std.mem.replace<ActiveStep>(mut live.active, .None)
         let (status, out_tlv, diag_text) = match move cur {
             .AttachDocs { remaining, current, after } => {
                 let extra_freed: Vec<engine.HostHandle> = []
                 let attach_fatal: Option<engine.Diagnostic> = .None
                 match move decoded {
-                    .Ok(.Ok(.Obj(handle))) => {
+                    .Ok(.HostReply(.Ok(.Obj(handle)))) => {
                         if live.session.attach_host_object(current, handle, true) is .Err(_) {
                             extra_freed.push(handle)
                         }
                     },
-                    .Ok(.Ok(other)) => {
+                    .Ok(.HostReply(.Ok(other))) => {
                         collect_host_handles(other, mut extra_freed)
                     },
-                    .Ok(.Err(.Denied { message })) => {
+                    .Ok(.HostReply(.Err(.Denied { message }))) => {
                         attach_fatal = .Some(engine.Diagnostic {
                             kind: .PolicyStop,
                             stage: .Run,
@@ -1023,7 +1107,7 @@ pub fn vb_wasm_session_step(
                             span: engine.Span {},
                         })
                     },
-                    .Ok(.Err(.StaleHandle)) => {
+                    .Ok(.HostReply(.Err(.StaleHandle))) => {
                         attach_fatal = .Some(engine.Diagnostic {
                             kind: .PolicyStop,
                             stage: .Run,
@@ -1033,7 +1117,17 @@ pub fn vb_wasm_session_step(
                             span: engine.Span {},
                         })
                     },
-                    .Ok(.Err(_)) => {},
+                    .Ok(.HostReply(.Err(_))) => {},
+                    .Ok(_) => {
+                        attach_fatal = .Some(engine.Diagnostic {
+                            kind: .UnsupportedFeature,
+                            stage: .Run,
+                            code: "VB4003",
+                            message: "unexpected TLV reply kind while attaching document host root",
+                            module_name: "",
+                            span: engine.Span {},
+                        })
+                    },
                     .Err((msg, seen)) => {
                         append_handles(mut extra_freed, seen.view_of())
                         attach_fatal = .Some(engine.Diagnostic {
@@ -1047,9 +1141,9 @@ pub fn vb_wasm_session_step(
                     },
                 }
                 if attach_fatal is .Some(diag) {
-                    let (term_freed, _) = live.session.terminate()
+                    let (term_freed, term_fs) = live.session.terminate()
                     append_handles(mut extra_freed, term_freed.view_of())
-                    encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, extra_freed.view_of(), true, [])
+                    encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, extra_freed.view_of(), term_fs.view_of(), true, [])
                 } else if !remaining.is_empty() {
                     let next = remaining[0].clone()
                     let rest: Vec<str> = []
@@ -1057,7 +1151,7 @@ pub fn vb_wasm_session_step(
                         rest.push(remaining[i].clone())
                     }
                     live.active = .AttachDocs { remaining: move rest, current: next.clone(), after: move after }
-                    encode_request_or_fail(mut live, .Root { name: move next }, move extra_freed)
+                    encode_request_or_fail(mut live, .Root { name: move next }, move extra_freed, [], .AttachDocs)
                 } else {
                     live.doc_hosts_attached = true
                     live.doc_roots = []
@@ -1066,33 +1160,11 @@ pub fn vb_wasm_session_step(
             },
             .Call => {
                 live.active = .Call
-                match move decoded {
-                    .Ok(reply) => {
-                        live.session.supply_host_reply(move reply)
-                        advance_active(mut live, [])
-                    },
-                    .Err((msg, seen)) => {
-                        let is_foreign = msg.contains("another session")
-                        let err: engine.HostError = if is_foreign { .StaleHandle } else { .InvalidArgs { message: msg } }
-                        live.session.supply_host_reply(.Err(move err))
-                        advance_active(mut live, move seen)
-                    },
-                }
+                step_running_session(mut live, paused, move decoded)
             },
             .Event { state } => {
                 live.active = .Event { state: move state }
-                match move decoded {
-                    .Ok(reply) => {
-                        live.session.supply_host_reply(move reply)
-                        advance_active(mut live, [])
-                    },
-                    .Err((msg, seen)) => {
-                        let is_foreign = msg.contains("another session")
-                        let err: engine.HostError = if is_foreign { .StaleHandle } else { .InvalidArgs { message: msg } }
-                        live.session.supply_host_reply(.Err(move err))
-                        advance_active(mut live, move seen)
-                    },
-                }
+                step_running_session(mut live, paused, move decoded)
             },
             .None => {
                 let empty: Vec<u8> = []
@@ -1101,6 +1173,107 @@ pub fn vb_wasm_session_step(
         }
         std.hot.box_put<WasmSession>(session, move live)
         publish_bytes(status, out_tlv.view_of(), diag_text)
+    }
+}
+
+priv fn step_running_session(
+    mut live: WasmSession,
+    paused: PausedKind,
+    move decoded: Result<StepInput, (str, Vec<engine.HostHandle>)>,
+) -> (u32, Vec<u8>, str) {
+    if paused == .FileRequest {
+        match move decoded {
+            .Ok(.FileReply(fr)) => {
+                live.session.supply_file_reply(move fr)
+                advance_active(mut live, [], [])
+            },
+            .Ok(.HostReply(.Ok(v))) => {
+                let seen: Vec<engine.HostHandle> = []
+                collect_host_handles(v, mut seen)
+                fail_step_and_terminate(
+                    mut live,
+                    "VB4003",
+                    .UnsupportedFeature,
+                    "expected FileReply (0x03) while paused on FileRequest",
+                    move seen,
+                    [],
+                )
+            },
+            .Ok(.RaiseEvent { args, .. }) => {
+                let seen: Vec<engine.HostHandle> = []
+                for a in args {
+                    collect_host_handles(a, mut seen)
+                }
+                fail_step_and_terminate(
+                    mut live,
+                    "VB4003",
+                    .UnsupportedFeature,
+                    "expected FileReply (0x03) while paused on FileRequest",
+                    move seen,
+                    [],
+                )
+            },
+            .Ok(_) => fail_step_and_terminate(
+                mut live,
+                "VB4003",
+                .UnsupportedFeature,
+                "expected FileReply (0x03) while paused on FileRequest",
+                [],
+                [],
+            ),
+            .Err((msg, seen)) => fail_step_and_terminate(
+                mut live,
+                "VB4003",
+                .UnsupportedFeature,
+                msg,
+                move seen,
+                [],
+            ),
+        }
+    } else {
+        match move decoded {
+            .Ok(.HostReply(reply)) => {
+                live.session.supply_host_reply(move reply)
+                advance_active(mut live, [], [])
+            },
+            .Ok(.RaiseEvent { source, event_name, args }) => {
+                let orig_args = args.clone()
+                match live.session.supply_host_raise(source, event_name, move args) {
+                    .Ok(0) => {
+                        let freed = live.session.take_freed_host_handles()
+                        let fs_freed = live.session.take_freed_fs_handles()
+                        match encode_event_done(0, orig_args.view_of(), freed.view_of(), fs_freed.view_of()) {
+                            .Ok(tlv) => {
+                                live.paused = .EventDone
+                                (STEP_NEED_HOST, move tlv, "")
+                            },
+                            .Err(msg) => fail_step_and_terminate(mut live, "VB4003", .UnsupportedFeature, msg, move freed, move fs_freed),
+                        }
+                    },
+                    .Ok(_) => advance_active(mut live, [], []),
+                    .Err(outcome) => {
+                        let (term_freed, term_fs) = live.session.terminate()
+                        live.active = .None
+                        live.paused = .None
+                        encode_step_finished(outcome, term_freed.view_of(), term_fs.view_of(), true, [])
+                    },
+                }
+            },
+            .Ok(.FileReply(_)) => fail_step_and_terminate(
+                mut live,
+                "VB4003",
+                .UnsupportedFeature,
+                "unexpected FileReply (0x03) while paused on HostRequest",
+                [],
+                [],
+            ),
+            .Err((msg, seen)) => {
+                let is_foreign = msg.contains("another session")
+                let err: engine.HostError = if is_foreign { .StaleHandle } else { .InvalidArgs { message: msg } }
+                live.session.supply_host_reply(.Err(move err))
+                advance_active(mut live, move seen, [])
+            },
+        }
     }
 }
 
@@ -1131,8 +1304,8 @@ pub fn vb_wasm_session_close_hosted(session: u64) -> u32 {
         let .Some(live) = std.hot.try_box_into_inner<WasmSession>(session) else {
             return 0u32
         }
-        let (handles, _) = live.session.terminate()
-        let tlv = encode_close_freed(handles.view_of())
+        let (handles, fs_handles) = live.session.terminate()
+        let tlv = encode_close_freed(handles.view_of(), fs_handles.view_of())
         let _ = live.session.close()
         let _ = publish_bytes(STATUS_OK, tlv.view_of(), "")
         1u32

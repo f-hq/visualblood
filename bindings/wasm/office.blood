@@ -142,6 +142,7 @@ pub struct HostedConfig {
     pub roots: Vec<str> = [],
     pub doc_handles: Vec<(str, engine.HostHandle)> = [],
     pub limits: engine.Limits = engine.Limits.default(),
+    pub allow_filesystem: bool = false,
 }
 
 @derive(Copy)
@@ -453,6 +454,42 @@ priv fn JsonCursor.read_limits_obj(mut c: JsonCursor, data: [u8]) -> Result<engi
     })
 }
 
+priv fn JsonCursor.read_bool(mut c: JsonCursor, data: [u8]) -> Result<bool, str> {
+    c.skip_ws(data)
+    if data.len - c.at >= 4 && data[c.at] == 0x74u8 && data[c.at + 1] == 0x72u8 && data[c.at + 2] == 0x75u8 && data[c.at + 3] == 0x65u8 {
+        c.at = c.at + 4
+        return .Ok(true)
+    }
+    if data.len - c.at >= 5 && data[c.at] == 0x66u8 && data[c.at + 1] == 0x61u8 && data[c.at + 2] == 0x6Cu8 && data[c.at + 3] == 0x73u8 && data[c.at + 4] == 0x65u8 {
+        c.at = c.at + 5
+        return .Ok(false)
+    }
+    .Err("expected boolean in config JSON")
+}
+
+priv fn JsonCursor.read_capabilities_obj(mut c: JsonCursor, data: [u8]) -> Result<bool, str> {
+    c.expect(data, 0x7Bu8)?
+    let allow_fs = false
+    if c.peek(data) == .Some(0x7Du8) {
+        c.at = c.at + 1
+        return .Ok(allow_fs)
+    }
+    loop {
+        let key = c.read_string(data)?
+        c.expect(data, 0x3Au8)?
+        match key {
+            "filesystem" => allow_fs = c.read_bool(data)?,
+            _ => c.skip_value(data, 2u32)?,
+        }
+        match c.peek(data) {
+            .Some(0x2Cu8) => { c.at = c.at + 1 },
+            .Some(0x7Du8) => { c.at = c.at + 1; break },
+            _ => return .Err("expected ',' or '}' in capabilities object"),
+        }
+    }
+    .Ok(allow_fs)
+}
+
 /// Parses `config_json` for `vb_wasm_session_open_office_hosted` and `vb_wasm_session_open_project_hosted`.
 pub fn parse_hosted_config(data: [u8]) -> Result<HostedConfig, str> {
     if data.len == 0 {
@@ -522,6 +559,9 @@ pub fn parse_hosted_config(data: [u8]) -> Result<HostedConfig, str> {
             },
             "limits" => {
                 cfg.limits = c.read_limits_obj(data)?
+            },
+            "capabilities" => {
+                cfg.allow_filesystem = c.read_capabilities_obj(data)?
             },
             _ => c.skip_value(data, 1u32)?,
         }

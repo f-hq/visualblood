@@ -46,7 +46,7 @@ fn format_print_value(v: VbaValue) -> str {
 /// Formats one value for `Write #` (comma-separated, strings quoted, booleans `#TRUE#`/`#FALSE#`).
 fn format_write_value(v: VbaValue) -> str {
     match v {
-        .Empty => "##",
+        .Empty => "",
         .Null => "#NULL#",
         .Bool(b) => if b { "#TRUE#" } else { "#FALSE#" },
         .Str(s) => "\"$s\"",
@@ -210,7 +210,7 @@ priv fn parse_input_scalar(raw: str) -> VbaValue {
             return .Date(serial)
         }
     }
-    // Numeric parse (integer -> Long, float -> Double, else String)
+    // Numeric parse (integer -> Integer/Long, fixed decimal -> Currency, float -> Double, else String)
     if parse_i64_decimal(raw) is .Some(n) {
         if n >= -32768 && n <= 32767 {
             return .Integer(n.to_i16())
@@ -220,10 +220,51 @@ priv fn parse_input_scalar(raw: str) -> VbaValue {
         }
         return .Double(n.to_f64())
     }
+    if parse_currency_decimal(raw) is .Some(c) {
+        return .Currency(c)
+    }
     if parse_f64_decimal(raw) is .Some(x) {
         return .Double(x)
     }
     .Str(raw.clone())
+}
+
+priv fn parse_currency_decimal(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    if s.byte(0) == 0x2Du8 || s.byte(0) == 0x2Bu8 {
+        i = 1
+    }
+    let dots: u64 = 0
+    let frac_digits: u64 = 0
+    let int_digits: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x2Eu8 {
+            dots = dots + 1
+            if dots > 1 {
+                return .None
+            }
+        } else if b >= 0x30u8 && b <= 0x39u8 {
+            if dots == 0 {
+                int_digits = int_digits + 1
+            } else {
+                frac_digits = frac_digits + 1
+            }
+        } else {
+            return .None
+        }
+        i = i + 1
+    }
+    if dots != 1 || (int_digits == 0 && frac_digits == 0) || frac_digits > 4 {
+        return .None
+    }
+    match vba_ccur(.Str(s.clone())) {
+        .Ok(raw) => .Some(raw),
+        .Err(_) => .None,
+    }
 }
 
 priv fn parse_i64_decimal(s: str) -> Option<i64> {
@@ -281,14 +322,11 @@ priv fn parse_f64_decimal(s: str) -> Option<f64> {
 
 
 /// Tries to satisfy a `Line Input #` directly from `buf` starting at `rel_off`.
-/// Returns `.Some((line_text, bytes_consumed))` when a complete line or EOF is available.
+/// Matches Microsoft Excel 7.1: splits only on CR (`0x0D`) or CRLF (`0x0D 0x0A`), keeping bare LF inside the line.
 fn scan_line_in_buf(buf: [u8], rel_off: u64, at_eof: bool) -> Option<(str, u64)> {
     let i = rel_off
     while i < buf.len {
         let b = buf[i]
-        if b == 0x0Au8 {
-            return .Some((raw_bytes_to_str(buf[rel_off..i]), i - rel_off + 1))
-        }
         if b == 0x0Du8 {
             if i + 1 < buf.len {
                 let consumed = if buf[i + 1] == 0x0Au8 { i - rel_off + 2 } else { i - rel_off + 1 }
