@@ -58,6 +58,19 @@ priv fn read_part(archive: zip.Archive, path: str, mut budget: Budget) -> Vec<u8
     part
 }
 
+/// ZIP options for indexing an Office package's central directory without rejecting
+/// unrelated oversized worksheet XMLs that OVBA never inflates; `read_part` and
+/// `read_optional_xml` enforce `limits.max_expanded_bytes` on every inflated byte.
+priv fn archive_zip_options(limits: Limits) -> zip.Options {
+    zip.Options {
+        max_entries: limits.max_members,
+        max_archive_bytes: limits.max_input_bytes,
+        max_entry_bytes: std.u64.MAX,
+        max_inflated_bytes: std.u64.MAX,
+        max_inflate_bytes: limits.max_expanded_bytes,
+    }
+}
+
 priv fn zip_options(limits: Limits) -> zip.Options {
     zip.Options {
         max_entries: limits.max_members,
@@ -189,7 +202,7 @@ pub fn extract_office_file_with_options(data: [u8], limits: Limits, options: Ext
     if data.len >= 4 && le32(data, 0) == 0xE011CFD0u32 {
         fail package_failure(.EncryptedOrLegacyFile)
     }
-    let opts = zip_options(limits)
+    let opts = archive_zip_options(limits)
     let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
         zip.Error.Malformed => match trim_trailing_zip_padding(data) {
             .Some(trimmed) => try { zip.Archive.from_bytes_with(trimmed, opts)? } catch {

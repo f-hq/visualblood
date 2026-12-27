@@ -1117,20 +1117,30 @@ fn Compiler.bind_name(mut c: Compiler, m: Module, name: str, want: Option<Value>
 /// Known Word/Excel document & worksheet host members allowed as bare calls inside a
 /// document module (preventing genuinely undefined procedure names like `Keuze 1` from
 /// silently becoming host calls).
-priv const DOC_HOST_MEMBERS: str = " activate autofilter bookmarks buttons calculate cells chartobjects checkboxes columns comments contentcontrols copy delete dropdowns exportasfixedformat fields hyperlinks listobjects move names oleobjects paragraphs pivottables printout protect querytables range rows saveas sections select shapes styles tables unprotect usedrange variables "
+priv const DOC_HOST_MEMBERS: str = " activate application autofilter bookmarks builtindocumentproperties buttons calculate cells chartobjects charts checkboxes columns comments connections contentcontrols copy customdocumentproperties delete dropdowns exportasfixedformat fields hyperlinks listobjects move names oleobjects paragraphs parent pivottables printout protect querytables range rows saveas sections select shapes sheets styles tables unprotect usedrange variables windows workbooks worksheets "
+
+/// Standard MSForms UserForm host members allowed bare inside a UserForm module.
+priv const FORM_HOST_MEMBERS: str = " backcolor bordercolor borderstyle caption controls enabled forecolor height hide insideheight insidewidth left mousepointer picture repaint scrollheight scrollwidth show specialeffect startupposition tag top visible width zoom "
 
 fn Compiler.is_form_control(c: Compiler, name: str) -> bool {
     let scope = c.scopes[c.module.to_u64()]
-    (scope.is_form || scope.is_document) && has_name(scope.controls.view_of(), name)
+    if (scope.is_form || scope.is_document) && has_name(scope.controls.view_of(), name) {
+        return true
+    }
+    scope.is_form && !c.profile.type_libraries.is_empty() && word_in(FORM_HOST_MEMBERS, ascii_lower(name))
 }
 
 priv fn Compiler.doc_host_call_name(c: Compiler, key: str) -> Option<str> {
     let scope = c.scopes[c.module.to_u64()]
-    if scope.is_document && !c.profile.type_libraries.is_empty() && word_in(DOC_HOST_MEMBERS, key) {
-        .Some(scope.name)
-    } else {
-        .None
+    if !c.profile.type_libraries.is_empty() {
+        if scope.is_document && word_in(DOC_HOST_MEMBERS, key) {
+            return .Some(scope.name)
+        }
+        if scope.is_form && word_in(FORM_HOST_MEMBERS, key) {
+            return .Some(scope.name)
+        }
     }
+    .None
 }
 
 /// Binds `name(args)`: an array element, a function call or a library call.
@@ -1808,7 +1818,13 @@ fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, param: ParamSig) -
 
 /// An object variable of another declared type passes a checked copy.
 fn Compiler.needs_object_copy(c: Compiler, v: Variable, param: ParamSig) -> bool {
-    param.ty == .Object && v.class == NO_CLASS && (v.ty == .Variant || (param.class != NO_CLASS && v.ty == .Object))
+    if param.ty != .Object {
+        return false
+    }
+    if v.class == NO_CLASS {
+        return v.ty == .Variant || (param.class != NO_CLASS && v.ty == .Object)
+    }
+    param.class != NO_CLASS && v.class != param.class && class_is_or_implements(c.classes.view_of(), v.class, param.class)
 }
 
 fn Compiler.ref_object_copy(mut c: Compiler, m: Module, id: u32, param: ParamSig) -> Option<u16> {
@@ -1869,9 +1885,13 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
             let _ = c.bind_member(m, target, false, .None)
         },
         .With { object, body, end_line } => c.bind_with(m, object, body.view_of(), end_line),
-        .Erase { names } => {
-            for name in names {
-                c.bind_erase(name, span)
+        .Erase { names, targets } => {
+            for i in 0..names.len() {
+                if i < targets.len() && targets[i] is .Some(target_expr) {
+                    c.bind_erase_member(m, names[i], target_expr, span)
+                } else {
+                    c.bind_erase(names[i], span)
+                }
             }
         },
         .ReDim { preserve, items } => {
@@ -1881,7 +1901,7 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
         },
         .Assign { name, value } => c.bind_assign(m, name, value, span),
         .AssignElem { name, index, value } => c.bind_elem_assign(m, name, index, value, span),
-        .MidAssign { target, start, length, value } => c.bind_mid_assign(m, target, start, length, value, span),
+        .MidAssign { target, start, length, value, is_bytes } => c.bind_mid_assign(m, target, start, length, value, is_bytes, span),
         .DebugPrint { items } => c.bind_print(m, items.view_of()),
         .DebugAssert { expr } => {
             if c.bind_expr(m, expr, .None) is .Some(v) {
@@ -1910,6 +1930,15 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
                 c.invalid("VB2114", "duplicate label '$name'", span)
             } else {
                 c.labels.insert(ascii_lower(name), at)
+            }
+            if parse_line_number(name) is .Some(n) {
+                let v = c.emit_whole(n, false, .None)
+                let boxed = c.convert(v, .Variant, .None)
+                let start = c.call_arg_regs.len().to_u32()
+                c.call_arg_regs.push(boxed.reg)
+                let sink = c.temp(.Var)
+                let banks: [TextBank; 3] = [.Variant, .Variant, .Variant]
+                c.emit(.CallBuiltin { call: BuiltinCall { id: .SetErl, is_text: false, dst: sink, arg_start: start, arg_count: 1u8, banks, text_compare: false } })
             }
         },
         .GoTo { label } => c.emit_label_jump(.Jump { target: 0u32 }, label, span),
@@ -2227,6 +2256,7 @@ priv fn Compiler.bind_mid_assign(
     start: u32,
     length: Option<u32>,
     value: u32,
+    is_bytes: bool,
     span: Span,
 ) {
     let args: Vec<u32> = [target, start]
@@ -2234,7 +2264,8 @@ priv fn Compiler.bind_mid_assign(
         args.push(len_id)
     }
     args.push(value)
-    let .Some(updated) = c.bind_library_function_ordered(m, .MidAssign, .Str, args.view_of(), .None) else { return }
+    let op: Builtin = if is_bytes { .MidBAssign } else { .MidAssign }
+    let .Some(updated) = c.bind_library_function_ordered(m, op, .Str, args.view_of(), .None) else { return }
     match m.exprs[target.to_u64()].kind {
         .Name { name } => {
             let .Some(v) = c.use_variable(name) else {
@@ -2284,17 +2315,51 @@ priv fn Compiler.bind_mid_assign(
     }
 }
 
+fn parse_line_number(name: str) -> Option<i32> {
+    if name.is_empty() || name.len() > 10 {
+        return .None
+    }
+    let val: i64 = 0
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        val = val * 10 + (b - 0x30u8).to_i64()
+        if val > 2_147_483_647 {
+            return .None
+        }
+    }
+    .Some(val.to_i32())
+}
+
 fn Compiler.bind_address_of(mut c: Compiler, name: str, want: Option<Value>, span: Span) -> Option<Value> {
-    let key = ascii_lower(name)
-    let .Some(sym) = c.find_symbol(key) else {
+    let dot: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == 0x2Eu8 {
+            dot = .Some(i)
+            break
+        }
+    }
+    let sym: Option<Symbol> = if dot is .Some(pos) {
+        let mod_name = name[0..pos].clone()
+        let proc_name = name[pos + 1..name.len()].clone()
+        match c.find_module(mod_name) {
+            .Some(module) => c.module_symbol(module, proc_name),
+            .None => .None,
+        }
+    } else {
+        c.find_symbol(ascii_lower(name))
+    }
+    let .Some(found) = sym else {
         c.report_unknown(name, true, span)
         return .None
     }
-    let .Proc { .. } = sym.kind else {
+    let .Proc { .. } = found.kind else {
         c.invalid("VB2109", "'$name' is not a procedure", span)
         return .None
     }
-    let mod_idx = sym.module.to_u64()
+    let mod_idx = found.module.to_u64()
     if mod_idx < c.scopes.len() && c.scopes[mod_idx].class != NO_CLASS {
         c.invalid("VB2109", "'AddressOf' requires a standard-module procedure", span)
         return .None
@@ -2348,7 +2413,12 @@ fn Compiler.bind_call_stmt(mut c: Compiler, m: Module, name: str, args: [u32], s
         }
         return
     }
-    if c.indexed_variable(name).is_some() {
+    if c.indexed_variable(name) is .Some(v) {
+        if args.len > 0 && !v.is_array() && (v.ty == .Object || v.ty == .Variant) {
+            let .Some(owner) = c.read_variable(v, name, .None, span) else { return }
+            let _ = c.bind_default_get(m, owner, args, false, .None, span)
+            return
+        }
         c.invalid("VB2109", "'$name' is a variable, not a procedure", span)
         return
     }

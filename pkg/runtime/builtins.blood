@@ -34,8 +34,10 @@ pub enum Builtin {
     IIf,
     Chr,
     ChrW,
+    ChrB,
     Asc,
     AscW,
+    AscB,
     StringOf,
     StrReverse,
     InStrRev,
@@ -105,10 +107,24 @@ pub enum Builtin {
     IRR,
     /// `LenB(expr)`: UTF-16LE byte length for strings or declared byte size for numbers/UDTs.
     LenB,
-    /// `Error(number)` / `Error$(number)`: default VBA error description string.
+    /// `LeftB(string, length)`: first `length` UTF-16LE bytes.
+    LeftB,
+    /// `RightB(string, length)`: last `length` UTF-16LE bytes.
+    RightB,
+    /// `MidB(string, start[, length])`: slice of UTF-16LE bytes.
+    MidB,
+    /// `InStrB([start,] string1, string2[, compare])`: 1-based UTF-16LE byte search.
+    InStrB,
+    /// `Error([number])` / `Error$([number])`: current or default VBA error description string.
     ErrorDesc,
+    /// `Erl`: line number label of the most recent VBA runtime error.
+    Erl,
+    /// Internal setter emitted on numeric line labels to track `Erl` in the current frame.
+    SetErl,
     /// Internal target for the `Mid(target, start[, len]) = repl` statement.
     MidAssign,
+    /// Internal target for the `MidB(target, start[, len]) = repl` statement.
+    MidBAssign,
 }
 
 /// Host-routed library calls that require clock or UI services (`caps: []` engine).
@@ -126,6 +142,7 @@ pub enum HostBuiltin {
     Unload,
     UserForms,
     LoadPicture,
+    SavePicture,
 }
 
 /// What a library name stands for.
@@ -159,6 +176,7 @@ pub fn host_builtin_member(id: HostBuiltin) -> str {
         .Unload => "Unload",
         .UserForms => "UserForms",
         .LoadPicture => "LoadPicture",
+        .SavePicture => "SavePicture",
     }
 }
 
@@ -168,6 +186,7 @@ pub fn host_builtin_arity(id: HostBuiltin) -> (u64, u64) {
         .InputBox => (1, 7),
         .Load | .Unload => (1, 1),
         .LoadPicture => (0, 5),
+        .SavePicture => (2, 2),
         _ => (0, 0),
     }
 }
@@ -178,6 +197,7 @@ pub fn host_builtin_param_names(id: HostBuiltin) -> Vec<str> {
         .InputBox => ["Prompt", "Title", "Default", "XPos", "YPos", "HelpFile", "Context"],
         .Load | .Unload => ["Object"],
         .LoadPicture => ["FileName", "Size", "ColorDepth", "X", "Y"],
+        .SavePicture => ["Picture", "FileName"],
         _ => [],
     }
 }
@@ -192,9 +212,9 @@ pub fn host_builtin_result_type(id: HostBuiltin) -> VbaArrayElemKind {
 /// Fewest and most arguments a function takes.
 pub fn builtin_arity(id: Builtin) -> (u64, u64) {
     match id {
-        .Left | .Right | .StringOf | .Like | .Weekday => (2, 2),
-        .Mid => (2, 3),
-        .InStr | .InStrRev | .Filter => (2, 4),
+        .Left | .Right | .LeftB | .RightB | .StringOf | .Like | .Weekday => (2, 2),
+        .Mid | .MidB => (2, 3),
+        .InStr | .InStrB | .InStrRev | .Filter => (2, 4),
         .Split => (1, 4),
         .Replace => (3, 6),
         .IIf | .DateSerial | .TimeSerial | .DateAdd | .Rgb => (3, 3),
@@ -208,7 +228,9 @@ pub fn builtin_arity(id: Builtin) -> (u64, u64) {
         .Choose | .Switch => (2, 254),
         .CallByName => (3, 254),
         .ErrSetHelp => (2, 2),
-        .ErrGetHelpFile | .ErrGetHelpContext => (0, 0),
+        .ErrGetHelpFile | .ErrGetHelpContext | .Erl => (0, 0),
+        .SetErl => (1, 1),
+        .ErrorDesc => (0, 1),
         .SLN => (3, 3),
         .SYD => (4, 4),
         .DDB => (4, 5),
@@ -219,7 +241,7 @@ pub fn builtin_arity(id: Builtin) -> (u64, u64) {
         .IRR => (1, 2),
         .Rnd | .Randomize => (0, 1),
         .DoEvents | .Beep => (0, 0),
-        .MidAssign => (3, 4),
+        .MidAssign | .MidBAssign => (3, 4),
         _ => (1, 1),
     }
 }
@@ -227,8 +249,8 @@ pub fn builtin_arity(id: Builtin) -> (u64, u64) {
 /// Official `VBE7.DLL` parameter names for named-argument library calls.
 pub fn builtin_param_names(id: Builtin) -> Vec<str> {
     match id {
-        .Left | .Right => ["String", "Length"],
-        .Mid => ["String", "Start", "Length"],
+        .Left | .Right | .LeftB | .RightB => ["String", "Length"],
+        .Mid | .MidB => ["String", "Start", "Length"],
         .InStrRev => ["StringCheck", "StringMatch", "Start", "Compare"],
         .Replace => ["Expression", "Find", "Replace", "Start", "Count", "Compare"],
         .Split => ["Expression", "Delimiter", "Limit", "Compare"],
@@ -249,8 +271,8 @@ pub fn builtin_param_names(id: Builtin) -> Vec<str> {
         .Len => ["Expression"],
         .LenB => ["Expression"],
         .ErrorDesc => ["ErrorNumber"],
-        .Trim | .LTrim | .RTrim | .UCase | .LCase | .StrReverse | .Asc | .AscW => ["String"],
-        .Chr | .ChrW => ["CharCode"],
+        .Trim | .LTrim | .RTrim | .UCase | .LCase | .StrReverse | .Asc | .AscW | .AscB => ["String"],
+        .Chr | .ChrW | .ChrB => ["CharCode"],
         .Hex | .Oct | .Int | .Fix | .Abs | .Sgn | .Sqr | .Str => ["Number"],
         .Val => ["String"],
         .Year | .Month | .Day | .Hour | .Minute | .Second => ["Date"],
@@ -288,7 +310,7 @@ pub fn builtin_default(id: Builtin, i: u64) -> Option<VbaValue> {
         } else {
             .None
         },
-        .InStr => if i == 0 { .Some(.Long(1i32)) } else { .None },
+        .InStr | .InStrB => if i == 0 { .Some(.Long(1i32)) } else { .None },
         .InStrRev => if i == 2 { .Some(.Integer(-1i16)) } else { .None },
         .Filter => if i == 2 { .Some(.Bool(true)) } else { .None },
         .Weekday => if i == 1 { .Some(.Integer(1i16)) } else { .None },
@@ -348,7 +370,7 @@ fn math_function(id: Builtin) -> Option<MathFunction> {
 
 /// Which argument is the text that a function looks at.
 fn text_argument(id: Builtin, count: u64) -> u64 {
-    if id == .InStr && count > 2 { 1 } else { 0 }
+    if (id == .InStr || id == .InStrB) && count > 2 { 1 } else { 0 }
 }
 
 priv fn function_name(id: Builtin, result: VbaArrayElemKind) -> Option<LibraryName> {
@@ -360,8 +382,9 @@ priv fn function_name(id: Builtin, result: VbaArrayElemKind) -> Option<LibraryNa
 /// `arg` is the type of the first argument, and `declared` that of the type library.
 pub fn builtin_result_type(id: Builtin, arg: VbaArrayElemKind, declared: VbaArrayElemKind) -> VbaArrayElemKind {
     match id {
-        .Len | .LenB | .InStr | .InStrRev => .Long,
+        .Len | .LenB | .InStr | .InStrB | .InStrRev | .Erl => .Long,
         .ErrorDesc => .Str,
+        .AscB => .Byte,
         .Sgn | .StrComp | .Year | .Month | .Day | .Hour | .Minute | .Second | .Weekday | .DatePart => .Integer,
         .Like | .IsDate | .IsNumeric => .Bool,
         .Val => .Double,
@@ -370,7 +393,7 @@ pub fn builtin_result_type(id: Builtin, arg: VbaArrayElemKind, declared: VbaArra
         .ErrGetHelpFile => .Str,
         .ErrGetHelpContext => .Long,
         .SLN | .SYD | .DDB | .PV | .FV | .PMT | .NPer | .IPmt | .PPmt | .NPV | .Rate | .IRR => .Double,
-        .MidAssign | .MonthName | .WeekdayName | .FormatNumber | .FormatCurrency | .FormatPercent | .FormatDateTime => .Str,
+        .MidAssign | .MidBAssign | .MonthName | .WeekdayName | .FormatNumber | .FormatCurrency | .FormatPercent | .FormatDateTime => .Str,
         .Int | .Fix | .Abs => match arg {
             .Byte => .Byte,
             .Long => .Long,
@@ -397,7 +420,7 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
     if key.ends_with("$") {
         return match find_library_name(key[0..key.len() - 1].clone()) {
             .Some(.Function { id, result: .Variant | .Str }) => match id {
-                .Left | .Right | .Mid | .Trim | .LTrim | .RTrim | .UCase | .LCase | .Space | .Str | .Chr | .ChrW
+                .Left | .Right | .Mid | .LeftB | .RightB | .MidB | .Trim | .LTrim | .RTrim | .UCase | .LCase | .Space | .Str | .Chr | .ChrW | .ChrB
                 | .StringOf | .Hex | .Oct | .Format | .Replace | .Join | .MonthName | .WeekdayName
                 | .FormatDateTime | .FormatNumber | .FormatCurrency | .FormatPercent | .ErrorDesc => {
                     function_name(id, .Str)
@@ -459,10 +482,15 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         "len" => function_name(.Len, .Variant),
         "lenb" => function_name(.LenB, .Variant),
         "error" => function_name(.ErrorDesc, .Variant),
+        "erl" => function_name(.Erl, .Long),
         "left" => function_name(.Left, .Variant),
         "right" => function_name(.Right, .Variant),
         "mid" => function_name(.Mid, .Variant),
+        "leftb" => function_name(.LeftB, .Variant),
+        "rightb" => function_name(.RightB, .Variant),
+        "midb" => function_name(.MidB, .Variant),
         "instr" => function_name(.InStr, .Variant),
+        "instrb" => function_name(.InStrB, .Variant),
         "trim" => function_name(.Trim, .Variant),
         "ltrim" => function_name(.LTrim, .Variant),
         "rtrim" => function_name(.RTrim, .Variant),
@@ -491,6 +519,7 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         "unload" => .Some(.HostCall { id: .Unload }),
         "userforms" => .Some(.HostCall { id: .UserForms }),
         "loadpicture" => .Some(.HostCall { id: .LoadPicture }),
+        "savepicture" => .Some(.HostCall { id: .SavePicture }),
         "monthname" => function_name(.MonthName, .Str),
         "weekdayname" => function_name(.WeekdayName, .Str),
         "formatnumber" => function_name(.FormatNumber, .Str),
@@ -516,8 +545,10 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         "iif" => function_name(.IIf, .Variant),
         "chr" => function_name(.Chr, .Variant),
         "chrw" => function_name(.ChrW, .Variant),
+        "chrb" => function_name(.ChrB, .Variant),
         "asc" => function_name(.Asc, .Integer),
         "ascw" => function_name(.AscW, .Integer),
+        "ascb" => function_name(.AscB, .Byte),
         "string" => function_name(.StringOf, .Variant),
         "strreverse" => function_name(.StrReverse, .Str),
         "instrrev" => function_name(.InStrRev, .Long),
@@ -550,9 +581,9 @@ pub fn keeps_objects(id: Builtin) -> bool {
 /// Whether argument `i` of a function with `count` arguments is a Long.
 pub fn takes_long(id: Builtin, i: u64, count: u64) -> bool {
     match id {
-        .Left | .Right | .Mid => i > 0,
+        .Left | .Right | .Mid | .LeftB | .RightB | .MidB => i > 0,
         .Space => true,
-        .InStr => count == 3 && i == 0,
+        .InStr | .InStrB => count == 3 && i == 0,
         _ => false,
     }
 }
@@ -691,6 +722,13 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark:
         .Round => return vba_round(first, if args.len > 1 { vba_clng(args[1])? } else { 0i32 })?,
         .Chr => return .Str(vba_chr(vba_clng(first)?)?),
         .ChrW => return .Str(vba_chrw(vba_clng(first)?)?),
+        .ChrB => {
+            let code = vba_clng(first)?
+            if code < 0i32 || code > 255i32 {
+                fail VbaRuntimeErr.invalid_procedure_call()
+            }
+            return .Str(vba_chrw(code)?)
+        },
         .StringOf => {
             let count = vba_clng(first)?
             return if args[1] is .Null { .Null } else { .Str(vba_string(count, args[1], room)?) }
@@ -847,7 +885,7 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark:
             let guess = if args.len > 1 { vba_cdbl(args[1])? } else { 0.1 }
             return .Double(vba_fin_irr(first, guess)?)
         },
-        .MidAssign => {
+        .MidAssign | .MidBAssign => {
             let t_made = made_text(first)?
             let start = vba_clng(args[1])?
             let has_len = args.len == 4
@@ -856,6 +894,9 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark:
             let r_made = made_text(args[repl_idx])?
             let target_s = if first is .Str(s) { s.clone() } else { t_made }
             let repl_s = if args[repl_idx] is .Str(s) { s.clone() } else { r_made }
+            if id == .MidBAssign {
+                return .Str(vba_midb_assign(target_s, start, length, repl_s)?)
+            }
             return .Str(vba_mid_assign(target_s, start, length, repl_s)?)
         },
         .Val => {
@@ -886,11 +927,11 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark:
         },
         _ => {},
     }
-    if (id == .InStr && args.len >= 3 && first is .Null) || ((id == .Asc || id == .AscW || id == .StrReverse) && first is .Null) {
+    if ((id == .InStr || id == .InStrB) && args.len >= 3 && first is .Null) || ((id == .Asc || id == .AscW || id == .AscB || id == .StrReverse) && first is .Null) {
         fail VbaRuntimeErr.invalid_use_of_null()
     }
     let default_cmp: TextCompare = if limits.text_compare { .IgnoreCase } else { .Binary }
-    let compare: TextCompare = if id == .InStr && args.len == 4 { text_compare_of(args[3], id, limits.is_script)? } else { default_cmp }
+    let compare: TextCompare = if (id == .InStr || id == .InStrB) && args.len == 4 { text_compare_of(args[3], id, limits.is_script)? } else { default_cmp }
     // The remaining functions pass Null through, and `Replace` refuses it.
     if id != .Replace {
         for a in args {
@@ -908,6 +949,15 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark:
         let needle: view str = text_of(args[at + 1], wanted)
         return .Long(if compare == .Binary { vba_instr_from(start, text, needle, mut mark)? } else { vba_instr_text(start, text, needle, mut mark)? })
     }
+    if id == .InStrB {
+        let at = text_argument(id, args.len)
+        let start = if at == 1 { vba_clng(first)? } else { 1i32 }
+        let made = made_text(args[at])?
+        let wanted = made_text(args[at + 1])?
+        let hay_s = if args[at] is .Str(s) { s.clone() } else { made }
+        let ndl_s = if args[at + 1] is .Str(s) { s.clone() } else { wanted }
+        return .Long(vba_instrb(start, hay_s, ndl_s, compare, limits.room)?)
+    }
     if id == .UCase || id == .LCase || id == .Replace {
         return build_text(id, args, room, limits)?
     }
@@ -916,6 +966,14 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark:
     match id {
         .Asc => .Integer(vba_asc(text)?),
         .AscW => .Integer(vba_ascw(text)?),
+        .AscB => {
+            let src = if first is .Str(s) { s.clone() } else { made }
+            let bytes = vba_str_to_utf16le_bytes(src)
+            if bytes.is_empty() {
+                fail VbaRuntimeErr.invalid_procedure_call()
+            }
+            .Byte(bytes[0])
+        },
         .StrReverse => .Str(vba_str_reverse(text)?),
         .Like => {
             let pattern = made_text(args[1])?
@@ -928,6 +986,22 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark:
             let start = vba_clng(args[1])?
             let length: Option<i32> = if args.len > 2 { .Some(vba_clng(args[2])?) } else { .None }
             part_of(text, cut_text(.Mid, text, start, length, mut mark)?, room)?
+        },
+        .LeftB => {
+            let count = vba_clng(args[1])?
+            let src = if first is .Str(s) { s.clone() } else { made }
+            .Str(vba_slice_b(.Left, src, count, .None, room)?)
+        },
+        .RightB => {
+            let count = vba_clng(args[1])?
+            let src = if first is .Str(s) { s.clone() } else { made }
+            .Str(vba_slice_b(.Right, src, count, .None, room)?)
+        },
+        .MidB => {
+            let start = vba_clng(args[1])?
+            let length: Option<i32> = if args.len > 2 { .Some(vba_clng(args[2])?) } else { .None }
+            let src = if first is .Str(s) { s.clone() } else { made }
+            .Str(vba_slice_b(.Mid, src, start, length, room)?)
         },
         .Trim => part_of(text, trim_range(text, .Both), room)?,
         .LTrim => part_of(text, trim_range(text, .Start), room)?,
@@ -1008,4 +1082,118 @@ priv fn join_values(args: [VbaValue], limits: Allowance) -> VbaValue fails { Vba
         }
     }
     .Str(vba_join(args[0], delimiter, limits.room)?)
+}
+
+/// `InStrB([start, ]string1, string2[, compare])` on little-endian UTF-16 byte representations.
+priv fn vba_instrb(start: i32, haystack: str, needle: str, compare: TextCompare, room: u64) -> i32 fails { VbaRuntimeErr, TextTooLong } {
+    if start < 1i32 {
+        fail VbaRuntimeErr.invalid_procedure_call()
+    }
+    let hay_text = if compare == .IgnoreCase { change_case(haystack, false, room)? } else { haystack }
+    let ndl_text = if compare == .IgnoreCase { change_case(needle, false, room)? } else { needle }
+    let hay = vba_str_to_utf16le_bytes(hay_text)
+    let ndl = vba_str_to_utf16le_bytes(ndl_text)
+    if hay.is_empty() {
+        return 0i32
+    }
+    let from = (start - 1i32).to_u64()
+    if from >= hay.len() {
+        return 0i32
+    }
+    if ndl.is_empty() {
+        return start
+    }
+    if ndl.len() > hay.len() - from {
+        return 0i32
+    }
+    let last = hay.len() - ndl.len()
+    let i = from
+    while i <= last {
+        let matched = for j in 0..ndl.len() {
+            if hay[i + j] != ndl[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return (i + 1).to_i32()
+        }
+        i = i + 1
+    }
+    0i32
+}
+
+/// `LeftB`, `RightB`, and `MidB` on UTF-16LE byte representations.
+priv fn vba_slice_b(op: CutOp, src: str, first_arg: i32, length: Option<i32>, room: u64) -> str fails { VbaRuntimeErr, TextTooLong } {
+    let bytes = vba_str_to_utf16le_bytes(src)
+    let total = bytes.len()
+    let from: u64 = 0
+    let end: u64 = 0
+    match op {
+        .Left => {
+            if first_arg < 0i32 {
+                fail VbaRuntimeErr.invalid_procedure_call()
+            }
+            from = 0
+            end = std.num.min(first_arg.to_u64(), total)
+        },
+        .Right => {
+            if first_arg < 0i32 {
+                fail VbaRuntimeErr.invalid_procedure_call()
+            }
+            let take = std.num.min(first_arg.to_u64(), total)
+            from = total - take
+            end = total
+        },
+        .Mid => {
+            if first_arg < 1i32 {
+                fail VbaRuntimeErr.invalid_procedure_call()
+            }
+            let offset = (first_arg - 1i32).to_u64()
+            if length is .Some(n) && n < 0i32 {
+                fail VbaRuntimeErr.invalid_procedure_call()
+            }
+            if offset >= total {
+                return ""
+            }
+            from = offset
+            end = match length {
+                .Some(n) => std.num.min(offset + n.to_u64(), total),
+                .None => total,
+            }
+        },
+    }
+    let slice = bytes.view_of()[from..end]
+    let out = vba_utf16le_bytes_to_str(slice)
+    if out.len() > room {
+        fail TextTooLong {}
+    }
+    out
+}
+
+/// `MidB(target, start[, length]) = repl`: replaces UTF-16LE bytes in place without changing length.
+priv fn vba_midb_assign(target: str, start: i32, length: Option<i32>, repl: str) -> str fails { VbaRuntimeErr } {
+    if start < 1i32 {
+        fail VbaRuntimeErr.invalid_procedure_call()
+    }
+    if length is .Some(n) && n < 0i32 {
+        fail VbaRuntimeErr.invalid_procedure_call()
+    }
+    let bytes = vba_str_to_utf16le_bytes(target)
+    let repl_bytes = vba_str_to_utf16le_bytes(repl)
+    let offset = (start - 1i32).to_u64()
+    if offset >= bytes.len() {
+        return target.clone()
+    }
+    let avail = bytes.len() - offset
+    let max_len = match length {
+        .Some(n) => std.num.min(n.to_u64(), avail),
+        .None => avail,
+    }
+    let count = std.num.min(max_len, repl_bytes.len())
+    for i in 0..count {
+        bytes[offset + i] = repl_bytes[i]
+    }
+    vba_utf16le_bytes_to_str(bytes.view_of())
 }

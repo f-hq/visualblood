@@ -1,0 +1,233 @@
+/// Tests for expanded-corpus fixes: 0-arg Error/Error$, On Local Error, Erl,
+/// InStrB/LeftB/RightB/MidB, line continuation before chained member outside With,
+/// bare UserForm/Document host members, Collection default-member statement calls,
+/// Optional Object = Empty, qualified AddressOf Mod.Proc, AppleScriptTask,
+/// Implements ByRef object passing, Erase on member/With/UDT arrays, and CJK
+/// geometric-shape identifiers.
+namespace engine
+
+priv fn b23_run(src: str) -> str {
+    let .Ok(vp) = compile_buffer("b23.bas", std.bytes.of_str(src), Profile.default(), Limits.default()) else {
+        return "compile_err"
+    }
+    match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => output,
+        .Failed { diagnostics, .. } => if diagnostics.is_empty() { "fail" } else { diagnostics[0].code.clone() },
+    }
+}
+
+test "b23: 0-arg Error/Error$, On Local Error, and Erl" {
+    let src = std.text.join([
+        "Option Explicit",
+        "Private Sub Boom200()",
+        "200 Err.Raise 11",
+        "End Sub",
+        "Sub Main()",
+        "  Dim e0 As String, e11 As String, ec As String, ecd As String",
+        "  e0 = Error",
+        "  On Local Error Resume Next",
+        "100 Dim z As Long: z = 1 / 0",
+        "  e11 = Error",
+        "  Dim l1 As Long: l1 = Erl",
+        "  Err.Clear",
+        "  Dim l2 As Long: l2 = Erl",
+        "  Err.Raise 1001, \"S\", \"CustomMsg\"",
+        "  ec = Error",
+        "  ecd = Error$",
+        "  Err.Clear",
+        "150 Boom200",
+        "  Dim l3 As Long: l3 = Erl",
+        "  Err.Clear",
+        "  On Local Error GoTo 0",
+        "  Debug.Print e0 & \"|\" & e11 & \"|\" & ec & \"|\" & ecd & \"|\" & l1 & \",\" & l2 & \",\" & l3",
+        "End Sub",
+    ], "\n")
+    assert b23_run(src) == "|Division by zero|CustomMsg|CustomMsg|100,100,150\n"
+}
+
+test "b23: InStrB, LeftB$, RightB$, MidB$" {
+    let src = std.text.join([
+        "Option Explicit",
+        "Sub Main()",
+        "  Dim s As String: s = \"ab\" & ChrW(&H3B1) & \"cd\"",
+        "  Dim b1 As Long: b1 = InStrB(s, \"b\")",
+        "  Dim b2 As Long: b2 = InStrB(s, ChrW(&H3B1))",
+        "  Dim b3 As Long: b3 = InStrB(2, \"abc\", \"b\")",
+        "  Dim b4 As Long: b4 = InStrB(1, \"AbC\", \"b\", vbTextCompare)",
+        "  Dim b5 As Long: b5 = InStrB(1, \"abc\", \"\")",
+        "  Dim b6 As Long: b6 = InStrB(99, \"abc\", \"\")",
+        "  Dim mb As String: mb = MidB$(s, 3, 4)",
+        "  Dim lb As String: lb = LeftB$(s, 4)",
+        "  Dim rb As String: rb = RightB$(s, 4)",
+        "  Debug.Print b1 & \",\" & b2 & \",\" & b3 & \",\" & b4 & \",\" & b5 & \",\" & b6 & \"|\" & AscW(Left$(mb, 1)) & \",\" & AscW(Right$(mb, 1)) & \",\" & lb & \",\" & rb",
+        "End Sub",
+    ], "\n")
+    assert b23_run(src) == "3,5,3,3,1,0|98,945,ab,cd\n"
+}
+
+test "b23: Implements ByRef object passing, Erase .arr and u.arr, Optional Object = Empty, col (key)" {
+    let iface_src = "Option Explicit\nPublic Function Tag() As String\nEnd Function\n"
+    let impl_src = "Option Explicit\nImplements ITag\nPrivate Function ITag_Tag() As String\n  ITag_Tag = \"impl-ok\"\nEnd Function\n"
+    let main_src = std.text.join([
+        "Option Explicit",
+        "Private Type Holder",
+        "  arr() As Long",
+        "End Type",
+        "Private Function TakeIface(x As ITag) As String",
+        "  TakeIface = x.Tag",
+        "End Function",
+        "Private Function OptEmpty(Optional o As Object = Empty) As Boolean",
+        "  OptEmpty = (o Is Nothing)",
+        "End Function",
+        "Private Function ContainsKey(col As Collection, k As String) As Boolean",
+        "  On Error Resume Next",
+        "  col (k)",
+        "  ContainsKey = (Err.Number = 0)",
+        "  Err.Clear",
+        "  On Error GoTo 0",
+        "End Function",
+        "Sub Main()",
+        "  Dim impl As New TagImpl",
+        "  Dim h As Holder",
+        "  ReDim h.arr(1 To 3)",
+        "  h.arr(2) = 42",
+        "  Erase h.arr",
+        "  On Error Resume Next",
+        "  Dim t As Long: t = UBound(h.arr)",
+        "  Dim e1 As Boolean: e1 = (Err.Number = 9)",
+        "  Err.Clear",
+        "  With h",
+        "    ReDim .arr(1 To 2)",
+        "    Erase .arr",
+        "    t = UBound(.arr)",
+        "    Dim e2 As Boolean: e2 = (Err.Number = 9)",
+        "    Err.Clear",
+        "  End With",
+        "  On Error GoTo 0",
+        "  Dim col As New Collection",
+        "  col.Add 10, \"ok\"",
+        "  Debug.Print TakeIface(impl) & \"|\" & e1 & \",\" & e2 & \"|\" & OptEmpty() & \"|\" & ContainsKey(col, \"ok\") & \",\" & ContainsKey(col, \"no\")",
+        "End Sub",
+    ], "\n")
+    let mods = [
+        ModuleSource { label: "ITag.cls", kind: .Class, bytes: std.bytes.of_str(iface_src) },
+        ModuleSource { label: "TagImpl.cls", kind: .Class, bytes: std.bytes.of_str(impl_src) },
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main_src) },
+    ]
+    let .Ok(vp) = compile_project(mods, Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    let out = match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => output,
+        .Failed { diagnostics, .. } => diagnostics[0].code.clone(),
+    }
+    assert out == "impl-ok|True,True|True|True,False\n"
+}
+
+test "b23: line continuation before chained .Member outside With, qualified AddressOf, AppleScriptTask, and geometric ident" {
+    let mod1 = "Option Explicit\nPublic Sub Hook()\nEnd Sub\n"
+    let main_src = std.text.join([
+        "Option Explicit",
+        "Private Sub ■Test()",
+        "  Debug.Print \"box-ok\"",
+        "End Sub",
+        "Sub Main()",
+        "  Dim col As New Collection",
+        "  col _",
+        "    .Add \"v\"",
+        "  Call ■Test",
+        "  If False Then",
+        "    Dim p",
+        "    p = AddressOf Mod1.Hook",
+        "    Dim s As String",
+        "    s = AppleScriptTask(\"a.scpt\", \"h\", \"\")",
+        "  End If",
+        "End Sub",
+    ], "\n")
+    let mods = [
+        ModuleSource { label: "Mod1.bas", kind: .Standard, bytes: std.bytes.of_str(mod1) },
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main_src) },
+    ]
+    let .Ok(vp) = compile_project(mods, Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    let out = match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => output,
+        .Failed { diagnostics, .. } => diagnostics[0].code.clone(),
+    }
+    assert out == "box-ok\n"
+    assert b23_run("Sub Main()\n  On Error Resume Next\n  Dim s\n  s = AppleScriptTask(\"a.scpt\", \"h\", \"\")\nEnd Sub\n") == "VB4001"
+}
+
+test "b23: bare UserForm Caption and Document Connections compile with type libraries" {
+    let tl = TypeLibrary {
+        name: "Excel",
+        types: ["Workbook", "Worksheet"],
+        globals: [TypeLibGlobal { name: "Application", type_name: "Application" }],
+        enums: [],
+    }
+    let profile = Profile { type_libraries: [tl], ..Profile.default() }
+    let form_src = "Option Explicit\nPrivate Sub UserForm_Initialize()\n  Caption = \"Hello\"\n  Hide\nEnd Sub\n"
+    let doc_src = "Option Explicit\nPublic Sub RefreshAll()\n  Dim c\n  Set c = Connections\nEnd Sub\n"
+    let mods = [
+        ModuleSource { label: "frmDiag", kind: .Class, bytes: std.bytes.of_str(form_src), is_form: true },
+        ModuleSource { label: "ThisWorkbook", kind: .Class, bytes: std.bytes.of_str(doc_src), is_document: true },
+    ]
+    let res = compile_project(mods, profile, Limits.default())
+    assert res.is_ok()
+}
+
+test "b23: interface downcast, TypeLib-shadowed Implements, cross-enum member names, obj.[range], and AscB/ChrB$" {
+    let tl = TypeLibrary {
+        name: "MSXML2",
+        types: ["IXMLDOMNode", "IXMLDOMProcessingInstruction"],
+        globals: [TypeLibGlobal { name: "Sheets", type_name: "Sheets" }],
+        enums: [],
+    }
+    let profile = Profile { type_libraries: [tl], ..Profile.default() }
+    let iface = "Option Explicit\nPublic Function Kind() As String\nEnd Function\n"
+    let impl_cls = "Option Explicit\nImplements IXMLDOMNode\nPrivate Function IXMLDOMNode_Kind() As String\n  IXMLDOMNode_Kind = \"pi\"\nEnd Function\n"
+    let main_src = std.text.join([
+        "Option Explicit",
+        "Public Enum E1",
+        "  PaletteColor = 1",
+        "End Enum",
+        "Private Enum E2",
+        "  PaletteColor = 3",
+        "End Enum",
+        "Private Function GetNode(x As IXMLDOMNode) As IXMLDOMNode",
+        "  Set GetNode = x",
+        "End Function",
+        "Sub Main()",
+        "  Dim pi As New IXMLDOMProcessingInstruction",
+        "  Dim n As IXMLDOMNode",
+        "  Set n = GetNode(pi)",
+        "  Dim back As IXMLDOMProcessingInstruction",
+        "  Set back = n",
+        "  If False Then",
+        "    Dim r",
+        "    Set r = Sheets(1).[A:A]",
+        "  End If",
+        "  Debug.Print E1.PaletteColor & \",\" & E2.PaletteColor & \"|\" & AscB(\"A\") & \",\" & AscB(ChrB$(66))",
+        "End Sub",
+    ], "\n")
+    let mods = [
+        ModuleSource { label: "IXMLDOMNode.cls", kind: .Class, bytes: std.bytes.of_str(iface) },
+        ModuleSource { label: "IXMLDOMProcessingInstruction.cls", kind: .Class, bytes: std.bytes.of_str(impl_cls) },
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main_src) },
+    ]
+    let .Ok(vp) = compile_project(mods, profile, Limits.default()) else {
+        assert false
+        return
+    }
+    let out = match run_main(vp, Limits.default()) {
+        .Completed { output, .. } => output,
+        .Failed { diagnostics, .. } => diagnostics[0].code.clone(),
+    }
+    assert out == "1,3|65,66\n"
+    let midb_src = "Option Explicit\nSub Main()\n  Dim s As String: s = \"abcd\"\n  MidB(s, 3, 2) = \"Z\"\n  Debug.Print s\nEnd Sub\n"
+    assert b23_run(midb_src) == "aZcd\n"
+    assert b23_run("Sub Main()\n  On Error Resume Next\n  SavePicture Nothing, \"a.bmp\"\nEnd Sub\n") == "VB4001"
+}

@@ -582,6 +582,72 @@ fn Compiler.bind_erase(mut c: Compiler, name: str, span: Span) {
     }
 }
 
+fn Compiler.bind_erase_member(mut c: Compiler, m: Module, item_name: str, target_expr: u32, span: Span) {
+    if c.udt_chain(m, target_expr) is .Some(chain) && chain.trailing.is_empty() {
+        if !chain.leaf_is_array {
+            c.invalid("VB2109", "'$item_name' is not an array field", span)
+            return
+        }
+        let .Some(root) = c.udt_chain_root(m, UdtChain {
+            root_var: chain.root_var,
+            root_name: chain.root_name,
+            root_elem_args: chain.root_elem_args,
+            path: [],
+            leaf_ty: chain.leaf_ty,
+            leaf_udt_id: chain.leaf_udt_id,
+            leaf_is_array: true,
+            trailing: [],
+            leaf_fixed: 0u32,
+        }, span) else { return }
+        let arg_start = c.emit_udt_path_args(chain.path.view_of())
+        let depth = chain.path.len().to_u8()
+        let tmp = c.temp(.Var)
+        c.emit(.LoadUdtPath { dst: tmp, root, arg_start, depth, ty: .Variant })
+        c.emit(.EraseArray { array: ArrayId { scope: .Local, index: tmp } })
+        c.emit(.StoreUdtPath { root, arg_start, depth, src: tmp, ty: .Variant })
+        return
+    }
+    let .Member { object, name, args } = m.exprs[target_expr.to_u64()].kind else {
+        c.invalid("VB2109", "invalid Erase target", span)
+        return
+    }
+    if !args.is_empty() {
+        c.invalid("VB2109", "invalid Erase target", span)
+        return
+    }
+    match c.owner_of(m, whole(object)) {
+        .Module { module } => {
+            let .Some(Symbol { kind: .Var { var }, .. }) = c.module_symbol(module, name) else {
+                c.report_unknown(name, false, span)
+                return
+            }
+            if c.check_holds_array(var, name, span) {
+                c.emit_on(var, .EraseArray { array: SOME_ARRAY })
+            }
+        },
+        .Object { class } if class != NO_CLASS => {
+            let sym = if class == c.class { c.find_symbol(ascii_lower(name)) } else { c.class_symbol(class, name) }
+            let .Some(Symbol { kind: .Var { var }, .. }) = sym else {
+                c.report_unknown(name, false, span)
+                return
+            }
+            if !c.check_holds_array(var, name, span) {
+                return
+            }
+            let .Field { field } = var.place else {
+                c.invalid("VB2109", "invalid Erase field", span)
+                return
+            }
+            let .Some(owner) = c.bind_receiver(m, whole(object)) else { return }
+            let tmp = c.temp(.Var)
+            c.emit(.LoadField { dst: tmp, obj: owner.reg, class, field, ty: .Variant })
+            c.emit(.EraseArray { array: ArrayId { scope: .Local, index: tmp } })
+            c.emit(.StoreField { obj: owner.reg, class, field, src: tmp, ty: .Variant })
+        },
+        _ => c.invalid("VB2109", "'$item_name' cannot be erased here", span),
+    }
+}
+
 /// Assignment of a value to a whole array.
 fn Compiler.bind_let_array(mut c: Compiler, m: Module, dst: Variable, value: u32, span: Span) {
     if dst.array is .Fixed { .. } {

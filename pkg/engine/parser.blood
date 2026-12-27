@@ -77,6 +77,8 @@ struct Parser {
     in_property_put: bool,
     /// At the statements of a script outside of its procedures.
     in_script_body: bool,
+    /// Nesting depth of enclosing `With` blocks.
+    with_depth: u32 = 0u32,
     classes: Vec<ScriptClass>,
 }
 
@@ -772,6 +774,10 @@ fn Parser.parse_word_operand(mut p: Parser) -> Option<u32> {
         }
         p.advance()
         let .Some(proc_name) = p.parse_name("a procedure name") else { return .None }
+        if p.eat(.Dot) {
+            let .Some(member) = p.parse_name("a procedure name") else { return .None }
+            proc_name = "$proc_name.$member"
+        }
         return p.add_expr(.AddressOf { name: move proc_name }, p.span_from(start), 0u32)
     }
     if word == "string" && p.kind_at(1) != .LParen {
@@ -859,30 +865,41 @@ fn Parser.parse_members(mut p: Parser, base: u32, start: Span, in_statement: boo
         let args: Vec<u32> = []
         let step_had_args = false
         if kind == .Dot {
-            // In `.Add .Size` the second dot starts an argument; after `(args)` (including
-            // across a line continuation `ws.Cells(r, c) _\n .Resize(n, m)`) it chains.
-            if in_statement && object != base && p.toks[p.pos].has_leading_space && !prev_had_args {
+            // Inside a `With` block, `.Add .Size` starts an argument with the second dot;
+            // outside `With`, or after `(args)` (e.g. `ws.Cells(r, c) _\n .Resize(n, m)`), it chains.
+            if in_statement && object != base && p.toks[p.pos].has_leading_space && !prev_had_args && p.with_depth > 0u32 {
                 break
             }
-            if p.kind_at(1) != .Ident {
+            if p.kind_at(1) == .Bracket {
                 p.advance()
-                p.expected("a member name")
-                return .None
-            }
-            let next_lex = p.toks[p.index_at(1)].lexeme
-            if is_ident_type_suffix_end(next_lex) && !next_lex.ends_with("$") {
+                let raw = p.toks[p.pos].lexeme.clone()
+                let bspan = p.span()
                 p.advance()
-                p.expected("a member name")
-                return .None
+                let .Some(arg_id) = p.add_expr(.StrLit { val: move raw }, bspan, 0u32) else { return .None }
+                name = "Evaluate"
+                args.push(arg_id)
+                step_had_args = true
+            } else {
+                if p.kind_at(1) != .Ident {
+                    p.advance()
+                    p.expected("a member name")
+                    return .None
+                }
+                let next_lex = p.toks[p.index_at(1)].lexeme
+                if is_ident_type_suffix_end(next_lex) && !next_lex.ends_with("$") {
+                    p.advance()
+                    p.expected("a member name")
+                    return .None
+                }
+                p.advance()
+                name = p.toks[p.pos].lexeme.clone()
+                let has_args = if in_statement { p.is_target_index(p.pos + 1) } else { p.kind_at(1) == .LParen }
+                p.advance()
+                if has_args && !p.parse_paren_args(mut args) {
+                    return .None
+                }
+                step_had_args = has_args
             }
-            p.advance()
-            name = p.toks[p.pos].lexeme.clone()
-            let has_args = if in_statement { p.is_target_index(p.pos + 1) } else { p.kind_at(1) == .LParen }
-            p.advance()
-            if has_args && !p.parse_paren_args(mut args) {
-                return .None
-            }
-            step_had_args = has_args
         } else if p.at_bang() && (!p.toks[p.pos].has_leading_space || p.module.exprs[object.to_u64()].kind is .WithTarget) {
             p.advance()
             let key = p.toks[p.pos].lexeme.clone()
@@ -1222,16 +1239,16 @@ fn Parser.parse_stmt_inner(mut p: Parser, inline: bool) -> Option<u32> {
         if word == "err" && p.kind_at(1) == .Dot {
             return p.parse_err_stmt(false)
         }
-        if !p.profile.is_script() && (word == "mid" || word == "mid$") && p.kind_after_index() is .Some(.Eq) {
-            return p.parse_mid_assign()
+        if !p.profile.is_script() && (word == "mid" || word == "mid$" || word == "midb" || word == "midb$") && p.kind_after_index() is .Some(.Eq) {
+            return p.parse_mid_assign(word == "midb" || word == "midb$")
         }
         if !p.profile.is_script() && word == "vba" && p.kind_at(1) == .Dot {
             let next_idx = p.index_at(2)
             let next_word = ascii_lower(p.toks[next_idx].lexeme)
-            if (next_word == "mid" || next_word == "mid$") && p.kind_after_parens(p.index_at(3)) is .Some(.Eq) {
+            if (next_word == "mid" || next_word == "mid$" || next_word == "midb" || next_word == "midb$") && p.kind_after_parens(p.index_at(3)) is .Some(.Eq) {
                 p.advance()
                 p.advance()
-                return p.parse_mid_assign()
+                return p.parse_mid_assign(next_word == "midb" || next_word == "midb$")
             }
         }
         return p.parse_name_stmt()
@@ -1386,6 +1403,7 @@ fn Parser.parse_goto(mut p: Parser) -> Option<u32> {
 fn Parser.parse_on_error(mut p: Parser) -> Option<u32> {
     let start = p.span()
     p.advance()
+    let _ = p.eat_word("local")
     if !p.eat_word("error") {
         p.unsupported("VB2911", "'On' with a computed target is not supported yet", start)
         return .None
@@ -1620,18 +1638,47 @@ fn Parser.parse_erase(mut p: Parser) -> Option<u32> {
     let start = p.span()
     p.advance()
     let names: Vec<str> = []
+    let targets: Vec<Option<u32>> = []
     loop {
-        let .Some(name) = p.parse_name("an array name") else { return .None }
+        let item_span = p.span()
+        let name: str = ""
+        let target: Option<u32> = .None
+        if p.kind() == .Dot || (p.kind() == .Ident && p.kind_at(1) == .Dot) {
+            let base: Option<u32> = if p.kind() == .Dot {
+                p.module.uses_objects = true
+                p.add_expr(.WithTarget, item_span, 0u32)
+            } else if p.eat_word("me") {
+                p.module.uses_objects = true
+                p.add_expr(.Me, item_span, 0u32)
+            } else {
+                let .Some(root_name) = p.parse_name("an array name") else { return .None }
+                p.add_expr(.Name { name: move root_name }, item_span, 0u32)
+            }
+            let .Some(cur) = base else { return .None }
+            let member_name = ""
+            while p.eat(.Dot) {
+                let .Some(seg) = p.parse_name("a member name") else { return .None }
+                member_name = seg.clone()
+                let .Some(next) = p.add_expr(.Member { object: cur, name: move seg, args: [] }, p.span_from(item_span), p.height_of(cur) + 1u32) else { return .None }
+                cur = next
+            }
+            name = move member_name
+            target = .Some(cur)
+        } else {
+            let .Some(plain_name) = p.parse_name("an array name") else { return .None }
+            name = move plain_name
+        }
         if p.eat(.LParen) && !p.eat(.RParen) {
             p.expected("')'")
             return .None
         }
         names.push(move name)
+        targets.push(target)
         if !p.eat(.Comma) {
             break
         }
     }
-    p.add_stmt(.Erase { names: move names }, start)
+    p.add_stmt(.Erase { names: move names, targets: move targets }, start)
 }
 
 /// Parses an optional `While cond` or `Until cond`.
@@ -1776,8 +1823,8 @@ fn Parser.kind_after_parens(p: Parser, at: u64) -> Option<TokenKind> {
     .None
 }
 
-/// Parses `Mid(target, start[, length]) = value` or `Mid$(target, start[, length]) = value`.
-fn Parser.parse_mid_assign(mut p: Parser) -> Option<u32> {
+/// Parses `Mid(target, start[, length]) = value` or `MidB(target, start[, length]) = value`.
+fn Parser.parse_mid_assign(mut p: Parser, is_bytes: bool) -> Option<u32> {
     let start = p.span()
     p.advance()
     let args: Vec<u32> = []
@@ -1794,7 +1841,7 @@ fn Parser.parse_mid_assign(mut p: Parser) -> Option<u32> {
         return .None
     }
     let length: Option<u32> = if args.len() == 3 { .Some(args[2]) } else { .None }
-    p.add_stmt(.MidAssign { target: args[0], start: args[1], length, value }, start)
+    p.add_stmt(.MidAssign { target: args[0], start: args[1], length, value, is_bytes }, start)
 }
 
 /// Parses `name(index) = expr`.
@@ -2174,7 +2221,10 @@ fn Parser.parse_name_stmt(mut p: Parser) -> Option<u32> {
             return p.parse_target_stmt()
         }
     }
-    if (p.kind_at(1) == .Dot || p.kind_at(1) == .TypeSuffix) && !p.toks[p.index_at(1)].has_leading_space {
+    if p.kind_at(1) == .Dot && (!p.toks[p.index_at(1)].has_leading_space || p.with_depth == 0u32) {
+        return p.parse_target_stmt()
+    }
+    if p.kind_at(1) == .TypeSuffix && !p.toks[p.index_at(1)].has_leading_space {
         return p.parse_target_stmt()
     }
     let .Some(name) = p.parse_stmt_name("a name") else { return .None }
@@ -2285,7 +2335,9 @@ fn Parser.parse_with(mut p: Parser) -> Option<u32> {
     p.module.uses_objects = true
     let object = p.header_expr()
     p.finish_stmt()
+    p.with_depth = p.with_depth + 1u32
     let body = p.parse_block()
+    p.with_depth = p.with_depth - 1u32
     let end_line = p.span().line
     if !p.close_block(.EndWith, "'With' has no 'End With'", start) {
         return .None
@@ -2303,6 +2355,7 @@ fn Parser.parse_inline_with(mut p: Parser) -> Option<u32> {
     while p.kind() == .Colon {
         p.advance()
     }
+    p.with_depth = p.with_depth + 1u32
     loop {
         while p.kind() == .Colon {
             p.advance()
@@ -2320,6 +2373,7 @@ fn Parser.parse_inline_with(mut p: Parser) -> Option<u32> {
             p.finish_stmt()
         }
     }
+    p.with_depth = p.with_depth - 1u32
     let end_line = p.span().line
     if !p.close_block(.EndWith, "'With' has no 'End With'", start) {
         return .None

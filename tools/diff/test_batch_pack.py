@@ -233,6 +233,9 @@ EXPECTED_CASES = {
     "strings.dollar-aliases-and-lenb",
     "arrays.assign-from-variant-and-split",
     "errors.err-description-fn",
+    "errors.error-zero-arg-and-erl",
+    "strings.byte-string-functions",
+    "classes.implements-byref-and-member-erase",
 }
 
 
