@@ -1,0 +1,119 @@
+/// Unit tests for the WASM v6 Binary TLV codec and hosted config JSON parser.
+namespace vb_wasm
+
+test "tlv: decode_host_reply round-trips every HostValue variant and HostError" {
+    let sid = 0x1122334455667788u64
+    let h = engine.HostHandle { session_id: sid, object_id: 42u32, generation: 7u32 }
+
+    // Build a reply containing an Array with all scalar/object/sentinel variants.
+    let vals: Vec<engine.HostValue> = [
+        .Empty,
+        .Null,
+        .Bool(false),
+        .Bool(true),
+        .Byte(255u8),
+        .Integer(-12345i16),
+        .Long(-123456789i32),
+        .Currency(12345678901234i64),
+        .Date(45293.5),
+        .Double(-3.25),
+        .Str("hello\0血🩸"),
+        .Obj(h),
+        .Array([.Long(1i32), .Missing]),
+        .Nothing,
+        .Missing,
+    ]
+    let buf: Vec<u8> = []
+    put_u8(mut buf, TLV_VERSION)
+    put_u8(mut buf, TLV_REPLY_OK)
+    put_host_value(mut buf, .Array(move vals), 0u32)
+
+    let .Ok(.Ok(.Array(items))) = decode_host_reply(buf.view_of(), sid, 1_048_576) else {
+        assert false
+        return
+    }
+    assert items.len() == 15
+    assert items[0] == .Empty
+    assert items[1] == .Null
+    assert items[2] == .Bool(false)
+    assert items[3] == .Bool(true)
+    assert items[4] == .Byte(255u8)
+    assert items[5] == .Integer(-12345i16)
+    assert items[6] == .Long(-123456789i32)
+    assert items[7] == .Currency(12345678901234i64)
+    assert items[8] == .Date(45293.5)
+    assert items[9] == .Double(-3.25)
+    assert items[10] == .Str("hello\0血🩸")
+    assert items[11] == .Obj(h)
+    assert items[12] == .Array([.Long(1i32), .Missing])
+    assert items[13] == .Nothing
+    assert items[14] == .Missing
+
+    // VbaError reply round-trip.
+    let ebuf: Vec<u8> = []
+    put_u8(mut ebuf, TLV_VERSION)
+    put_u8(mut ebuf, TLV_REPLY_ERR)
+    put_u8(mut ebuf, TLV_ERR_VBA)
+    put_i32_le(mut ebuf, 4608i32)
+    put_str(mut ebuf, "Value out of range")
+    let .Ok(.Err(.VbaError { number, message })) = decode_host_reply(ebuf.view_of(), sid, 1_048_576) else {
+        assert false
+        return
+    }
+    assert number == 4608i32
+    assert message == "Value out of range"
+}
+
+test "tlv: decode_host_reply rejects foreign session_id and returns earlier handles for release" {
+    let good = engine.HostHandle { session_id: 99u64, object_id: 1u32, generation: 1u32 }
+    let bad = engine.HostHandle { session_id: 100u64, object_id: 2u32, generation: 1u32 }
+    let buf: Vec<u8> = []
+    put_u8(mut buf, TLV_VERSION)
+    put_u8(mut buf, TLV_REPLY_OK)
+    put_host_value(mut buf, .Array([.Obj(good), .Obj(bad)]), 0u32)
+
+    let .Err((msg, seen)) = decode_host_reply(buf.view_of(), 99u64, 1_048_576) else {
+        assert false
+        return
+    }
+    assert msg.contains("another session")
+    assert seen.len() == 1
+    assert seen[0] == good
+}
+
+test "tlv: decode_host_reply rejects bad bool, depth overflow, truncation, and trailing bytes" {
+    // Bad bool byte 2.
+    let bad_bool: [u8; 4] = [TLV_VERSION, TLV_REPLY_OK, TLV_VAL_BOOL, 2u8]
+    assert decode_host_reply(bad_bool, 1u64, 1024) is .Err(_)
+
+    // Trailing byte after Empty.
+    let trailing: [u8; 4] = [TLV_VERSION, TLV_REPLY_OK, TLV_VAL_EMPTY, 0u8]
+    assert decode_host_reply(trailing, 1u64, 1024) is .Err(_)
+
+    // Depth > TLV_MAX_DEPTH (17 nested arrays).
+    let deep: Vec<u8> = [TLV_VERSION, TLV_REPLY_OK]
+    for _: u32 in 0u32..17u32 {
+        put_u8(mut deep, TLV_VAL_ARRAY)
+        put_u32_le(mut deep, 1u32)
+    }
+    put_u8(mut deep, TLV_VAL_EMPTY)
+    assert decode_host_reply(deep.view_of(), 1u64, 1024) is .Err(_)
+}
+
+test "config: parse_hosted_config parses typelibs, BigInt session_id, roots, doc_handles, limits" {
+    let raw = "{\"typelibs\":1,\"session_id\":\"9007199254740993\",\"roots\":[\"ActiveDocument\",\"ThisDocument\",\"VBA\"],\"doc_handles\":{\"ThisDocument\":{\"session_id\":\"9007199254740993\",\"object_id\":1,\"generation\":2}},\"limits\":{\"instructions\":500000,\"max_host_requests\":25000}}"
+    let bytes = std.bytes.of_str(raw)
+    let .Ok(cfg) = parse_hosted_config(bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert cfg.typelibs == TYPELIB_WORD
+    assert cfg.session_id == 9_007_199_254_740_993u64
+    assert cfg.roots.len() == 3
+    assert cfg.doc_handles.len() == 1
+    assert cfg.doc_handles[0].0 == "ThisDocument"
+    assert cfg.doc_handles[0].1.object_id == 1u32
+    assert cfg.doc_handles[0].1.generation == 2u32
+    assert cfg.limits.max_instructions == 500_000
+    assert cfg.limits.max_host_requests == 25_000
+}

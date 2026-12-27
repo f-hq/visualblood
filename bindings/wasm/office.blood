@@ -1,0 +1,847 @@
+/// Unified Office container inspection (`vb_wasm_inspect_office`), JSON serialization,
+/// and bounded JSON configuration parsing for hosted WASM sessions.
+namespace vb_wasm
+
+pub const TYPELIB_NONE: u32 = 0u32
+pub const TYPELIB_WORD: u32 = 1u32
+pub const TYPELIB_EXCEL: u32 = 2u32
+pub const TYPELIB_ALL_MASK: u32 = 3u32
+
+priv const MAX_JSON_DEPTH: u32 = 16u32
+priv const MAX_CONFIG_ROOTS: u64 = 1_024
+priv const MAX_CONFIG_DOC_HANDLES: u64 = 1_024
+
+/// Replaces control and bidi characters with `?` for safe diagnostics and notes.
+priv fn sanitize_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.chars() {
+        if c < 0x20u32 || c == 0x7Fu32 || (c >= 0x80u32 && c <= 0x9Fu32) ||
+            (c >= 0x202Au32 && c <= 0x202Eu32) || (c >= 0x2066u32 && c <= 0x2069u32) {
+            out.push_byte(0x3Fu8)
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Appends a JSON-escaped quoted string to `out`.
+pub fn push_json_str(mut out: str, text: str) {
+    out.push("\"")
+    for c in text.chars() {
+        match c {
+            0x22u32 => out.push("\\\""),
+            0x5Cu32 => out.push("\\\\"),
+            0x08u32 => out.push("\\b"),
+            0x0Cu32 => out.push("\\f"),
+            0x0Au32 => out.push("\\n"),
+            0x0Du32 => out.push("\\r"),
+            0x09u32 => out.push("\\t"),
+            _ if c < 0x20u32 => {
+                out.push("\\u00")
+                let hi = ((c >> 4) & 0xFu32).to_u8()
+                let lo = (c & 0xFu32).to_u8()
+                let buf = std.bytes.Bytes.with_capacity(2)
+                buf.push_byte(if hi < 10u8 { 0x30u8 + hi } else { 0x57u8 + hi })
+                buf.push_byte(if lo < 10u8 { 0x30u8 + lo } else { 0x57u8 + lo })
+                out.push(buf.into_str_lossy())
+            },
+            _ => {
+                let buf = std.bytes.Bytes.with_capacity(4)
+                let _ = buf.push_scalar(c)
+                out.push(buf.into_str_lossy())
+            },
+        }
+    }
+    out.push("\"")
+}
+
+priv fn cap_kind_name(kind: engine.CapabilityKind) -> str {
+    match kind {
+        .Clock => "Clock",
+        .Dialogs => "Dialogs",
+        .FileSystem => "FileSystem",
+        .Process => "Process",
+        .Environment => "Environment",
+        .Settings => "Settings",
+        .ComActivation => "ComActivation",
+        .NativeCode => "NativeCode",
+    }
+}
+
+/// Serializes `ProgramInfo` to JSON, including `arity` and `is_function` on every macro entry.
+pub fn program_info_json(info: engine.ProgramInfo) -> str {
+    let out = "{\"capabilities\":["
+    for i: u64 in 0u64..info.capabilities.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let cap = info.capabilities[i]
+        out.push("{\"kind\":")
+        push_json_str(mut out, cap_kind_name(cap.kind))
+        out.push(",\"module\":")
+        push_json_str(mut out, cap.module)
+        out.push(",\"line\":${cap.line},\"detail\":")
+        push_json_str(mut out, cap.detail)
+        out.push("}")
+    }
+    out.push("],\"handlers\":[")
+    for i: u64 in 0u64..info.handlers.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let h = info.handlers[i]
+        out.push("{\"module\":")
+        push_json_str(mut out, h.module)
+        out.push(",\"source\":")
+        push_json_str(mut out, h.source)
+        out.push(",\"event\":")
+        push_json_str(mut out, h.event)
+        out.push(",\"proc_name\":")
+        push_json_str(mut out, h.proc_name)
+        out.push("}")
+    }
+    out.push("],\"macros\":[")
+    for i: u64 in 0u64..info.macros.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let m = info.macros[i]
+        out.push("{\"module\":")
+        push_json_str(mut out, m.module)
+        out.push(",\"name\":")
+        push_json_str(mut out, m.name)
+        out.push(",\"arity\":${m.arity},\"is_function\":${if m.is_function { "true" } else { "false" }}}")
+    }
+    out.push("]}")
+    move out
+}
+
+pub fn load_type_libraries(mask: u32) -> Vec<engine.TypeLibrary> {
+    let out: Vec<engine.TypeLibrary> = []
+    if (mask & TYPELIB_WORD) != 0u32 {
+        for lib in host.word_type_libraries() {
+            out.push(lib.clone())
+        }
+    }
+    if (mask & TYPELIB_EXCEL) != 0u32 {
+        for lib in host.excel_type_libraries() {
+            let found = false
+            for i: u64 in 0u64..out.len() {
+                if out[i].name == lib.name {
+                    found = true
+                    if lib.globals.len() > out[i].globals.len() {
+                        out[i] = lib.clone()
+                    }
+                }
+            }
+            if !found {
+                out.push(lib.clone())
+            }
+        }
+    }
+    move out
+}
+
+priv fn has_office_code(text: str) -> bool {
+    for line in text.lines() {
+        let word = engine.ascii_lower(line.trim())
+        if !word.is_empty() && !word.starts_with("attribute ") && !word.starts_with("option ") && !word.starts_with("'") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ensure_form_attributes(name: str, text: str) -> str {
+    let has_vb_name = false
+    let has_predeclared = false
+    for line in text.lines() {
+        let lower = engine.ascii_lower(line.trim())
+        if lower.starts_with("attribute vb_name") {
+            let rest = lower[17..lower.len()].trim()
+            if rest.starts_with("=") {
+                has_vb_name = true
+            }
+        } else if lower.starts_with("attribute vb_predeclaredid") {
+            let rest = lower[26..lower.len()].trim()
+            if rest.starts_with("=") {
+                has_predeclared = true
+            }
+        }
+    }
+    if has_vb_name && has_predeclared {
+        return text.clone()
+    }
+    let prefix = ""
+    if !has_vb_name {
+        prefix.push("Attribute VB_Name = \"${name}\"\r\n")
+    }
+    if !has_predeclared {
+        prefix.push("Attribute VB_PredeclaredId = True\r\n")
+    }
+    prefix.push(text)
+    move prefix
+}
+
+priv fn host_type_for_office_module(text: str, name: str, is_form: bool, is_document: bool) -> str {
+    if is_form {
+        return "MSForms.UserForm"
+    }
+    if !is_document {
+        return ""
+    }
+    for line in text.lines() {
+        let lower = engine.ascii_lower(line.trim())
+        if lower.starts_with("attribute vb_base") {
+            let rest = lower[17..lower.len()].trim()
+            if rest.starts_with("=") {
+                if rest.contains("00020906") || rest.contains("1normal") || rest.contains("word.document") {
+                    return "Word.Document"
+                }
+                if rest.contains("00020819") || rest.contains("excel.workbook") {
+                    return "Excel.Workbook"
+                }
+                if rest.contains("00020820") || rest.contains("excel.worksheet") {
+                    return "Excel.Worksheet"
+                }
+                if rest.contains("00020821") || rest.contains("excel.chart") {
+                    return "Excel.Chart"
+                }
+                if rest.contains("00020812") || rest.contains("msforms") {
+                    return "MSForms.UserForm"
+                }
+            }
+        }
+    }
+    if engine.ascii_eq_ignore_case(name, "ThisDocument") {
+        return "Word.Document"
+    }
+    if engine.ascii_eq_ignore_case(name, "ThisWorkbook") {
+        return "Excel.Workbook"
+    }
+    "Excel.Worksheet"
+}
+
+priv fn ovba_status_of(e: ovba.OvbaError) -> u32 {
+    match e {
+        .InputTooLarge { .. } | .ExpandedTooLarge { .. } | .SourceTooLarge { .. } |
+            .TooManyReferences { .. } | .TooManyModules { .. } => STATUS_POLICY,
+        .Cfb { error: .TooManyEntries { .. } } => STATUS_POLICY,
+        .Package { error: .Zip { error: .TooManyEntries { .. } | .ArchiveTooLarge { .. } |
+            .EntryTooLarge { .. } | .AggregateTooLarge { .. } | .InflatedTooLarge { .. } } } => STATUS_POLICY,
+        .ProtectedProject | .UnsupportedCodePage { .. } => STATUS_UNSUPPORTED,
+        .Cfb { error: .UnsupportedVersion { .. } } => STATUS_UNSUPPORTED,
+        .Package { error: .Zip { error: .Unsupported { .. } } } => STATUS_UNSUPPORTED,
+        _ => STATUS_INVALID,
+    }
+}
+
+priv fn module_kind_name(k: ovba.ModuleKind) -> str {
+    match k {
+        .Standard => "standard",
+        .Class => "class",
+        .Document => "document",
+        .Form => "form",
+        .Unlisted => "unlisted",
+    }
+}
+
+pub struct ExtractedOffice {
+    pub view_locked: bool,
+    pub code_page: u16,
+    pub project_name: str,
+    pub modules: Vec<engine.ModuleSource>,
+    pub raw_modules: Vec<OfficeModuleView>,
+    pub has_runnable: bool,
+    pub constants: Vec<engine.CondConst>,
+    pub references: Vec<str>,
+    pub notes: Vec<str>,
+}
+
+pub struct OfficeModuleView {
+    pub name: str,
+    pub kind_name: str,
+    pub host_type: str,
+    pub controls: Vec<str>,
+    pub source: Option<str>,
+}
+
+/// Extracts an Office container (`.docm`, `.dotm`, `.xlsm`, `.xlam`) or bare `vbaProject.bin`
+/// with `allow_view_locked = true`.
+pub fn extract_office_project(data: [u8]) -> Result<ExtractedOffice, Report> {
+    let is_compound = data.len >= 4 && data[0] == 0xD0 && data[1] == 0xCF && data[2] == 0x11 && data[3] == 0xE0
+    let limits = ovba.Limits {}
+    let options = ovba.ExtractOptions { allow_view_locked: true }
+    let project = try {
+        if is_compound {
+            ovba.extract_vba_project_with_options(data, limits, options)?
+        } else {
+            ovba.extract_office_file_with_options(data, limits, options)?
+        }
+    } catch {
+        e => return .Err(refuse(ovba_status_of(e), "$e")),
+    }
+    let modules: Vec<engine.ModuleSource> = []
+    let raw_modules: Vec<OfficeModuleView> = []
+    let has_runnable = false
+    for m in project.modules {
+        let is_standard = m.kind == .Standard
+        let is_class = m.kind == .Class
+        let is_document = m.kind == .Document
+        let is_form = m.kind == .Form
+        let controls: Vec<str> = []
+        if is_form || is_document {
+            for fc in m.controls {
+                controls.push(fc.name.clone())
+            }
+        }
+        let host_type = match m.text {
+            .Some(raw_text) => host_type_for_office_module(raw_text, m.name, is_form, is_document),
+            .None => if is_form { "MSForms.UserForm" } else { "" },
+        }
+        raw_modules.push(OfficeModuleView {
+            name: m.name.clone(),
+            kind_name: module_kind_name(m.kind),
+            host_type: host_type.clone(),
+            controls: controls.clone(),
+            source: if project.is_view_locked { .None } else { m.text.clone() },
+        })
+        if !is_standard && !is_class && !is_document && !is_form {
+            continue
+        }
+        let .Some(raw_text) = m.text else {
+            return .Err(refuse(STATUS_UNSUPPORTED, "source of '${sanitize_text(m.name)}' uses code page ${project.code_page}, which cannot be decoded yet"))
+        }
+        let is_empty_document = is_document && !has_office_code(raw_text)
+        let text = if is_form || is_document { ensure_form_attributes(m.name, raw_text) } else { raw_text.clone() }
+        has_runnable = has_runnable || is_standard || (is_document && !is_empty_document) || is_form
+        modules.push(engine.ModuleSource {
+            label: m.name.clone(),
+            kind: if is_class || is_form || is_document { .Class } else { .Standard },
+            bytes: std.bytes.of_str(text),
+            is_form,
+            is_document,
+            controls: move controls,
+            is_empty_document,
+            host_type: move host_type,
+        })
+    }
+    let constants: Vec<engine.CondConst> = []
+    for constant in project.constants {
+        constants.push(engine.CondConst { name: constant.name.clone(), value: constant.value })
+    }
+    let references: Vec<str> = []
+    for reference in project.references {
+        references.push(reference.clone())
+    }
+    let notes: Vec<str> = []
+    for d in project.diagnostics {
+        notes.push(sanitize_text("$d"))
+    }
+    .Ok(ExtractedOffice {
+        view_locked: project.is_view_locked,
+        code_page: project.code_page,
+        project_name: project.name.clone(),
+        modules: move modules,
+        raw_modules: move raw_modules,
+        has_runnable,
+        constants: move constants,
+        references: move references,
+        notes: move notes,
+    })
+}
+
+/// Builds the unified `vb_wasm_inspect_office` JSON report (`schema_version: 1`).
+/// Handles both unlocked and view-locked containers without executing any macro code;
+/// omits module `source` (`null`) whenever `view_locked` is true.
+pub fn inspect_office_unified(data: [u8], typelibs: u32) -> Report {
+    if (typelibs & TYPELIB_ALL_MASK) != typelibs {
+        return refuse(STATUS_INVALID, "unknown typelib flag $typelibs")
+    }
+    let ext = match extract_office_project(data) {
+        .Ok(e) => move e,
+        .Err(r) => return move r,
+    }
+    let info_opt: Option<engine.ProgramInfo> = .None
+    let compile_diags: Vec<str> = []
+    if ext.has_runnable {
+        let loaded = load_type_libraries(typelibs)
+        let merged = if !ext.references.is_empty() && !loaded.is_empty() {
+            host.merge_referenced_globals(loaded.view_of(), ext.references.view_of())
+        } else {
+            move loaded
+        }
+        let profile = engine.Profile {
+            type_libraries: move merged,
+            constants: ext.constants.clone(),
+            ..engine.Profile.default()
+        }
+        let limits = engine.Limits.default()
+        match engine.compile_project_for_host(ext.modules.view_of(), [], profile, limits) {
+            .Ok(vp) => {
+                info_opt = .Some(engine.program_info(vp))
+            },
+            .Err(diags) => {
+                for d in diags {
+                    compile_diags.push(sanitize_text(d.format()))
+                }
+            },
+        }
+    }
+
+    let out = "{\"schema_version\":1,\"view_locked\":${if ext.view_locked { "true" } else { "false" }},\"code_page\":${ext.code_page},\"project_name\":"
+    push_json_str(mut out, ext.project_name)
+    out.push(",\"references\":[")
+    for i: u64 in 0u64..ext.references.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, ext.references[i])
+    }
+    out.push("],\"modules\":[")
+    for i: u64 in 0u64..ext.raw_modules.len() {
+        if i > 0 { out.push(",") }
+        let m = ext.raw_modules[i]
+        out.push("{\"name\":")
+        push_json_str(mut out, m.name)
+        out.push(",\"kind\":")
+        push_json_str(mut out, m.kind_name)
+        out.push(",\"host_type\":")
+        if m.host_type.is_empty() {
+            out.push("null")
+        } else {
+            push_json_str(mut out, m.host_type)
+        }
+        out.push(",\"controls\":[")
+        for j: u64 in 0u64..m.controls.len() {
+            if j > 0 { out.push(",") }
+            push_json_str(mut out, m.controls[j])
+        }
+        out.push("],\"source\":")
+        match m.source {
+            .Some(src) => push_json_str(mut out, src),
+            .None => out.push("null"),
+        }
+        out.push("}")
+    }
+    out.push("],\"program_info\":")
+    match info_opt {
+        .Some(info) => out.push(program_info_json(info)),
+        .None => out.push("null"),
+    }
+    out.push(",\"compile_diagnostics\":[")
+    for i: u64 in 0u64..compile_diags.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, compile_diags[i])
+    }
+    out.push("],\"notes\":[")
+    for i: u64 in 0u64..ext.notes.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, ext.notes[i])
+    }
+    out.push("]}")
+    Report { status: STATUS_OK, output: move out }
+}
+
+// ---- Bounded JSON parser for hosted session config ----
+
+pub struct HostedConfig {
+    pub typelibs: u32 = 0u32,
+    pub session_id: u64 = 0u64,
+    pub roots: Vec<str> = [],
+    pub doc_handles: Vec<(str, engine.HostHandle)> = [],
+    pub limits: engine.Limits = engine.Limits.default(),
+}
+
+@derive(Copy)
+priv struct JsonCursor {
+    at: u64 = 0,
+}
+
+priv fn JsonCursor.skip_ws(mut c: JsonCursor, data: [u8]) {
+    while c.at < data.len {
+        let b = data[c.at]
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 {
+            c.at = c.at + 1
+        } else {
+            return
+        }
+    }
+}
+
+priv fn JsonCursor.peek(mut c: JsonCursor, data: [u8]) -> Option<u8> {
+    c.skip_ws(data)
+    if c.at < data.len { .Some(data[c.at]) } else { .None }
+}
+
+priv fn JsonCursor.expect(mut c: JsonCursor, data: [u8], want: u8) -> Result<(), str> {
+    c.skip_ws(data)
+    if c.at < data.len && data[c.at] == want {
+        c.at = c.at + 1
+        .Ok(())
+    } else {
+        .Err("unexpected JSON token in config")
+    }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        .Some((b - 0x30u8).to_u32())
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        .Some((b - 0x41u8 + 10u8).to_u32())
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        .Some((b - 0x61u8 + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn JsonCursor.read_hex4(mut c: JsonCursor, data: [u8]) -> Result<u32, str> {
+    if data.len - c.at < 4 {
+        return .Err("truncated \\u escape in config JSON")
+    }
+    let val = 0u32
+    for _: u64 in 0u64..4 {
+        let .Some(n) = hex_nibble(data[c.at]) else {
+            return .Err("invalid \\u escape in config JSON")
+        }
+        val = (val << 4) | n
+        c.at = c.at + 1
+    }
+    .Ok(val)
+}
+
+priv fn push_utf8_scalar(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push((0xC0u32 | (cp >> 6)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push((0xE0u32 | (cp >> 12)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18)).to_u8())
+        out.push((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn JsonCursor.read_string(mut c: JsonCursor, data: [u8]) -> Result<str, str> {
+    c.expect(data, 0x22u8)?
+    let out: Vec<u8> = Vec.with_capacity(32)
+    while c.at < data.len {
+        let b = data[c.at]
+        c.at = c.at + 1
+        if b == 0x22u8 {
+            return try {
+                .Ok(std.text.from_utf8(out)?)
+            } catch {
+                std.Malformed { .. } => .Err("config JSON string is not valid UTF-8"),
+            }
+        }
+        if b < 0x20u8 {
+            return .Err("unescaped control byte in config JSON string")
+        }
+        if b == 0x5Cu8 {
+            if c.at >= data.len {
+                return .Err("truncated escape in config JSON")
+            }
+            let esc = data[c.at]
+            c.at = c.at + 1
+            match esc {
+                0x22u8 => out.push(0x22u8),
+                0x5Cu8 => out.push(0x5Cu8),
+                0x2Fu8 => out.push(0x2Fu8),
+                0x62u8 => out.push(0x08u8),
+                0x66u8 => out.push(0x0Cu8),
+                0x6Eu8 => out.push(0x0Au8),
+                0x72u8 => out.push(0x0Du8),
+                0x74u8 => out.push(0x09u8),
+                0x75u8 => {
+                    let cp = c.read_hex4(data)?
+                    if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
+                        if data.len - c.at < 2 || data[c.at] != 0x5Cu8 || data[c.at + 1] != 0x75u8 {
+                            return .Err("unpaired surrogate in config JSON")
+                        }
+                        c.at = c.at + 2
+                        let lo = c.read_hex4(data)?
+                        if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                            return .Err("invalid low surrogate in config JSON")
+                        }
+                        let full = 0x10000u32 + ((cp - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                        push_utf8_scalar(mut out, full)
+                    } else if cp >= 0xDC00u32 && cp <= 0xDFFFu32 {
+                        return .Err("unpaired low surrogate in config JSON")
+                    } else {
+                        push_utf8_scalar(mut out, cp)
+                    }
+                },
+                _ => return .Err("unknown escape in config JSON"),
+            }
+        } else {
+            out.push(b)
+        }
+    }
+    .Err("unterminated string in config JSON")
+}
+
+priv fn JsonCursor.read_u64(mut c: JsonCursor, data: [u8]) -> Result<u64, str> {
+    c.skip_ws(data)
+    if c.at < data.len && data[c.at] == 0x22u8 {
+        // Also accept string-encoded u64 (for JS BigInt / >53-bit session_id).
+        let text = c.read_string(data)?
+        return try { .Ok(std.num.parse_u64(text)?) } catch { _ => .Err("invalid unsigned integer string in config JSON") }
+    }
+    let start = c.at
+    while c.at < data.len && data[c.at] >= 0x30u8 && data[c.at] <= 0x39u8 {
+        c.at = c.at + 1
+    }
+    if c.at == start {
+        return .Err("expected unsigned integer in config JSON")
+    }
+    let text = try { std.text.from_utf8_slice(data[start..c.at])?.clone() } catch {
+        std.Malformed { .. } => return .Err("invalid integer bytes"),
+    }
+    try { .Ok(std.num.parse_u64(text)?) } catch { _ => .Err("integer overflow in config JSON") }
+}
+
+priv fn JsonCursor.skip_value(mut c: JsonCursor, data: [u8], depth: u32) -> Result<(), str> {
+    if depth > MAX_JSON_DEPTH {
+        return .Err("config JSON nesting exceeds limit")
+    }
+    let .Some(b) = c.peek(data) else {
+        return .Err("unexpected end of config JSON")
+    }
+    match b {
+        0x22u8 => {
+            let _ = c.read_string(data)?
+            .Ok(())
+        },
+        0x7Bu8 => {
+            c.at = c.at + 1
+            if c.peek(data) == .Some(0x7Du8) {
+                c.at = c.at + 1
+                return .Ok(())
+            }
+            loop {
+                let _ = c.read_string(data)?
+                c.expect(data, 0x3Au8)?
+                c.skip_value(data, depth + 1u32)?
+                match c.peek(data) {
+                    .Some(0x2Cu8) => { c.at = c.at + 1 },
+                    .Some(0x7Du8) => { c.at = c.at + 1; return .Ok(()) },
+                    _ => return .Err("expected ',' or '}' in config JSON"),
+                }
+            }
+        },
+        0x5Bu8 => {
+            c.at = c.at + 1
+            if c.peek(data) == .Some(0x5Du8) {
+                c.at = c.at + 1
+                return .Ok(())
+            }
+            loop {
+                c.skip_value(data, depth + 1u32)?
+                match c.peek(data) {
+                    .Some(0x2Cu8) => { c.at = c.at + 1 },
+                    .Some(0x5Du8) => { c.at = c.at + 1; return .Ok(()) },
+                    _ => return .Err("expected ',' or ']' in config JSON"),
+                }
+            }
+        },
+        0x74u8 => {
+            if data.len - c.at >= 4 && data[c.at] == 0x74u8 && data[c.at + 1] == 0x72u8 && data[c.at + 2] == 0x75u8 && data[c.at + 3] == 0x65u8 {
+                c.at = c.at + 4
+                .Ok(())
+            } else {
+                .Err("invalid literal in config JSON")
+            }
+        },
+        0x66u8 => {
+            if data.len - c.at >= 5 && data[c.at] == 0x66u8 && data[c.at + 1] == 0x61u8 && data[c.at + 2] == 0x6Cu8 && data[c.at + 3] == 0x73u8 && data[c.at + 4] == 0x65u8 {
+                c.at = c.at + 5
+                .Ok(())
+            } else {
+                .Err("invalid literal in config JSON")
+            }
+        },
+        0x6Eu8 => {
+            if data.len - c.at >= 4 && data[c.at] == 0x6Eu8 && data[c.at + 1] == 0x75u8 && data[c.at + 2] == 0x6Cu8 && data[c.at + 3] == 0x6Cu8 {
+                c.at = c.at + 4
+                .Ok(())
+            } else {
+                .Err("invalid literal in config JSON")
+            }
+        },
+        _ => {
+            let start = c.at
+            if data[c.at] == 0x2Du8 { c.at = c.at + 1 }
+            while c.at < data.len {
+                let d = data[c.at]
+                if (d >= 0x30u8 && d <= 0x39u8) || d == 0x2Eu8 || d == 0x65u8 || d == 0x45u8 || d == 0x2Bu8 || d == 0x2Du8 {
+                    c.at = c.at + 1
+                } else {
+                    break
+                }
+            }
+            if c.at == start { .Err("invalid token in config JSON") } else { .Ok(()) }
+        },
+    }
+}
+
+priv fn JsonCursor.read_handle_obj(mut c: JsonCursor, data: [u8], default_sid: u64) -> Result<engine.HostHandle, str> {
+    c.expect(data, 0x7Bu8)?
+    let sid = default_sid
+    let oid = 0u32
+    let gen = 0u32
+    if c.peek(data) == .Some(0x7Du8) {
+        c.at = c.at + 1
+        return .Ok(engine.HostHandle { session_id: sid, object_id: oid, generation: gen })
+    }
+    loop {
+        let key = c.read_string(data)?
+        c.expect(data, 0x3Au8)?
+        match key {
+            "session_id" => sid = c.read_u64(data)?,
+            "object_id" => oid = c.read_u64(data)?.to_u32(),
+            "generation" => gen = c.read_u64(data)?.to_u32(),
+            _ => c.skip_value(data, 2u32)?,
+        }
+        match c.peek(data) {
+            .Some(0x2Cu8) => { c.at = c.at + 1 },
+            .Some(0x7Du8) => { c.at = c.at + 1; break },
+            _ => return .Err("expected ',' or '}' in handle object"),
+        }
+    }
+    .Ok(engine.HostHandle { session_id: sid, object_id: oid, generation: gen })
+}
+
+priv fn JsonCursor.read_limits_obj(mut c: JsonCursor, data: [u8]) -> Result<engine.Limits, str> {
+    c.expect(data, 0x7Bu8)?
+    let d = engine.Limits.default()
+    let source_bytes = d.max_source_bytes
+    let instructions = d.max_instructions
+    let output_bytes = d.max_output_bytes
+    let string_bytes = d.max_storage_bytes
+    let call_frames = d.max_call_frames
+    let max_host_requests = d.max_host_requests
+    if c.peek(data) == .Some(0x7Du8) {
+        c.at = c.at + 1
+        return .Ok(d)
+    }
+    loop {
+        let key = c.read_string(data)?
+        c.expect(data, 0x3Au8)?
+        let v = c.read_u64(data)?
+        match key {
+            "source_bytes" => if v > 0 { source_bytes = v },
+            "instructions" => if v > 0 { instructions = v },
+            "output_bytes" => if v > 0 { output_bytes = v },
+            "string_bytes" => if v > 0 { string_bytes = v },
+            "call_frames" => if v > 0 { call_frames = v.to_u32() },
+            "max_host_requests" => if v > 0 { max_host_requests = v },
+            _ => {},
+        }
+        match c.peek(data) {
+            .Some(0x2Cu8) => { c.at = c.at + 1 },
+            .Some(0x7Du8) => { c.at = c.at + 1; break },
+            _ => return .Err("expected ',' or '}' in limits object"),
+        }
+    }
+    .Ok(engine.Limits {
+        max_source_bytes: source_bytes,
+        max_instructions: instructions,
+        max_output_bytes: output_bytes,
+        max_storage_bytes: string_bytes,
+        max_call_frames: call_frames,
+        max_host_requests,
+        ..d
+    })
+}
+
+/// Parses `config_json` for `vb_wasm_session_open_office_hosted` and `vb_wasm_session_open_project_hosted`.
+pub fn parse_hosted_config(data: [u8]) -> Result<HostedConfig, str> {
+    if data.len == 0 {
+        return .Ok(HostedConfig {})
+    }
+    let c = JsonCursor {}
+    c.expect(data, 0x7Bu8)?
+    let cfg = HostedConfig {}
+    if c.peek(data) == .Some(0x7Du8) {
+        c.at = c.at + 1
+        c.skip_ws(data)
+        if c.at != data.len { return .Err("trailing bytes after config JSON") }
+        return .Ok(move cfg)
+    }
+    loop {
+        let key = c.read_string(data)?
+        c.expect(data, 0x3Au8)?
+        match key {
+            "typelibs" => {
+                let raw = c.read_u64(data)?.to_u32()
+                if (raw & TYPELIB_ALL_MASK) != raw {
+                    return .Err("unknown typelib flag $raw")
+                }
+                cfg.typelibs = raw
+            },
+            "session_id" => {
+                cfg.session_id = c.read_u64(data)?
+            },
+            "roots" => {
+                c.expect(data, 0x5Bu8)?
+                if c.peek(data) == .Some(0x5Du8) {
+                    c.at = c.at + 1
+                } else {
+                    loop {
+                        if cfg.roots.len() >= MAX_CONFIG_ROOTS {
+                            return .Err("too many roots in config JSON")
+                        }
+                        cfg.roots.push(c.read_string(data)?)
+                        match c.peek(data) {
+                            .Some(0x2Cu8) => { c.at = c.at + 1 },
+                            .Some(0x5Du8) => { c.at = c.at + 1; break },
+                            _ => return .Err("expected ',' or ']' in roots array"),
+                        }
+                    }
+                }
+            },
+            "doc_handles" => {
+                c.expect(data, 0x7Bu8)?
+                if c.peek(data) == .Some(0x7Du8) {
+                    c.at = c.at + 1
+                } else {
+                    loop {
+                        if cfg.doc_handles.len() >= MAX_CONFIG_DOC_HANDLES {
+                            return .Err("too many doc_handles in config JSON")
+                        }
+                        let root_name = c.read_string(data)?
+                        c.expect(data, 0x3Au8)?
+                        let h = c.read_handle_obj(data, cfg.session_id)?
+                        cfg.doc_handles.push((move root_name, h))
+                        match c.peek(data) {
+                            .Some(0x2Cu8) => { c.at = c.at + 1 },
+                            .Some(0x7Du8) => { c.at = c.at + 1; break },
+                            _ => return .Err("expected ',' or '}' in doc_handles object"),
+                        }
+                    }
+                }
+            },
+            "limits" => {
+                cfg.limits = c.read_limits_obj(data)?
+            },
+            _ => c.skip_value(data, 1u32)?,
+        }
+        match c.peek(data) {
+            .Some(0x2Cu8) => { c.at = c.at + 1 },
+            .Some(0x7Du8) => { c.at = c.at + 1; break },
+            _ => return .Err("expected ',' or '}' in config JSON"),
+        }
+    }
+    c.skip_ws(data)
+    if c.at != data.len {
+        return .Err("trailing bytes after config JSON")
+    }
+    .Ok(move cfg)
+}

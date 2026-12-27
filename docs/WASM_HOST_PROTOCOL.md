@@ -1,0 +1,182 @@
+# Visual Blood WASM v6 Protocol (`visualblood.wasm`)
+
+## TL;DR
+
+`visualblood.wasm` (interface version `6`, alpha) has **zero WebAssembly host imports** (`WebAssembly.Module.imports(module) == []`).
+It runs identically under `wasmi`/`wasmtime` on native CLI/desktop and native WebAssembly in browser Web Workers.
+Office container inspection (`vb_wasm_inspect_office`) and session configuration use JSON; hot host calls and lifecycle events use a bounded little-endian **Binary TLV v1** stepped coroutine ABI.
+
+## Exports
+
+All multi-byte integers are little-endian. Any call may grow linear memory; callers must re-read `memory.buffer` after every export call. A WebAssembly trap poisons the instance.
+
+### Memory & result slots
+- `vb_wasm_version() -> u32` — returns `6`.
+- `vb_alloc(len: u32) -> u32` — allocates at least `max(len, 1)` bytes in linear memory, or `0` on OOM.
+- `vb_free(ptr: u32, len: u32)` — frees a block from `vb_alloc` (`0` is a no-op).
+- `vb_wasm_out_ptr() -> u32`, `vb_wasm_out_len() -> u32` — output payload (UTF-8 text/JSON or raw binary TLV) of the last call.
+- `vb_wasm_diag_ptr() -> u32`, `vb_wasm_diag_len() -> u32` — UTF-8 diagnostic lines of the last call.
+
+### Status & step codes
+- `0` (`STATUS_OK`): success.
+- `3` (`STATUS_INVALID`): invalid input, syntax/binding error, damaged Office container, or invalid session state.
+- `4` (`STATUS_VBA_ERROR`): uncaught VBA runtime error (session remains usable).
+- `5` (`STATUS_POLICY` / `LIMIT`): policy denial (`VB4001`, `VB4002`), cancellation (`VB5004`), or resource limit (`VB5001`–`VB5006`). Session ends.
+- `6` (`STATUS_UNSUPPORTED`): unsupported feature (`VB29xx`, `VB4003`, unsupported code page).
+- `70` (`STATUS_INTERNAL`): internal defect or OOM.
+- `100` (`STEP_NEED_HOST`): returned only by `begin_call`, `begin_event`, and `step` when the VM paused for a host request. Read the TLV request from `out`, dispatch it, and call `vb_wasm_session_step`.
+
+### Unified Office inspection
+- `vb_wasm_inspect_office(data_ptr: u32, data_len: u32, typelib_flags: u32) -> u32`
+  - Accepts `.docm`, `.dotm`, `.xlsm`, `.xlam`, or bare `vbaProject.bin` bytes.
+  - `typelib_flags`: `0` = none, `1` = Word (`TYPELIB_WORD`), `2` = Excel (`TYPELIB_EXCEL`), `3` = Word | Excel.
+  - Uses `allow_view_locked = true` so both unlocked and view-locked containers return full `ProgramInfo` without opening a session or executing any macro code.
+  - On `STATUS_OK`, `out` holds UTF-8 JSON:
+
+```json
+{
+  "schema_version": 1,
+  "view_locked": false,
+  "code_page": 1252,
+  "project_name": "Project",
+  "references": ["Word", "Office"],
+  "modules": [
+    {
+      "name": "ThisDocument",
+      "kind": "document",
+      "host_type": "Word.Document",
+      "controls": ["ComboBox1"],
+      "source": "..."
+    }
+  ],
+  "program_info": {
+    "capabilities": [
+      { "kind": "FileSystem", "module": "Module1", "line": 4, "detail": "Open" }
+    ],
+    "handlers": [
+      { "module": "ThisDocument", "source": "Word.Document", "event": "Open", "proc_name": "Document_Open" }
+    ],
+    "macros": [
+      { "module": "Module1", "name": "FormatDoc", "arity": 0, "is_function": false }
+    ]
+  },
+  "compile_diagnostics": [],
+  "notes": []
+}
+```
+
+- When `view_locked` is `true`, `modules[i].source` is always `null` (never disclosed).
+- Direct-runnable Word/Excel macros in `program_info.macros` have `arity == 0 && is_function == false`.
+- If container extraction succeeds but VBA compilation fails, `inspect_office` still returns `STATUS_OK` with `modules`, `view_locked`, `program_info: null`, and `compile_diagnostics` populated.
+
+### Hosted sessions (zero-import stepped ABI)
+- `vb_wasm_session_open_office_hosted(data_ptr: u32, data_len: u32, config_ptr: u32, config_len: u32) -> u32`
+- `vb_wasm_session_open_project_hosted(modules_ptr: u32, modules_len: u32, config_ptr: u32, config_len: u32) -> u32`
+  - On `STATUS_OK`, call `vb_wasm_session_handle() -> u64`.
+  - `config` JSON (all fields optional; `u64` fields accept JSON integers or decimal strings for JS `BigInt`):
+    ```json
+    {
+      "typelibs": 1,
+      "session_id": "1",
+      "roots": ["ActiveDocument", "ThisDocument", "Application", "Selection", "VBA"],
+      "doc_handles": {
+        "ThisDocument": { "session_id": "1", "object_id": 1, "generation": 1 }
+      },
+      "limits": {
+        "source_bytes": 0,
+        "instructions": 1000000,
+        "output_bytes": 0,
+        "string_bytes": 0,
+        "call_frames": 0,
+        "max_host_requests": 10000
+      }
+    }
+    ```
+  - Providing `doc_handles` upfront attaches `ThisDocument` / `ThisWorkbook` immediately so `vb_wasm_session_has_listener` works in O(1) with zero round-trips. If omitted, the first `begin_call` / `begin_event` lazily emits a `GetRoot("ThisDocument")` step first.
+- `vb_wasm_session_program_info(session: u64) -> u32` — writes `ProgramInfo` JSON to `out`.
+- `vb_wasm_session_attach_host(session: u64, root_ptr: u32, root_len: u32, session_id: u64, object_id: u32, generation: u32, owns: u32) -> u32`
+- `vb_wasm_session_has_listener(session: u64, session_id: u64, object_id: u32, generation: u32, event_ptr: u32, event_len: u32) -> u32` — returns `1` or `0` (pure O(1) query).
+- `vb_wasm_session_begin_call(session: u64, entry_ptr: u32, entry_len: u32, args_ptr: u32, args_len: u32) -> u32` — `args` uses the packed length-prefixed UTF-8 format (`u32 len | bytes`). Returns `100` (`STEP_NEED_HOST`) or final `STATUS_*`.
+- `vb_wasm_session_begin_event(session: u64, session_id: u64, object_id: u32, generation: u32, event_ptr: u32, event_len: u32, args_tlv_ptr: u32, args_tlv_len: u32) -> u32` — `args_tlv` is `EventArgsInput` TLV v1 (empty / `len = 0` for no args). Returns `100` (`STEP_NEED_HOST`) or final `STATUS_*`.
+- `vb_wasm_session_step(session: u64, reply_tlv_ptr: u32, reply_tlv_len: u32) -> u32` — supplies `HostReply` TLV v1 for the paused request. Returns `100` (`STEP_NEED_HOST`) or final `STATUS_*`.
+- `vb_wasm_session_cancel(session: u64) -> u32` — requests cooperative cancellation (`VB5004`). Returns `1` or `0`.
+- `vb_wasm_session_close_hosted(session: u64) -> u32` — drains all remaining live handles into a TLV `0x11` (`Closed`) payload in `out` and frees the session. Returns `1` or `0`.
+
+## Binary TLV v1 Wire Specification
+
+### Hard bounds
+- `TLV_VERSION = 1`
+- `TLV_MAX_DEPTH = 16` (maximum nested `Array` depth)
+- `TLV_MAX_ARRAY_LEN = 65536` (maximum elements per `Array`)
+- `TLV_MAX_ARGS = 64` (maximum arguments in `EventArgsInput`)
+- `TLV_MAX_STRING_BYTES = 33554432` (32 MiB, also capped by session `string_bytes` limit)
+- Trailing bytes after any message are rejected.
+- `Bool` payload byte must be `0x00` or `0x01`; any other byte is rejected.
+- All `String` payloads are validated as strict UTF-8 (embedded `NUL` `0x00` bytes are allowed).
+- Every `Obj(Handle)` returned in a `HostReply` or `EventArgsInput` must carry `handle.session_id == session_id`; foreign-session handles are rejected (`VB4002`), and any valid same-session handles decoded earlier in the same buffer are returned in `freed` so nothing leaks.
+
+### Primitives
+- `Handle` (16 bytes): `session_id: u64 LE` | `object_id: u32 LE` | `generation: u32 LE`
+- `String`: `len: u32 LE` | `utf8_bytes[len]`
+- `FreedList`: `count: u32 LE` | `Handle[count]`
+- `InvokeKind` (1 byte): `0x00 = Method`, `0x01 = PropertyGet`, `0x02 = PropertyLet`, `0x03 = PropertySet`
+
+### `HostValue` (`tag: u8` + payload)
+| Tag | Variant | Payload |
+|---:|---|---|
+| `0x00` | `Empty` | none |
+| `0x01` | `Null` | none |
+| `0x02` | `Bool` | `u8` (`0` = false, `1` = true) |
+| `0x03` | `Byte` | `u8` |
+| `0x04` | `Integer` | `i16 LE` |
+| `0x05` | `Long` | `i32 LE` |
+| `0x06` | `Currency` | `i64 LE` (scaled by 10,000) |
+| `0x07` | `Date` | `f64 LE` (IEEE-754 bits, COM serial date) |
+| `0x08` | `Double` | `f64 LE` (IEEE-754 bits) |
+| `0x09` | `Str` | `String` |
+| `0x0A` | `Obj` | `Handle` (16 bytes) |
+| `0x0B` | `Array` | `count: u32 LE` \| `HostValue[count]` |
+| `0x0C` | `Nothing` | none |
+| `0x0D` | `Missing` | none |
+
+### `HostError` (`tag: u8` + payload)
+| Tag | Variant | Payload | Reaches `On Error`? |
+|---:|---|---|---|
+| `0x01` | `Denied` | `String` message | No (`VB4001`) |
+| `0x02` | `StaleHandle` | none | No (`VB4002`) |
+| `0x03` | `UnknownRoot` | `String` name | No (`VB4001`) |
+| `0x04` | `UnknownMember` | `String` name | No (`VB4001`) |
+| `0x05` | `InvalidArgs` | `String` message | No (`VB4003`) |
+| `0x06` | `VbaError` | `number: i32 LE` \| `String` message | **Yes** |
+
+### Messages emitted by Visual Blood (`out` buffer)
+
+All messages begin with `version: u8 = 1` | `kind: u8`:
+
+- **`0x01` `GetRoot`** (status `100`):
+  `0x01 | 0x01 | FreedList | String(name)`
+- **`0x02` `Invoke`** (status `100`):
+  `0x01 | 0x02 | FreedList | Handle(receiver) | String(member) | InvokeKind | arg_count: u32 LE | HostValue[arg_count]`
+- **`0x03` `InvokeNamed`** (status `100`):
+  `0x01 | 0x03 | FreedList | Handle(receiver) | String(member) | InvokeKind | pos_count: u32 LE | HostValue[pos_count] | named_count: u32 LE | (String(name) | HostValue)[named_count]`
+- **`0x10` `Finished`** (status `!= 100`):
+  `0x01 | 0x10 | ended: u8 | has_value: u8 | value_type: i32 LE | error_line: u32 LE | vba_error_number: i32 LE | String(output) | String(value_text) | String(error_code) | FreedList | updated_arg_count: u32 LE | HostValue[updated_arg_count]`
+- **`0x11` `Closed`** (from `vb_wasm_session_close_hosted`):
+  `0x01 | 0x11 | FreedList`
+
+### Messages sent by the host (input buffers)
+
+- **`HostReply`** (passed to `vb_wasm_session_step`):
+  - Ok: `0x01 | 0x00 | HostValue`
+  - Err: `0x01 | 0x01 | HostError`
+- **`EventArgsInput`** (passed to `vb_wasm_session_begin_event`):
+  - `0x01 | count: u32 LE | HostValue[count]` (or empty 0-byte buffer for 0 args)
+
+## Handle lifecycle invariant
+
+Track live handles in a `HashSet<HostHandle>` (not a raw refcount) because the VM deduplicates identical `(session_id, object_id, generation)` handles and frees each once when the last VBA reference drops.
+Every `STEP_NEED_HOST` request (`0x01`/`0x02`/`0x03`), every `Finished` result (`0x10`), and `vb_wasm_session_close_hosted` (`0x11`) carries a `FreedList`. Removing every handle in `freed` across steps and on close guarantees zero leaked handles across normal returns, VBA errors, cancellations, policy stops, and premature closes.
+
+## Golden test vectors
+
+`bindings/wasm/tlv_vectors.json` ships byte-exact hex test vectors covering `HostReply` (all `HostValue` variants + `HostError` variants), `EventArgsInput`, `GetRoot`, `Invoke`, `InvokeNamed`, `Finished`, and `Closed`. Both `bindings/wasm/test_wasm.mjs` and external Rust `wasmi`/`wasmtime` adapters can assert exact byte equality against these vectors.

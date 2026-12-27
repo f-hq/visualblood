@@ -1,7 +1,9 @@
 // JavaScript wrapper for visualblood.wasm. It works in Node, in a page and in a worker.
 //
-// A run is synchronous and cannot be interrupted from its own thread. Run untrusted source in a
-// worker and terminate the worker to stop it.
+// `visualblood.wasm` has ZERO WebAssembly host imports (`WebAssembly.Module.imports(mod) === []`).
+// Hosted execution (Word/Excel macros) uses the zero-import stepped binary TLV v1 protocol, so a
+// caller can drive host callbacks synchronously (`call`/`raiseEvent`) or asynchronously
+// (`callAsync`/`raiseEventAsync`, e.g. awaiting dialogs in a Web Worker without SharedArrayBuffer).
 
 /** Status of a check or run. The `vb` program uses the same numbers as exit codes. */
 export const STATUS = Object.freeze({
@@ -13,22 +15,103 @@ export const STATUS = Object.freeze({
   INTERNAL: 70,
 });
 
-const VERSION = 5;
+/** Stepped hosted execution return code when the VM pauses for a host request. */
+export const STEP_NEED_HOST = 100;
+
+/** TypeLibrary bitmask flags for `inspectOffice`, `openOfficeHosted`, and `openProjectHosted`. */
+export const TYPELIB = Object.freeze({
+  NONE: 0,
+  WORD: 1,
+  EXCEL: 2,
+});
+
+/** COM `INVOKEKIND` values on host requests. */
+export const INVOKE_KIND = Object.freeze({
+  METHOD: 0,
+  PROPERTY_GET: 1,
+  PROPERTY_LET: 2,
+  PROPERTY_SET: 3,
+});
+
+/** Binary TLV v1 constants matching `docs/WASM_HOST_PROTOCOL.md`. */
+export const TLV = Object.freeze({
+  VERSION: 1,
+  MAX_DEPTH: 16,
+  MAX_ARRAY_LEN: 65536,
+  MAX_ARGS: 64,
+  MSG_GET_ROOT: 0x01,
+  MSG_INVOKE: 0x02,
+  MSG_INVOKE_NAMED: 0x03,
+  MSG_FINISHED: 0x10,
+  MSG_CLOSED: 0x11,
+  VAL_EMPTY: 0x00,
+  VAL_NULL: 0x01,
+  VAL_BOOL: 0x02,
+  VAL_BYTE: 0x03,
+  VAL_INT: 0x04,
+  VAL_LONG: 0x05,
+  VAL_CURRENCY: 0x06,
+  VAL_DATE: 0x07,
+  VAL_DOUBLE: 0x08,
+  VAL_STR: 0x09,
+  VAL_OBJ: 0x0a,
+  VAL_ARRAY: 0x0b,
+  VAL_NOTHING: 0x0c,
+  VAL_MISSING: 0x0d,
+  REPLY_OK: 0x00,
+  REPLY_ERR: 0x01,
+  ERR_DENIED: 0x01,
+  ERR_STALE_HANDLE: 0x02,
+  ERR_UNKNOWN_ROOT: 0x03,
+  ERR_UNKNOWN_MEMBER: 0x04,
+  ERR_INVALID_ARGS: 0x05,
+  ERR_VBA: 0x06,
+});
+
+const VERSION = 6;
 const MAX_INPUT_BYTES = 64 * 1024 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+const strictDecoder = new TextDecoder("utf-8", { fatal: true });
 
 function checkBudget(maxInstructions) {
   if (typeof maxInstructions === "bigint") {
-    if (maxInstructions < 0n || maxInstructions > 0xFFFFFFFFFFFFFFFFn) {
+    if (maxInstructions < 0n || maxInstructions > 0xffffffffffffffffn) {
       throw new RangeError("maxInstructions must be an unsigned 64-bit integer");
     }
     return maxInstructions;
   }
-  if (typeof maxInstructions !== "number" || !Number.isInteger(maxInstructions) || maxInstructions < 0 || !Number.isSafeInteger(maxInstructions)) {
+  if (
+    typeof maxInstructions !== "number" ||
+    !Number.isInteger(maxInstructions) ||
+    maxInstructions < 0 ||
+    !Number.isSafeInteger(maxInstructions)
+  ) {
     throw new RangeError("maxInstructions must be a non-negative integer");
   }
   return BigInt(maxInstructions);
+}
+
+function toU64BigInt(value, label) {
+  if (typeof value === "bigint") {
+    if (value < 0n || value > 0xffffffffffffffffn) throw new RangeError(`${label} out of u64 range`);
+    return value;
+  }
+  if (typeof value === "number" && Number.isInteger(value) && value >= 0 && Number.isSafeInteger(value)) {
+    return BigInt(value);
+  }
+  throw new TypeError(`${label} must be a non-negative integer or BigInt`);
+}
+
+function toI64BigInt(value, label) {
+  if (typeof value === "bigint") {
+    if (value < -0x8000000000000000n || value > 0x7fffffffffffffffn) throw new RangeError(`${label} out of i64 range`);
+    return value;
+  }
+  if (typeof value === "number" && Number.isInteger(value) && Number.isSafeInteger(value)) {
+    return BigInt(value);
+  }
+  throw new TypeError(`${label} must be an integer or BigInt`);
 }
 
 function toBytes(input) {
@@ -69,13 +152,15 @@ function packArgs(args) {
   return packed;
 }
 
-const MODULE_KINDS = Object.freeze({ standard: 0, class: 1 });
+const STANDARD_MODULE_KINDS = Object.freeze({ standard: 0, class: 1 });
+const HOSTED_MODULE_KINDS = Object.freeze({ standard: 0, class: 1, document: 2, form: 3 });
 
 /** Each module as its kind and two lengths in four bytes each, and then its name and its source. */
-function packModules(modules) {
+function packModules(modules, allowOfficeKinds = false) {
+  const allowed = allowOfficeKinds ? HOSTED_MODULE_KINDS : STANDARD_MODULE_KINDS;
   const parts = modules.map(({ name = "", kind = "standard", source }) => {
-    if (!Object.hasOwn(MODULE_KINDS, kind)) throw new TypeError(`unknown module kind "${kind}"`);
-    return { kind: MODULE_KINDS[kind], name: toBytes(name), source: toBytes(source) };
+    if (!Object.hasOwn(allowed, kind)) throw new TypeError(`unknown module kind "${kind}"`);
+    return { kind: allowed[kind], name: toBytes(name), source: toBytes(source) };
   });
   const total = parts.reduce((size, { name, source }) => size + 12 + name.length + source.length, 0);
   if (total > MAX_INPUT_BYTES) {
@@ -95,25 +180,525 @@ function packModules(modules) {
   return packed;
 }
 
+// ---- Binary TLV v1 reference codec ----
+
+class TlvWriter {
+  #buf = new Uint8Array(128);
+  #view = new DataView(this.#buf.buffer);
+  #len = 0;
+
+  #ensure(extra) {
+    const need = this.#len + extra;
+    if (need <= this.#buf.length) return;
+    let cap = this.#buf.length;
+    while (cap < need) cap *= 2;
+    const next = new Uint8Array(cap);
+    next.set(this.#buf.subarray(0, this.#len));
+    this.#buf = next;
+    this.#view = new DataView(this.#buf.buffer);
+  }
+
+  u8(v) {
+    this.#ensure(1);
+    this.#buf[this.#len++] = v & 0xff;
+  }
+
+  i16(v) {
+    this.#ensure(2);
+    this.#view.setInt16(this.#len, v, true);
+    this.#len += 2;
+  }
+
+  u32(v) {
+    this.#ensure(4);
+    this.#view.setUint32(this.#len, v >>> 0, true);
+    this.#len += 4;
+  }
+
+  i32(v) {
+    this.#ensure(4);
+    this.#view.setInt32(this.#len, v | 0, true);
+    this.#len += 4;
+  }
+
+  u64(v) {
+    this.#ensure(8);
+    this.#view.setBigUint64(this.#len, toU64BigInt(v, "u64"), true);
+    this.#len += 8;
+  }
+
+  i64(v) {
+    this.#ensure(8);
+    this.#view.setBigInt64(this.#len, toI64BigInt(v, "i64"), true);
+    this.#len += 8;
+  }
+
+  f64(v) {
+    this.#ensure(8);
+    this.#view.setFloat64(this.#len, Number(v), true);
+    this.#len += 8;
+  }
+
+  str(s) {
+    const bytes = encoder.encode(String(s));
+    this.u32(bytes.length);
+    this.#ensure(bytes.length);
+    this.#buf.set(bytes, this.#len);
+    this.#len += bytes.length;
+  }
+
+  handle(h) {
+    this.u64(h.sessionId ?? h.session_id ?? 0n);
+    this.u32(h.objectId ?? h.object_id ?? 0);
+    this.u32(h.generation ?? 0);
+  }
+
+  value(v, depth = 0) {
+    if (depth > TLV.MAX_DEPTH) throw new RangeError(`TLV array nesting exceeds limit of ${TLV.MAX_DEPTH}`);
+    if (!v || typeof v !== "object" || typeof v.kind !== "string") {
+      throw new TypeError("HostValue must be an object with a string `kind`");
+    }
+    switch (v.kind) {
+      case "empty":
+        this.u8(TLV.VAL_EMPTY);
+        break;
+      case "null":
+        this.u8(TLV.VAL_NULL);
+        break;
+      case "bool":
+        this.u8(TLV.VAL_BOOL);
+        this.u8(v.value ? 1 : 0);
+        break;
+      case "byte":
+        this.u8(TLV.VAL_BYTE);
+        this.u8(v.value);
+        break;
+      case "integer":
+        this.u8(TLV.VAL_INT);
+        this.i16(v.value);
+        break;
+      case "long":
+        this.u8(TLV.VAL_LONG);
+        this.i32(v.value);
+        break;
+      case "currency":
+        this.u8(TLV.VAL_CURRENCY);
+        this.i64(v.value);
+        break;
+      case "date":
+        this.u8(TLV.VAL_DATE);
+        this.f64(v.value);
+        break;
+      case "double":
+        this.u8(TLV.VAL_DOUBLE);
+        this.f64(v.value);
+        break;
+      case "string":
+        this.u8(TLV.VAL_STR);
+        this.str(v.value);
+        break;
+      case "object":
+        this.u8(TLV.VAL_OBJ);
+        this.handle(v.handle);
+        break;
+      case "array": {
+        if (depth >= TLV.MAX_DEPTH) throw new RangeError(`TLV array nesting exceeds limit of ${TLV.MAX_DEPTH}`);
+        const items = v.items;
+        if (!Array.isArray(items)) throw new TypeError("array HostValue requires `items` array");
+        if (items.length > TLV.MAX_ARRAY_LEN) throw new RangeError(`TLV array length ${items.length} exceeds limit`);
+        this.u8(TLV.VAL_ARRAY);
+        this.u32(items.length);
+        for (const item of items) this.value(item, depth + 1);
+        break;
+      }
+      case "nothing":
+        this.u8(TLV.VAL_NOTHING);
+        break;
+      case "missing":
+        this.u8(TLV.VAL_MISSING);
+        break;
+      default:
+        throw new TypeError(`unknown HostValue kind "${v.kind}"`);
+    }
+  }
+
+  finish() {
+    return this.#buf.slice(0, this.#len);
+  }
+}
+
+class TlvReader {
+  #bytes;
+  #view;
+  #at = 0;
+
+  constructor(bytes) {
+    this.#bytes = bytes;
+    this.#view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
+
+  get remaining() {
+    return this.#bytes.byteLength - this.#at;
+  }
+
+  u8() {
+    if (this.remaining < 1) throw new RangeError("TLV buffer truncated");
+    return this.#bytes[this.#at++];
+  }
+
+  i16() {
+    if (this.remaining < 2) throw new RangeError("TLV buffer truncated");
+    const v = this.#view.getInt16(this.#at, true);
+    this.#at += 2;
+    return v;
+  }
+
+  u32() {
+    if (this.remaining < 4) throw new RangeError("TLV buffer truncated");
+    const v = this.#view.getUint32(this.#at, true);
+    this.#at += 4;
+    return v;
+  }
+
+  i32() {
+    if (this.remaining < 4) throw new RangeError("TLV buffer truncated");
+    const v = this.#view.getInt32(this.#at, true);
+    this.#at += 4;
+    return v;
+  }
+
+  u64() {
+    if (this.remaining < 8) throw new RangeError("TLV buffer truncated");
+    const v = this.#view.getBigUint64(this.#at, true);
+    this.#at += 8;
+    return v;
+  }
+
+  i64() {
+    if (this.remaining < 8) throw new RangeError("TLV buffer truncated");
+    const v = this.#view.getBigInt64(this.#at, true);
+    this.#at += 8;
+    return v;
+  }
+
+  f64() {
+    if (this.remaining < 8) throw new RangeError("TLV buffer truncated");
+    const v = this.#view.getFloat64(this.#at, true);
+    this.#at += 8;
+    return v;
+  }
+
+  str() {
+    const len = this.u32();
+    if (this.remaining < len) throw new RangeError("TLV string truncated");
+    const slice = this.#bytes.subarray(this.#at, this.#at + len);
+    this.#at += len;
+    return strictDecoder.decode(slice);
+  }
+
+  handle() {
+    return { sessionId: this.u64(), objectId: this.u32(), generation: this.u32() };
+  }
+
+  freed() {
+    const count = this.u32();
+    const out = [];
+    for (let i = 0; i < count; i++) out.push(this.handle());
+    return out;
+  }
+
+  value(depth = 0) {
+    if (depth > TLV.MAX_DEPTH) throw new RangeError(`TLV array nesting exceeds limit of ${TLV.MAX_DEPTH}`);
+    const tag = this.u8();
+    switch (tag) {
+      case TLV.VAL_EMPTY:
+        return { kind: "empty" };
+      case TLV.VAL_NULL:
+        return { kind: "null" };
+      case TLV.VAL_BOOL: {
+        const b = this.u8();
+        if (b !== 0 && b !== 1) throw new RangeError("TLV bool byte must be 0 or 1");
+        return { kind: "bool", value: b === 1 };
+      }
+      case TLV.VAL_BYTE:
+        return { kind: "byte", value: this.u8() };
+      case TLV.VAL_INT:
+        return { kind: "integer", value: this.i16() };
+      case TLV.VAL_LONG:
+        return { kind: "long", value: this.i32() };
+      case TLV.VAL_CURRENCY:
+        return { kind: "currency", value: this.i64() };
+      case TLV.VAL_DATE:
+        return { kind: "date", value: this.f64() };
+      case TLV.VAL_DOUBLE:
+        return { kind: "double", value: this.f64() };
+      case TLV.VAL_STR:
+        return { kind: "string", value: this.str() };
+      case TLV.VAL_OBJ:
+        return { kind: "object", handle: this.handle() };
+      case TLV.VAL_ARRAY: {
+        if (depth >= TLV.MAX_DEPTH) throw new RangeError(`TLV array nesting exceeds limit of ${TLV.MAX_DEPTH}`);
+        const count = this.u32();
+        if (count > TLV.MAX_ARRAY_LEN) throw new RangeError(`TLV array length ${count} exceeds limit`);
+        const items = [];
+        for (let i = 0; i < count; i++) items.push(this.value(depth + 1));
+        return { kind: "array", items };
+      }
+      case TLV.VAL_NOTHING:
+        return { kind: "nothing" };
+      case TLV.VAL_MISSING:
+        return { kind: "missing" };
+      default:
+        throw new RangeError(`unknown TLV HostValue tag ${tag}`);
+    }
+  }
+
+  assertDone() {
+    if (this.remaining !== 0) throw new RangeError(`TLV buffer has ${this.remaining} trailing bytes`);
+  }
+}
+
+/** Encodes a `HostReply` (`{ ok: HostValue }` or `{ err: HostError }`) into TLV v1 bytes. */
+export function encodeHostReply(reply) {
+  const w = new TlvWriter();
+  w.u8(TLV.VERSION);
+  if (Object.hasOwn(reply, "ok")) {
+    w.u8(TLV.REPLY_OK);
+    w.value(reply.ok, 0);
+  } else if (Object.hasOwn(reply, "err")) {
+    const err = reply.err;
+    w.u8(TLV.REPLY_ERR);
+    switch (err.kind) {
+      case "denied":
+        w.u8(TLV.ERR_DENIED);
+        w.str(err.message ?? "");
+        break;
+      case "stale_handle":
+        w.u8(TLV.ERR_STALE_HANDLE);
+        break;
+      case "unknown_root":
+        w.u8(TLV.ERR_UNKNOWN_ROOT);
+        w.str(err.name ?? "");
+        break;
+      case "unknown_member":
+        w.u8(TLV.ERR_UNKNOWN_MEMBER);
+        w.str(err.name ?? "");
+        break;
+      case "invalid_args":
+        w.u8(TLV.ERR_INVALID_ARGS);
+        w.str(err.message ?? "");
+        break;
+      case "vba":
+        w.u8(TLV.ERR_VBA);
+        w.i32(err.number ?? 0);
+        w.str(err.message ?? "");
+        break;
+      default:
+        throw new TypeError(`unknown HostError kind "${err.kind}"`);
+    }
+  } else {
+    throw new TypeError("HostReply must have either `ok` or `err`");
+  }
+  return w.finish();
+}
+
+/** Encodes an array of `HostValue` event arguments into TLV v1 bytes. */
+export function encodeEventArgs(args = []) {
+  if (args.length > TLV.MAX_ARGS) throw new RangeError(`event argument count ${args.length} exceeds limit`);
+  const w = new TlvWriter();
+  w.u8(TLV.VERSION);
+  w.u32(args.length);
+  for (const arg of args) w.value(arg, 0);
+  return w.finish();
+}
+
+/** Decodes a step payload (`GetRoot`, `Invoke`, `InvokeNamed`, `Finished`, or `Closed`) from TLV v1 bytes. */
+export function decodeStepMessage(bytes) {
+  const r = new TlvReader(bytes);
+  const version = r.u8();
+  if (version !== TLV.VERSION) throw new RangeError(`unsupported TLV version ${version}`);
+  const kind = r.u8();
+  let msg;
+  switch (kind) {
+    case TLV.MSG_GET_ROOT:
+      msg = { kind: "get_root", freed: r.freed(), name: r.str() };
+      break;
+    case TLV.MSG_INVOKE: {
+      const freed = r.freed();
+      const receiver = r.handle();
+      const member = r.str();
+      const invokeKind = r.u8();
+      const count = r.u32();
+      const args = [];
+      for (let i = 0; i < count; i++) args.push(r.value(0));
+      msg = { kind: "invoke", freed, receiver, member, invokeKind, args };
+      break;
+    }
+    case TLV.MSG_INVOKE_NAMED: {
+      const freed = r.freed();
+      const receiver = r.handle();
+      const member = r.str();
+      const invokeKind = r.u8();
+      const posCount = r.u32();
+      const positional = [];
+      for (let i = 0; i < posCount; i++) positional.push(r.value(0));
+      const namedCount = r.u32();
+      const named = [];
+      for (let i = 0; i < namedCount; i++) named.push({ name: r.str(), value: r.value(0) });
+      msg = { kind: "invoke_named", freed, receiver, member, invokeKind, positional, named };
+      break;
+    }
+    case TLV.MSG_FINISHED: {
+      const ended = r.u8() !== 0;
+      const hasValue = r.u8() !== 0;
+      const valueType = r.i32();
+      const errorLine = r.u32();
+      const vbaErrorNumber = r.i32();
+      const output = r.str();
+      const valueText = r.str();
+      const errorCode = r.str();
+      const freed = r.freed();
+      const argCount = r.u32();
+      const args = [];
+      for (let i = 0; i < argCount; i++) args.push(r.value(0));
+      msg = {
+        kind: "finished",
+        ended,
+        value: hasValue ? { varType: valueType, text: valueText } : null,
+        errorLine: errorLine === 0 ? null : errorLine,
+        vbaErrorNumber: vbaErrorNumber === 0 ? null : vbaErrorNumber,
+        output,
+        errorCode: errorCode.length === 0 ? null : errorCode,
+        freed,
+        args,
+      };
+      break;
+    }
+    case TLV.MSG_CLOSED:
+      msg = { kind: "closed", freed: r.freed() };
+      break;
+    default:
+      throw new RangeError(`unknown TLV message kind ${kind}`);
+  }
+  r.assertDone();
+  return msg;
+}
+
+function serializeConfig(config) {
+  const out = {};
+  if (config.typelibs !== undefined) out.typelibs = config.typelibs >>> 0;
+  if (config.sessionId !== undefined) out.session_id = String(toU64BigInt(config.sessionId, "sessionId"));
+  if (config.roots !== undefined) out.roots = [...config.roots];
+  if (config.docHandles !== undefined) {
+    out.doc_handles = {};
+    for (const [root, h] of Object.entries(config.docHandles)) {
+      out.doc_handles[root] = {
+        session_id: String(toU64BigInt(h.sessionId ?? h.session_id ?? config.sessionId ?? 0n, "docHandle.sessionId")),
+        object_id: (h.objectId ?? h.object_id ?? 0) >>> 0,
+        generation: (h.generation ?? 0) >>> 0,
+      };
+    }
+  }
+  if (config.limits !== undefined) {
+    const l = config.limits;
+    out.limits = {};
+    if (l.sourceBytes !== undefined) out.limits.source_bytes = String(toU64BigInt(l.sourceBytes, "limits.sourceBytes"));
+    if (l.instructions !== undefined) out.limits.instructions = String(toU64BigInt(l.instructions, "limits.instructions"));
+    if (l.outputBytes !== undefined) out.limits.output_bytes = String(toU64BigInt(l.outputBytes, "limits.outputBytes"));
+    if (l.stringBytes !== undefined) out.limits.string_bytes = String(toU64BigInt(l.stringBytes, "limits.stringBytes"));
+    if (l.callFrames !== undefined) out.limits.call_frames = String(toU64BigInt(l.callFrames, "limits.callFrames"));
+    if (l.maxHostRequests !== undefined) out.limits.max_host_requests = String(toU64BigInt(l.maxHostRequests, "limits.maxHostRequests"));
+  }
+  return JSON.stringify(out);
+}
+
+function releaseAll(host, handles) {
+  if (!host?.releaseHandle || !handles?.length) return;
+  for (const h of handles) host.releaseHandle(h);
+}
+
+function dispatchHostSync(host, msg) {
+  releaseAll(host, msg.freed);
+  try {
+    if (msg.kind === "get_root") {
+      const res = host.getRoot(msg.name);
+      return res && typeof res === "object" && Object.hasOwn(res, "err")
+        ? res
+        : { ok: { kind: "object", handle: res } };
+    }
+    if (msg.kind === "invoke") {
+      const res = host.invoke(msg.receiver, msg.member, msg.invokeKind, msg.args);
+      return res && typeof res === "object" && (Object.hasOwn(res, "ok") || Object.hasOwn(res, "err"))
+        ? res
+        : { ok: res };
+    }
+    if (msg.kind === "invoke_named") {
+      if (typeof host.invokeNamed !== "function") {
+        return { err: { kind: "invalid_args", message: "host does not implement invokeNamed" } };
+      }
+      const res = host.invokeNamed(msg.receiver, msg.member, msg.invokeKind, msg.positional, msg.named);
+      return res && typeof res === "object" && (Object.hasOwn(res, "ok") || Object.hasOwn(res, "err"))
+        ? res
+        : { ok: res };
+    }
+    return { err: { kind: "invalid_args", message: `unexpected request kind ${msg.kind}` } };
+  } catch (err) {
+    return { err: { kind: "denied", message: err instanceof Error ? err.message : String(err) } };
+  }
+}
+
+async function dispatchHostAsync(host, msg) {
+  releaseAll(host, msg.freed);
+  try {
+    if (msg.kind === "get_root") {
+      const res = await host.getRoot(msg.name);
+      return res && typeof res === "object" && Object.hasOwn(res, "err")
+        ? res
+        : { ok: { kind: "object", handle: res } };
+    }
+    if (msg.kind === "invoke") {
+      const res = await host.invoke(msg.receiver, msg.member, msg.invokeKind, msg.args);
+      return res && typeof res === "object" && (Object.hasOwn(res, "ok") || Object.hasOwn(res, "err"))
+        ? res
+        : { ok: res };
+    }
+    if (msg.kind === "invoke_named") {
+      if (typeof host.invokeNamed !== "function") {
+        return { err: { kind: "invalid_args", message: "host does not implement invokeNamed" } };
+      }
+      const res = await host.invokeNamed(msg.receiver, msg.member, msg.invokeKind, msg.positional, msg.named);
+      return res && typeof res === "object" && (Object.hasOwn(res, "ok") || Object.hasOwn(res, "err"))
+        ? res
+        : { ok: res };
+    }
+    return { err: { kind: "invalid_args", message: `unexpected request kind ${msg.kind}` } };
+  } catch (err) {
+    return { err: { kind: "denied", message: err instanceof Error ? err.message : String(err) } };
+  }
+}
+
 /** A compiled program in progress. `openSession` and `openProject` of `VisualBlood` make one. */
 export class Session {
   #call;
   #close;
+  #programInfo;
 
-  constructor(call, close) {
+  constructor(call, close, programInfo) {
     this.#call = call;
     this.#close = close;
+    this.#programInfo = programInfo;
   }
 
   /**
    * Runs a public procedure, `Proc` or `Module.Proc`, and returns `{ status, output, diagnostics }`.
-   *
-   * There is one argument for each parameter, which must be ByVal. Arguments go in as text and the
-   * engine converts them, so a Variant parameter gets a String. A `Uint8Array` is UTF-8 text. After `STATUS.VBA_ERROR` the
-   * session goes on. After `STATUS.LIMIT` or `STATUS.INTERNAL` every later call fails.
    */
   call(entry, ...args) {
     return this.#call(entry, args);
+  }
+
+  /** Returns derived `ProgramInfo` (`{ capabilities, handlers, macros }`) for this session. */
+  programInfo() {
+    return this.#programInfo();
   }
 
   /** Ends the session. Returns false when it was closed before. */
@@ -122,11 +707,65 @@ export class Session {
   }
 }
 
+/** A hosted session driven by Visual Blood's zero-import stepped TLV protocol. */
+export class HostedSession {
+  #driver;
+
+  constructor(driver) {
+    this.#driver = driver;
+  }
+
+  /** Returns derived `ProgramInfo` (`{ capabilities, handlers, macros }`). */
+  programInfo() {
+    return this.#driver.programInfo();
+  }
+
+  /** Attaches a host handle to a document/sheet/form module singleton (e.g. `"ThisDocument"`). */
+  attachHost(rootName, handle, owns = true) {
+    return this.#driver.attachHost(rootName, handle, owns);
+  }
+
+  /** Pure synchronous O(1) check whether any alive listener handles `eventName` on `source`. */
+  hasListener(source, eventName) {
+    return this.#driver.hasListener(source, eventName);
+  }
+
+  /** Runs a public procedure synchronously against `host`. */
+  call(entry, ...args) {
+    return this.#driver.runSync(() => this.#driver.beginCall(entry, args));
+  }
+
+  /** Runs a public procedure asynchronously (allowing `await` inside `host` methods). */
+  callAsync(entry, ...args) {
+    return this.#driver.runAsync(() => this.#driver.beginCall(entry, args));
+  }
+
+  /** Dispatches a lifecycle event (`Document_Open`, `DocumentBeforeSave`, etc.) synchronously. */
+  raiseEvent(source, eventName, args = []) {
+    return this.#driver.runSync(() => this.#driver.beginEvent(source, eventName, args));
+  }
+
+  /** Dispatches a lifecycle event asynchronously (allowing `await` inside `host` methods). */
+  raiseEventAsync(source, eventName, args = []) {
+    return this.#driver.runAsync(() => this.#driver.beginEvent(source, eventName, args));
+  }
+
+  /** Requests cooperative cancellation of the current or next stepped call. */
+  cancel() {
+    return this.#driver.cancel();
+  }
+
+  /** Ends the session, draining every remaining live handle and invoking `host.releaseHandle`. */
+  close() {
+    return this.#driver.close();
+  }
+}
+
 export class VisualBlood {
   #exports;
   #dead = false;
 
-  /** Takes wasm bytes or a compiled `WebAssembly.Module`. The engine needs no imports. */
+  /** Takes wasm bytes or a compiled `WebAssembly.Module`. The engine needs zero imports. */
   static async create(source) {
     const module = source instanceof WebAssembly.Module ? source : await WebAssembly.compile(source);
     const instance = await WebAssembly.instantiate(module, {});
@@ -166,13 +805,10 @@ export class VisualBlood {
 
   /**
    * Runs a module. `options` is `{ maxInstructions, entry }`, or the budget alone.
-   *
-   * A budget of 0 selects the engine default. `entry` names a public procedure without
-   * parameters, as `Proc` or `Module.Proc`. Without it the public `Sub Main` runs. The value of a
-   * Function follows the program's own text in `output`.
    */
   run(source, options = {}) {
-    const { maxInstructions = 0, entry = "" } = typeof options === "object" && options !== null ? options : { maxInstructions: options };
+    const { maxInstructions = 0, entry = "" } =
+      typeof options === "object" && options !== null ? options : { maxInstructions: options };
     const budget = checkBudget(maxInstructions);
     return entry.length === 0
       ? this.#call([source], this.#exports.vb_wasm_run, budget)
@@ -180,23 +816,53 @@ export class VisualBlood {
   }
 
   /**
-   * Compiles a module once and keeps it, with its module-level variables, for any number of calls.
-   *
-   * The result is that of a check, with a `Session` in `session`, or null there after a failure.
-   * The budget holds for each call. Close a session that is no longer needed: its memory lives in
-   * the instance, where JavaScript cannot collect it.
+   * Unified Office container inspection (`.docm`, `.dotm`, `.xlsm`, `.xlam`, or `vbaProject.bin`).
+   * Handles both unlocked and view-locked containers in one call; omits module `source` (`null`)
+   * when `view_locked` is true.
    */
+  inspectOffice(data, typelibs = TYPELIB.NONE) {
+    const res = this.#call([data], this.#exports.vb_wasm_inspect_office, typelibs >>> 0);
+    if (res.status !== STATUS.OK) return { status: res.status, info: null, diagnostics: res.diagnostics };
+    return { status: res.status, info: JSON.parse(res.output), diagnostics: res.diagnostics };
+  }
+
+  /** Compiles a module once and opens a standalone session. */
   openSession(source, { maxInstructions = 0 } = {}) {
     return this.#open(this.#call([source], this.#exports.vb_wasm_session_open, checkBudget(maxInstructions)));
   }
 
-  /**
-   * The same for a project. Each module is `{ name, kind, source }`. `kind` is "standard", which is
-   * the default, or "class". `name` appears in diagnostics and may be a file name. The module is
-   * called what its `Attribute VB_Name` says, or else `name` without folder and extension.
-   */
+  /** Compiles a multi-module project and opens a standalone session. */
   openProject(modules, { maxInstructions = 0 } = {}) {
     return this.#open(this.#call([packModules(modules)], this.#exports.vb_wasm_session_open_project, checkBudget(maxInstructions)));
+  }
+
+  /**
+   * Extracts an Office container and opens a zero-import stepped hosted session against `host`.
+   * `options` may specify `{ typelibs, sessionId, roots, docHandles, limits }`.
+   */
+  openOfficeHosted(data, host, options = {}) {
+    const config = {
+      sessionId: options.sessionId ?? host.sessionId ?? 1n,
+      roots: options.roots ?? host.roots ?? [],
+      typelibs: options.typelibs ?? TYPELIB.NONE,
+      docHandles: options.docHandles,
+      limits: options.limits,
+    };
+    const res = this.#call([data, serializeConfig(config)], this.#exports.vb_wasm_session_open_office_hosted);
+    return this.#openHosted(res, host);
+  }
+
+  /** Opens a zero-import stepped hosted session from raw project modules against `host`. */
+  openProjectHosted(modules, host, options = {}) {
+    const config = {
+      sessionId: options.sessionId ?? host.sessionId ?? 1n,
+      roots: options.roots ?? host.roots ?? [],
+      typelibs: options.typelibs ?? TYPELIB.NONE,
+      docHandles: options.docHandles,
+      limits: options.limits,
+    };
+    const res = this.#call([packModules(modules, true), serializeConfig(config)], this.#exports.vb_wasm_session_open_project_hosted);
+    return this.#openHosted(res, host);
   }
 
   #open(result) {
@@ -208,7 +874,12 @@ export class VisualBlood {
       this.#dead = true;
       throw err;
     }
-    const call = (entry, args) => this.#call([entry, packArgs(args)], (...inputs) => this.#exports.vb_wasm_session_call(handle, ...inputs));
+    const call = (entry, args) =>
+      this.#call([entry, packArgs(args)], (...inputs) => this.#exports.vb_wasm_session_call(handle, ...inputs));
+    const programInfo = () => {
+      const res = this.#call([], () => this.#exports.vb_wasm_session_program_info(handle));
+      return res.status === STATUS.OK ? { status: res.status, info: JSON.parse(res.output), diagnostics: res.diagnostics } : { status: res.status, info: null, diagnostics: res.diagnostics };
+    };
     const close = () => {
       this.#assertAlive();
       try {
@@ -218,7 +889,113 @@ export class VisualBlood {
         throw err;
       }
     };
-    return { ...result, session: new Session(call, close) };
+    return { ...result, session: new Session(call, close, programInfo) };
+  }
+
+  #openHosted(result, host) {
+    if (result.status !== STATUS.OK) return { ...result, session: null };
+    let handle;
+    try {
+      handle = this.#exports.vb_wasm_session_handle();
+    } catch (err) {
+      this.#dead = true;
+      throw err;
+    }
+    const finalize = (raw) => {
+      if (raw.outBytes.length === 0) {
+        return {
+          status: raw.status,
+          output: "",
+          diagnostics: raw.diagnostics,
+          value: null,
+          args: [],
+          ended: false,
+          errorCode: null,
+          errorLine: null,
+          vbaErrorNumber: null,
+        };
+      }
+      const fin = decodeStepMessage(raw.outBytes);
+      releaseAll(host, fin.freed);
+      return {
+        status: raw.status,
+        output: fin.output,
+        diagnostics: raw.diagnostics,
+        value: fin.value,
+        args: fin.args,
+        ended: fin.ended,
+        errorCode: fin.errorCode,
+        errorLine: fin.errorLine,
+        vbaErrorNumber: fin.vbaErrorNumber,
+      };
+    };
+    const driver = {
+      programInfo: () => {
+        const res = this.#call([], () => this.#exports.vb_wasm_session_program_info(handle));
+        return res.status === STATUS.OK
+          ? { status: res.status, info: JSON.parse(res.output), diagnostics: res.diagnostics }
+          : { status: res.status, info: null, diagnostics: res.diagnostics };
+      },
+      attachHost: (rootName, h, owns) => {
+        const sid = toU64BigInt(h.sessionId ?? h.session_id ?? 0n, "handle.sessionId");
+        return this.#call([rootName], (ptr, len) =>
+          this.#exports.vb_wasm_session_attach_host(handle, ptr, len, sid, (h.objectId ?? h.object_id ?? 0) >>> 0, (h.generation ?? 0) >>> 0, owns ? 1 : 0)
+        );
+      },
+      hasListener: (source, eventName) => {
+        const sid = toU64BigInt(source.sessionId ?? source.session_id ?? 0n, "source.sessionId");
+        return this.#callRaw([eventName], (ptr, len) =>
+          this.#exports.vb_wasm_session_has_listener(handle, sid, (source.objectId ?? source.object_id ?? 0) >>> 0, (source.generation ?? 0) >>> 0, ptr, len)
+        ).status === 1;
+      },
+      beginCall: (entry, args) =>
+        this.#callRaw([entry, packArgs(args)], (...inputs) => this.#exports.vb_wasm_session_begin_call(handle, ...inputs)),
+      beginEvent: (source, eventName, args) => {
+        const sid = toU64BigInt(source.sessionId ?? source.session_id ?? 0n, "source.sessionId");
+        const argsTlv = args.length === 0 ? new Uint8Array(0) : encodeEventArgs(args);
+        return this.#callRaw([eventName, argsTlv], (evPtr, evLen, argPtr, argLen) =>
+          this.#exports.vb_wasm_session_begin_event(handle, sid, (source.objectId ?? source.object_id ?? 0) >>> 0, (source.generation ?? 0) >>> 0, evPtr, evLen, argPtr, argLen)
+        );
+      },
+      step: (reply) => this.#callRaw([encodeHostReply(reply)], (ptr, len) => this.#exports.vb_wasm_session_step(handle, ptr, len)),
+      runSync: (startFn) => {
+        let raw = startFn();
+        while (raw.status === STEP_NEED_HOST) {
+          const msg = decodeStepMessage(raw.outBytes);
+          const reply = dispatchHostSync(host, msg);
+          raw = driver.step(reply);
+        }
+        return finalize(raw);
+      },
+      runAsync: async (startFn) => {
+        let raw = startFn();
+        while (raw.status === STEP_NEED_HOST) {
+          const msg = decodeStepMessage(raw.outBytes);
+          const reply = await dispatchHostAsync(host, msg);
+          raw = driver.step(reply);
+        }
+        return finalize(raw);
+      },
+      cancel: () => {
+        this.#assertAlive();
+        try {
+          return this.#exports.vb_wasm_session_cancel(handle) === 1;
+        } catch (err) {
+          this.#dead = true;
+          throw err;
+        }
+      },
+      close: () => {
+        const raw = this.#callRaw([], () => this.#exports.vb_wasm_session_close_hosted(handle));
+        if (raw.status !== 1) return false;
+        if (raw.outBytes.length > 0) {
+          const closed = decodeStepMessage(raw.outBytes);
+          releaseAll(host, closed.freed);
+        }
+        return true;
+      },
+    };
+    return { ...result, session: new HostedSession(driver) };
   }
 
   // Any call may grow memory, and growth detaches every older view. Never keep the result.
@@ -230,8 +1007,11 @@ export class VisualBlood {
     return len === 0 ? "" : decoder.decode(this.#view(ptr >>> 0, len >>> 0));
   }
 
-  // If a call traps, poison the instance so subsequent calls fail cleanly instead of reading corrupt state.
-  #call(inputs, fn, ...rest) {
+  #copyBytes(ptr, len) {
+    return len === 0 ? new Uint8Array(0) : this.#view(ptr >>> 0, len >>> 0).slice();
+  }
+
+  #callRaw(inputs, fn, ...rest) {
     this.#assertAlive();
     const encoded = inputs.map((input) => toBytes(input));
     const total = encoded.reduce((sum, bytes) => sum + bytes.length, 0);
@@ -239,7 +1019,7 @@ export class VisualBlood {
       throw new RangeError(`combined inputs exceed maximum size of ${MAX_INPUT_BYTES} bytes`);
     }
     const e = this.#exports;
-    const blocks = []; // Pointer and length of each input, as `fn` takes them.
+    const blocks = [];
     const release = () => {
       for (let i = 0; i < blocks.length; i += 2) e.vb_free(blocks[i], blocks[i + 1]);
     };
@@ -248,21 +1028,28 @@ export class VisualBlood {
         const ptr = e.vb_alloc(bytes.length) >>> 0;
         if (ptr === 0) {
           release();
-          return { status: STATUS.INTERNAL, output: "", diagnostics: "out of WebAssembly memory\n" };
+          return { status: STATUS.INTERNAL, outBytes: new Uint8Array(0), diagnostics: "Visual Blood ran out of memory\n" };
         }
         this.#view(ptr, bytes.length).set(bytes);
         blocks.push(ptr, bytes.length);
       }
       const status = fn(...blocks, ...rest) >>> 0;
+      const outBytes = this.#copyBytes(e.vb_wasm_out_ptr(), e.vb_wasm_out_len());
+      const diagnostics = this.#text(e.vb_wasm_diag_ptr(), e.vb_wasm_diag_len());
       release();
-      return {
-        status,
-        output: this.#text(e.vb_wasm_out_ptr(), e.vb_wasm_out_len()),
-        diagnostics: this.#text(e.vb_wasm_diag_ptr(), e.vb_wasm_diag_len()),
-      };
+      return { status, outBytes, diagnostics };
     } catch (err) {
       this.#dead = true;
       throw err;
     }
+  }
+
+  #call(inputs, fn, ...rest) {
+    const raw = this.#callRaw(inputs, fn, ...rest);
+    return {
+      status: raw.status,
+      output: raw.outBytes.length === 0 ? "" : decoder.decode(raw.outBytes),
+      diagnostics: raw.diagnostics,
+    };
   }
 }

@@ -34,11 +34,14 @@ pub struct EventHandlerInfo {
     pub proc_name: str,
 }
 
-/// Public parameterless entry `Sub` exposed by a standard or document module.
+/// Public entry procedure exposed by a standard or document module.
+/// Direct-runnable Word/Excel macros have `arity == 0 && !is_function`.
 @derive(Eq, Show)
 pub struct MacroInfo {
     pub module: str,
     pub name: str,
+    pub arity: u32 = 0u32,
+    pub is_function: bool = false,
 }
 
 /// Derived metadata computed from a `VerifiedProgram`.
@@ -98,14 +101,16 @@ pub fn program_info(vp: VerifiedProgram) -> ProgramInfo {
     let handlers: Vec<EventHandlerInfo> = []
     let macros: Vec<MacroInfo> = []
 
-    let macro_entries: Vec<(u64, str)> = []
+    let macro_entries: Vec<(u64, str, u32, bool)> = []
 
     for proc in prog.procs {
         let mod_idx = proc.module.to_u64()
         let mod_is_class = mod_idx < prog.modules.len() && prog.modules[mod_idx].is_class
 
-        if proc.is_public && !mod_is_class && proc.class == NO_CLASS && proc.param_kinds.is_empty() && proc.return_kind == .Void {
-            macro_entries.push((mod_idx, proc.name.clone()))
+        if proc.is_public && !mod_is_class && proc.class == NO_CLASS {
+            let arity = proc.param_kinds.len().to_u32()
+            let is_function = proc.return_kind != .Void
+            macro_entries.push((mod_idx, proc.name.clone(), arity, is_function))
         }
 
         // Track literal string constants and VBA-root object registers linearly inside each proc.
@@ -171,9 +176,9 @@ pub fn program_info(vp: VerifiedProgram) -> ProgramInfo {
         }
     }
 
-    for (mod_idx, name) in move macro_entries {
+    for (mod_idx, name, arity, is_function) in move macro_entries {
         let module = if mod_idx < prog.modules.len() { prog.modules[mod_idx].name.clone() } else { prog.module_name.clone() }
-        macros.push(MacroInfo { module, name: move name })
+        macros.push(MacroInfo { module, name: move name, arity, is_function })
     }
 
     ProgramInfo { capabilities: move caps, handlers: move handlers, macros: move macros }

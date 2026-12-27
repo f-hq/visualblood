@@ -1,0 +1,589 @@
+/// Bounded little-endian binary TLV codec (version 1) for stepped WASM host calls and events.
+///
+/// See `docs/WASM_HOST_PROTOCOL.md` for the wire specification and `bindings/wasm/tlv_vectors.json`
+/// for cross-language golden test vectors.
+namespace vb_wasm
+
+pub const TLV_VERSION: u8 = 1u8
+pub const TLV_MAX_DEPTH: u32 = 16u32
+pub const TLV_MAX_ARRAY_LEN: u32 = 65_536u32
+pub const TLV_MAX_ARGS: u32 = 64u32
+pub const TLV_MAX_STRING_BYTES: u64 = 33_554_432
+
+// Step output message kinds.
+pub const TLV_MSG_GET_ROOT: u8 = 0x01u8
+pub const TLV_MSG_INVOKE: u8 = 0x02u8
+pub const TLV_MSG_INVOKE_NAMED: u8 = 0x03u8
+pub const TLV_MSG_FINISHED: u8 = 0x10u8
+pub const TLV_MSG_CLOSED: u8 = 0x11u8
+
+// HostValue tags.
+pub const TLV_VAL_EMPTY: u8 = 0x00u8
+pub const TLV_VAL_NULL: u8 = 0x01u8
+pub const TLV_VAL_BOOL: u8 = 0x02u8
+pub const TLV_VAL_BYTE: u8 = 0x03u8
+pub const TLV_VAL_INT: u8 = 0x04u8
+pub const TLV_VAL_LONG: u8 = 0x05u8
+pub const TLV_VAL_CURRENCY: u8 = 0x06u8
+pub const TLV_VAL_DATE: u8 = 0x07u8
+pub const TLV_VAL_DOUBLE: u8 = 0x08u8
+pub const TLV_VAL_STR: u8 = 0x09u8
+pub const TLV_VAL_OBJ: u8 = 0x0Au8
+pub const TLV_VAL_ARRAY: u8 = 0x0Bu8
+pub const TLV_VAL_NOTHING: u8 = 0x0Cu8
+pub const TLV_VAL_MISSING: u8 = 0x0Du8
+
+// InvokeKind tags.
+pub const TLV_INV_METHOD: u8 = 0x00u8
+pub const TLV_INV_GET: u8 = 0x01u8
+pub const TLV_INV_LET: u8 = 0x02u8
+pub const TLV_INV_SET: u8 = 0x03u8
+
+// HostReply tags.
+pub const TLV_REPLY_OK: u8 = 0x00u8
+pub const TLV_REPLY_ERR: u8 = 0x01u8
+
+// HostError tags.
+pub const TLV_ERR_DENIED: u8 = 0x01u8
+pub const TLV_ERR_STALE_HANDLE: u8 = 0x02u8
+pub const TLV_ERR_UNKNOWN_ROOT: u8 = 0x03u8
+pub const TLV_ERR_UNKNOWN_MEMBER: u8 = 0x04u8
+pub const TLV_ERR_INVALID_ARGS: u8 = 0x05u8
+pub const TLV_ERR_VBA: u8 = 0x06u8
+
+// ---- Little-endian writer helpers ----
+
+priv fn put_u8(mut out: Vec<u8>, v: u8) {
+    out.push(v)
+}
+
+priv fn put_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn put_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn put_u64_le(mut out: Vec<u8>, v: u64) {
+    put_u32_le(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    put_u32_le(mut out, ((v >> 32) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn put_i32_le(mut out: Vec<u8>, v: i32) {
+    put_u32_le(mut out, v.to_u32())
+}
+
+priv fn put_i64_le(mut out: Vec<u8>, v: i64) {
+    put_u64_le(mut out, v.to_u64())
+}
+
+priv fn put_f64_le(mut out: Vec<u8>, v: f64) {
+    put_u64_le(mut out, std.f64.to_bits(v))
+}
+
+priv fn put_str(mut out: Vec<u8>, s: str) {
+    let bytes = std.bytes.of_str(s)
+    put_u32_le(mut out, bytes.len().to_u32())
+    for i: u64 in 0u64..bytes.len() {
+        out.push(bytes[i])
+    }
+}
+
+priv fn put_handle(mut out: Vec<u8>, h: engine.HostHandle) {
+    put_u64_le(mut out, h.session_id)
+    put_u32_le(mut out, h.object_id)
+    put_u32_le(mut out, h.generation)
+}
+
+priv fn put_freed(mut out: Vec<u8>, freed: [engine.HostHandle]) {
+    put_u32_le(mut out, freed.len.to_u32())
+    for h in freed {
+        put_handle(mut out, h)
+    }
+}
+
+priv fn put_invoke_kind(mut out: Vec<u8>, kind: engine.InvokeKind) {
+    match kind {
+        .Method => put_u8(mut out, TLV_INV_METHOD),
+        .PropertyGet => put_u8(mut out, TLV_INV_GET),
+        .PropertyLet => put_u8(mut out, TLV_INV_LET),
+        .PropertySet => put_u8(mut out, TLV_INV_SET),
+    }
+}
+
+priv fn put_host_value(mut out: Vec<u8>, v: engine.HostValue, depth: u32) {
+    match v {
+        .Empty => put_u8(mut out, TLV_VAL_EMPTY),
+        .Null => put_u8(mut out, TLV_VAL_NULL),
+        .Bool(b) => {
+            put_u8(mut out, TLV_VAL_BOOL)
+            put_u8(mut out, if b { 1u8 } else { 0u8 })
+        },
+        .Byte(b) => {
+            put_u8(mut out, TLV_VAL_BYTE)
+            put_u8(mut out, b)
+        },
+        .Integer(n) => {
+            put_u8(mut out, TLV_VAL_INT)
+            put_u16_le(mut out, n.to_u16())
+        },
+        .Long(n) => {
+            put_u8(mut out, TLV_VAL_LONG)
+            put_i32_le(mut out, n)
+        },
+        .Currency(raw) => {
+            put_u8(mut out, TLV_VAL_CURRENCY)
+            put_i64_le(mut out, raw)
+        },
+        .Date(d) => {
+            put_u8(mut out, TLV_VAL_DATE)
+            put_f64_le(mut out, d)
+        },
+        .Double(d) => {
+            put_u8(mut out, TLV_VAL_DOUBLE)
+            put_f64_le(mut out, d)
+        },
+        .Str(s) => {
+            put_u8(mut out, TLV_VAL_STR)
+            put_str(mut out, s)
+        },
+        .Obj(h) => {
+            put_u8(mut out, TLV_VAL_OBJ)
+            put_handle(mut out, h)
+        },
+        .Array(items) => {
+            put_u8(mut out, TLV_VAL_ARRAY)
+            if depth >= TLV_MAX_DEPTH {
+                put_u32_le(mut out, 0u32)
+            } else {
+                let count = if items.len() > TLV_MAX_ARRAY_LEN.to_u64() { TLV_MAX_ARRAY_LEN.to_u64() } else { items.len() }
+                put_u32_le(mut out, count.to_u32())
+                for i: u64 in 0u64..count {
+                    put_host_value(mut out, items[i], depth + 1u32)
+                }
+            }
+        },
+        .Nothing => put_u8(mut out, TLV_VAL_NOTHING),
+        .Missing => put_u8(mut out, TLV_VAL_MISSING),
+    }
+}
+
+/// Encodes a paused `HostStep.Request` + `freed` handles into binary TLV.
+pub fn encode_step_request(request: engine.HostRequest, freed: [engine.HostHandle]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64)
+    put_u8(mut out, TLV_VERSION)
+    match request {
+        .Root { name } => {
+            put_u8(mut out, TLV_MSG_GET_ROOT)
+            put_freed(mut out, freed)
+            put_str(mut out, name)
+        },
+        .Invoke { receiver, member, call_kind, args } => {
+            put_u8(mut out, TLV_MSG_INVOKE)
+            put_freed(mut out, freed)
+            put_handle(mut out, receiver)
+            put_str(mut out, member)
+            put_invoke_kind(mut out, call_kind)
+            put_u32_le(mut out, args.len().to_u32())
+            for arg in args {
+                put_host_value(mut out, arg, 0u32)
+            }
+        },
+        .InvokeNamed { receiver, member, call_kind, positional, named } => {
+            put_u8(mut out, TLV_MSG_INVOKE_NAMED)
+            put_freed(mut out, freed)
+            put_handle(mut out, receiver)
+            put_str(mut out, member)
+            put_invoke_kind(mut out, call_kind)
+            put_u32_le(mut out, positional.len().to_u32())
+            for arg in positional {
+                put_host_value(mut out, arg, 0u32)
+            }
+            put_u32_le(mut out, named.len().to_u32())
+            for na in named {
+                put_str(mut out, na.name)
+                put_host_value(mut out, na.value, 0u32)
+            }
+        },
+    }
+    move out
+}
+
+priv fn parse_ascii_i32(digits: str) -> Option<i32> {
+    let bytes = std.bytes.of_str(digits)
+    if bytes.is_empty() {
+        return .None
+    }
+    let neg = bytes[0] == 0x2Du8
+    let start: u64 = if neg { 1 } else { 0 }
+    if start >= bytes.len() {
+        return .None
+    }
+    let acc: i64 = 0i64
+    for i: u64 in start..bytes.len() {
+        let b = bytes[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        acc = acc * 10i64 + (b - 0x30u8).to_i64()
+        if acc > 2_147_483_648i64 {
+            return .None
+        }
+    }
+    let signed = if neg { -acc } else { acc }
+    if signed < -2_147_483_648i64 || signed > 2_147_483_647i64 {
+        return .None
+    }
+    .Some(signed.to_i32())
+}
+
+/// Parses a VBA error number from a `VB4xxx` code or `Err.Number` text (mirrors C ABI).
+priv fn parse_vba_error_number(diag: engine.Diagnostic) -> i32 {
+    if diag.kind != .VbaError {
+        return 0i32
+    }
+    // Custom Err.Raise uses code "VB4999" and message "run-time error N: ...".
+    if diag.code == "VB4999" {
+        let prefix = "run-time error "
+        if diag.message.starts_with(prefix) {
+            let rest = diag.message[prefix.len()..diag.message.len()]
+            let bytes = std.bytes.of_str(rest)
+            let end: u64 = 0
+            for i: u64 in 0u64..bytes.len() {
+                let b = bytes[i]
+                if (i == 0 && b == 0x2Du8) || (b >= 0x30u8 && b <= 0x39u8) {
+                    end = i + 1
+                } else {
+                    break
+                }
+            }
+            if end > 0 {
+                if parse_ascii_i32(rest[0..end]) is .Some(n) {
+                    return n
+                }
+            }
+        }
+    }
+    if diag.code.starts_with("VB4") && diag.code.len() == 6 {
+        if parse_ascii_i32(diag.code[3..6]) is .Some(n) {
+            return n
+        }
+    }
+    0i32
+}
+
+/// Encodes a completed or failed step result (plus freed handles and updated event args) into TLV.
+pub fn encode_step_finished(
+    outcome: engine.RunOutcome,
+    freed: [engine.HostHandle],
+    ended: bool,
+    updated_args: [engine.HostValue],
+) -> (u32, Vec<u8>, str) {
+    let status = STATUS_OK
+    let output = ""
+    let has_value = false
+    let value_type = 0i32
+    let value_text = ""
+    let error_code = ""
+    let error_line = 0u32
+    let vba_err_num = 0i32
+    let diag_text = ""
+
+    match outcome {
+        .Completed { output: out_str, value } => {
+            output = out_str.clone()
+            if value is .Some(v) {
+                has_value = true
+                value_type = engine.vba_var_type(v)
+                value_text = engine.vba_display(v)
+            }
+        },
+        .Failed { diagnostics, output: out_str } => {
+            status = engine.exit_code_for_diagnostics(diagnostics.view_of()).to_u32()
+            output = out_str.clone()
+            if !diagnostics.is_empty() {
+                let first = diagnostics[0]
+                error_code = first.code.clone()
+                error_line = first.span.line
+                vba_err_num = parse_vba_error_number(first)
+            }
+            for d in diagnostics {
+                diag_text.push(d.format())
+                diag_text.push("\n")
+            }
+        },
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(64)
+    put_u8(mut out, TLV_VERSION)
+    put_u8(mut out, TLV_MSG_FINISHED)
+    put_u8(mut out, if ended { 1u8 } else { 0u8 })
+    put_u8(mut out, if has_value { 1u8 } else { 0u8 })
+    put_i32_le(mut out, value_type)
+    put_u32_le(mut out, error_line)
+    put_i32_le(mut out, vba_err_num)
+    put_str(mut out, output)
+    put_str(mut out, value_text)
+    put_str(mut out, error_code)
+    put_freed(mut out, freed)
+    put_u32_le(mut out, updated_args.len.to_u32())
+    for arg in updated_args {
+        put_host_value(mut out, arg, 0u32)
+    }
+    (status, move out, move diag_text)
+}
+
+/// Encodes a `vb_wasm_session_close_hosted` payload containing every remaining drained handle.
+pub fn encode_close_freed(freed: [engine.HostHandle]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8 + freed.len * 16)
+    put_u8(mut out, TLV_VERSION)
+    put_u8(mut out, TLV_MSG_CLOSED)
+    put_freed(mut out, freed)
+    move out
+}
+
+// ---- Little-endian bounded reader ----
+
+@derive(Copy)
+priv struct TlvReader {
+    at: u64 = 0,
+}
+
+priv fn TlvReader.read_u8(mut r: TlvReader, data: [u8]) -> Result<u8, str> {
+    if r.at >= data.len {
+        return .Err("TLV buffer truncated")
+    }
+    let b = data[r.at]
+    r.at = r.at + 1
+    .Ok(b)
+}
+
+priv fn TlvReader.read_u16_le(mut r: TlvReader, data: [u8]) -> Result<u16, str> {
+    if data.len - r.at < 2 {
+        return .Err("TLV buffer truncated")
+    }
+    let v = data[r.at].to_u16() | (data[r.at + 1].to_u16() << 8)
+    r.at = r.at + 2
+    .Ok(v)
+}
+
+priv fn TlvReader.read_u32_le(mut r: TlvReader, data: [u8]) -> Result<u32, str> {
+    if data.len - r.at < 4 {
+        return .Err("TLV buffer truncated")
+    }
+    let v = data[r.at].to_u32() |
+        (data[r.at + 1].to_u32() << 8) |
+        (data[r.at + 2].to_u32() << 16) |
+        (data[r.at + 3].to_u32() << 24)
+    r.at = r.at + 4
+    .Ok(v)
+}
+
+priv fn TlvReader.read_u64_le(mut r: TlvReader, data: [u8]) -> Result<u64, str> {
+    let lo = r.read_u32_le(data)?.to_u64()
+    let hi = r.read_u32_le(data)?.to_u64()
+    .Ok(lo | (hi << 32))
+}
+
+priv fn TlvReader.read_str(mut r: TlvReader, data: [u8], max_bytes: u64) -> Result<str, str> {
+    let len = r.read_u32_le(data)?.to_u64()
+    if len > max_bytes || len > TLV_MAX_STRING_BYTES {
+        return .Err("TLV string length $len exceeds limit")
+    }
+    if data.len - r.at < len {
+        return .Err("TLV string truncated")
+    }
+    let slice = data[r.at..r.at + len]
+    r.at = r.at + len
+    try {
+        .Ok(std.text.from_utf8_slice(slice)?.clone())
+    } catch {
+        std.Malformed { .. } => .Err("TLV string is not valid UTF-8"),
+    }
+}
+
+priv fn TlvReader.read_handle(mut r: TlvReader, data: [u8]) -> Result<engine.HostHandle, str> {
+    let session_id = r.read_u64_le(data)?
+    let object_id = r.read_u32_le(data)?
+    let generation = r.read_u32_le(data)?
+    .Ok(engine.HostHandle { session_id, object_id, generation })
+}
+
+priv fn TlvReader.read_host_value(
+    mut r: TlvReader,
+    data: [u8],
+    expected_sid: u64,
+    max_str_bytes: u64,
+    depth: u32,
+    mut seen_handles: Vec<engine.HostHandle>,
+) -> Result<engine.HostValue, str> {
+    if depth > TLV_MAX_DEPTH {
+        return .Err("TLV array nesting exceeds limit of $TLV_MAX_DEPTH")
+    }
+    let tag = r.read_u8(data)?
+    match tag {
+        0x00u8 => .Ok(.Empty),
+        0x01u8 => .Ok(.Null),
+        0x02u8 => {
+            let b = r.read_u8(data)?
+            if b == 0u8 {
+                .Ok(.Bool(false))
+            } else if b == 1u8 {
+                .Ok(.Bool(true))
+            } else {
+                .Err("TLV bool byte must be 0 or 1")
+            }
+        },
+        0x03u8 => .Ok(.Byte(r.read_u8(data)?)),
+        0x04u8 => .Ok(.Integer(r.read_u16_le(data)?.to_i16())),
+        0x05u8 => .Ok(.Long(r.read_u32_le(data)?.to_i32())),
+        0x06u8 => .Ok(.Currency(r.read_u64_le(data)?.to_i64())),
+        0x07u8 => .Ok(.Date(std.f64.from_bits(r.read_u64_le(data)?))),
+        0x08u8 => .Ok(.Double(std.f64.from_bits(r.read_u64_le(data)?))),
+        0x09u8 => .Ok(.Str(r.read_str(data, max_str_bytes)?)),
+        0x0Au8 => {
+            let h = r.read_handle(data)?
+            if h.session_id != expected_sid {
+                return .Err("TLV handle belongs to another session")
+            }
+            seen_handles.push(h)
+            .Ok(.Obj(h))
+        },
+        0x0Bu8 => {
+            if depth >= TLV_MAX_DEPTH {
+                return .Err("TLV array nesting exceeds limit of $TLV_MAX_DEPTH")
+            }
+            let count = r.read_u32_le(data)?
+            if count > TLV_MAX_ARRAY_LEN {
+                return .Err("TLV array length $count exceeds limit of $TLV_MAX_ARRAY_LEN")
+            }
+            let items: Vec<engine.HostValue> = Vec.with_capacity(count.to_u64())
+            for _: u32 in 0u32..count {
+                items.push(r.read_host_value(data, expected_sid, max_str_bytes, depth + 1u32, mut seen_handles)?)
+            }
+            .Ok(.Array(move items))
+        },
+        0x0Cu8 => .Ok(.Nothing),
+        0x0Du8 => .Ok(.Missing),
+        _ => .Err("unknown TLV HostValue tag $tag"),
+    }
+}
+
+/// Decodes a `HostReply` buffer passed by the host to `vb_wasm_session_step`.
+/// On error, returns `(error_message, any_same_session_handles_decoded_before_failure)` so the
+/// caller can return those handles in `freed` and avoid leaks.
+pub fn decode_host_reply(
+    data: [u8],
+    expected_sid: u64,
+    max_str_bytes: u64,
+) -> Result<Result<engine.HostValue, engine.HostError>, (str, Vec<engine.HostHandle>)> {
+    let r = TlvReader {}
+    let seen: Vec<engine.HostHandle> = []
+    let ver = match r.read_u8(data) {
+        .Ok(v) => v,
+        .Err(m) => return .Err((m, move seen)),
+    }
+    if ver != TLV_VERSION {
+        return .Err(("unsupported TLV version $ver", move seen))
+    }
+    let tag = match r.read_u8(data) {
+        .Ok(t) => t,
+        .Err(m) => return .Err((m, move seen)),
+    }
+    let result: Result<Result<engine.HostValue, engine.HostError>, str> = match tag {
+        0x00u8 => match r.read_host_value(data, expected_sid, max_str_bytes, 0u32, mut seen) {
+            .Ok(v) => .Ok(.Ok(move v)),
+            .Err(m) => .Err(m),
+        },
+        0x01u8 => {
+            let etag = match r.read_u8(data) {
+                .Ok(t) => t,
+                .Err(m) => return .Err((m, move seen)),
+            }
+            match etag {
+                0x01u8 => match r.read_str(data, max_str_bytes) {
+                    .Ok(msg) => .Ok(.Err(.Denied { message: move msg })),
+                    .Err(m) => .Err(m),
+                },
+                0x02u8 => .Ok(.Err(.StaleHandle)),
+                0x03u8 => match r.read_str(data, max_str_bytes) {
+                    .Ok(name) => .Ok(.Err(.UnknownRoot { name: move name })),
+                    .Err(m) => .Err(m),
+                },
+                0x04u8 => match r.read_str(data, max_str_bytes) {
+                    .Ok(name) => .Ok(.Err(.UnknownMember { name: move name })),
+                    .Err(m) => .Err(m),
+                },
+                0x05u8 => match r.read_str(data, max_str_bytes) {
+                    .Ok(msg) => .Ok(.Err(.InvalidArgs { message: move msg })),
+                    .Err(m) => .Err(m),
+                },
+                0x06u8 => {
+                    let num = match r.read_u32_le(data) {
+                        .Ok(n) => n.to_i32(),
+                        .Err(m) => return .Err((m, move seen)),
+                    }
+                    match r.read_str(data, max_str_bytes) {
+                        .Ok(msg) => .Ok(.Err(.VbaError { number: num, message: move msg })),
+                        .Err(m) => .Err(m),
+                    }
+                },
+                _ => .Err("unknown TLV HostError tag $etag"),
+            }
+        },
+        _ => .Err("unknown TLV reply tag $tag"),
+    }
+    match move result {
+        .Ok(parsed) => {
+            if r.at != data.len {
+                .Err(("TLV buffer has trailing bytes", move seen))
+            } else {
+                .Ok(move parsed)
+            }
+        },
+        .Err(m) => .Err((m, move seen)),
+    }
+}
+
+/// Decodes an `EventArgsInput` TLV buffer passed to `vb_wasm_session_begin_event`.
+pub fn decode_event_args(
+    data: [u8],
+    expected_sid: u64,
+    max_str_bytes: u64,
+) -> Result<Vec<engine.HostValue>, (str, Vec<engine.HostHandle>)> {
+    let seen: Vec<engine.HostHandle> = []
+    if data.len == 0 {
+        return .Ok([])
+    }
+    let r = TlvReader {}
+    let ver = match r.read_u8(data) {
+        .Ok(v) => v,
+        .Err(m) => return .Err((m, move seen)),
+    }
+    if ver != TLV_VERSION {
+        return .Err(("unsupported TLV version $ver", move seen))
+    }
+    let count = match r.read_u32_le(data) {
+        .Ok(c) => c,
+        .Err(m) => return .Err((m, move seen)),
+    }
+    if count > TLV_MAX_ARGS {
+        return .Err(("event argument count $count exceeds limit of $TLV_MAX_ARGS", move seen))
+    }
+    let args: Vec<engine.HostValue> = Vec.with_capacity(count.to_u64())
+    for _: u32 in 0u32..count {
+        match r.read_host_value(data, expected_sid, max_str_bytes, 0u32, mut seen) {
+            .Ok(v) => args.push(move v),
+            .Err(m) => return .Err((m, move seen)),
+        }
+    }
+    if r.at != data.len {
+        return .Err(("TLV event args buffer has trailing bytes", move seen))
+    }
+    .Ok(move args)
+}

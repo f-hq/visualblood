@@ -3,7 +3,17 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { STATUS, VisualBlood } from "./visualblood.mjs";
+import { inflateRawSync } from "node:zlib";
+import {
+  decodeStepMessage,
+  encodeEventArgs,
+  encodeHostReply,
+  INVOKE_KIND,
+  STATUS,
+  STEP_NEED_HOST,
+  TYPELIB,
+  VisualBlood,
+} from "./visualblood.mjs";
 
 const module = await WebAssembly.compile(readFileSync(process.argv[2]));
 const raw = () => new WebAssembly.Instance(module).exports;
@@ -25,7 +35,7 @@ test("the module has no host imports", () => {
 
 test("the direct engine probes keep their results", () => {
   const e = raw();
-  assert.equal(e.vb_wasm_version(), 5);
+  assert.equal(e.vb_wasm_version(), 6);
   assert.equal(e.vb_cint_f64(2.5), 2);
   assert.equal(e.vb_cint_f64(3.5), 4);
   assert.equal(e.vb_fib_vm(10), 55);
@@ -442,4 +452,373 @@ test("a WebAssembly trap poisons the instance and refuses later calls", async ()
   assert.throws(() => fresh.openProject([{ source: COUNTER }]), /trapped/i);
   assert.throws(() => session.call("Add", 1), /trapped/i);
   assert.throws(() => session.close(), /trapped/i);
+});
+
+// ---- WASM v6: TLV vectors, unified inspectOffice, and zero-import stepped hosted execution ----
+
+const WORD_EVENT_DOCM = Buffer.from(
+  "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" +
+    "SwUGAAAAAAUABQBEAQAAKwcAAAAA",
+  "base64"
+);
+
+function normalizeVectorValue(v) {
+  if (!v || typeof v !== "object") return v;
+  if (v.kind === "currency") return { kind: "currency", value: BigInt(v.value) };
+  if (v.kind === "object") {
+    return {
+      kind: "object",
+      handle: {
+        sessionId: BigInt(v.handle.sessionId),
+        objectId: v.handle.objectId,
+        generation: v.handle.generation,
+      },
+    };
+  }
+  if (v.kind === "array") return { kind: "array", items: v.items.map(normalizeVectorValue) };
+  return v;
+}
+
+function normalizeVectorReply(r) {
+  return Object.hasOwn(r, "ok") ? { ok: normalizeVectorValue(r.ok) } : r;
+}
+
+test("TLV v1 golden vectors match byte-for-byte", () => {
+  const vectors = JSON.parse(readFileSync(new URL("./tlv_vectors.json", import.meta.url), "utf8"));
+  for (const vec of vectors.host_replies) {
+    const encoded = encodeHostReply(normalizeVectorReply(vec.reply));
+    assert.equal(Buffer.from(encoded).toString("hex"), vec.hex, `host_reply vector ${vec.name}`);
+  }
+  for (const vec of vectors.event_args) {
+    const encoded = encodeEventArgs(vec.args.map(normalizeVectorValue));
+    assert.equal(Buffer.from(encoded).toString("hex"), vec.hex, `event_args vector ${vec.name}`);
+  }
+  for (const vec of vectors.step_messages) {
+    const decoded = decodeStepMessage(Buffer.from(vec.hex, "hex"));
+    const expected = structuredClone(vec.expected);
+    if (expected.freed) {
+      expected.freed = expected.freed.map((h) => ({ ...h, sessionId: BigInt(h.sessionId) }));
+    }
+    if (expected.receiver) {
+      expected.receiver = { ...expected.receiver, sessionId: BigInt(expected.receiver.sessionId) };
+    }
+    if (expected.args) expected.args = expected.args.map(normalizeVectorValue);
+    assert.deepEqual(decoded, expected, `step_message vector ${vec.name}`);
+  }
+});
+
+test("unified inspectOffice returns schema_version 1, ProgramInfo with arity/is_function, and modules", () => {
+  const res = vb.inspectOffice(WORD_EVENT_DOCM, TYPELIB.WORD);
+  assert.equal(res.status, STATUS.OK, res.diagnostics);
+  assert.equal(res.info.schema_version, 1);
+  assert.equal(res.info.view_locked, false);
+  assert.equal(res.info.compile_diagnostics.length, 0);
+  const thisDoc = res.info.modules.find((m) => m.name === "ThisDocument");
+  assert.ok(thisDoc, "ThisDocument module present");
+  assert.equal(thisDoc.kind, "document");
+  assert.equal(thisDoc.host_type, "Word.Document");
+  assert.equal(typeof thisDoc.source, "string");
+  assert.ok(res.info.program_info, "program_info derived");
+  assert.ok(
+    res.info.program_info.handlers.some((h) => h.source === "Word.Document" && h.event === "Open"),
+    "Document_Open handler detected"
+  );
+  assert.ok(
+    res.info.program_info.handlers.some((h) => h.event === "DocumentBeforeSave"),
+    "WithEvents DocumentBeforeSave handler detected"
+  );
+
+  // View-locked vbaProject.bin: inspectOffice returns view_locked: true, omits source (null),
+  // and still derives ProgramInfo without executing any macro code.
+  const idx = WORD_EVENT_DOCM.indexOf("word/vbaProject.bin");
+  const compLen = WORD_EVENT_DOCM.readUInt32LE(idx - 12);
+  const comp = WORD_EVENT_DOCM.subarray(idx + "word/vbaProject.bin".length, idx + "word/vbaProject.bin".length + compLen);
+  const lockedBin = Buffer.from(inflateRawSync(comp));
+  const needle = Buffer.from('Name="Project"\r\n', "latin1");
+  const replacement = Buffer.from('CMG="AABBCCDD"\r\n', "latin1");
+  const at = lockedBin.indexOf(needle);
+  assert.ok(at >= 0 && needle.length === replacement.length);
+  replacement.copy(lockedBin, at);
+
+  const locked = vb.inspectOffice(lockedBin, TYPELIB.WORD);
+  assert.equal(locked.status, STATUS.OK, locked.diagnostics);
+  assert.equal(locked.info.schema_version, 1);
+  assert.equal(locked.info.view_locked, true);
+  assert.ok(locked.info.modules.length >= 1);
+  for (const m of locked.info.modules) {
+    assert.equal(m.source, null, `view-locked module ${m.name} must omit source`);
+  }
+  assert.ok(
+    locked.info.program_info?.handlers.some((h) => h.source === "Word.Document" && h.event === "Open"),
+    "view-locked inspectOffice still derives ProgramInfo handlers"
+  );
+});
+
+test("stepped hosted Word .docm supports ThisDocument identity, Document_Open, WithEvents ByRef Cancel, async host, and zero handle leaks", async () => {
+  const SID = 777n;
+  const DOC_H = { sessionId: SID, objectId: 1, generation: 1 };
+  const APP_H = { sessionId: SID, objectId: 2, generation: 1 };
+  const keyOf = (h) => `${h.sessionId}:${h.objectId}:${h.generation}`;
+
+  for (const mode of ["sync", "async"]) {
+    const live = new Set([keyOf(DOC_H)]);
+    const host = {
+      sessionId: SID,
+      roots: ["ActiveDocument", "ThisDocument", "Application"],
+      getRoot(name) {
+        const lower = name.toLowerCase();
+        const h = lower === "application" ? APP_H : lower === "activedocument" || lower === "thisdocument" ? DOC_H : null;
+        if (!h) return { err: { kind: "unknown_root", name } };
+        live.add(keyOf(h));
+        return mode === "async" ? Promise.resolve(h) : h;
+      },
+      invoke(receiver, member, invokeKind, args) {
+        const lower = member.toLowerCase();
+        let val;
+        if (receiver.objectId === 1 && lower === "name" && invokeKind === INVOKE_KIND.PROPERTY_GET) {
+          val = { kind: "string", value: "DocFromWasm" };
+        } else if (receiver.objectId === 1 && lower === "application" && invokeKind === INVOKE_KIND.PROPERTY_GET) {
+          live.add(keyOf(APP_H));
+          val = { kind: "object", handle: APP_H };
+        } else {
+          return { err: { kind: "unknown_member", name: member } };
+        }
+        return mode === "async" ? Promise.resolve(val) : val;
+      },
+      releaseHandle(h) {
+        live.delete(keyOf(h));
+      },
+    };
+
+    const opened = vb.openOfficeHosted(WORD_EVENT_DOCM, host, {
+      typelibs: TYPELIB.WORD,
+      sessionId: SID,
+      docHandles: { ThisDocument: DOC_H },
+      limits: { maxHostRequests: 5000 },
+    });
+    assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+    const sess = opened.session;
+
+    // Pure sync O(1) listener check works immediately via docHandles.
+    assert.equal(sess.hasListener(DOC_H, "Open"), true);
+    assert.equal(sess.hasListener(DOC_H, "UnknownEvent"), false);
+
+    // Verify ActiveDocument Is ThisDocument and document property access via stepped call.
+    const idOut =
+      mode === "async"
+        ? await sess.callAsync("ThisDocument.CheckIdentity")
+        : sess.call("ThisDocument.CheckIdentity");
+    assert.equal(idOut.status, STATUS.OK, idOut.diagnostics);
+    assert.equal(idOut.output, "DocFromWasm|True\n");
+
+    // Raise Document_Open lifecycle event.
+    const openEv =
+      mode === "async" ? await sess.raiseEventAsync(DOC_H, "Open", []) : sess.raiseEvent(DOC_H, "Open", []);
+    assert.equal(openEv.status, STATUS.OK, openEv.diagnostics);
+    assert.equal(openEv.output, "opened\n");
+
+    // Hook WithEvents App = Application, then verify App_DocumentBeforeSave flips ByRef Cancel to true.
+    const hookOut = mode === "async" ? await sess.callAsync("ThisDocument.Hook") : sess.call("ThisDocument.Hook");
+    assert.equal(hookOut.status, STATUS.OK, hookOut.diagnostics);
+    assert.equal(sess.hasListener(APP_H, "DocumentBeforeSave"), true);
+    const saveArgs = [
+      { kind: "object", handle: DOC_H },
+      { kind: "bool", value: false },
+      { kind: "bool", value: false },
+    ];
+    const saveEv =
+      mode === "async"
+        ? await sess.raiseEventAsync(APP_H, "DocumentBeforeSave", saveArgs)
+        : sess.raiseEvent(APP_H, "DocumentBeforeSave", saveArgs);
+    assert.equal(saveEv.status, STATUS.OK, saveEv.diagnostics);
+    assert.equal(saveEv.output, "before-save\n");
+    assert.deepEqual(saveEv.args[2], { kind: "bool", value: true });
+
+    // Close drains every remaining handle cleanly.
+    assert.equal(sess.close(), true);
+    assert.equal(sess.close(), false);
+    assert.equal(live.size, 0, `leaked handles in ${mode} mode: ${[...live].join(", ")}`);
+  }
+});
+
+test("stepped hosted project covers Missing, InvokeNamed, _NewEnum Array, VbaError, Denied, arity/is_function, and cancel", () => {
+  const SID = 42n;
+  const DOC_H = { sessionId: SID, objectId: 1, generation: 1 };
+  const ITEM1_H = { sessionId: SID, objectId: 10, generation: 1 };
+  const ITEM2_H = { sessionId: SID, objectId: 11, generation: 1 };
+  const keyOf = (h) => `${h.sessionId}:${h.objectId}:${h.generation}`;
+  const live = new Set();
+
+  const src = [
+    "Public Sub RunDemo()",
+    "  Dim r As Object",
+    "  Set r = ActiveDocument.Range(, 5)",
+    "  Debug.Print r.Text",
+    "  Debug.Print ActiveDocument.FindText(What:=\"abc\", MatchCase:=True)",
+    "  Dim p As Object",
+    "  For Each p In ActiveDocument.Paragraphs",
+    "    Debug.Print p.Text",
+    "  Next p",
+    "  On Error Resume Next",
+    "  Debug.Print ActiveDocument.Boom",
+    "  Debug.Print \"ERR=\" & Err.Number",
+    "End Sub",
+    "Public Sub DeniedCall()",
+    "  On Error Resume Next",
+    "  Debug.Print ActiveDocument.Secret",
+    "  Debug.Print \"SHOULD_NOT_RUN\"",
+    "End Sub",
+    "Public Function Add(ByVal a As Long, ByVal b As Long) As Long",
+    "  Add = a + b",
+    "End Function",
+    "Public Sub Spin()",
+    "  Debug.Print \"before-cancel\"",
+    "  Dim s As String",
+    "  Dim i As Long",
+    "  For i = 1 To 500000",
+    "    If i = 1 Then s = ActiveDocument.Name",
+    "  Next i",
+    "End Sub",
+  ].join("\n");
+
+  let sawMissing = false;
+  let sawNamed = false;
+  let cancelSess = null;
+
+  const host = {
+    sessionId: SID,
+    roots: ["ActiveDocument"],
+    getRoot(name) {
+      if (name.toLowerCase() === "activedocument") {
+        live.add(keyOf(DOC_H));
+        return DOC_H;
+      }
+      return { err: { kind: "unknown_root", name } };
+    },
+    invoke(receiver, member, invokeKind, args) {
+      const m = member.toLowerCase();
+      if (receiver.objectId === 1 && m === "range") {
+        sawMissing = args.length === 2 && args[0].kind === "missing" && args[1].kind === "integer" && args[1].value === 5;
+        live.add(keyOf(ITEM1_H));
+        return { kind: "object", handle: ITEM1_H };
+      }
+      if (receiver.objectId === 1 && m === "paragraphs") {
+        live.add(keyOf(DOC_H));
+        return { kind: "object", handle: DOC_H };
+      }
+      if (receiver.objectId === 1 && m === "_newenum") {
+        live.add(keyOf(ITEM1_H));
+        live.add(keyOf(ITEM2_H));
+        return {
+          kind: "array",
+          items: [
+            { kind: "object", handle: ITEM1_H },
+            { kind: "object", handle: ITEM2_H },
+          ],
+        };
+      }
+      if (receiver.objectId === 10 && m === "text") return { kind: "string", value: "P1" };
+      if (receiver.objectId === 11 && m === "text") return { kind: "string", value: "P2" };
+      if (receiver.objectId === 1 && m === "boom") {
+        return { err: { kind: "vba", number: 4608, message: "Value out of range" } };
+      }
+      if (receiver.objectId === 1 && m === "secret") {
+        return { err: { kind: "denied", message: "blocked by policy" } };
+      }
+      if (receiver.objectId === 1 && m === "name") {
+        if (cancelSess) cancelSess.cancel();
+        return { kind: "string", value: "CancelMe" };
+      }
+      return { err: { kind: "unknown_member", name: member } };
+    },
+    invokeNamed(receiver, member, invokeKind, positional, named) {
+      if (receiver.objectId === 1 && member.toLowerCase() === "findtext") {
+        sawNamed =
+          positional.length === 0 &&
+          named.length === 2 &&
+          named[0].name === "What" &&
+          named[0].value.value === "abc" &&
+          named[1].name === "MatchCase" &&
+          named[1].value.value === true;
+        return { kind: "long", value: 99 };
+      }
+      return { err: { kind: "unknown_member", name: member } };
+    },
+    releaseHandle(h) {
+      live.delete(keyOf(h));
+    },
+  };
+
+  const opened = vb.openProjectHosted([{ name: "Mod1.bas", kind: "standard", source: src }], host, {
+    typelibs: TYPELIB.WORD,
+    sessionId: SID,
+    limits: { maxHostRequests: 2000 },
+  });
+  assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+  const sess = opened.session;
+
+  const pinfo = sess.programInfo();
+  assert.equal(pinfo.status, STATUS.OK);
+  const runDemoInfo = pinfo.info.macros.find((m) => m.name === "RunDemo");
+  const addInfo = pinfo.info.macros.find((m) => m.name === "Add");
+  assert.deepEqual(runDemoInfo, { module: "Mod1", name: "RunDemo", arity: 0, is_function: false });
+  assert.deepEqual(addInfo, { module: "Mod1", name: "Add", arity: 2, is_function: true });
+
+  const demo = sess.call("RunDemo");
+  assert.equal(demo.status, STATUS.OK, demo.diagnostics);
+  assert.equal(sawMissing, true);
+  assert.equal(sawNamed, true);
+  assert.equal(demo.output, "P1\n99\nP1\nP2\nERR=4608\n");
+
+  // HostError.Denied stops with uncatchable VB4001 even under On Error Resume Next.
+  const denied = sess.call("DeniedCall");
+  assert.equal(denied.status, STATUS.LIMIT);
+  assert.equal(denied.errorCode, "VB4001");
+  assert.equal(denied.ended, true);
+  assert.equal(sess.close(), true);
+  assert.equal(live.size, 0, "all handles released after policy stop + close");
+
+  // Cooperative cancel mid-macro via step callback stops cleanly with VB5004 and releases handles.
+  const opened2 = vb.openProjectHosted([{ name: "Mod1.bas", kind: "standard", source: src }], host, {
+    typelibs: TYPELIB.WORD,
+    sessionId: SID,
+  });
+  assert.equal(opened2.status, STATUS.OK);
+  cancelSess = opened2.session;
+  const cancelled = cancelSess.call("Spin");
+  assert.equal(cancelled.status, STATUS.LIMIT);
+  assert.equal(cancelled.errorCode, "VB5004");
+  assert.equal(cancelled.output, "before-cancel\n");
+  assert.equal(cancelled.ended, true);
+  assert.equal(cancelSess.close(), true);
+  assert.equal(live.size, 0, "all handles released after cancel + close");
 });

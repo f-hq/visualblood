@@ -1,16 +1,16 @@
 /// `@export` WebAssembly entry points of the pure Blood `engine` package.
 ///
 /// Memory protocol, for one instance on one thread:
-/// 1. `vb_alloc(len)` gives a buffer in linear memory. The host writes UTF-8 source there.
-/// 2. `vb_wasm_check`, `vb_wasm_run`, `vb_wasm_run_entry` or a `vb_wasm_session_*` function reads
-///    it and returns a status.
-/// 3. The `vb_wasm_out_*` and `vb_wasm_diag_*` functions locate the text of that last call. It
-///    stays valid until the next one.
+/// 1. `vb_alloc(len)` gives a buffer in linear memory. The host writes UTF-8 source or binary TLV there.
+/// 2. `vb_wasm_check`, `vb_wasm_run`, `vb_wasm_run_entry`, `vb_wasm_inspect_office`, or a
+///    `vb_wasm_session_*` function reads it and returns a status (or `STEP_NEED_HOST = 100`).
+/// 3. `vb_wasm_out_*` and `vb_wasm_diag_*` locate the payload and diagnostics of that last call.
+///    They stay valid until the next call.
 /// 4. `vb_free` gives the buffer back.
 ///
-/// A session keeps a compiled program and its module-level variables. `vb_wasm_session_open` makes
-/// one from a single module and `vb_wasm_session_open_project` from several.
-/// `vb_wasm_session_call` runs a procedure in it, and `vb_wasm_session_close` ends it.
+/// Hosted execution uses a zero-import stepped coroutine ABI (`WebAssembly.Module.imports == []`):
+/// `vb_wasm_session_begin_call` / `vb_wasm_session_begin_event` / `vb_wasm_session_step` pause with
+/// `STEP_NEED_HOST` (100) and emit a bounded binary TLV request (plus freed handles) in `out`.
 ///
 /// Any call may grow memory, so the host takes a new view of `memory.buffer` after each one.
 /// A trap leaves the instance unusable. `visualblood.mjs` follows these rules.
@@ -18,27 +18,40 @@
 /// A pointer that may be 0 is an `Option`, because Blood traps on 0 for a plain `Ptr`.
 namespace vb_wasm
 
-/// The interface version: 2 added source execution to the version 1 probe, and 3 added
-/// `vb_wasm_run_entry`. Version 4 added sessions, and 5 projects with several modules.
+/// The interface version:
+/// - 2: source execution
+/// - 3: `vb_wasm_run_entry`
+/// - 4: sessions
+/// - 5: multi-module projects
+/// - 6: unified `vb_wasm_inspect_office` + zero-import stepped hosted sessions & events (TLV v1)
 @export("vb_wasm_version")
 pub fn vb_wasm_version() -> u32 {
-    5u32
+    6u32
 }
 
 /// The process exit codes of `vb`. A failed program reports the engine's own code.
-priv const STATUS_OK: u32 = 0u32
-priv const STATUS_INVALID: u32 = 3u32
-priv const STATUS_POLICY: u32 = 5u32
+pub const STATUS_OK: u32 = 0u32
+pub const STATUS_INVALID: u32 = 3u32
+pub const STATUS_VBA_ERROR: u32 = 4u32
+pub const STATUS_POLICY: u32 = 5u32
+pub const STATUS_UNSUPPORTED: u32 = 6u32
+pub const STATUS_INTERNAL: u32 = 70u32
+
+/// Stepped hosted call/event return code indicating the VM paused for a host request.
+pub const STEP_NEED_HOST: u32 = 100u32
 
 priv const MODULE_NAME: str = "Module1.bas"
 
-/// Longest entry name. A VBA name has at most 255 characters, and an entry has at most two.
+/// Longest entry or event name.
 priv const MAX_ENTRY_BYTES: u64 = 2_048
 
-/// Longest argument list of one session call, and the most arguments in it. A session may hold as
-/// many bytes by default.
+/// Longest argument list of one session call, and the most arguments in it.
 priv const MAX_ARGS_BYTES: u64 = 33_554_432
 priv const MAX_ARGS: u64 = 60
+
+/// Longest config JSON or TLV step buffer.
+priv const MAX_CONFIG_BYTES: u64 = 1_048_576
+priv const MAX_TLV_BYTES: u64 = 67_108_864
 
 /// Most modules of a project and the longest name of one, as in the C interface.
 priv const MAX_MODULES: u64 = 4_096
@@ -67,13 +80,13 @@ priv struct LastResult {
 
 /// What a check or run found, before it is copied into linear memory.
 @derive(Eq, Show)
-struct Report {
-    status: u32,
-    output: str = "",
-    diagnostics: str = "",
+pub struct Report {
+    pub status: u32,
+    pub output: str = "",
+    pub diagnostics: str = "",
 }
 
-fn refuse(status: u32, message: str) -> Report {
+pub fn refuse(status: u32, message: str) -> Report {
     Report { status, diagnostics: "$message\n" }
 }
 
@@ -131,7 +144,7 @@ fn render_run(output: str, value: Option<engine.VbaValue>) -> str {
 fn run_source(source: [u8], entry: Option<str>, limits: engine.Limits) -> Report {
     match engine.run_buffer(MODULE_NAME, source, entry, engine.Profile.default(), limits) {
         .Completed { output, value } => Report { status: STATUS_OK, output: render_run(output, value) },
-        .Failed { diagnostics } => failed(diagnostics),
+        .Failed { diagnostics, .. } => failed(diagnostics),
     }
 }
 
@@ -151,25 +164,34 @@ priv fn clear_last() needs { CMemory, std.Unsafe } {
     }
 }
 
-/// Stores the text of a report and returns its status.
-priv fn publish(r: Report) -> u32 needs { CMemory, std.Unsafe } {
-    let out_len = r.output.len()
-    let text = r.output.clone()
-    text.push(r.diagnostics)
-    if text.len() > 0 {
-        let size = std.ffi.CSize.from_u64(text.len())
-        // Blood itself traps when memory runs out, so a missing block does the same.
+/// Stores raw output bytes and UTF-8 diagnostic text, returning `status`.
+priv fn publish_bytes(status: u32, out_bytes: [u8], diagnostics: str) -> u32 needs { CMemory, std.Unsafe } {
+    let diag_bytes = std.bytes.of_str(diagnostics)
+    let total = out_bytes.len + diag_bytes.len()
+    if total > 0 {
+        let size = std.ffi.CSize.from_u64(total)
         let block = CMemory.alloc(size) ?? std.ffi.MutPtr.null()
         assert !block.is_null()
-        CMemory.copy_out(block, std.bytes.of_str(text), size)
+        if out_bytes.len > 0 {
+            CMemory.copy_out(block, out_bytes, std.ffi.CSize.from_u64(out_bytes.len))
+        }
+        if diag_bytes.len() > 0 {
+            CMemory.copy_out(block.add(out_bytes.len), diag_bytes.view_of(), std.ffi.CSize.from_u64(diag_bytes.len()))
+        }
         CMemory.last_result().write(LastResult {
             text: block,
-            out_len: out_len.to_u32(),
-            diag_len: r.diagnostics.len().to_u32(),
-            session: 0
+            out_len: out_bytes.len.to_u32(),
+            diag_len: diag_bytes.len().to_u32(),
+            session: 0,
         })
     }
-    r.status
+    status
+}
+
+/// Stores the text of a report and returns its status.
+priv fn publish(r: Report) -> u32 needs { CMemory, std.Unsafe } {
+    let out_bytes = std.bytes.of_str(r.output)
+    publish_bytes(r.status, out_bytes.view_of(), r.diagnostics)
 }
 
 /// Returns a buffer of `len` bytes in linear memory, or 0 when there is no room.
@@ -178,8 +200,7 @@ pub fn vb_alloc(len: u32) -> Option<std.ffi.MutPtr<u8>> {
     provide { CMemory } { CMemory.alloc(std.ffi.CSize.from_u64(std.num.max(len, 1u32).to_u64())) }
 }
 
-/// Releases a buffer from `vb_alloc`. 0 does nothing. The allocator knows each length itself, so
-/// `len` only keeps the call symmetric.
+/// Releases a buffer from `vb_alloc`. 0 does nothing.
 @export("vb_free")
 pub fn vb_free(block: Option<std.ffi.MutPtr<u8>>, len: u32) {
     let _ = len
@@ -216,25 +237,23 @@ pub fn vb_wasm_run(source: Option<std.ffi.Ptr<u8>>, len: u32, max_instr: u64) ->
     }
 }
 
-/// Reads an entry name. A length of 0 means none, whatever the pointer is.
-priv fn read_entry(data: Option<std.ffi.Ptr<u8>>, len: u32) -> Result<Option<str>, Report> needs { CMemory } {
+/// Reads an entry or event name. A length of 0 means none, whatever the pointer is.
+priv fn read_name(what: str, data: Option<std.ffi.Ptr<u8>>, len: u32) -> Result<Option<str>, Report> needs { CMemory } {
     if len == 0 {
         return .Ok(.None)
     }
-    let bytes = match read_input("entry", data, len, MAX_ENTRY_BYTES) {
+    let bytes = match read_input(what, data, len, MAX_ENTRY_BYTES) {
         .Ok(b) => move b,
         .Err(r) => return .Err(move r),
     }
     try {
         .Ok(.Some(std.text.from_utf8(bytes)?))
     } catch {
-        std.Malformed { .. } => .Err(refuse(STATUS_INVALID, "entry is not valid UTF-8")),
+        std.Malformed { .. } => .Err(refuse(STATUS_INVALID, "$what is not valid UTF-8")),
     }
 }
 
 /// Checks UTF-8 source, runs one public procedure without parameters, and returns a status.
-/// The entry is `Proc` or `Module.Proc` in UTF-8. An empty entry runs `Sub Main`.
-/// The value of a Function follows the output of the program.
 @export("vb_wasm_run_entry")
 pub fn vb_wasm_run_entry(
     source: Option<std.ffi.Ptr<u8>>,
@@ -246,7 +265,7 @@ pub fn vb_wasm_run_entry(
     provide { CMemory, std.Unsafe } {
         clear_last()
         let limits = limits_for(max_instr)
-        let name = match read_entry(entry, entry_len) {
+        let name = match read_name("entry", entry, entry_len) {
             .Ok(n) => move n,
             .Err(r) => return publish(r),
         }
@@ -257,16 +276,138 @@ pub fn vb_wasm_run_entry(
     }
 }
 
-/// Compiles a project and opens a session with it.
-fn open_session(modules: [engine.ModuleSource], limits: engine.Limits) -> Result<engine.Session, Report> {
+/// Unified Office container inspection (`.docm`, `.dotm`, `.xlsm`, `.xlam`, or `vbaProject.bin`).
+/// Handles both unlocked and view-locked projects without executing any macro code, returning
+/// `schema_version: 1` JSON in `vb_wasm_out_*` (omitting module `source` when `view_locked: true`).
+@export("vb_wasm_inspect_office")
+pub fn vb_wasm_inspect_office(
+    data: Option<std.ffi.Ptr<u8>>,
+    data_len: u32,
+    typelibs: u32,
+) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let max_bytes = ovba.Limits {}.max_input_bytes
+        publish(match read_input("office package", data, data_len, max_bytes) {
+            .Ok(bytes) => inspect_office_unified(bytes, typelibs),
+            .Err(r) => move r,
+        })
+    }
+}
+
+// ---- Sessions (standalone & zero-import stepped hosted) ----
+
+priv enum PendingStart {
+    Call { entry: str, args: Vec<engine.VbaValue> },
+    Event { source: engine.HostHandle, event_name: str, args: Vec<engine.HostValue> },
+}
+
+priv enum ActiveStep {
+    None,
+    AttachDocs {
+        remaining: Vec<str>,
+        current: str,
+        after: PendingStart,
+    },
+    Call,
+    Event { state: engine.EventRunState },
+}
+
+priv struct WasmSession {
+    session: engine.Session,
+    info_json: str,
+    is_hosted: bool = false,
+    session_id: u64 = 0u64,
+    max_str_bytes: u64 = 33_554_432,
+    doc_roots: Vec<str> = [],
+    doc_hosts_attached: bool = true,
+    active: ActiveStep = .None,
+}
+
+/// Compiles a non-hosted project and opens a session with it.
+fn open_session(modules: [engine.ModuleSource], limits: engine.Limits) -> Result<WasmSession, Report> {
     let program = match engine.compile_project(modules, engine.Profile.default(), limits) {
         .Ok(p) => move p,
         .Err(diagnostics) => return .Err(failed(diagnostics)),
     }
+    let info_json = program_info_json(engine.program_info(program))
     match engine.Session.open(move program, limits) {
-        .Ok(session) => .Ok(move session),
+        .Ok(session) => .Ok(WasmSession {
+            session: move session,
+            info_json: move info_json,
+            is_hosted: false,
+            max_str_bytes: limits.max_storage_bytes,
+            doc_hosts_attached: true,
+        }),
         .Err(diagnostic) => .Err(failed([move diagnostic])),
     }
+}
+
+/// Compiles a hosted project against `cfg` and opens a stepped hosted session.
+priv fn open_hosted_session(
+    modules: [engine.ModuleSource],
+    move constants: Vec<engine.CondConst>,
+    references: [str],
+    cfg: HostedConfig,
+) -> Result<WasmSession, Report> {
+    let loaded = load_type_libraries(cfg.typelibs)
+    let merged = if !references.is_empty() && !loaded.is_empty() {
+        host.merge_referenced_globals(loaded.view_of(), references)
+    } else {
+        move loaded
+    }
+    let profile = engine.Profile {
+        type_libraries: move merged,
+        constants: move constants,
+        ..engine.Profile.default()
+    }
+    let program = match engine.compile_project_for_host(modules, cfg.roots.view_of(), profile, cfg.limits) {
+        .Ok(p) => move p,
+        .Err(diagnostics) => return .Err(failed(diagnostics)),
+    }
+    let info_json = program_info_json(engine.program_info(program))
+    let session = match engine.Session.open_hosted(move program, cfg.limits, cfg.roots.view_of()) {
+        .Ok(s) => move s,
+        .Err(diag) => return .Err(failed([move diag])),
+    }
+    let doc_roots: Vec<str> = []
+    for m in modules {
+        if (m.is_document || m.is_form) && !m.is_empty_document {
+            doc_roots.push(m.label.clone())
+        }
+    }
+    for (root_name, handle) in cfg.doc_handles {
+        if handle.session_id != cfg.session_id {
+            let _ = session.close()
+            return .Err(refuse(STATUS_INVALID, "doc_handle for '$root_name' has mismatched session_id"))
+        }
+        if session.attach_host_object(root_name, handle, true) is .Err(diag) {
+            let _ = session.close()
+            return .Err(failed([move diag]))
+        }
+        remove_doc_root(mut doc_roots, root_name)
+    }
+    let doc_hosts_attached = doc_roots.is_empty()
+    .Ok(WasmSession {
+        session: move session,
+        info_json: move info_json,
+        is_hosted: true,
+        session_id: cfg.session_id,
+        max_str_bytes: cfg.limits.max_storage_bytes,
+        doc_roots: move doc_roots,
+        doc_hosts_attached,
+        active: .None,
+    })
+}
+
+priv fn remove_doc_root(mut roots: Vec<str>, target: str) {
+    let kept: Vec<str> = []
+    for r in roots {
+        if !engine.ascii_eq_ignore_case(r, target) {
+            kept.push(r.clone())
+        }
+    }
+    roots = move kept
 }
 
 /// The four bytes at `at` as a number, the lowest first.
@@ -274,9 +415,10 @@ priv fn read_u32(bytes: [u8], at: u64) -> u64 {
     bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24)
 }
 
-/// Takes the modules of a project apart. Each one is its kind (0 standard, 1 class), the length of
-/// its name and the length of its source in four bytes each, and then the name and the source.
-fn split_modules(bytes: [u8]) -> Result<Vec<engine.ModuleSource>, Report> {
+/// Takes the modules of a project apart. Each one is its kind (0 standard, 1 class; plus
+/// 2 document, 3 form when `allow_office_kinds` is true), the length of its name and the length of
+/// its source in four bytes each, and then the name and the source.
+fn split_modules(bytes: [u8], allow_office_kinds: bool) -> Result<Vec<engine.ModuleSource>, Report> {
     let modules: Vec<engine.ModuleSource> = []
     let at: u64 = 0
     while at < bytes.len {
@@ -287,9 +429,13 @@ fn split_modules(bytes: [u8]) -> Result<Vec<engine.ModuleSource>, Report> {
         if bytes.len - at < MODULE_HEADER_BYTES {
             return .Err(refuse(STATUS_INVALID, "the module list is cut off"))
         }
-        let kind: engine.ModuleKind = match read_u32(bytes, at) {
+        let raw_kind = read_u32(bytes, at)
+        let is_document = allow_office_kinds && raw_kind == 2
+        let is_form = allow_office_kinds && raw_kind == 3
+        let kind: engine.ModuleKind = match raw_kind {
             0 => .Standard,
             1 => .Class,
+            2 | 3 if allow_office_kinds => .Class,
             other => return .Err(refuse(STATUS_INVALID, "module $number has the unknown kind $other")),
         }
         let name_len = read_u32(bytes, at + 4)
@@ -305,10 +451,24 @@ fn split_modules(bytes: [u8]) -> Result<Vec<engine.ModuleSource>, Report> {
             std.Malformed { .. } => return .Err(refuse(STATUS_INVALID, "the name of module $number is not valid UTF-8")),
         }
         at = at + name_len
+        let effective_label = if name_len == 0 { MODULE_NAME } else { move label }
+        let raw_slice = bytes[at..at + source_len]
+        let host_type = ""
+        let final_bytes = raw_slice.to_vec()
+        if is_document || is_form {
+            let src_text = try { std.text.from_utf8_slice(raw_slice)?.clone() } catch {
+                std.Malformed { .. } => return .Err(refuse(STATUS_INVALID, "the source of module $number is not valid UTF-8")),
+            }
+            host_type = host_type_for_office_module(src_text, effective_label, is_form, is_document)
+            final_bytes = std.bytes.of_str(ensure_form_attributes(effective_label, src_text))
+        }
         modules.push(engine.ModuleSource {
-            label: if name_len == 0 { MODULE_NAME } else { move label },
+            label: move effective_label,
             kind,
-            bytes: bytes[at..at + source_len].to_vec(),
+            bytes: move final_bytes,
+            is_form,
+            is_document,
+            host_type: move host_type,
         })
         at = at + source_len
     }
@@ -345,16 +505,16 @@ fn split_args(bytes: [u8]) -> Result<Vec<engine.VbaValue>, Report> {
 fn call_session(mut session: engine.Session, entry: str, move args: Vec<engine.VbaValue>) -> Report {
     match session.call_entry(entry, move args) {
         .Completed { output, value } => Report { status: STATUS_OK, output: render_run(output, value) },
-        .Failed { diagnostics } => failed(diagnostics),
+        .Failed { diagnostics, .. } => failed(diagnostics),
     }
 }
 
 /// Keeps a new session for the host, or publishes why there is none.
-priv fn publish_session(move opened: Result<engine.Session, Report>) -> u32 needs { CMemory, std.Unsafe } {
+priv fn publish_session(move opened: Result<WasmSession, Report>) -> u32 needs { CMemory, std.Unsafe } {
     match move opened {
-        .Ok(session) => {
+        .Ok(ws) => {
             let last = CMemory.last_result()
-            let handle = std.hot.box_new<engine.Session>(move session)
+            let handle = std.hot.box_new<WasmSession>(move ws)
             last.write(LastResult { session: handle, ..last.read() })
             STATUS_OK
         },
@@ -362,9 +522,7 @@ priv fn publish_session(move opened: Result<engine.Session, Report>) -> u32 need
     }
 }
 
-/// Compiles UTF-8 source once, opens a session with it, and returns a status. After a 0
-/// `vb_wasm_session_handle` gives the session. No program text runs yet. The instruction budget
-/// holds for each call of the session.
+/// Compiles UTF-8 source once, opens a session with it, and returns a status.
 @export("vb_wasm_session_open")
 pub fn vb_wasm_session_open(source: Option<std.ffi.Ptr<u8>>, len: u32, max_instr: u64) -> u32 {
     provide { CMemory, std.Unsafe } {
@@ -378,8 +536,7 @@ pub fn vb_wasm_session_open(source: Option<std.ffi.Ptr<u8>>, len: u32, max_instr
     }
 }
 
-/// The same for a project of standard and class modules, which `split_modules` reads. The source
-/// limit of the engine holds for all of them together.
+/// Opens a non-hosted session from a multi-module project.
 @export("vb_wasm_session_open_project")
 pub fn vb_wasm_session_open_project(modules: Option<std.ffi.Ptr<u8>>, len: u32, max_instr: u64) -> u32 {
     provide { CMemory, std.Unsafe } {
@@ -390,8 +547,77 @@ pub fn vb_wasm_session_open_project(modules: Option<std.ffi.Ptr<u8>>, len: u32, 
             .Ok(b) => move b,
             .Err(r) => return publish(r),
         }
-        match split_modules(bytes) {
+        match split_modules(bytes, false) {
             .Ok(sources) => publish_session(open_session(sources, limits)),
+            .Err(r) => publish(r),
+        }
+    }
+}
+
+priv fn read_config(config: Option<std.ffi.Ptr<u8>>, len: u32) -> Result<HostedConfig, Report> needs { CMemory } {
+    if len == 0 {
+        return .Ok(HostedConfig {})
+    }
+    let bytes = read_input("config", config, len, MAX_CONFIG_BYTES)?
+    match parse_hosted_config(bytes.view_of()) {
+        .Ok(cfg) => .Ok(move cfg),
+        .Err(msg) => .Err(refuse(STATUS_INVALID, msg)),
+    }
+}
+
+/// Extracts an Office container (`.docm`, `.dotm`, `.xlsm`, `.xlam`, or `vbaProject.bin`),
+/// compiles it with `config_json` (`typelibs`, `session_id`, `roots`, `doc_handles`, `limits`),
+/// and opens a zero-import stepped hosted session.
+@export("vb_wasm_session_open_office_hosted")
+pub fn vb_wasm_session_open_office_hosted(
+    data: Option<std.ffi.Ptr<u8>>,
+    data_len: u32,
+    config: Option<std.ffi.Ptr<u8>>,
+    config_len: u32,
+) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let cfg = match read_config(config, config_len) {
+            .Ok(c) => move c,
+            .Err(r) => return publish(r),
+        }
+        let max_bytes = ovba.Limits {}.max_input_bytes
+        let raw = match read_input("office package", data, data_len, max_bytes) {
+            .Ok(b) => move b,
+            .Err(r) => return publish(r),
+        }
+        let ext = match extract_office_project(raw.view_of()) {
+            .Ok(e) => move e,
+            .Err(r) => return publish(r),
+        }
+        if !ext.has_runnable {
+            return publish(refuse(STATUS_INVALID, "file has no runnable VBA module"))
+        }
+        publish_session(open_hosted_session(ext.modules.view_of(), move ext.constants, ext.references.view_of(), cfg))
+    }
+}
+
+/// Opens a zero-import stepped hosted session from packed project modules and `config_json`.
+@export("vb_wasm_session_open_project_hosted")
+pub fn vb_wasm_session_open_project_hosted(
+    modules: Option<std.ffi.Ptr<u8>>,
+    modules_len: u32,
+    config: Option<std.ffi.Ptr<u8>>,
+    config_len: u32,
+) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let cfg = match read_config(config, config_len) {
+            .Ok(c) => move c,
+            .Err(r) => return publish(r),
+        }
+        let longest = cfg.limits.max_source_bytes + MAX_MODULES * (MODULE_HEADER_BYTES + MAX_NAME_BYTES)
+        let bytes = match read_input("project", modules, modules_len, longest) {
+            .Ok(b) => move b,
+            .Err(r) => return publish(r),
+        }
+        match split_modules(bytes, true) {
+            .Ok(sources) => publish_session(open_hosted_session(sources.view_of(), [], [], cfg)),
             .Err(r) => publish(r),
         }
     }
@@ -403,12 +629,93 @@ pub fn vb_wasm_session_handle() -> u64 {
     provide { CMemory, std.Unsafe } { last_result().session }
 }
 
-/// Runs a public procedure of a session and returns a status. The entry is named as for
-/// `vb_wasm_run_entry`. `args` holds one text for each parameter, as `split_args` reads it, and
-/// the engine converts each text to the type of its parameter.
-///
-/// After a VBA error (4) the session goes on. After a limit (5) or a defect (70) every later call
-/// fails, and the host closes the session.
+/// Returns derived `ProgramInfo` JSON for an open session in `vb_wasm_out_*`.
+@export("vb_wasm_session_program_info")
+pub fn vb_wasm_session_program_info(session: u64) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let .Some(live) = std.hot.try_box_take<WasmSession>(session) else {
+            return publish(refuse(STATUS_INVALID, "there is no such session"))
+        }
+        let json = live.info_json.clone()
+        std.hot.box_put<WasmSession>(session, move live)
+        publish(Report { status: STATUS_OK, output: move json })
+    }
+}
+
+/// Attaches a host object handle to a document/sheet/form module singleton (e.g. `ThisDocument`).
+@export("vb_wasm_session_attach_host")
+pub fn vb_wasm_session_attach_host(
+    session: u64,
+    root: Option<std.ffi.Ptr<u8>>,
+    root_len: u32,
+    session_id: u64,
+    object_id: u32,
+    generation: u32,
+    owns: u32,
+) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let root_name = match read_name("root", root, root_len) {
+            .Ok(.Some(n)) => move n,
+            .Ok(.None) => return publish(refuse(STATUS_INVALID, "root name is empty")),
+            .Err(r) => return publish(r),
+        }
+        let .Some(live) = std.hot.try_box_take<WasmSession>(session) else {
+            return publish(refuse(STATUS_INVALID, "there is no such session"))
+        }
+        let report = if !(live.active is .None) {
+            refuse(STATUS_INVALID, "session is in use by an active stepped call")
+        } else if live.is_hosted && session_id != live.session_id {
+            refuse(STATUS_INVALID, "host handle belongs to another session")
+        } else {
+            let h = engine.HostHandle { session_id, object_id, generation }
+            match live.session.attach_host_object(root_name, h, owns != 0u32) {
+                .Ok(()) => {
+                    remove_doc_root(mut live.doc_roots, root_name)
+                    if live.doc_roots.is_empty() {
+                        live.doc_hosts_attached = true
+                    }
+                    Report { status: STATUS_OK }
+                },
+                .Err(diag) => failed([move diag]),
+            }
+        }
+        std.hot.box_put<WasmSession>(session, move live)
+        publish(report)
+    }
+}
+
+/// Reports whether any alive listener handles `event_name` on `(session_id, object_id, generation)`.
+/// Returns 1 if a listener exists, 0 otherwise. Pure synchronous O(1) query.
+@export("vb_wasm_session_has_listener")
+pub fn vb_wasm_session_has_listener(
+    session: u64,
+    session_id: u64,
+    object_id: u32,
+    generation: u32,
+    event: Option<std.ffi.Ptr<u8>>,
+    event_len: u32,
+) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        let ev_name = match read_name("event", event, event_len) {
+            .Ok(.Some(n)) => move n,
+            _ => return 0u32,
+        }
+        let .Some(live) = std.hot.try_box_take<WasmSession>(session) else {
+            return 0u32
+        }
+        let has = if live.active is .None {
+            live.session.has_listener(engine.HostHandle { session_id, object_id, generation }, ev_name)
+        } else {
+            false
+        }
+        std.hot.box_put<WasmSession>(session, move live)
+        if has { 1u32 } else { 0u32 }
+    }
+}
+
+/// Runs a public procedure of a non-hosted session synchronously and returns a status.
 @export("vb_wasm_session_call")
 pub fn vb_wasm_session_call(
     session: u64,
@@ -419,7 +726,7 @@ pub fn vb_wasm_session_call(
 ) -> u32 {
     provide { CMemory, std.Unsafe } {
         clear_last()
-        let name = match read_entry(entry, entry_len) {
+        let name = match read_name("entry", entry, entry_len) {
             .Ok(n) => n ?? "Main",
             .Err(r) => return publish(r),
         }
@@ -434,27 +741,361 @@ pub fn vb_wasm_session_call(
             .Ok(v) => move v,
             .Err(r) => return publish(r),
         }
-        let .Some(live) = std.hot.try_box_take<engine.Session>(session) else {
+        let .Some(live) = std.hot.try_box_take<WasmSession>(session) else {
             return publish(refuse(STATUS_INVALID, "there is no such session"))
         }
-        let report = call_session(mut live, name, move values)
-        std.hot.box_put<engine.Session>(session, move live)
+        let report = if !(live.active is .None) {
+            refuse(STATUS_INVALID, "session is in use by an active stepped call")
+        } else {
+            call_session(mut live.session, name, move values)
+        }
+        std.hot.box_put<WasmSession>(session, move live)
         publish(report)
     }
 }
 
-/// Ends a session and frees what it holds. Returns 1, or 0 when there is no such session, so a
-/// second close does nothing. It leaves the text of the last call alone.
+// ---- Stepped hosted execution driver ----
+
+priv fn append_handles(mut dst: Vec<engine.HostHandle>, src: [engine.HostHandle]) {
+    for h in src {
+        dst.push(h)
+    }
+}
+
+priv fn advance_active(mut live: WasmSession, move pending_freed: Vec<engine.HostHandle>) -> (u32, Vec<u8>, str) {
+    let acc_freed = move pending_freed
+    loop {
+        match live.session.step_host_call() {
+            .Request { request, freed } => {
+                append_handles(mut acc_freed, freed.view_of())
+                let tlv = encode_step_request(request, acc_freed.view_of())
+                return (STEP_NEED_HOST, move tlv, "")
+            },
+            .Finished { outcome, freed, ended } => {
+                append_handles(mut acc_freed, freed.view_of())
+                live.session.reset_cancel()
+                let cur = std.mem.replace<ActiveStep>(mut live.active, .None)
+                match move cur {
+                    .Event { state } => {
+                        match live.session.next_host_event(move state, move outcome) {
+                            .Ok(next_state) => {
+                                live.active = .Event { state: move next_state }
+                                // Loop to advance the next listener, carrying acc_freed forward!
+                            },
+                            .Err(ev_done) => {
+                                return encode_step_finished(ev_done.outcome, acc_freed.view_of(), ended, ev_done.updated_args.view_of())
+                            },
+                        }
+                    },
+                    _ => {
+                        return encode_step_finished(outcome, acc_freed.view_of(), ended, [])
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn start_pending(mut live: WasmSession, move start: PendingStart, move pending_freed: Vec<engine.HostHandle>) -> (u32, Vec<u8>, str) {
+    match move start {
+        .Call { entry, args } => {
+            match live.session.begin_host_call(entry, move args) {
+                .Ok(()) => {
+                    live.active = .Call
+                    advance_active(mut live, move pending_freed)
+                },
+                .Err(outcome) => {
+                    let ended = false
+                    if outcome is .Failed { diagnostics, .. } {
+                        if !diagnostics.is_empty() && diagnostics[0].code == "VB5005" {
+                            ended = true
+                        }
+                    }
+                    encode_step_finished(outcome, pending_freed.view_of(), ended, [])
+                },
+            }
+        },
+        .Event { source, event_name, args } => {
+            match live.session.begin_host_event(source, event_name, move args) {
+                .Ok(state) => {
+                    live.active = .Event { state: move state }
+                    advance_active(mut live, move pending_freed)
+                },
+                .Err(ev_done) => {
+                    let ended = false
+                    if ev_done.outcome is .Failed { diagnostics, .. } {
+                        if !diagnostics.is_empty() && diagnostics[0].code == "VB5005" {
+                            ended = true
+                        }
+                    }
+                    encode_step_finished(ev_done.outcome, pending_freed.view_of(), ended, ev_done.updated_args.view_of())
+                },
+            }
+        },
+    }
+}
+
+priv fn begin_pending_or_attach(mut live: WasmSession, move start: PendingStart) -> (u32, Vec<u8>, str) {
+    if !live.doc_hosts_attached && !live.doc_roots.is_empty() {
+        let first = live.doc_roots[0].clone()
+        let rem: Vec<str> = []
+        for i: u64 in 1u64..live.doc_roots.len() {
+            rem.push(live.doc_roots[i].clone())
+        }
+        live.active = .AttachDocs { remaining: move rem, current: first.clone(), after: move start }
+        let tlv = encode_step_request(.Root { name: move first }, [])
+        return (STEP_NEED_HOST, move tlv, "")
+    }
+    start_pending(mut live, move start, [])
+}
+
+/// Starts a stepped hosted procedure call.
+/// Returns `STEP_NEED_HOST` (100) with a TLV `HostRequest` in `out`, or a final `STATUS_*` with a
+/// TLV `Finished` payload in `out` (and diagnostics in `diag`).
+@export("vb_wasm_session_begin_call")
+pub fn vb_wasm_session_begin_call(
+    session: u64,
+    entry: Option<std.ffi.Ptr<u8>>,
+    entry_len: u32,
+    args: Option<std.ffi.Ptr<u8>>,
+    args_len: u32,
+) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let name = match read_name("entry", entry, entry_len) {
+            .Ok(n) => n ?? "Main",
+            .Err(r) => return publish(r),
+        }
+        let packed: Vec<u8> = []
+        if args_len > 0 {
+            match read_input("argument", args, args_len, MAX_ARGS_BYTES) {
+                .Ok(b) => packed = move b,
+                .Err(r) => return publish(r),
+            }
+        }
+        let values = match split_args(packed) {
+            .Ok(v) => move v,
+            .Err(r) => return publish(r),
+        }
+        let .Some(live) = std.hot.try_box_take<WasmSession>(session) else {
+            return publish(refuse(STATUS_INVALID, "there is no such session"))
+        }
+        if !(live.active is .None) {
+            std.hot.box_put<WasmSession>(session, move live)
+            return publish(refuse(STATUS_INVALID, "session is in use by another stepped call"))
+        }
+        let (status, out_tlv, diag_text) = begin_pending_or_attach(mut live, .Call { entry: move name, args: move values })
+        std.hot.box_put<WasmSession>(session, move live)
+        publish_bytes(status, out_tlv.view_of(), diag_text)
+    }
+}
+
+/// Starts a stepped hosted lifecycle event dispatch (`Document_Open`, `DocumentBeforeSave`, etc.).
+/// `args_tlv` is an `EventArgsInput` TLV v1 buffer (empty / len 0 means zero arguments).
+@export("vb_wasm_session_begin_event")
+pub fn vb_wasm_session_begin_event(
+    session: u64,
+    session_id: u64,
+    object_id: u32,
+    generation: u32,
+    event: Option<std.ffi.Ptr<u8>>,
+    event_len: u32,
+    args_tlv: Option<std.ffi.Ptr<u8>>,
+    args_tlv_len: u32,
+) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let ev_name = match read_name("event", event, event_len) {
+            .Ok(.Some(n)) => move n,
+            .Ok(.None) => return publish(refuse(STATUS_INVALID, "event name is empty")),
+            .Err(r) => return publish(r),
+        }
+        let raw_args: Vec<u8> = []
+        if args_tlv_len > 0 {
+            match read_input("event args", args_tlv, args_tlv_len, MAX_TLV_BYTES) {
+                .Ok(b) => raw_args = move b,
+                .Err(r) => return publish(r),
+            }
+        }
+        let .Some(live) = std.hot.try_box_take<WasmSession>(session) else {
+            return publish(refuse(STATUS_INVALID, "there is no such session"))
+        }
+        if !(live.active is .None) {
+            std.hot.box_put<WasmSession>(session, move live)
+            return publish(refuse(STATUS_INVALID, "session is in use by another stepped call"))
+        }
+        let expected_sid = if live.is_hosted { live.session_id } else { session_id }
+        let decoded = match decode_event_args(raw_args.view_of(), expected_sid, live.max_str_bytes) {
+            .Ok(v) => move v,
+            .Err((msg, seen)) => {
+                let diag = engine.Diagnostic {
+                    kind: .InvalidSource,
+                    stage: .Run,
+                    code: "VB4003",
+                    message: msg.clone(),
+                    module_name: "",
+                    span: engine.Span {},
+                }
+                let (st, tlv, dt) = encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, seen.view_of(), false, [])
+                std.hot.box_put<WasmSession>(session, move live)
+                return publish_bytes(st, tlv.view_of(), dt)
+            },
+        }
+        let source = engine.HostHandle { session_id, object_id, generation }
+        let (status, out_tlv, diag_text) = begin_pending_or_attach(mut live, .Event { source, event_name: move ev_name, args: move decoded })
+        std.hot.box_put<WasmSession>(session, move live)
+        publish_bytes(status, out_tlv.view_of(), diag_text)
+    }
+}
+
+/// Supplies a TLV `HostReply` for the paused `STEP_NEED_HOST` request and advances the VM.
+@export("vb_wasm_session_step")
+pub fn vb_wasm_session_step(
+    session: u64,
+    reply_tlv: Option<std.ffi.Ptr<u8>>,
+    reply_tlv_len: u32,
+) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let raw_reply = match read_input("host reply", reply_tlv, reply_tlv_len, MAX_TLV_BYTES) {
+            .Ok(b) => move b,
+            .Err(r) => return publish(r),
+        }
+        let .Some(live) = std.hot.try_box_take<WasmSession>(session) else {
+            return publish(refuse(STATUS_INVALID, "there is no such session"))
+        }
+        if live.active is .None {
+            std.hot.box_put<WasmSession>(session, move live)
+            return publish(refuse(STATUS_INVALID, "session has no active stepped call"))
+        }
+
+        let decoded = decode_host_reply(raw_reply.view_of(), live.session_id, live.max_str_bytes)
+        let cur = std.mem.replace<ActiveStep>(mut live.active, .None)
+        let (status, out_tlv, diag_text) = match move cur {
+            .AttachDocs { remaining, current, after } => {
+                let extra_freed: Vec<engine.HostHandle> = []
+                match move decoded {
+                    .Ok(.Ok(.Obj(handle))) => {
+                        if live.session.attach_host_object(current, handle, true) is .Err(_) {
+                            extra_freed.push(handle)
+                        }
+                    },
+                    .Ok(.Ok(other)) => {
+                        // Release any handles inside an unexpected non-Obj reply.
+                        if other is .Array(_) {
+                            let _ = other
+                        }
+                    },
+                    .Ok(.Err(_)) => {},
+                    .Err((msg, seen)) => {
+                        let diag = engine.Diagnostic {
+                            kind: .PolicyStop,
+                            stage: .Run,
+                            code: "VB4002",
+                            message: msg.clone(),
+                            module_name: "",
+                            span: engine.Span {},
+                        }
+                        let (st, tlv, dt) = encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, seen.view_of(), false, [])
+                        std.hot.box_put<WasmSession>(session, move live)
+                        return publish_bytes(st, tlv.view_of(), dt)
+                    },
+                }
+                if !remaining.is_empty() {
+                    let next = remaining[0].clone()
+                    let rest: Vec<str> = []
+                    for i: u64 in 1u64..remaining.len() {
+                        rest.push(remaining[i].clone())
+                    }
+                    live.active = .AttachDocs { remaining: move rest, current: next.clone(), after: move after }
+                    let tlv = encode_step_request(.Root { name: move next }, extra_freed.view_of())
+                    (STEP_NEED_HOST, move tlv, "")
+                } else {
+                    live.doc_hosts_attached = true
+                    live.doc_roots = []
+                    start_pending(mut live, move after, move extra_freed)
+                }
+            },
+            .Call => {
+                live.active = .Call
+                match move decoded {
+                    .Ok(reply) => {
+                        live.session.supply_host_reply(move reply)
+                        advance_active(mut live, [])
+                    },
+                    .Err((msg, seen)) => {
+                        let is_foreign = msg.contains("another session")
+                        let err: engine.HostError = if is_foreign { .StaleHandle } else { .InvalidArgs { message: msg } }
+                        live.session.supply_host_reply(.Err(move err))
+                        advance_active(mut live, move seen)
+                    },
+                }
+            },
+            .Event { state } => {
+                live.active = .Event { state: move state }
+                match move decoded {
+                    .Ok(reply) => {
+                        live.session.supply_host_reply(move reply)
+                        advance_active(mut live, [])
+                    },
+                    .Err((msg, seen)) => {
+                        let is_foreign = msg.contains("another session")
+                        let err: engine.HostError = if is_foreign { .StaleHandle } else { .InvalidArgs { message: msg } }
+                        live.session.supply_host_reply(.Err(move err))
+                        advance_active(mut live, move seen)
+                    },
+                }
+            },
+            .None => {
+                let empty: Vec<u8> = []
+                (STATUS_INVALID, move empty, "session has no active stepped call\n")
+            },
+        }
+        std.hot.box_put<WasmSession>(session, move live)
+        publish_bytes(status, out_tlv.view_of(), diag_text)
+    }
+}
+
+/// Requests cooperative cancellation of the current or next stepped call on `session`.
+@export("vb_wasm_session_cancel")
+pub fn vb_wasm_session_cancel(session: u64) -> u32 {
+    let .Some(live) = std.hot.try_box_take<WasmSession>(session) else {
+        return 0u32
+    }
+    live.session.cancel()
+    std.hot.box_put<WasmSession>(session, move live)
+    1u32
+}
+
+/// Ends a session and frees what it holds. Returns 1, or 0 when there is no such session.
+/// Leaves the text of the last call alone (legacy v5 behavior).
 @export("vb_wasm_session_close")
 pub fn vb_wasm_session_close(session: u64) -> u32 {
-    if std.hot.try_box_drop<engine.Session>(session) { 1u32 } else { 0u32 }
+    if std.hot.try_box_drop<WasmSession>(session) { 1u32 } else { 0u32 }
+}
+
+/// Ends a hosted session, drains EVERY remaining unreleased `HostHandle` into a TLV `0x11`
+/// payload in `vb_wasm_out_*`, and frees the session. Returns 1, or 0 when there is no such session.
+@export("vb_wasm_session_close_hosted")
+pub fn vb_wasm_session_close_hosted(session: u64) -> u32 {
+    provide { CMemory, std.Unsafe } {
+        clear_last()
+        let .Some(live) = std.hot.try_box_into_inner<WasmSession>(session) else {
+            return 0u32
+        }
+        let handles = live.session.drain_host_handles()
+        let tlv = encode_close_freed(handles.view_of())
+        let _ = live.session.close()
+        let _ = publish_bytes(STATUS_OK, tlv.view_of(), "")
+        1u32
+    }
 }
 
 priv fn last_result() -> LastResult needs { CMemory, std.Unsafe } {
     CMemory.last_result().read()
 }
 
-/// The output of the last call. The pointer is 0 when that call produced no text at all.
+/// The output of the last call. The pointer is 0 when that call produced no payload at all.
 @export("vb_wasm_out_ptr")
 pub fn vb_wasm_out_ptr() -> Option<std.ffi.MutPtr<u8>> {
     provide { CMemory, std.Unsafe } {
@@ -483,7 +1124,6 @@ pub fn vb_wasm_diag_len() -> u32 {
 }
 
 /// Converts an IEEE 754 Double to VBA Integer using Banker's rounding (`engine.vba_cint`).
-/// Returns the rounded signed integer on success, or `-1000000 - err.number` on VBA error.
 @export("vb_cint_f64")
 pub fn vb_cint_f64(x: f64) -> i32 {
     match engine.vba_cint(.Double(x)) {
@@ -493,9 +1133,6 @@ pub fn vb_cint_f64(x: f64) -> i32 {
 }
 
 priv fn make_fib_program() -> engine.Program {
-    // Function Fib(n As Long) As Long
-    //   If n <= 1 Then Return n
-    //   Return Fib(n - 1) + Fib(n - 2)
     let fib = engine.ProcCode {
         name: "Fib",
         param_kinds: [.Long],
@@ -528,7 +1165,6 @@ priv fn make_fib_program() -> engine.Program {
 }
 
 /// Runs a verified bytecode `Fib(n)` program through the Visual Blood register VM.
-/// Returns negative error sentinel on verification/runtime failure.
 @export("vb_fib_vm")
 pub fn vb_fib_vm(n: i32) -> i32 {
     let vp = match engine.verify_program(make_fib_program()) {
