@@ -278,6 +278,9 @@ async function welcome() {
   ]);
   await page.eval("window.opened = []");
   await page.click("Run Live Race");
+  await page.reads("5.71x");
+  await page.reads("9.57x");
+  await page.reads("406 to 596 KB");
   await page.reads("2,118 lines, right. ");
   await page.reads("676,500, right. ");
   await page.shot("welcome-speed");
