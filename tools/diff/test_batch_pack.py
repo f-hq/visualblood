@@ -241,6 +241,7 @@ EXPECTED_CASES = {
     "classes.variant-default-put",
     "types.redim-declared-udt-and-enum",
     "errors.line-number-and-named-label",
+    "types.bracketed-hidden-enum-const",
 }
 
 

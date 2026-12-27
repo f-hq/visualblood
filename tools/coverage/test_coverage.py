@@ -338,7 +338,7 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(unmeasured[key]["status"], "unmeasured", key)
             self.assertIsNone(unmeasured[key]["pass_count"], key)
         self.assertGreaterEqual(unmeasured["excel_vba71"]["total"], 187)
-        self.assertEqual(unmeasured["vbscript"]["total"], 29)
+        self.assertGreaterEqual(unmeasured["vbscript"]["total"], 30)
         self.assertEqual(unmeasured["probes"]["total"], 12)
         self.assertIsNone(unmeasured["word_scenarios"]["total"])
 

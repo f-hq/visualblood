@@ -458,8 +458,31 @@ Public Function ErrorCodesMatrix(ByVal root As String) As String
     ErrorCodesMatrix = "miss=" & CStr(eOpenMiss) & "|close99=" & CStr(eCloseUnopen) & "|bad=" & CStr(eBadFile) & "|dup=" & CStr(eAlreadyOpen) & "|mkdup=" & CStr(eMkDup) & "|rmne=" & CStr(eRmNonEmpty)
 End Function
 
+Public Function WriteInputCvErr(ByVal root As String) As String
+    Dim p As String
+    p = root & "\cverr.csv"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Output As #f
+    Write #f, CVErr(5), CVErr(2042), True, Null
+    Close #f
+
+    Dim raw As String
+    f = FreeFile
+    Open p For Input As #f
+    Line Input #f, raw
+    Close #f
+
+    Dim a As Variant, b As Variant, c As Variant, d As Variant
+    f = FreeFile
+    Open p For Input As #f
+    Input #f, a, b, c, d
+    Close #f
+    WriteInputCvErr = raw & "|" & CStr(IsError(a)) & ":" & CStr(a) & "," & CStr(IsError(b)) & ":" & CStr(b) & "," & CStr(c) & "," & CStr(IsNull(d))
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 16) As String
+    Dim names(1 To 17) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -476,11 +499,12 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(14) = "DirWildcardsAndAttrs"
     names(15) = "NameRenameAndKill"
     names(16) = "ErrorCodesMatrix"
+    names(17) = "WriteInputCvErr"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 16
+    For i = 1 To 17
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -502,6 +526,7 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 14: val = DirWildcardsAndAttrs(subDir)
             Case 15: val = NameRenameAndKill(subDir)
             Case 16: val = ErrorCodesMatrix(subDir)
+            Case 17: val = WriteInputCvErr(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf
