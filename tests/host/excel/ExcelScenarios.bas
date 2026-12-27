@@ -1,0 +1,234 @@
+Attribute VB_Name = "ExcelScenarios"
+Option Explicit
+
+' Real-world Excel VBA host scenarios run in Microsoft Excel and on MockExcelHost.
+' Each function starts from a clean workbook with one empty sheet named "Sheet1"
+' (except where scenarios.json seeds initial cells) and returns a semicolon-joined log.
+
+Private log As String
+
+Private Sub Note(ByVal text As String)
+    log = log & text & ";"
+End Sub
+
+Private Function Finish() As String
+    Finish = log
+    log = ""
+End Function
+
+Public Function WriteAndReadCell() As String
+    ActiveSheet.Range("A1").Value = 42
+    ActiveSheet.Range("B1").Value = "hello"
+    ActiveSheet.Cells(2, 1).Value = True
+    ActiveSheet.Cells(2, "B").Value = 3.5
+    Note CStr(ActiveSheet.Cells(1, 1).Value)
+    Note CStr(ActiveSheet.Cells(1, "B").Value)
+    Note CStr(ActiveSheet.Range("A2").Value)
+    Note CStr(ActiveSheet.Range("B2").Value)
+    WriteAndReadCell = Finish()
+End Function
+
+Public Function RangeValue2DArray() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("B1").Value = 20
+    ActiveSheet.Range("A2").Value = 30
+    ActiveSheet.Range("B2").Value = 40
+    Dim v As Variant
+    v = ActiveSheet.Range("A1:B2").Value
+    Note LBound(v, 1) & ":" & UBound(v, 1) & "x" & LBound(v, 2) & ":" & UBound(v, 2)
+    Note v(1, 1) & "," & v(1, 2) & "," & v(2, 1) & "," & v(2, 2)
+    Dim out(1 To 2, 1 To 2) As Variant
+    out(1, 1) = "x"
+    out(1, 2) = "y"
+    out(2, 1) = 7
+    out(2, 2) = 8
+    ActiveSheet.Range("C1:D2").Value = out
+    Note ActiveSheet.Range("C1").Value & "|" & ActiveSheet.Range("D2").Value
+    RangeValue2DArray = Finish()
+End Function
+
+Public Function RangeGeometry() As String
+    Dim r As Object
+    Set r = ActiveSheet.Range("B2:D5")
+    Note CStr(r.Row) & "," & CStr(r.Column)
+    Note CStr(r.Count) & "," & CStr(r.Rows.Count) & "," & CStr(r.Columns.Count)
+    Note r.Address
+    Note r.Address(False, False)
+    Note ActiveSheet.Range("C3").Address
+    RangeGeometry = Finish()
+End Function
+
+Public Function OffsetAndResize() As String
+    ActiveSheet.Range("B2").Offset(1, 2).Value = "off"
+    Note ActiveSheet.Range("D3").Value
+    Dim r As Object
+    Set r = ActiveSheet.Range("A1").Resize(2, 3)
+    Note r.Address
+    r.Value = 7
+    Dim r2 As Object
+    Set r2 = ActiveSheet.Range("A1:C3").Resize(, 2)
+    Note r2.Address
+    Dim r3 As Object
+    Set r3 = ActiveSheet.Range("A1:C3").Resize(2)
+    Note r3.Address
+    OffsetAndResize = Finish()
+End Function
+
+Public Function OffsetOutOfBounds() As String
+    On Error Resume Next
+    Dim r As Object
+    Set r = ActiveSheet.Range("A1").Offset(-1, 0)
+    Note "err=" & CStr(Err.Number)
+    Err.Clear
+    On Error GoTo 0
+    OffsetOutOfBounds = Finish()
+End Function
+
+Public Function ClearContentsAndClear() As String
+    ActiveSheet.Range("A1").Value = "keepbold"
+    ActiveSheet.Range("A1").Font.Bold = True
+    ActiveSheet.Range("B1").Value = "clearall"
+    ActiveSheet.Range("B1").Font.Bold = True
+    ActiveSheet.Range("A1").ClearContents
+    ActiveSheet.Range("B1").Clear
+    Note "A1=" & CStr(IsEmpty(ActiveSheet.Range("A1").Value)) & ",bold=" & CStr(ActiveSheet.Range("A1").Font.Bold)
+    Note "B1=" & CStr(IsEmpty(ActiveSheet.Range("B1").Value)) & ",bold=" & CStr(ActiveSheet.Range("B1").Font.Bold)
+    ClearContentsAndClear = Finish()
+End Function
+
+Public Function ForEachRangeOrder() As String
+    ActiveSheet.Range("A1").Value = 1
+    ActiveSheet.Range("B1").Value = 2
+    ActiveSheet.Range("A2").Value = 3
+    ActiveSheet.Range("B2").Value = 4
+    Dim c As Object
+    For Each c In ActiveSheet.Range("A1:B2")
+        Note c.Address(False, False) & "=" & CStr(c.Value)
+    Next c
+    ForEachRangeOrder = Finish()
+End Function
+
+Public Function WorksheetsAddAndSelect() As String
+    Note "init=" & CStr(Worksheets.Count) & "," & Worksheets(1).Name
+    Dim ws As Object
+    Set ws = Worksheets.Add
+    ws.Name = "Data"
+    Worksheets("Data").Range("A1").Value = 99
+    Note "after=" & CStr(Worksheets.Count) & "," & CStr(Sheets.Count)
+    Note "val=" & CStr(Worksheets("Data").Range("A1").Value)
+    WorksheetsAddAndSelect = Finish()
+End Function
+
+Public Function ActiveSheetAndWorkbookRoots() As String
+    Range("A1").Value = "bare"
+    Note ActiveSheet.Name
+    Note ActiveWorkbook.Worksheets(1).Range("A1").Value
+    Note Sheets(1).Range("A1").Value
+    ActiveSheetAndWorkbookRoots = Finish()
+End Function
+
+Public Function FormulaAndValue() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("A2").Value = 20
+    ActiveSheet.Range("A3").Value = 30
+    ActiveSheet.Range("A4").Formula = "=SUM(A1:A3)"
+    ActiveSheet.Range("B1").Formula = "=A1*2+5"
+    Note ActiveSheet.Range("A4").Formula & "=" & CStr(ActiveSheet.Range("A4").Value)
+    Note ActiveSheet.Range("B1").Formula & "=" & CStr(ActiveSheet.Range("B1").Value)
+    FormulaAndValue = Finish()
+End Function
+
+Public Function UsedRangeMetrics() As String
+    ActiveSheet.Range("B2").Value = "tl"
+    ActiveSheet.Range("D4").Value = "br"
+    Dim u As Object
+    Set u = ActiveSheet.UsedRange
+    Note u.Address
+    Note CStr(u.Row) & "," & CStr(u.Column) & "," & CStr(u.Rows.Count) & "," & CStr(u.Columns.Count)
+    UsedRangeMetrics = Finish()
+End Function
+
+Public Function EndDirections() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("A2").Value = 20
+    ActiveSheet.Range("A3").Value = 30
+    ActiveSheet.Range("A4").Value = 40
+    ActiveSheet.Range("B1").Value = 50
+    ActiveSheet.Range("C1").Value = 60
+    Note "down=" & ActiveSheet.Range("A1").End(-4121).Address
+    Note "up=" & ActiveSheet.Range("A10").End(-4162).Address
+    Note "right=" & ActiveSheet.Range("A1").End(-4161).Address
+    Note "left=" & ActiveSheet.Range("E1").End(-4159).Address
+    EndDirections = Finish()
+End Function
+
+Public Function RangeCopyDestination() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("A1").Font.Bold = True
+    ActiveSheet.Range("A2").Value = 20
+    ActiveSheet.Range("A3").Value = 30
+    ActiveSheet.Range("A1:A3").Copy Destination:=ActiveSheet.Range("C1")
+    Note CStr(ActiveSheet.Range("C1").Value) & "," & CStr(ActiveSheet.Range("C2").Value) & "," & CStr(ActiveSheet.Range("C3").Value)
+    Note "bold=" & CStr(ActiveSheet.Range("C1").Font.Bold) & "," & CStr(ActiveSheet.Range("C2").Font.Bold)
+    RangeCopyDestination = Finish()
+End Function
+
+Public Function EvaluateAndBracket() As String
+    ActiveSheet.Range("A1").Value = 15
+    Note CStr(Application.Evaluate("1+2*3"))
+    Note CStr([A1].Value)
+    Note CStr(ActiveSheet.[A1].Value)
+    EvaluateAndBracket = Finish()
+End Function
+
+Public Function FontBoldAndNumberFormat() As String
+    ActiveSheet.Range("A1").Value = 1234.5
+    ActiveSheet.Range("A1").Font.Bold = True
+    ActiveSheet.Range("A1").NumberFormat = "0.00"
+    Note "bold=" & CStr(ActiveSheet.Range("A1").Font.Bold)
+    Note "fmt=" & ActiveSheet.Range("A1").NumberFormat
+    FontBoldAndNumberFormat = Finish()
+End Function
+
+Public Function RowsAndColumnsIndexing() As String
+    ActiveSheet.Rows(2).Cells(1, 3).Value = "r2c3"
+    Note CStr(ActiveSheet.Columns(3).Cells(2, 1).Value)
+    Note ActiveSheet.Range("B2:D4").Rows(2).Address
+    Note ActiveSheet.Range("B2:D4").Columns(2).Address
+    RowsAndColumnsIndexing = Finish()
+End Function
+
+Public Function CellsRelativeToRange() As String
+    Dim c As Object
+    Set c = ActiveSheet.Range("B2:D4").Cells(2, 2)
+    c.Value = "mid"
+    Note c.Address & "=" & CStr(ActiveSheet.Range("C3").Value)
+    CellsRelativeToRange = Finish()
+End Function
+
+Public Function SheetNameMissingError() As String
+    On Error Resume Next
+    Dim ws As Object
+    Set ws = Worksheets("MissingSheet")
+    Note "err=" & CStr(Err.Number)
+    Err.Clear
+    On Error GoTo 0
+    SheetNameMissingError = Finish()
+End Function
+
+Public Function CellsZeroIndexError() As String
+    On Error Resume Next
+    Dim c As Object
+    Set c = ActiveSheet.Cells(0, 1)
+    Note "err=" & CStr(Err.Number)
+    Err.Clear
+    On Error GoTo 0
+    CellsZeroIndexError = Finish()
+End Function
+
+Public Function EmptyCellCoercion() As String
+    Dim v As Variant
+    v = ActiveSheet.Range("Z9").Value
+    Note CStr(IsEmpty(v)) & "," & CStr(VarType(v)) & "," & CStr(v + 5) & ",[" & ("" & v) & "]"
+    EmptyCellCoercion = Finish()
+End Function

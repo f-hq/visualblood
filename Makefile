@@ -1,11 +1,11 @@
-.PHONY: check check-all check-blood-ui check-c-abi check-native check-parity check-python check-rc1 check-reproducible check-tasks check-vb98-native check-wasm check-word public-check public-stage
+.PHONY: check check-all check-blood-ui check-c-abi check-excel check-native check-parity check-python check-rc1 check-reproducible check-tasks check-vb98-native check-wasm check-word public-check public-stage
 check:
 	@sh tools/check-plan.sh
 	@sh tools/test-public-sync.sh
 	@sh tools/check-blood.sh
 
 # Everything. check-blood-ui also needs Google Chrome.
-check-all: check check-tasks check-native check-python check-c-abi check-wasm check-parity check-word check-reproducible check-blood-ui check-vb98-native
+check-all: check check-tasks check-native check-python check-c-abi check-wasm check-parity check-word check-excel check-reproducible check-blood-ui check-vb98-native
 
 # The first release candidate, as committed: licenses, limits of access, documented commands, check-all.
 check-rc1:
@@ -35,6 +35,9 @@ check-reproducible:
 # The mock Word document against what Microsoft Word did.
 check-word:
 	@sh tools/check-word.sh
+
+check-excel:
+	@sh tools/check-excel.sh
 
 check-wasm:
 	@sh tools/check-wasm.sh

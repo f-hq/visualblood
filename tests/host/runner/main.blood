@@ -84,7 +84,103 @@ priv fn read_source(path: str) -> Result<engine.ModuleSource, str> needs { std.s
     }
 }
 
+priv fn excel_var_type(v: engine.HostValue) -> i32 {
+    match v {
+        .Empty => 0i32,
+        .Null => 1i32,
+        .Integer(_) => 2i32,
+        .Long(_) => 3i32,
+        .Double(_) => 5i32,
+        .Currency(_) => 6i32,
+        .Date(_) => 7i32,
+        .Str(_) => 8i32,
+        .Obj(_) | .Nothing => 9i32,
+        .Bool(_) => 11i32,
+        .Byte(_) => 17i32,
+        _ => 12i32,
+    }
+}
+
+priv fn excel_display_val(v: engine.HostValue) -> str {
+    match v {
+        .Empty => "",
+        .Bool(b) => if b { "True" } else { "False" },
+        .Double(x) => engine.vba_display(.Double(x)),
+        .Long(n) => "$n",
+        .Integer(n) => "$n",
+        .Str(s) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn run_excel_scenario(sources: [engine.ModuleSource], entry: str) -> Result<str, str> {
+    let limits = engine.Limits.default()
+    let profile = engine.Profile { type_libraries: host.excel_type_libraries(), ..engine.Profile.default() }
+    let xl = host.MockExcelHost.new(1)
+    let roots = engine.Host.host_roots(xl)
+    let program = match engine.compile_project_for_host(sources, roots.view_of(), profile, limits) {
+        .Ok(p) => move p,
+        .Err(diagnostics) => return .Err(diagnostics[0].format()),
+    }
+    let session = match engine.Session.open_with_host(move program, limits, move xl) {
+        .Ok(s) => move s,
+        .Err(diagnostic) => return .Err(diagnostic.format()),
+    }
+    let report = ""
+    match session.call_entry(entry, []) {
+        .Completed { value, .. } => {
+            let answer = if value is .Some(v) { engine.vba_display(v) } else { "" }
+            report.push("error|0|\nanswer|${to_hex(host.utf8_to_utf16(answer))}\n")
+        },
+        .Failed { diagnostics, .. } => report.push("stopped|${diagnostics[0].code}\n"),
+    }
+    let sheets_out = ""
+    for i in 0..session.host.sheets.len() {
+        if i > 0 {
+            sheets_out.push(",")
+        }
+        sheets_out.push(session.host.sheets[i].name)
+    }
+    report.push("sheets|$sheets_out\n")
+    let cells_out = ""
+    for si in 0..session.host.sheets.len() {
+        let sh = session.host.sheets[si]
+        let keys: Vec<u64> = []
+        for k in sh.cells.keys_view() {
+            keys.push(k)
+        }
+        keys.sort()
+        for k in keys {
+            if sh.cells.lookup(k) is .Some(cell) {
+                if cell.value is .Empty && !cell.bold && cell.formula.is_empty() {
+                    continue
+                }
+                let r = (k >> 20).to_i32()
+                let c = (k & 0xF_FFFFu64).to_i32()
+                if !cells_out.is_empty() {
+                    cells_out.push(";")
+                }
+                let addr = host.format_excel_cell(r, c)
+                let vt = excel_var_type(cell.value)
+                let val_hex = to_hex(host.utf8_to_utf16(excel_display_val(cell.value)))
+                let bold_s = if cell.bold { "b" } else { "-" }
+                let form_hex = to_hex(host.utf8_to_utf16(cell.formula))
+                cells_out.push("${sh.name}!$addr=$vt:$val_hex:$bold_s:$form_hex")
+            }
+        }
+    }
+    report.push("cells|$cells_out\n")
+    .Ok(move report)
+}
+
 priv fn run(args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    if args.len >= 3 && args[0] == "--excel" {
+        let sources: Vec<engine.ModuleSource> = []
+        for path in args[2..args.len] {
+            sources.push(read_source(path)?)
+        }
+        return run_excel_scenario(sources.view_of(), args[1])
+    }
     if args.len < 5 {
         return .Err("usage: word_runner ENTRY TEXT SELECTION MODE FILE...")
     }

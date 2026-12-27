@@ -170,6 +170,31 @@ priv fn put_host_value(mut out: Vec<u8>, v: engine.HostValue, depth: u32) {
         },
         .Nothing => put_u8(mut out, TLV_VAL_NOTHING),
         .Missing => put_u8(mut out, TLV_VAL_MISSING),
+        .Array2D { rows, cols, lower_row, lower_col, items } => {
+            put_u8(mut out, 0x0Eu8)
+            if depth >= TLV_MAX_DEPTH {
+                put_u32_le(mut out, 0u32)
+                put_u32_le(mut out, 0u32)
+                put_u32_le(mut out, lower_row.to_u32())
+                put_u32_le(mut out, lower_col.to_u32())
+            } else {
+                let total = items.len()
+                if total > TLV_MAX_ARRAY_LEN.to_u64() {
+                    put_u32_le(mut out, 0u32)
+                    put_u32_le(mut out, 0u32)
+                    put_u32_le(mut out, lower_row.to_u32())
+                    put_u32_le(mut out, lower_col.to_u32())
+                } else {
+                    put_u32_le(mut out, rows)
+                    put_u32_le(mut out, cols)
+                    put_u32_le(mut out, lower_row.to_u32())
+                    put_u32_le(mut out, lower_col.to_u32())
+                    for i: u64 in 0u64..total {
+                        put_host_value(mut out, items[i], depth + 1u32)
+                    }
+                }
+            }
+        },
     }
 }
 
@@ -470,6 +495,24 @@ priv fn TlvReader.read_host_value(
         },
         0x0Cu8 => .Ok(.Nothing),
         0x0Du8 => .Ok(.Missing),
+        0x0Eu8 => {
+            if depth >= TLV_MAX_DEPTH {
+                return .Err("TLV array nesting exceeds limit of $TLV_MAX_DEPTH")
+            }
+            let rows = r.read_u32_le(data)?
+            let cols = r.read_u32_le(data)?
+            let lower_row = r.read_u32_le(data)?.to_i32()
+            let lower_col = r.read_u32_le(data)?.to_i32()
+            let total = rows.to_u64() * cols.to_u64()
+            if total > TLV_MAX_ARRAY_LEN.to_u64() {
+                return .Err("TLV 2D array length $total exceeds limit of $TLV_MAX_ARRAY_LEN")
+            }
+            let items: Vec<engine.HostValue> = Vec.with_capacity(total)
+            for _: u64 in 0u64..total {
+                items.push(r.read_host_value(data, expected_sid, max_str_bytes, depth + 1u32, mut seen_handles)?)
+            }
+            .Ok(.Array2D { rows, cols, lower_row, lower_col, items: move items })
+        },
         _ => .Err("unknown TLV HostValue tag $tag"),
     }
 }

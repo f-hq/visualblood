@@ -641,24 +641,33 @@ fn Compiler.bind_member(
 ) -> Option<Value> {
     let span = m.exprs[id.to_u64()].span
     let .Member { object, name, args } = m.exprs[id.to_u64()].kind else { return .None }
-    if needs_value && args.is_empty() && m.exprs[object.to_u64()].kind is .Name { name: owner } {
-        if c.find_variable(owner).is_none() {
+    if needs_value && m.exprs[object.to_u64()].kind is .Name { name: owner } {
+        let lookup_name: Option<str> = if args.is_empty() {
+            .Some(name.clone())
+        } else if args.len() == 1 && name == "Evaluate" && m.exprs[args[0].to_u64()].kind is .StrLit { val: bracket_name } {
+            .Some(bracket_name.clone())
+        } else {
+            .None
+        }
+        if lookup_name is .Some(mname) && c.find_variable(owner).is_none() {
             if c.find_enum(owner) is .Some(eid) {
-                if c.enums[eid.to_u64()].members.lookup(ascii_lower(name)) is .Some(val) {
+                if c.enums[eid.to_u64()].members.lookup(ascii_lower(mname)) is .Some(val) {
                     return c.emit_const(.Long(val), want)
                 }
             }
-            if c.find_module(owner).is_none() && c.profile.find_typelib_enum_const(owner, name) is .Some(val) {
+            if c.find_module(owner).is_none() && c.profile.find_typelib_enum_const(owner, mname) is .Some(val) {
                 return c.emit_const(.Long(val), want)
             }
-            if c.find_module(owner).is_none() && c.profile.find_typelib_lib_const(owner, name) is .Some(val) {
-                return c.emit_const(.Long(val), want)
-            }
-            if c.find_module(owner).is_none() && c.profile.find_typelib_lib_str_const(owner, name) is .Some(s) {
-                return c.emit_const(.Str(move s), want)
-            }
-            if c.find_module(owner).is_none() && find_vba_enum_const(ascii_lower(owner), ascii_lower(name), c.profile) is .Some(val) {
-                return c.emit_const(.Long(val), want)
+            if args.is_empty() {
+                if c.find_module(owner).is_none() && c.profile.find_typelib_lib_const(owner, mname) is .Some(val) {
+                    return c.emit_const(.Long(val), want)
+                }
+                if c.find_module(owner).is_none() && c.profile.find_typelib_lib_str_const(owner, mname) is .Some(s) {
+                    return c.emit_const(.Str(move s), want)
+                }
+                if c.find_module(owner).is_none() && find_vba_enum_const(ascii_lower(owner), ascii_lower(mname), c.profile) is .Some(val) {
+                    return c.emit_const(.Long(val), want)
+                }
             }
         }
     }
@@ -731,6 +740,11 @@ fn Compiler.bind_member_of(
         },
         .TypeLib => {
             if owner is .Expr { id, .. } && m.exprs[id.to_u64()].kind is .Name { name: lib_name } {
+                if ascii_eq_ignore_case(lib_name, "stdole") {
+                    if c.library_name(ascii_lower(name)) is .Some(target) && target is .HostCall { id: .LoadPicture | .SavePicture } {
+                        return c.bind_library_call(m, target, name, args, want, span)
+                    }
+                }
                 if c.profile.find_typelib_lib_global(lib_name, name).is_some()
                     || c.profile.find_typelib_global(name).is_some()
                     || ascii_eq_ignore_case(name, "application")
