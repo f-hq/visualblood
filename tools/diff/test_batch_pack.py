@@ -244,6 +244,10 @@ EXPECTED_CASES = {
     "errors.line-number-and-named-label",
     "types.bracketed-hidden-enum-const",
     "arrays.for-each-array-element",
+    "arrays.redim-udt-array-field",
+    "const.interleaved-const-enum",
+    "strings.lset-rset-mid-eval-once",
+    "types.cdec-boundaries",
 }
 
 
