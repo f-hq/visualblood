@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
@@ -185,8 +186,8 @@ def _pull_split(cli_path: Path, dataset: str, split: str, dest: Path) -> Path:
     if not cli_path.is_file():
         raise FileNotFoundError(f"f-dataset CLI not found: {cli_path}")
     last_err: subprocess.CalledProcessError | None = None
-    for attempt in range(3):
-        concurrency = "3" if attempt == 0 else "2"
+    for attempt in range(8):
+        concurrency = "3" if attempt == 0 else ("2" if attempt < 4 else "1")
         try:
             subprocess.run(
                 [
@@ -207,6 +208,7 @@ def _pull_split(cli_path: Path, dataset: str, split: str, dest: Path) -> Path:
             break
         except subprocess.CalledProcessError as exc:
             last_err = exc
+            time.sleep(1.5)
     if last_err is not None:
         raise last_err
     split_dir = dest / split
