@@ -751,77 +751,199 @@ priv fn format_fixed_decimal(val: f64, decimals: u64, group: bool) -> str {
     format_fixed_decimal_wide(mag, decimals, group, neg)
 }
 
+/// Splits a VBA format specification into `;`-separated sections outside `"..."` and `\c` escapes.
+priv fn split_format_sections(fmt: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = fmt.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    let in_quote = false
+    while i < n {
+        let b = fmt.byte(i)
+        if in_quote {
+            if b == 0x22u8 {
+                in_quote = false
+            }
+            i = i + 1
+        } else if b == 0x22u8 {
+            in_quote = true
+            i = i + 1
+        } else if b == 0x5Cu8 && i + 1 < n {
+            let size = utf8_scalar_bytes(fmt, i + 1, n)
+            i = i + 1 + size
+        } else if b == 0x3Bu8 {
+            out.push(fmt[start..i].clone())
+            i = i + 1
+            start = i
+        } else {
+            i = i + 1
+        }
+    }
+    out.push(fmt[start..n].clone())
+    move out
+}
+
+/// Evaluates literal text inside a VBA format string, stripping `"..."` quotes and `\c` escapes.
+priv fn unescape_format_literal(text: str) -> str {
+    let n = text.len()
+    let out = std.text.Builder.with_capacity(n)
+    let i: u64 = 0
+    let in_quote = false
+    while i < n {
+        let b = text.byte(i)
+        if in_quote {
+            if b == 0x22u8 {
+                in_quote = false
+                i = i + 1
+            } else {
+                let size = utf8_scalar_bytes(text, i, n)
+                out.push_str(text[i..i + size])
+                i = i + size
+            }
+        } else if b == 0x22u8 {
+            in_quote = true
+            i = i + 1
+        } else if b == 0x5Cu8 && i + 1 < n {
+            let size = utf8_scalar_bytes(text, i + 1, n)
+            out.push_str(text[i + 1..i + 1 + size])
+            i = i + 1 + size
+        } else {
+            let size = utf8_scalar_bytes(text, i, n)
+            out.push_str(text[i..i + size])
+            i = i + size
+        }
+    }
+    std.text.Builder.finish(move out)
+}
+
+/// Returns true if `target` appears outside `"..."` quotes and `\c` escapes.
+priv fn format_has_unquoted_byte(text: str, target: u8) -> bool {
+    let n = text.len()
+    let i: u64 = 0
+    let in_quote = false
+    while i < n {
+        let b = text.byte(i)
+        if in_quote {
+            if b == 0x22u8 {
+                in_quote = false
+            }
+            i = i + 1
+        } else if b == 0x22u8 {
+            in_quote = true
+            i = i + 1
+        } else if b == 0x5Cu8 && i + 1 < n {
+            let size = utf8_scalar_bytes(text, i + 1, n)
+            i = i + 1 + size
+        } else if b == target {
+            return true
+        } else {
+            i = i + 1
+        }
+    }
+    false
+}
+
+/// Finds `E+`, `E-`, `e+`, or `e-` outside `"..."` quotes and `\c` escapes.
+priv fn find_unquoted_exp(text: str) -> Option<u64> {
+    let n = text.len()
+    let i: u64 = 0
+    let in_quote = false
+    while i < n {
+        let b = text.byte(i)
+        if in_quote {
+            if b == 0x22u8 {
+                in_quote = false
+            }
+            i = i + 1
+        } else if b == 0x22u8 {
+            in_quote = true
+            i = i + 1
+        } else if b == 0x5Cu8 && i + 1 < n {
+            let size = utf8_scalar_bytes(text, i + 1, n)
+            i = i + 1 + size
+        } else if (b == 0x45u8 || b == 0x65u8) && i + 1 < n && (text.byte(i + 1) == 0x2Bu8 || text.byte(i + 1) == 0x2Du8) {
+            return .Some(i)
+        } else {
+            i = i + 1
+        }
+    }
+    .None
+}
+
 priv fn format_number_section(val: f64, section: str, is_neg_override: bool) -> str {
     let work = section
-    if !work.contains("0") && !work.contains("#") && !work.contains("@") {
+    if !format_has_unquoted_byte(work, 0x30u8) && !format_has_unquoted_byte(work, 0x23u8) && !format_has_unquoted_byte(work, 0x40u8) {
         // Pure literal section (e.g. "zero" in "0.0;(0.0);zero").
-        let clean = ""
-        for i in 0..work.len() {
-            let b = work.byte(i)
-            if b != 0x22u8 {
-                let size = utf8_scalar_bytes(work, i, work.len())
-                if b < 0x80u8 {
-                    clean.push(work[i..i + 1])
-                } else {
-                    clean.push(work[i..i + size])
-                }
-            }
-        }
-        return clean
+        return unescape_format_literal(work)
     }
-    let has_pct = work.contains("%")
-    let has_dollar = work.contains("$")
-    let use_group = work.contains(",")
-    let exp_pos: Option<u64> = try {
-        .Some(std.text.find_from(work, "E+", 0)?)
-    } catch {
-        std.NotFound { .. } => try {
-            .Some(std.text.find_from(work, "E-", 0)?)
-        } catch {
-            std.NotFound { .. } => try {
-                .Some(std.text.find_from(work, "e+", 0)?)
-            } catch {
-                std.NotFound { .. } => try {
-                    .Some(std.text.find_from(work, "e-", 0)?)
-                } catch {
-                    std.NotFound { .. } => .None,
-                },
-            },
-        },
-    }
+    let has_pct = format_has_unquoted_byte(work, 0x25u8)
+    let has_dollar = format_has_unquoted_byte(work, 0x24u8)
+    let use_group = format_has_unquoted_byte(work, 0x2Cu8)
+    let exp_pos = find_unquoted_exp(work)
     let mant_end = if exp_pos is .Some(ep) { ep } else { work.len() }
     let mant = work[0..mant_end]
     let n = if has_pct { val * 100.0 } else { val }
     if is_neg_override {
         n = std.f64.abs(n)
     }
-    // Extract leading/trailing literal characters outside digit placeholders.
+    // Extract leading/trailing literal characters outside unquoted digit placeholders.
     let first_ph = mant.len()
     let last_ph: u64 = 0
     let found_ph = false
-    for i in 0..mant.len() {
+    let dot_pos: Option<u64> = .None
+    let i: u64 = 0
+    let in_quote = false
+    while i < mant.len() {
         let b = mant.byte(i)
-        if b == 0x30u8 || b == 0x23u8 || b == 0x2Eu8 {
-            if !found_ph {
-                first_ph = i
-                found_ph = true
+        if in_quote {
+            if b == 0x22u8 {
+                in_quote = false
             }
-            last_ph = i + 1
+            i = i + 1
+        } else if b == 0x22u8 {
+            in_quote = true
+            i = i + 1
+        } else if b == 0x5Cu8 && i + 1 < mant.len() {
+            let size = utf8_scalar_bytes(mant, i + 1, mant.len())
+            i = i + 1 + size
+        } else {
+            if b == 0x30u8 || b == 0x23u8 || b == 0x2Eu8 {
+                if !found_ph {
+                    first_ph = i
+                    found_ph = true
+                }
+                last_ph = i + 1
+                if b == 0x2Eu8 && dot_pos.is_none() {
+                    dot_pos = .Some(i)
+                }
+            }
+            i = i + 1
         }
     }
-    let prefix = if first_ph > 0 { mant[0..first_ph] } else { "" }
-    let suffix = if last_ph < mant.len() { mant[last_ph..mant.len()] } else { "" }
-    let dot_pos: Option<u64> = try {
-        .Some(std.text.find_from(mant, ".", 0)?)
-    } catch {
-        std.NotFound { .. } => .None,
-    }
+    let prefix = if first_ph > 0 { unescape_format_literal(mant[0..first_ph]) } else { "" }
+    let suffix = if last_ph < mant.len() { unescape_format_literal(mant[last_ph..mant.len()]) } else { "" }
     let decimals: u64 = 0
     if dot_pos is .Some(dp) {
-        for i in dp + 1..mant.len() {
-            let b = mant.byte(i)
-            if b == 0x30u8 || b == 0x23u8 {
-                decimals = decimals + 1
+        let j = dp + 1
+        let q = false
+        while j < mant.len() {
+            let b = mant.byte(j)
+            if q {
+                if b == 0x22u8 {
+                    q = false
+                }
+                j = j + 1
+            } else if b == 0x22u8 {
+                q = true
+                j = j + 1
+            } else if b == 0x5Cu8 && j + 1 < mant.len() {
+                let size = utf8_scalar_bytes(mant, j + 1, mant.len())
+                j = j + 1 + size
+            } else {
+                if b == 0x30u8 || b == 0x23u8 {
+                    decimals = decimals + 1
+                }
+                j = j + 1
             }
         }
     }
@@ -918,15 +1040,25 @@ priv fn format_date_pattern(serial: f64, pattern: str) -> str {
             i = i + 3
             continue
         }
-        if low == 0x79u8 || low == 0x6Du8 || low == 0x64u8 || low == 0x68u8 || low == 0x6Eu8 || low == 0x73u8 {
+        if low == 0x79u8 || low == 0x6Du8 || low == 0x64u8 || low == 0x68u8 || low == 0x6Eu8 || low == 0x73u8 || low == 0x71u8 {
             let start = i
             while i < n && ascii_lower_byte(pattern.byte(i)) == low {
                 i = i + 1
             }
             let count = i - start
             match low {
+                0x71u8 => {
+                    let q = ((mo - 1) / 3) + 1
+                    for _ in 0..count {
+                        out.push_str("$q")
+                    }
+                    prev_was_hour = false
+                },
                 0x79u8 => {
-                    if count <= 2 {
+                    if count == 1 {
+                        let doy = days_from_civil(yr, mo, dy) - days_from_civil(yr, 1, 1) + 1
+                        out.push_str("$doy")
+                    } else if count == 2 {
                         out.push_str(pad2(yr % 100))
                     } else {
                         out.push_str("$yr")
@@ -995,7 +1127,16 @@ priv fn format_date_pattern(serial: f64, pattern: str) -> str {
 /// `Format(expression, [format])` supporting common numeric, currency, percent,
 /// scientific, boolean, date/time, and string format specs.
 pub fn vba_format(v: VbaValue, fmt: str) -> Result<str, VbaRuntimeErr> {
-    if v is .Null || v is .Empty {
+    if v is .Null {
+        if !fmt.is_empty() {
+            let sections = split_format_sections(fmt)
+            if sections.len() >= 4 {
+                return .Ok(unescape_format_literal(sections[3]))
+            }
+        }
+        return .Ok("")
+    }
+    if v is .Empty {
         return .Ok("")
     }
     if fmt.is_empty() {
@@ -1088,18 +1229,18 @@ pub fn vba_format(v: VbaValue, fmt: str) -> Result<str, VbaRuntimeErr> {
         return .Ok(pad)
     }
     // Check date/time format tokens vs numeric format tokens.
+    let has_num_ph = format_has_unquoted_byte(fmt, 0x30u8) || format_has_unquoted_byte(fmt, 0x23u8)
     let is_date_fmt = key.contains("yy") || key.contains("mm") || key.contains("dd")
         || key.contains("hh") || key.contains("nn") || key.contains("ss")
         || key.contains("am/pm") || key.contains("a/p")
-    if is_date_fmt && !fmt.contains("0") && !fmt.contains("#") {
+        || key == "q" || key == "y"
+        || (v is .Date(_) && (format_has_unquoted_byte(key, 0x71u8) || format_has_unquoted_byte(key, 0x79u8)))
+    if is_date_fmt && !has_num_ph {
         return .Ok(format_date_pattern(vba_cdate(v)?, fmt))
     }
-    // Numeric format with optional positive;negative;zero sections.
+    // Numeric format with optional positive;negative;zero;null sections.
     let x = vba_cdbl(v)?
-    let sections: Vec<str> = []
-    for s in fmt.split(";") {
-        sections.push(s.clone())
-    }
+    let sections = split_format_sections(fmt)
     if sections.len() >= 3 && x == 0.0 {
         return .Ok(format_number_section(0.0, sections[2], false))
     }

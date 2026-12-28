@@ -256,6 +256,9 @@ EXPECTED_CASES = {
     "strings.replace-edge-cases",
     "controlflow.for-bounds-eval-once",
     "types.udt-with-block",
+    "strings.format-literals-and-tokens",
+    "collection.unicode-and-numeric-keys",
+    "arrays.erase-fixed-and-dynamic",
 }
 
 
