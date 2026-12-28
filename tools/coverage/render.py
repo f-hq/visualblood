@@ -668,6 +668,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       const probes = suiteStatus(conf.probes);
       const wordScenarios = suiteStatus(conf.word_scenarios);
       const excelScenarios = suiteStatus(conf.excel_scenarios);
+      const fileioScenarios = suiteStatus(conf.fileio_scenarios);
 
       const readable = readableCount(v);
       const rawReadable = v.raw_check_readable ?? (readable + (v.excluded_broken || 0));
@@ -1049,6 +1050,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       const probes = suiteStatus(conf.probes);
       const wordScenarios = suiteStatus(conf.word_scenarios);
       const excelScenarios = suiteStatus(conf.excel_scenarios);
+      const fileioScenarios = suiteStatus(conf.fileio_scenarios);
 
       const symptomsHtml = `<div class="two-col">
         <div class="stack-4">
@@ -1074,6 +1076,7 @@ HTML_TEMPLATE = r"""<!doctype html>
                 <tr><td>VBA quirk probes</td><td class="num ${probes.cls}">${esc(probes.label)}</td><td class="num">${esc(probes.diffs)}</td></tr>
                 <tr><td>Word editing scenarios</td><td class="num ${wordScenarios.cls}">${esc(wordScenarios.label)}</td><td class="num">${esc(wordScenarios.diffs)}</td></tr>
                 <tr><td>Excel editing scenarios</td><td class="num ${excelScenarios.cls}">${esc(excelScenarios.label)}</td><td class="num">${esc(excelScenarios.diffs)}</td></tr>
+                <tr><td>Excel File I/O scenarios</td><td class="num ${fileioScenarios.cls}">${esc(fileioScenarios.label)}</td><td class="num">${esc(fileioScenarios.diffs)}</td></tr>
               </tbody>
             </table>
           </section>

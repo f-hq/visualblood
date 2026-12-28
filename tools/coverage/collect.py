@@ -527,6 +527,7 @@ def read_conformance(
     probes_entry = _entry("probes", probes_total)
     word_entry = _entry("word_scenarios", None)
     excel_host_entry = _entry("excel_scenarios", None)
+    fileio_entry = _entry("fileio_scenarios", None)
 
     return {
         "excel_vba71": excel_entry,
@@ -534,6 +535,7 @@ def read_conformance(
         "probes": probes_entry,
         "word_scenarios": word_entry,
         "excel_scenarios": excel_host_entry,
+        "fileio_scenarios": fileio_entry,
         "known_differences": excel_entry["known_differences"],
     }
 
@@ -654,6 +656,16 @@ def run_conformance_suites(repo_root: Path, vb_path: Path, meta: dict) -> dict:
     if m_x:
         passed, total = int(m_x.group(1)), int(m_x.group(2))
         results["excel_scenarios"] = {
+            "status": "measured",
+            "pass_count": passed,
+            "total": total,
+            "known_differences": max(0, total - passed),
+            **stamp,
+        }
+    m_f = re.search(r"File I/O parity:\s*(\d+)\s*/\s*(\d+)", x_out, re.IGNORECASE)
+    if m_f:
+        passed, total = int(m_f.group(1)), int(m_f.group(2))
+        results["fileio_scenarios"] = {
             "status": "measured",
             "pass_count": passed,
             "total": total,
