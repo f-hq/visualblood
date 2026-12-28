@@ -1,0 +1,181 @@
+/// Regression tests for the dual Astra + Opus milestone audit of `549e23c`.
+namespace engine
+
+priv fn audit549_run(mods: [ModuleSource], limits: Limits) -> str {
+    let .Ok(vp) = compile_project(mods, Profile.default(), limits) else { return "COMPILE_FAILED" }
+    match run_entry(vp, "Main", [], limits) {
+        .Completed { output, .. } => move output,
+        .Failed { diagnostics, .. } => if diagnostics.is_empty() { "RUN_FAILED" } else { diagnostics[0].code.clone() },
+    }
+}
+
+priv fn audit549_run_one(src: str) -> str {
+    audit549_run([ModuleSource { label: "M1.bas", kind: .Standard, bytes: std.bytes.of_str(src) }], Limits.default())
+}
+
+test "audit 549e23c P0-1 and P1-3: For Each ByRef locks owner array and unlocks UDT array field" {
+    let owner_src = join_lines([
+        "Type Item",
+        "    data() As Long",
+        "End Type",
+        "Dim p() As Item",
+        "Sub Visit(ByRef a() As Long)",
+        "    Dim e As Variant",
+        "    On Error Resume Next",
+        "    For Each e In a",
+        "        Debug.Print \"e=\" & e",
+        "        Erase p",
+        "        Debug.Print \"er=\" & Err.Number",
+        "    Next e",
+        "End Sub",
+        "Sub Main()",
+        "    ReDim p(1 To 1)",
+        "    ReDim p(1).data(1 To 2)",
+        "    p(1).data(1) = 49",
+        "    p(1).data(2) = 55",
+        "    Visit p(1).data",
+        "End Sub",
+    ])
+    assert audit549_run_one(owner_src) == "e=49\ner=10\ne=55\ner=10\n"
+
+    let loop_ref_src = join_lines([
+        "Type Item",
+        "    data() As Long",
+        "End Type",
+        "Sub Visit(ByRef a() As Long)",
+        "    Dim e As Variant",
+        "    For Each e In a",
+        "        Debug.Print e",
+        "    Next e",
+        "End Sub",
+        "Sub VisitExit(ByRef a() As Long)",
+        "    Dim e As Variant",
+        "    For Each e In a",
+        "        Debug.Print e",
+        "        Exit For",
+        "    Next e",
+        "End Sub",
+        "Sub Main()",
+        "    Dim p As Item",
+        "    ReDim p.data(1 To 2)",
+        "    p.data(1) = 49",
+        "    Visit p.data",
+        "    On Error Resume Next",
+        "    ReDim Preserve p.data(1 To 3)",
+        "    Debug.Print Err.Number & \",\" & UBound(p.data)",
+        "    Err.Clear",
+        "    VisitExit p.data",
+        "    ReDim Preserve p.data(1 To 4)",
+        "    Debug.Print Err.Number & \",\" & UBound(p.data)",
+        "End Sub",
+    ])
+    assert audit549_run_one(loop_ref_src) == "49\n0\n0,3\n49\n0,4\n"
+}
+
+test "audit 549e23c P1-1: failed With on record element clears ref and raises catchable Error 91" {
+    let src = join_lines([
+        "Type T",
+        "    k As Long",
+        "End Type",
+        "Type U",
+        "    q(1 To 2) As T",
+        "End Type",
+        "Dim g As U",
+        "Function Total(u As U, n As Long) As Long",
+        "    On Error Resume Next",
+        "    With u.q(n)",
+        "        Total = .k",
+        "    End With",
+        "    If Err.Number <> 0 Then Total = -1",
+        "End Function",
+        "Sub Main()",
+        "    Dim i As Long",
+        "    On Error Resume Next",
+        "    For i = 1 To 3",
+        "        With g.q(i)",
+        "            .k = i * 10",
+        "        End With",
+        "    Next",
+        "    Debug.Print g.q(1).k & \",\" & g.q(2).k",
+        "    Dim u2 As U",
+        "    Debug.Print Total(u2, 7)",
+        "End Sub",
+    ])
+    assert audit549_run_one(src) == "10,20\n-1\n"
+}
+
+test "audit 549e23c P1-3: UDT fields with declared class support ByRef mutation and reject wrong Set" {
+    let life_src = join_lines([
+        "Public Tag As Long",
+    ])
+    let main_src = join_lines([
+        "Type Holder",
+        "    c As Life",
+        "    l As Collection",
+        "    a(1 To 2) As Life",
+        "End Type",
+        "Sub SetLife(ByRef x As Life)",
+        "    Set x = New Life",
+        "    x.Tag = 77",
+        "End Sub",
+        "Sub SetColl(ByRef x As Collection)",
+        "    Set x = New Collection",
+        "    x.Add \"ok\"",
+        "End Sub",
+        "Sub WrongObj(ByRef x As Object)",
+        "    Set x = New Collection",
+        "End Sub",
+        "Sub Main()",
+        "    Dim t As Holder",
+        "    SetLife t.c",
+        "    SetLife t.a(1)",
+        "    SetColl t.l",
+        "    Debug.Print (t.c Is Nothing) & \",\" & t.c.Tag & \",\" & (t.a(1) Is Nothing) & \",\" & t.l(1)",
+        "    On Error Resume Next",
+        "    Err.Clear",
+        "    WrongObj t.c",
+        "    Debug.Print \"wrong_byref=\" & Err.Number",
+        "    Err.Clear",
+        "    Set t.c = New Collection",
+        "    Debug.Print \"wrong_direct=\" & Err.Number",
+        "End Sub",
+    ])
+    let mods: Vec<ModuleSource> = [
+        ModuleSource { label: "Life.cls", kind: .Class, bytes: std.bytes.of_str(life_src) },
+        ModuleSource { label: "MainMod.bas", kind: .Standard, bytes: std.bytes.of_str(main_src) },
+    ]
+    assert audit549_run(mods.view_of(), Limits.default()) == "False,77,False,ok\nwrong_byref=13\nwrong_direct=13\n"
+}
+
+test "audit 549e23c P1-8 and P2: exact CCur large doubles, inline Then/Else Rem, and call suffixes" {
+    let src = join_lines([
+        "Sub Main()",
+        "    Dim x As Double, y As Double, z As Double",
+        "    x = 900000000000000# + 0.125#",
+        "    y = 500000000000000.13#",
+        "    z = 123456789012345.67#",
+        "    Debug.Print CCur(x)",
+        "    Debug.Print CCur(-x)",
+        "    Debug.Print CCur(y)",
+        "    Debug.Print CCur(z)",
+        "    If True Then Rem inline comment after then",
+        "    If False Then",
+        "        Debug.Print \"no\"",
+        "    Else Rem inline comment after else",
+        "        Debug.Print \"rem_ok\"",
+        "    End If",
+        "End Sub",
+    ])
+    assert audit549_run_one(src) == "900000000000000.125\n-900000000000000.125\n500000000000000.125\n123456789012345.6719\nrem_ok\n"
+
+    let bad_suffix = join_lines([
+        "Function Cost(n As Long) As String",
+        "    Cost = \"s\" & n",
+        "End Function",
+        "Sub Main()",
+        "    Debug.Print Cost&(8)",
+        "End Sub",
+    ])
+    let res = compile_buffer("bad_suffix.bas", std.bytes.of_str(bad_suffix), Profile.default(), Limits.default())
+    assert res is .Err(diags) && !diags.is_empty() && diags[0].code == "VB2135"
+}

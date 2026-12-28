@@ -836,18 +836,54 @@ fn Vm.erase(mut vm: Vm, place: ValuePlace, udts: [UdtInfo]) -> Result<(), Fault>
     .Ok(())
 }
 
-fn Vm.lock_array(mut vm: Vm, place: ValuePlace) -> Result<(), Fault> {
-    vm.edit_in(place, .Lock, [])
-}
-
-/// The variable can have another value by now, and then nothing is locked any more.
-fn Vm.unlock_array(mut vm: Vm, place: ValuePlace) {
+/// Checks whether a saved `ValuePlace` still points to live storage and a valid path.
+fn Vm.is_place_valid(vm: Vm, place: ValuePlace) -> bool {
     let is_there = match place.home {
         .Slot { at } => at < vm.vars.len(),
-        .Field { object, field } => field < vm.objects[object].fields.len(),
+        .Field { object, field } => object < vm.objects.len() && vm.objects[object].is_alive && field < vm.objects[object].fields.len(),
     }
-    if is_there && vm.home_value(place.home) is .Arr(_) {
-        let _ = vm.edit_in(place, .Unlock, [])
+    if !is_there {
+        return false
+    }
+    check_path(vm.home_value(place.home), place.path[0..place.depth.to_u64()]) is .Ok(_)
+}
+
+/// Locks the leaf array at `place` and every ancestor array along `place.path` so
+/// neither the iterated array nor any owning container array can be erased or resized
+/// while a `For Each` loop is active (matching Excel VBA 7.1).
+fn Vm.lock_array(mut vm: Vm, place: ValuePlace) -> Result<(), Fault> {
+    let locked_depths: Vec<u8> = []
+    let max_d = place.depth.to_u64()
+    for d in 0..max_d + 1 {
+        let prefix = ValuePlace { depth: d.to_u8(), ..place }
+        if vm.is_place_valid(prefix) && vm.value_in(prefix) is .Arr(_) {
+            if vm.edit_in(prefix, .Lock, []) is .Err(fault) {
+                for prev in locked_depths {
+                    let prev_place = ValuePlace { depth: prev, ..place }
+                    if vm.is_place_valid(prev_place) && vm.value_in(prev_place) is .Arr(_) {
+                        let _ = vm.edit_in(prev_place, .Unlock, [])
+                    }
+                }
+                return .Err(fault)
+            }
+            locked_depths.push(d.to_u8())
+        }
+    }
+    .Ok(())
+}
+
+/// Unlocks the leaf array and any ancestor arrays locked by `lock_array`. Revalidates each
+/// prefix so a replaced variable or destroyed object never traps.
+fn Vm.unlock_array(mut vm: Vm, place: ValuePlace) {
+    let d_end = place.depth.to_u64()
+    let step: u64 = 0
+    while step <= d_end {
+        let d = d_end - step
+        let prefix = ValuePlace { depth: d.to_u8(), ..place }
+        if vm.is_place_valid(prefix) && vm.value_in(prefix) is .Arr(_) {
+            let _ = vm.edit_in(prefix, .Unlock, [])
+        }
+        step = step + 1
     }
 }
 

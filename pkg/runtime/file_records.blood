@@ -176,7 +176,7 @@ fn deserialize_variant_packed(buf: [u8], mut cursor: u64, at_eof: bool) -> Resul
         if !at_eof {
             return .Ok(.None)
         }
-        cursor = buf.len
+        cursor = cursor + 2
         return .Ok(.Some(.Empty))
     }
     let vt = read_u16_le(buf, cursor)
@@ -474,6 +474,9 @@ fn deserialize_get_fixed(proto: VbaValue, bytes: [u8]) -> Result<VbaValue, Fault
 
 /// Deserializes a packed UDT from `buf` starting at `cursor`. Returns `.None` if more bytes are needed.
 fn deserialize_udt_packed(prog: Program, udt_id: u16, buf: [u8], mut cursor: u64, at_eof: bool) -> Result<Option<VbaValue>, Fault> {
+    if udt_id.to_u64() >= prog.udts.len() {
+        return .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic")))
+    }
     let uinfo = prog.udts[udt_id.to_u64()]
     let fields: Vec<VbaValue> = Vec.with_capacity(uinfo.fields.len())
     for fi in uinfo.fields {
@@ -500,7 +503,12 @@ priv fn deserialize_udt_field(prog: Program, fi: UdtFieldInfo, buf: [u8], mut cu
             let .Some(v) = v_opt else { return .Ok(.None) }
             elems.push(move v)
         }
-        return .Ok(.Some(.Arr(VbaArray.from_values_with_dims(fi.ty, fi.dims.clone(), move elems))))
+        let out_arr = VbaArray.from_values_with_dims(fi.ty, fi.dims.clone(), move elems)
+        out_arr.set_declared(.Fixed)
+        if fi.ty == .Udt {
+            out_arr.set_udt_id(fi.udt_id)
+        }
+        return .Ok(.Some(.Arr(move out_arr)))
     }
     match fi.ty {
         .Byte => {

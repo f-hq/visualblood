@@ -1142,7 +1142,7 @@ test("R3/R4 WASM: async close barrier, bad host reply recovery, and real ExcelSc
       };
       const host = {
         sessionId: SID,
-        roots: ["ActiveSheet", "ActiveWorkbook", "Worksheets", "Sheets", "Application", "Range"],
+        roots: ["ActiveSheet", "ActiveWorkbook", "Worksheets", "Sheets", "Application", "Range", "Cells"],
         getRoot(name) {
           const l = name.toLowerCase();
           if (l === "activesheet") { live.add(keyOf(SHEET_H)); return SHEET_H; }
@@ -1723,7 +1723,7 @@ test("openOfficeHosted accepts docHandles for empty ThisDocument, frees handle o
   assert.equal(live.size, 0, "zero handles leaked after close");
 });
 
-test("Stage 2 WASM TLV: all 32 Excel 7.1 FileIoScenarios.bas match Microsoft Excel byte-for-byte with 0 leaked FsHandles", () => {
+test("Stage 2 WASM TLV: all 40 Excel 7.1 FileIoScenarios.bas match Microsoft Excel byte-for-byte with 0 leaked FsHandles", () => {
   const bas = repo("tests/host/fileio/FileIoScenarios.bas").toString("utf8");
   const obs = JSON.parse(repo("tests/host/observations/fileio-win64-excel-en-SG.json").toString("utf8"));
 
@@ -2821,4 +2821,183 @@ test("audit ce32977 regressions: Tree13 lazy UDT templates, immediate host handl
     assert.equal(rDt.status, STATUS.UNSUPPORTED);
     assert.equal(rDt.errorCode, "VB4003");
   }
+});
+
+test("audit 549e23c regressions: For Each ByRef owner lock, UDT fixed-array Get, fixed-target storage cap, and failed With Error 91", async () => {
+  const SID = 9954923n;
+
+  // 1. Owner.bas: Erase p inside For Each over ByRef p(1).data raises Error 10 (no trap).
+  const ownerSrc = [
+    "Type Item",
+    "  data() As Long",
+    "End Type",
+    "Dim p() As Item",
+    "Sub Visit(ByRef a() As Long)",
+    "  Dim e As Variant",
+    "  On Error Resume Next",
+    "  For Each e In a",
+    '    Debug.Print "e=" & e',
+    "    Erase p",
+    '    Debug.Print "er=" & Err.Number',
+    "  Next e",
+    "End Sub",
+    "Sub Main()",
+    "  ReDim p(1 To 1)",
+    "  ReDim p(1).data(1 To 2)",
+    "  p(1).data(1) = 49",
+    "  p(1).data(2) = 55",
+    "  Visit p(1).data",
+    "End Sub",
+  ].join("\n");
+  const rOwner = vb.run(ownerSrc);
+  assert.equal(rOwner.status, STATUS.OK, rOwner.diagnostics);
+  assert.equal(rOwner.output, "e=49\ner=10\ne=55\ner=10\n");
+
+  // 2. With g.q(i) under On Error Resume Next never reuses stale ref or stops with VB5903.
+  const withSrc = [
+    "Type T",
+    "  k As Long",
+    "End Type",
+    "Type U",
+    "  q(1 To 2) As T",
+    "End Type",
+    "Dim g As U",
+    "Function Total(u As U, n As Long) As Long",
+    "  On Error Resume Next",
+    "  With u.q(n)",
+    "    Total = .k",
+    "  End With",
+    "  If Err.Number <> 0 Then Total = -1",
+    "End Function",
+    "Sub Main()",
+    "  Dim i As Long",
+    "  On Error Resume Next",
+    "  For i = 1 To 3",
+    "    With g.q(i)",
+    "      .k = i * 10",
+    "    End With",
+    "  Next",
+    '  Debug.Print g.q(1).k & "," & g.q(2).k',
+    "  Dim u2 As U",
+    "  Debug.Print Total(u2, 7)",
+    "End Sub",
+  ].join("\n");
+  const rWith = vb.run(withSrc);
+  assert.equal(rWith.status, STATUS.OK, rWith.diagnostics);
+  assert.equal(rWith.output, "10,20\n-1\n");
+
+  const makeFsHost = (seed = {}) => {
+    const files = new Map(Object.entries(seed).map(([k, v]) => [k.toLowerCase(), new Uint8Array(v)]));
+    const open = new Map();
+    let nextH = 1;
+    const host = {
+      sessionId: SID,
+      roots: [],
+      getRoot: (n) => ({ err: { kind: "unknown_root", name: n } }),
+      invoke: (_r, m) => ({ err: { kind: "unknown_member", name: m } }),
+      filesystem: {
+        close: (h) => open.delete(h.id),
+        handle(req) {
+          switch (req.op) {
+            case "open": {
+              const key = req.path.toLowerCase();
+              if (!files.has(key)) files.set(key, new Uint8Array(0));
+              const id = nextH++;
+              open.set(id, key);
+              return { kind: "handle", handle: { sessionId: SID, id } };
+            }
+            case "close":
+              open.delete(req.handle.id);
+              return { kind: "unit" };
+            case "metadata": {
+              const data = files.get(req.path.toLowerCase());
+              if (!data) return { kind: "err", error: "not_found" };
+              return { kind: "meta", size: BigInt(data.length), isDir: false, readOnly: false, hidden: false, system: false, archive: false, mtimeSerial: 45293.0 };
+            }
+            case "read_at": {
+              const key = open.get(req.handle.id);
+              const data = files.get(key) ?? new Uint8Array(0);
+              const off = Number(req.offset);
+              const len = Number(req.len);
+              return { kind: "bytes", data: data.slice(off, off + len) };
+            }
+            case "write_at": {
+              const key = open.get(req.handle.id);
+              const prev = files.get(key) ?? new Uint8Array(0);
+              const off = Number(req.offset);
+              const end = Math.max(prev.length, off + req.data.length);
+              const next = new Uint8Array(end);
+              next.set(prev);
+              next.set(req.data, off);
+              files.set(key, next);
+              return { kind: "unit" };
+            }
+            default:
+              return { kind: "err", error: "denied" };
+          }
+        },
+      },
+    };
+    return { host, openCount: () => open.size };
+  };
+
+  // 3. Crash.bas: Get #1,1,p then Get #1,1,p.a succeeds with 0 traps and 0 leaked FsHandles.
+  const crashSrc = [
+    "Type Child",
+    "  v As Long",
+    "End Type",
+    "Type Parent",
+    "  a(1 To 2) As Child",
+    "End Type",
+    "Sub Main()",
+    "  Dim p As Parent",
+    '  Open "C:\\t.bin" For Binary As #1',
+    "  p.a(2).v = 37",
+    "  Put #1, 1, p",
+    "  Get #1, 1, p",
+    "  Get #1, 1, p.a",
+    "  Debug.Print p.a(2).v",
+    "  Close #1",
+    "End Sub",
+  ].join("\n");
+  const memFs = makeFsHost();
+  const oCrash = vb.openProjectHosted(
+    [{ name: "Crash.bas", kind: "standard", source: crashSrc }],
+    memFs.host,
+    { sessionId: SID, capabilities: { filesystem: true } },
+  );
+  assert.equal(oCrash.status, STATUS.OK, oCrash.diagnostics);
+  const rCrash = oCrash.session.call("Main");
+  assert.equal(oCrash.session.close(), true);
+  assert.equal(rCrash.status, STATUS.OK, rCrash.diagnostics);
+  assert.equal(rCrash.output, "37\n");
+  assert.equal(memFs.openCount(), 0);
+
+  // 4. SilentLimit: 3000-byte tagged string into fixed local Variant array stops with VB5004 under 2048-byte limit.
+  const limSrc = [
+    "Sub Main()",
+    "  Dim a(1 To 1) As Variant",
+    '  Open "C:\\big.bin" For Binary As #1',
+    "  Get #1, 1, a",
+    "  Close #1",
+    "End Sub",
+  ].join("\n");
+  const bigBytes = new Uint8Array(3004);
+  bigBytes[0] = 8;
+  bigBytes[1] = 0;
+  bigBytes[2] = 184;
+  bigBytes[3] = 11;
+  bigBytes.fill(65, 4);
+  const limFs = makeFsHost({ "C:\\big.bin": bigBytes });
+  const oLim = vb.openProjectHosted(
+    [{ name: "Lim.bas", kind: "standard", source: limSrc }],
+    limFs.host,
+    { sessionId: SID, capabilities: { filesystem: true }, limits: { stringBytes: 2048 } },
+  );
+  assert.equal(oLim.status, STATUS.OK, oLim.diagnostics);
+  const rLim = oLim.session.call("Main");
+  assert.equal(oLim.session.close(), true);
+  assert.equal(rLim.status, STATUS.LIMIT);
+  assert.equal(rLim.errorCode, "VB5004");
+  assert.equal(limFs.openCount(), 0);
 });

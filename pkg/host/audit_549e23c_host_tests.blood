@@ -1,0 +1,147 @@
+/// Host + FileSystem regression tests for the dual Astra + Opus milestone audit of `549e23c`.
+namespace host
+
+test "audit 549e23c P0-2, P1-2, P1-4, P1-5, P1-6, P1-7: File I/O fixed arrays, short Random, Put fn, storage limit" {
+    let src = std.text.join([
+        "Type Child",
+        "    v As Long",
+        "End Type",
+        "Type Parent",
+        "    a(1 To 2) As Child",
+        "End Type",
+        "Type H",
+        "    b(0 To 3) As Byte",
+        "    n(1 To 2) As Long",
+        "End Type",
+        "Public ga(1 To 2) As Variant",
+        "Function Fetch() As Variant",
+        "    Fetch = CLng(42)",
+        "End Function",
+        "Sub Main()",
+        "    Dim p As Parent, h1 As H, h2 As H",
+        "    p.a(2).v = 37",
+        "    Open \"C:\\c1.bin\" For Binary As #1",
+        "    Put #1, 1, p",
+        "    Get #1, 1, p",
+        "    Get #1, 1, p.a",
+        "    Debug.Print \"crash=\" & p.a(2).v",
+        "    Erase p.a",
+        "    Debug.Print \"after_erase=\" & p.a(2).v & \",\" & UBound(p.a)",
+        "    Close #1",
+        "    h1.b(0) = 10: h1.b(3) = 40: h1.n(1) = 111: h1.n(2) = 222",
+        "    Open \"C:\\c2.bin\" For Binary As #1",
+        "    Put #1, 1, h1",
+        "    Get #1, 1, h2.b",
+        "    Debug.Print \"hb=\" & h2.b(0) & \",\" & h2.b(3)",
+        "    Close #1",
+        "    ga(1) = CLng(42): ga(2) = \"yes\"",
+        "    Open \"C:\\c3.bin\" For Binary As #1",
+        "    Put #1, 1, ga",
+        "    Erase ga",
+        "    Get #1, 1, ga",
+        "    Debug.Print \"ga=\" & ga(1) & \",\" & ga(2)",
+        "    Close #1",
+        "    Open \"C:\\c4.bin\" For Binary As #1",
+        "    Put #1, 1, Fetch",
+        "    Dim l1 As Long: l1 = LOF(1)",
+        "    Close #1",
+        "    Open \"C:\\c5.bin\" For Binary As #1",
+        "    Put #1, 1, Fetch()",
+        "    Dim l2 As Long: l2 = LOF(1)",
+        "    Close #1",
+        "    Debug.Print \"putfn=\" & l1 & \",\" & l2",
+        "    Dim z As Long, va(0 To 1) As Variant",
+        "    Open \"C:\\c6.bin\" For Binary As #1",
+        "    Put #1, 1, z",
+        "    Close #1",
+        "    Open \"C:\\c6.bin\" For Random As #1 Len = 2",
+        "    va(1) = 77",
+        "    On Error Resume Next",
+        "    Get #1, 1, va",
+        "    Debug.Print \"short=\" & Err.Number & \",\" & VarType(va(1)) & \",\" & Seek(1)",
+        "    Close #1",
+        "End Sub",
+    ], "\n")
+    let (out, fs) = run_fs_macro(src, MemoryFileSystem.new())
+    assert fs.open_count == 0
+    assert out is .Completed { output, .. } && output == "crash=37\nafter_erase=0,2\nhb=10,40\nga=42,yes\nputfn=6,6\nshort=59,2,1\n"
+
+    // Storage limit enforced equally on fixed local Get # target.
+    let lim_src = std.text.join([
+        "Sub Main()",
+        "    Dim a(1 To 1) As Variant",
+        "    Open \"C:\\big.bin\" For Binary As #1",
+        "    Get #1, 1, a",
+        "    Close #1",
+        "End Sub",
+    ], "\n")
+    let fs2 = MemoryFileSystem.new()
+    let raw: Vec<u8> = [8u8, 0u8, 184u8, 11u8]
+    for _ in 0..3000 {
+        raw.push(65u8)
+    }
+    fs2.seed_bytes("C:\\big.bin", move raw)
+    let tight = engine.Limits { max_storage_bytes: 2048, ..engine.Limits.default() }
+    let .Ok(vp) = engine.compile_buffer("lim.bas", std.bytes.of_str(lim_src), engine.Profile.default(), tight) else {
+        assert false
+        return
+    }
+    let .Ok(sess) = engine.Session.open_with_fs(move vp, tight, move fs2) else {
+        assert false
+        return
+    }
+    let out2 = sess.call_entry("Main", [])
+    let (_, fs2_back) = sess.close()
+    assert fs2_back.open_count == 0
+    assert out2 is .Failed { diagnostics, .. } && !diagnostics.is_empty() && diagnostics[0].code == "VB5004"
+}
+
+test "audit 549e23c P2: MockExcelHost Range default Let, Ceiling/Floor, Replace formula, CountIf blank Range, SpecialCells, Names, PasteSpecial" {
+    let src = std.text.join([
+        "Sub Main()",
+        "    Range(\"A1\") = 2",
+        "    Range(\"B1\").Formula = \"=A1*2\"",
+        "    Dim r1 As Boolean, r2 As Boolean",
+        "    r1 = Range(\"B1\").Replace(What:=\"4\", Replacement:=\"5\", LookAt:=2)",
+        "    r2 = Range(\"B1\").Replace(What:=\"zzz\", Replacement:=\"qqq\", LookAt:=2)",
+        "    Debug.Print \"rep=\" & r1 & \",\" & r2 & \",\" & Range(\"B1\").Formula & \",\" & Range(\"B1\").Value",
+        "    Debug.Print \"wsf=\" & Application.WorksheetFunction.Ceiling(-2.5, 2) & \",\" & Application.WorksheetFunction.Floor(-2.5, 2) & \",\" & Application.WorksheetFunction.Floor(0.9999999999999#, 1) & \",\" & Application.WorksheetFunction.Ceiling(0.0000000000001#, 1) & \",\" & Application.WorksheetFunction.MRound(0.4999999999999#, 1)",
+        "    Range(\"C1\").Value = 0: Range(\"C2\").Value = \"\": Range(\"C3\").ClearContents: Range(\"C4\").ClearContents",
+        "    Debug.Print \"cif=\" & Application.WorksheetFunction.CountIf(Range(\"C1:C3\"), Range(\"C4\"))",
+        "    Range(\"D6\").Font.Bold = True",
+        "    Debug.Print \"last=\" & Cells.SpecialCells(11).Address & \",\" & ActiveSheet.UsedRange.Address",
+        "    ActiveWorkbook.Names.Add Name:=\"nmb\", RefersTo:=Range(\"B2\")",
+        "    Debug.Print \"nm=\" & ActiveWorkbook.Names(\"nmb\").RefersTo",
+        "    Range(\"E1\").Value = 3: Range(\"E2\").Value = 4",
+        "    Range(\"E1:E2\").Copy",
+        "    Range(\"F1\").PasteSpecial Paste:=-4163, Transpose:=True",
+        "    Debug.Print \"tr=\" & Range(\"F1\").Value & \",\" & Range(\"G1\").Value",
+        "    Range(\"E1\").Copy",
+        "    Range(\"H1:H3\").PasteSpecial Paste:=-4163",
+        "    Range(\"H2\").PasteSpecial Paste:=-4163, Operation:=2",
+        "    Debug.Print \"tile=\" & Range(\"H1\").Value & \",\" & Range(\"H2\").Value & \",\" & Range(\"H3\").Value",
+        "    On Error Resume Next",
+        "    Err.Clear: Dim x As Double: x = Application.WorksheetFunction.Floor(1E+308, 1E-10)",
+        "    Debug.Print \"inf=\" & Err.Number",
+        "End Sub",
+    ], "\n")
+    let host = MockExcelHost.new(549u64)
+    let profile = engine.Profile { type_libraries: excel_type_libraries(), ..engine.Profile.default() }
+    let main_mod = engine.ModuleSource { label: "xl_audit.bas", kind: .Standard, bytes: std.bytes.of_str(src) }
+    let .Ok(vp) = engine.compile_project_for_host([move main_mod], engine.Host.host_roots(host).view_of(), profile, engine.Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(sess) = engine.Session.open_with_host(move vp, engine.Limits.default(), move host) else {
+        assert false
+        return
+    }
+    let out = sess.call_entry("Main", [])
+    let (report, returned) = sess.close()
+    assert report.live_objects == 0
+    for s in returned.slots {
+        assert !s.live
+    }
+    assert out is .Completed { output, .. }
+        && output == "rep=True,True,=A1*2,4\nwsf=-2,-4,0,1,0\ncif=1\nlast=$$D$$6,$$A$$1:$$D$$6\nnm==Sheet1!$$B$$2\ntr=3,4\ntile=3,6,3\ninf=1004\n"
+}

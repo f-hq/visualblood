@@ -129,6 +129,10 @@ pub struct VarRef {
 /// A Ref register before its first use. It names no frame that can exist.
 const NO_REF: VarRef = VarRef { loc: RefLocation { owner_frame: 0xFFFF_FFFFu32, generation: 0u32, slot: 0u16 }, ty: .Long }
 
+/// A `With` element Ref register before evaluation or after `End With`. Dereferencing it
+/// raises catchable VBA Error 91 (`Object variable or With block variable not set`).
+const WITH_UNSET_REF: VarRef = VarRef { loc: RefLocation { owner_frame: 0xFFFF_FFFEu32, generation: 0u32, slot: 0u16 }, ty: .Long }
+
 /// Objects that end after a `Class_Terminate` has returned to frame `top`.
 struct WaitingObjects {
     top: u64,
@@ -506,6 +510,9 @@ fn Vm.write_slot(mut vm: Vm, ty: VbaArrayElemKind, at: u64, v: VbaValue) -> Resu
 /// Bank bases of the frame a reference points into. A reference is only passed
 /// down the call stack, so its frame is always live.
 fn Vm.owner_bases(vm: Vm, r: VarRef) -> Result<Bases, Fault> {
+    if r.loc.owner_frame == 0xFFFF_FFFEu32 {
+        return .Err(numbered_fault(91i32))
+    }
     let owner = r.loc.owner_frame.to_u64()
     if owner <= vm.top && r.loc.matches_generation(vm.frames[owner].generation) {
         return .Ok(vm.frames[owner].bases)
@@ -1146,6 +1153,10 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             let at = b.refs + dst.to_u64()
             vm.refs[at] = VarRef { class, fixed_len, ..vm.refs[at] }
         },
+        .ClearRef { dst } => {
+            vm.refs[b.refs + dst.to_u64()] = WITH_UNSET_REF
+        },
+        .StoreFileArray { dst, src } => return vm.store_file_array_ref(dst, src),
         .FindText { .. } | .CountText { .. } | .CutText { .. } => {
             let none: Vec<LentText> = []
             return vm.read_text(instr, mut none)

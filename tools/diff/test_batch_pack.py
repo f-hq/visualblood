@@ -348,6 +348,11 @@ EXPECTED_CASES = {
     "strings.format-custom-negative-zero-null",
     "errors.err-raise-in-class-property",
     "types.udt-copy-isolation-and-lset",
+    "types.currency-large-binary64-exact",
+    "foreach.byref-udt-field-lock-and-unlock",
+    "classes.udt-typed-object-byref-and-set",
+    "controlflow.inline-rem-after-then-and-else",
+    "strings.mid-lset-rset-eval-and-fixed-len",
 }
 
 

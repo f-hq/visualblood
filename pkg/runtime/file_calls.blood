@@ -161,22 +161,78 @@ priv fn Vm.require_open_file(vm: Vm, file_num: i32) -> Result<OpenFileSlot, Faul
 priv fn Vm.store_file_dst(mut vm: Vm, dst: u16, move val: VbaValue) -> Result<(), Fault> {
     let at = vm.frames[vm.top].bases.vars + dst.to_u64()
     if vm.vars[at] is .Arr(old_a) && old_a.info.view().declared == .Fixed {
-        if val is .Arr(new_a) && new_a.info.view().elem_kind == old_a.info.view().elem_kind && new_a.item_len() == old_a.item_len() {
-            let locked = old_a.info.view().lock_count > 0u32
-            if locked {
+        if val is .Arr(new_a)
+            && new_a.info.view().elem_kind == old_a.info.view().elem_kind
+            && new_a.item_len() == old_a.item_len()
+            && new_a.info.view().dims == old_a.info.view().dims
+        {
+            if old_a.info.view().lock_count > 0u32 {
                 return .Err(vba_fault(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked")))
             }
+            let old_udt = old_a.info.view().udt_id
+            let old_size = value_text_bytes(vm.vars[at])
             let updated = new_a.clone()
             updated.set_declared(.Fixed)
             updated.set_locks(0u32)
-            let size = value_text_bytes(.Arr(updated.clone()))
+            if old_udt != NO_CLASS {
+                updated.set_udt_id(old_udt)
+            }
+            let new_size = value_text_bytes(.Arr(updated.clone()))
+            if new_size > old_size {
+                vm.reserve(new_size - old_size)?
+            }
             let old = swap_value(mut vm.vars, at, .Arr(move updated))
-            vm.live_bytes = vm.live_bytes + size - value_text_bytes(old)
+            vm.live_bytes = vm.live_bytes + new_size - old_size
             vm.release(old)
             return .Ok(())
         }
     }
     vm.store_var(at, move val)
+}
+
+/// Writes a whole array produced by `FileCall.Get` into any target place (local, global,
+/// class field, or UDT array field — fixed or dynamic) with shape, lock, UDT-ID, and
+/// storage-limit enforcement.
+fn Vm.store_file_array_ref(mut vm: Vm, dst: u16, src: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let r = vm.refs[b.refs + dst.to_u64()]
+    let place = vm.ref_place(r)?
+    let raw = vm.vars[b.vars + src.to_u64()].clone()
+    let .Arr(new_a) = move raw else {
+        return .Err(vba_fault(VbaRuntimeErr.type_mismatch()))
+    }
+    let .Arr(old_a) = vm.value_in(place) else {
+        return .Err(vba_fault(VbaRuntimeErr.type_mismatch()))
+    }
+    let old_info = old_a.info.view()
+    if old_info.lock_count > 0u32 {
+        return .Err(vba_fault(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked")))
+    }
+    let new_info = new_a.info.view()
+    if old_info.elem_kind != new_info.elem_kind
+        || old_a.item_len() != new_a.item_len()
+        || old_info.dims != new_info.dims
+        || (old_info.elem_kind == .Udt && old_info.udt_id != new_info.udt_id)
+    {
+        return .Err(vba_fault(VbaRuntimeErr.type_mismatch()))
+    }
+    let declared = old_info.declared
+    let old_udt = old_info.udt_id
+    let old_size = value_text_bytes(vm.value_in(place))
+    let updated = new_a.clone()
+    updated.set_declared(declared)
+    updated.set_locks(0u32)
+    if old_udt != NO_CLASS {
+        updated.set_udt_id(old_udt)
+    }
+    let new_size = value_text_bytes(.Arr(updated.clone()))
+    if new_size > old_size {
+        vm.reserve(new_size - old_size)?
+    }
+    let old = vm.put_in(place, .Arr(move updated))?
+    vm.live_bytes = vm.live_bytes + new_size - old_size
+    vm.release(old)
+    .Ok(())
 }
 
 /// Resumes a waiting `FileCall` instruction once `reply` arrives from the `FileSystem` host.
@@ -394,6 +450,7 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             for byte in chunk {
                 buf.push(byte)
             }
+            vm.reserve(buf.len())?
             if buf.len() < want_bytes && got > 0 {
                 let slot = vm.require_open_file(file_num)?
                 let rem = want_bytes - buf.len()
@@ -403,11 +460,12 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                 return vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: next_ask })
             }
             let val = deserialize_get_fixed(proto, buf.view_of())?
+            vm.store_file_dst(dst, move val)?
             if vm.files.open_files.lookup(file_num) is .Some(slot) {
                 let advance = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { want_bytes }
                 vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + advance, ..slot })
             }
-            vm.store_file_dst(dst, move val)
+            .Ok(())
         },
         .GetUdtRead { file_num, start_pos, udt_id, max_bytes, buf, asked } => {
             let chunk = match reply {
@@ -425,6 +483,7 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                     buf.push(byte)
                 }
             }
+            vm.reserve(buf.len())?
             let hit_record_cap = max_bytes > 0 && buf.len() >= max_bytes
             let at_eof = got == 0 || hit_record_cap
             let cursor: u64 = 0
@@ -432,13 +491,13 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                 if max_bytes > 0 && cursor > max_bytes {
                     return .Err(vba_fault(VbaRuntimeErr.new(59i32, "Bad record length")))
                 }
+                vm.store_file_dst(dst, move val)?
                 if vm.files.open_files.lookup(file_num) is .Some(slot) {
                     let advance = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { std.num.min(cursor, buf.len()) }
                     vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + advance, ..slot })
                 }
-                return vm.store_file_dst(dst, move val)
+                return .Ok(())
             }
-            vm.reserve(buf.len())?
             let slot = vm.require_open_file(file_num)?
             let next_off = start_pos + buf.len()
             let want_more = if max_bytes > 0 { max_bytes - buf.len() } else { 4096 }
@@ -462,6 +521,7 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                     buf.push(byte)
                 }
             }
+            vm.reserve(buf.len())?
             let hit_record_cap = max_bytes > 0 && buf.len() >= max_bytes
             let at_eof = got == 0 || hit_record_cap
             let cursor: u64 = 0
@@ -469,13 +529,13 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                 if max_bytes > 0 && cursor > max_bytes {
                     return .Err(vba_fault(VbaRuntimeErr.new(59i32, "Bad record length")))
                 }
+                vm.store_file_dst(dst, move val)?
                 if vm.files.open_files.lookup(file_num) is .Some(slot) {
                     let advance = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { std.num.min(cursor, buf.len()) }
                     vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + advance, ..slot })
                 }
-                return vm.store_file_dst(dst, move val)
+                return .Ok(())
             }
-            vm.reserve(buf.len())?
             let slot = vm.require_open_file(file_num)?
             let next_off = start_pos + buf.len()
             let want_more = if max_bytes > 0 { max_bytes - buf.len() } else { 4096 }
@@ -499,6 +559,7 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                     buf.push(byte)
                 }
             }
+            vm.reserve(buf.len())?
             let hit_record_cap = max_bytes > 0 && buf.len() >= max_bytes
             let at_eof = got == 0 || hit_record_cap
             let cursor: u64 = 0
@@ -515,15 +576,15 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                 if max_bytes > 0 && cursor > max_bytes {
                     return .Err(vba_fault(VbaRuntimeErr.new(59i32, "Bad record length")))
                 }
+                let out_arr = VbaArray.from_values_with_dims(.Variant, move dims, move elems)
+                out_arr.set_declared(declared)
+                vm.store_file_dst(dst, .Arr(move out_arr))?
                 if vm.files.open_files.lookup(file_num) is .Some(slot) {
                     let advance = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { std.num.min(cursor, buf.len()) }
                     vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + advance, ..slot })
                 }
-                let out_arr = VbaArray.from_values_with_dims(.Variant, move dims, move elems)
-                out_arr.set_declared(declared)
-                return vm.store_file_dst(dst, .Arr(move out_arr))
+                return .Ok(())
             }
-            vm.reserve(buf.len())?
             let slot = vm.require_open_file(file_num)?
             let next_off = start_pos + buf.len()
             let want_more = if max_bytes > 0 { max_bytes - buf.len() } else { 4096 }
@@ -547,6 +608,7 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                     buf.push(byte)
                 }
             }
+            vm.reserve(buf.len())?
             let hit_record_cap = max_bytes > 0 && buf.len() >= max_bytes
             let at_eof = got == 0 || hit_record_cap
             let cursor: u64 = 0
@@ -563,16 +625,16 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                 if max_bytes > 0 && cursor > max_bytes {
                     return .Err(vba_fault(VbaRuntimeErr.new(59i32, "Bad record length")))
                 }
+                let out_arr = VbaArray.from_values_with_dims(.Udt, move dims, move elems)
+                out_arr.set_declared(declared)
+                out_arr.set_udt_id(udt_id)
+                vm.store_file_dst(dst, .Arr(move out_arr))?
                 if vm.files.open_files.lookup(file_num) is .Some(slot) {
                     let advance = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { std.num.min(cursor, buf.len()) }
                     vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + advance, ..slot })
                 }
-                let out_arr = VbaArray.from_values_with_dims(.Udt, move dims, move elems)
-                out_arr.set_declared(declared)
-                out_arr.set_udt_id(udt_id)
-                return vm.store_file_dst(dst, .Arr(move out_arr))
+                return .Ok(())
             }
-            vm.reserve(buf.len())?
             let slot = vm.require_open_file(file_num)?
             let next_off = start_pos + buf.len()
             let want_more = if max_bytes > 0 { max_bytes - buf.len() } else { 4096 }
@@ -1249,6 +1311,9 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                 let dims = a.info.view().dims.clone()
                 let declared = a.info.view().declared
                 let udt_id = a.info.view().udt_id
+                if udt_id.to_u64() >= prog.udts.len() {
+                    return .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic")))
+                }
                 if count == 0 {
                     return vm.store_file_dst(dst, move proto)
                 }

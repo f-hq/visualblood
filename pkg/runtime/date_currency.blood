@@ -250,36 +250,65 @@ pub fn parse_vba_currency_str(s: str) -> Result<i64, VbaRuntimeErr> {
     signed_from_u64(mag, neg)
 }
 
-/// Converts a Double to scaled Currency matching COM `VarCyFromR8` (exact binary64 comparison
-/// against half-way points via `fma`, with ties-to-even).
+/// Converts a Double to scaled Currency matching COM `VarCyFromR8`: exact binary64
+/// value multiplied by 10,000 in 128-bit integer arithmetic, rounded ties-to-even.
 priv fn f64_to_currency(x: f64) -> Result<i64, VbaRuntimeErr> {
     if std.f64.is_nan(x) || std.f64.is_infinite(x) {
         return .Err(VbaRuntimeErr.overflow())
     }
-    let scaled = x * 10_000.0
-    if scaled < -9_223_372_036_854_775_808.0 || scaled >= 9_223_372_036_854_775_808.0 {
-        return .Err(VbaRuntimeErr.overflow())
+    let bits = std.f64.to_bits(x)
+    let neg = (bits >> 63) != 0u64
+    let exp_bits = ((bits >> 52) & 0x7FFu64).to_i32()
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64
+    if exp_bits == 0i32 {
+        // Zero or subnormal: |x| < 2^-1022, so |x| * 10000 < 10^-303 -> rounds to 0.
+        return .Ok(0)
     }
-    let base = std.f64.trunc(scaled)
-    let abs_x = std.f64.abs(x)
-    let abs_base = std.f64.abs(base)
-    let round_away: bool = if abs_base < 4_503_599_627_370_496.0 {
-        let diff = std.f64.fma(abs_x, 10_000.0, 0.0 - (abs_base + 0.5))
-        diff > 0.0 || (diff == 0.0 && std.f64.rem_euclid(abs_base, 2.0) == 1.0)
+    let mant = (1u64 << 52) | frac
+    let e = exp_bits - 1023i32 - 52i32
+    // Exact 128-bit product (hi, lo) = mant * 10_000 (at most 67 bits, so hi < 8).
+    let (hi, lo) = mul_u64_wide(mant, 10_000u64)
+    let mag: u64 = if e >= 0i32 {
+        let sh = e.to_u64()
+        if sh >= 64 || hi != 0u64 || (sh > 0 && (lo >> (64 - sh)) != 0u64) {
+            return .Err(VbaRuntimeErr.overflow())
+        }
+        lo << sh
     } else {
-        let rem = std.f64.fma(abs_x, 10_000.0, 0.0 - abs_base)
-        rem > 0.5 || (rem == 0.5 && std.f64.rem_euclid(abs_base, 2.0) == 1.0)
+        let sh = (-e).to_u64()
+        if sh > 68 {
+            0u64
+        } else if sh == 64 {
+            let half = 0x8000_0000_0000_0000u64
+            let round_up = lo > half || (lo == half && (hi & 1u64) == 1u64)
+            if round_up { hi + 1u64 } else { hi }
+        } else if sh > 64 {
+            let s2 = sh - 64
+            let q = hi >> s2
+            let half_hi = 1u64 << (s2 - 1)
+            let rem_hi = hi & ((1u64 << s2) - 1u64)
+            let round_up = rem_hi > half_hi || (rem_hi == half_hi && (lo != 0u64 || (q & 1u64) == 1u64))
+            if round_up { q + 1u64 } else { q }
+        } else {
+            if (hi >> sh) != 0u64 {
+                return .Err(VbaRuntimeErr.overflow())
+            }
+            let q = (hi << (64 - sh)) | (lo >> sh)
+            let half = 1u64 << (sh - 1)
+            let mask = (1u64 << sh) - 1u64
+            let rem = lo & mask
+            let round_up = rem > half || (rem == half && (q & 1u64) == 1u64)
+            if round_up {
+                if q == 0xFFFF_FFFF_FFFF_FFFFu64 {
+                    return .Err(VbaRuntimeErr.overflow())
+                }
+                q + 1u64
+            } else {
+                q
+            }
+        }
     }
-    let step: f64 = if round_away {
-        if x < 0.0 { -1.0 } else { 1.0 }
-    } else {
-        0.0
-    }
-    let rounded = base + step
-    if rounded < -9_223_372_036_854_775_808.0 || rounded >= 9_223_372_036_854_775_808.0 {
-        return .Err(VbaRuntimeErr.overflow())
-    }
-    .Ok(rounded.to_i64())
+    signed_from_u64(mag, neg)
 }
 
 /// Converts a VBA value to scaled Currency (i64 * 10,000).

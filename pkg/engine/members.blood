@@ -638,6 +638,10 @@ fn Compiler.open_udt_chain(
 
 /// Emits a live `Ref` register pointing to the leaf field or leaf array element of `chain`.
 fn Compiler.bind_udt_leaf_ref(mut c: Compiler, m: Module, move chain: UdtChain, span: Span) -> Option<u16> {
+    c.bind_udt_leaf_ref_into(m, move chain, span, .None)
+}
+
+fn Compiler.bind_udt_leaf_ref_into(mut c: Compiler, m: Module, move chain: UdtChain, span: Span, target_ref: Option<u16>) -> Option<u16> {
     let UdtChain { root_var, root_name, root_elem_args, mid_steps, path, leaf_ty, leaf_udt_id, leaf_is_array, trailing, leaf_fixed } = move chain
     let .Some(root) = c.open_udt_chain(m, root_var, root_name, root_elem_args.view_of(), mid_steps.view_of(), span) else { return .None }
     let arg_start = c.emit_udt_path_args(path.view_of())
@@ -646,7 +650,7 @@ fn Compiler.bind_udt_leaf_ref(mut c: Compiler, m: Module, move chain: UdtChain, 
         let arr_ref = c.temp(.Ref)
         c.emit(.RefUdtPath { dst: arr_ref, root, arg_start, depth, ty: .Variant })
         let .Some(idx_reg) = c.bind_udt_indices(m, trailing.view_of()) else { return .None }
-        let dst = c.temp(.Ref)
+        let dst = target_ref ?? c.temp(.Ref)
         c.emit(.RefElem { dst, array: ArrayId { scope: .Reference, index: arr_ref }, index: idx_reg, rank: trailing.len().to_u8() })
         if (leaf_ty == .Object && leaf_udt_id != NO_CLASS) || (leaf_ty == .Str && leaf_fixed > 0u32) {
             c.emit(.TagRef { dst, class: if leaf_ty == .Object { leaf_udt_id } else { NO_CLASS }, fixed_len: if leaf_ty == .Str { leaf_fixed } else { 0u32 } })
@@ -654,7 +658,7 @@ fn Compiler.bind_udt_leaf_ref(mut c: Compiler, m: Module, move chain: UdtChain, 
         return .Some(dst)
     }
     let ref_ty: VbaArrayElemKind = if leaf_is_array { .Variant } else { leaf_ty }
-    let dst = c.temp(.Ref)
+    let dst = target_ref ?? c.temp(.Ref)
     c.emit(.RefUdtPath { dst, root, arg_start, depth, ty: ref_ty })
     if !leaf_is_array && ((leaf_ty == .Object && leaf_udt_id != NO_CLASS) || (leaf_ty == .Str && leaf_fixed > 0u32)) {
         c.emit(.TagRef { dst, class: if leaf_ty == .Object { leaf_udt_id } else { NO_CLASS }, fixed_len: if leaf_ty == .Str { leaf_fixed } else { 0u32 } })
@@ -693,6 +697,9 @@ fn Compiler.bind_udt_put(mut c: Compiler, m: Module, move chain: UdtChain, value
     if !trailing.is_empty() {
         let .Some(first_idx) = c.bind_udt_indices(m, trailing.view_of()) else { return }
         let .Some(rhs) = c.bind_as(m, value, leaf_ty) else { return }
+        if leaf_ty == .Object && leaf_udt_id != NO_CLASS {
+            c.emit(.CheckObject { src: rhs.reg, class: leaf_udt_id })
+        }
         let src_reg = if leaf_ty == .Str && leaf_fixed > 0u32 {
             let fixed = c.temp(.Str)
             c.emit(.FixStr { dst: fixed, src: rhs.reg, len: leaf_fixed })
@@ -705,6 +712,9 @@ fn Compiler.bind_udt_put(mut c: Compiler, m: Module, move chain: UdtChain, value
     }
     let store_ty: VbaArrayElemKind = if leaf_is_array { .Variant } else { leaf_ty }
     let .Some(rhs) = c.bind_as(m, value, store_ty) else { return }
+    if !leaf_is_array && leaf_ty == .Object && leaf_udt_id != NO_CLASS {
+        c.emit(.CheckObject { src: rhs.reg, class: leaf_udt_id })
+    }
     let src_reg = if store_ty == .Str && leaf_fixed > 0u32 {
         let fixed = c.temp(.Str)
         c.emit(.FixStr { dst: fixed, src: rhs.reg, len: leaf_fixed })
@@ -1620,27 +1630,34 @@ fn Compiler.bind_with(mut c: Compiler, m: Module, object: u32, body: [u32], end_
         _ => .None,
     }
     let pinned_udt_elem = false
+    let pinned_ref: Option<u16> = .None
     if with_var.is_none() {
         if m.exprs[object.to_u64()].kind is .Call { name, args } && !args.is_empty() {
             if c.indexed_variable(name) is .Some(v) && v.is_array() && v.ty == .Udt && v.class != NO_CLASS {
                 c.use_fresh_registers()
+                let with_ref = c.temp(.Ref)
+                let rbank = c.banks.get(.Ref)
+                c.banks.set(.Ref, Bank { base: with_ref.to_u32() + 1u32, ..rbank })
+                c.emit(.ClearRef { dst: with_ref })
                 let item = ItemChain { v: c.shadowed(name, v), name: name.clone(), groups: [args.clone()] }
-                if c.bind_item_ref(m, item, m.exprs[object.to_u64()].span) is .Some(elem_ref) {
-                    let rbank = c.banks.get(.Ref)
-                    c.banks.set(.Ref, Bank { base: elem_ref.to_u32() + 1u32, ..rbank })
-                    with_var = .Some(Variable { ty: .Udt, place: .Ref { reg: elem_ref }, class: v.class })
+                if c.bind_item_ref_into(m, item, m.exprs[object.to_u64()].span, .Some(with_ref)) is .Some(_) {
+                    with_var = .Some(Variable { ty: .Udt, place: .Ref { reg: with_ref }, class: v.class })
                     pinned_udt_elem = true
+                    pinned_ref = .Some(with_ref)
                 }
             }
         } else if m.exprs[object.to_u64()].kind is .Member { .. } {
             if c.udt_chain(m, object) is .Some(chain) && chain.leaf_ty == .Udt && chain.leaf_udt_id != NO_CLASS && (!chain.leaf_is_array || !chain.trailing.is_empty()) {
                 c.use_fresh_registers()
+                let with_ref = c.temp(.Ref)
+                let rbank = c.banks.get(.Ref)
+                c.banks.set(.Ref, Bank { base: with_ref.to_u32() + 1u32, ..rbank })
+                c.emit(.ClearRef { dst: with_ref })
                 let udt_id = chain.leaf_udt_id
-                if c.bind_udt_leaf_ref(m, move chain, m.exprs[object.to_u64()].span) is .Some(elem_ref) {
-                    let rbank = c.banks.get(.Ref)
-                    c.banks.set(.Ref, Bank { base: elem_ref.to_u32() + 1u32, ..rbank })
-                    with_var = .Some(Variable { ty: .Udt, place: .Ref { reg: elem_ref }, class: udt_id })
+                if c.bind_udt_leaf_ref_into(m, move chain, m.exprs[object.to_u64()].span, .Some(with_ref)) is .Some(_) {
+                    with_var = .Some(Variable { ty: .Udt, place: .Ref { reg: with_ref }, class: udt_id })
                     pinned_udt_elem = true
+                    pinned_ref = .Some(with_ref)
                 }
             }
         }
@@ -1673,6 +1690,9 @@ fn Compiler.bind_with(mut c: Compiler, m: Module, object: u32, body: [u32], end_
     c.with_vars.truncate(last)
     c.line = end_line
     c.mark_stmt()
+    if pinned_ref is .Some(wref) {
+        c.emit(.ClearRef { dst: wref })
+    }
     c.emit(.DropVars { first: reg, count: 1u16 })
 }
 

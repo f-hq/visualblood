@@ -2547,14 +2547,26 @@ priv fn Compiler.is_whole_array_target(mut c: Compiler, m: Module, expr_id: u32)
 /// UDT, or whole array), so Binary/Random serialization uses VBA's 2-byte VarType-tagged format.
 priv fn Compiler.is_file_variant_target(mut c: Compiler, m: Module, expr_id: u32) -> bool {
     match m.exprs[expr_id.to_u64()].kind {
+        .Paren { inner } => c.is_file_variant_target(m, inner),
+        .Unary { operand, .. } => c.is_file_variant_target(m, operand),
+        .Binary { lhs, rhs, .. } => c.is_file_variant_target(m, lhs) || c.is_file_variant_target(m, rhs),
         .Name { name } => match c.find_or_declare(name) {
             .Some(v) => !v.is_array() && v.ty == .Variant,
-            .None => false,
+            .None => match c.find_proc(ascii_lower(name)) {
+                .Some(pid) => c.sigs[pid.to_u64()].result == .Variant,
+                .None => false,
+            },
         },
         .Call { name, args } => {
             if !args.is_empty() {
                 if c.indexed_variable(name) is .Some(v) {
-                    return v.ty == .Variant
+                    if v.is_array() {
+                        return v.ty == .Variant
+                    }
+                    // Default-member indexed call on an Object/Collection/Variant (e.g. `c(1)`).
+                    if v.ty == .Object || v.ty == .Variant {
+                        return true
+                    }
                 }
             } else if c.indexed_variable(name) is .Some(v) && v.is_array() {
                 return false
@@ -2680,6 +2692,7 @@ priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u
         // Ref register ONCE and use it for both prototype load and writeback.
         if m.exprs[args[2].to_u64()].kind is .Member { .. } {
             if c.udt_chain(m, args[2]) is .Some(uchain) {
+                let is_whole_udt_array = uchain.leaf_is_array && uchain.trailing.is_empty()
                 let is_variant = uchain.leaf_ty == .Variant && (!uchain.leaf_is_array || !uchain.trailing.is_empty())
                 let .Some(field_ref) = c.bind_udt_leaf_ref(m, move uchain, span) else { return }
                 let proto_reg = c.temp(.Var)
@@ -2698,11 +2711,36 @@ priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u
                 }
                 let dst = c.temp(.Var)
                 c.emit(.FileCall { op: .Get, dst, arg_start, arg_count })
-                c.emit(.StoreRef { dst: field_ref, src: dst, ty: .Variant })
+                if is_whole_udt_array {
+                    c.emit(.StoreFileArray { dst: field_ref, src: dst })
+                } else {
+                    c.emit(.StoreRef { dst: field_ref, src: dst, ty: .Variant })
+                }
                 return
             }
         }
-        let is_variant = c.is_file_variant_target(m, args[2])
+        let whole_arr_var: Option<Variable> = match m.exprs[args[2].to_u64()].kind {
+            .Name { name } => match c.find_or_declare(name) {
+                .Some(v) if v.is_array() => .Some(v),
+                _ => .None,
+            },
+            .Call { name, args: call_args } if call_args.is_empty() => match c.indexed_variable(name) {
+                .Some(v) if v.is_array() => .Some(v),
+                _ => .None,
+            },
+            .Member { object, name, args: mem_args, .. } if mem_args.is_empty() => {
+                if c.owner_of(m, whole(object)) is .Module { module } {
+                    match c.module_symbol(module, name) {
+                        .Some(Symbol { kind: .Var { var }, .. }) if var.is_array() => .Some(var),
+                        _ => .None,
+                    }
+                } else {
+                    .None
+                }
+            },
+            _ => .None,
+        }
+        let is_variant = whole_arr_var.is_none() && c.is_file_variant_target(m, args[2])
         let .Some(proto_val) = c.bind_file_target_proto(m, args[2], span) else { return }
         let proto_reg = c.convert(proto_val, .Variant, .None).reg
         let arg_start = c.call_arg_regs.len().to_u32()
@@ -2717,11 +2755,12 @@ priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u
             c.call_arg_regs.push(flag_v)
             arg_count = 4u8
         }
-        if m.exprs[args[2].to_u64()].kind is .Name { name } {
-            if c.find_or_declare(name) is .Some(v) && v.array is .Fixed { .. } && v.place is .Reg { reg } {
-                c.emit(.FileCall { op: .Get, dst: reg, arg_start, arg_count })
-                return
-            }
+        if whole_arr_var is .Some(arr_v) {
+            let arr_ref = c.ref_variable(arr_v.whole())
+            let dst = c.temp(.Var)
+            c.emit(.FileCall { op: .Get, dst, arg_start, arg_count })
+            c.emit(.StoreFileArray { dst: arr_ref, src: dst })
+            return
         }
         let dst = c.temp(.Var)
         c.emit(.FileCall { op: .Get, dst, arg_start, arg_count })

@@ -987,14 +987,32 @@ priv fn is_ident_type_suffix_end(name: str) -> bool {
     is_ident_type_suffix(name.byte(name.len() - 1))
 }
 
-/// Like `parse_name`, but accepts the `$` of a library function such as `Left$(`.
+/// Like `parse_name`, but preserves any trailing VBA type-declaration character on calls
+/// (such as `Left$(` or `Cost&(8)`) so the binder validates the suffix against the declared
+/// return type, as well as zero-arg built-ins (`Date$`, `Time$`, `CurDir$`, `Dir$`).
 fn Parser.parse_function_name(mut p: Parser) -> Option<str> {
     let word = p.word_lower()
     if word == "date" || word == "date$" || word == "time$" || word == "curdir$" || word == "dir$" ||
-        (p.kind_at(1) == .LParen && (p.toks[p.pos].lexeme.ends_with("$") || p.is_word("string"))) {
+        (p.kind_at(1) == .LParen && p.is_word("string")) {
         let name = p.toks[p.pos].lexeme.clone()
         p.advance()
         return .Some(move name)
+    }
+    if p.kind() == .Ident && p.kind_at(1) == .LParen {
+        let raw = p.toks[p.pos].lexeme.clone()
+        let span = p.span()
+        let last = raw.byte(raw.len() - 1)
+        if raw.len() > 1 && suffix_elem_kind(last).is_some() {
+            if last == 0x5Eu8 && !p.profile.has_long_long() {
+                p.not_in_profile("type character '^'", "64-bit VBA 7", span)
+                return .None
+            }
+            if p.refuse_in_script("the type character in '$raw'", span) {
+                return .None
+            }
+            p.advance()
+            return .Some(move raw)
+        }
     }
     p.parse_name("an expression")
 }

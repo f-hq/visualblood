@@ -1302,6 +1302,28 @@ export class VisualBlood {
       this.#dead = true;
       throw err;
     }
+    const openFsHandles = new Set();
+    const drainDeadFsHandles = () => {
+      if (openFsHandles.size === 0) return;
+      const leftovers = [...openFsHandles];
+      openFsHandles.clear();
+      try {
+        releaseAll(host, [], leftovers);
+      } catch {}
+    };
+    const trackFreed = (fsFreed) => {
+      if (fsFreed?.length) {
+        for (const fh of fsFreed) openFsHandles.delete(fh);
+      }
+    };
+    const trackReplyFs = (msg, reply) => {
+      if (msg?.kind !== "file_request") return;
+      if (msg.op === "open" && reply?.file?.kind === "handle") {
+        openFsHandles.add(reply.file.handle);
+      } else if (msg.op === "close" && reply?.file?.kind === "unit") {
+        openFsHandles.delete(msg.handle);
+      }
+    };
     const finalize = (raw) => {
       if (raw.outBytes.length === 0) {
         return {
@@ -1317,6 +1339,7 @@ export class VisualBlood {
         };
       }
       const fin = decodeStepMessage(raw.outBytes);
+      trackFreed(fin.fsFreed);
       releaseAll(host, fin.freed, fin.fsFreed);
       return {
         status: raw.status,
@@ -1336,10 +1359,21 @@ export class VisualBlood {
     const closeNow = () => {
       if (closed) return false;
       closed = true;
-      const raw = this.#callRaw([], () => this.#exports.vb_wasm_session_close_hosted(handle));
+      if (this.#dead) {
+        drainDeadFsHandles();
+        return false;
+      }
+      let raw;
+      try {
+        raw = this.#callRaw([], () => this.#exports.vb_wasm_session_close_hosted(handle));
+      } catch (err) {
+        drainDeadFsHandles();
+        throw err;
+      }
       if (raw.status !== 1) return false;
       if (raw.outBytes.length > 0) {
         const closedMsg = decodeStepMessage(raw.outBytes);
+        trackFreed(closedMsg.fsFreed);
         releaseAll(host, closedMsg.freed, closedMsg.fsFreed);
       }
       return true;
@@ -1454,6 +1488,7 @@ export class VisualBlood {
           let raw = startFn();
           while (raw.status === STEP_NEED_HOST) {
             const msg = decodeStepMessage(raw.outBytes);
+            trackFreed(msg.fsFreed);
             try {
               releaseAll(host, msg.freed, msg.fsFreed);
             } catch (relErr) {
@@ -1461,9 +1496,13 @@ export class VisualBlood {
               throw relErr;
             }
             const reply = dispatchHostSync(host, msg);
+            trackReplyFs(msg, reply);
             raw = driver.step(reply);
           }
           return finalize(raw);
+        } catch (err) {
+          if (this.#dead) drainDeadFsHandles();
+          throw err;
         } finally {
           inFlight = false;
           if (pendingClose) {
@@ -1479,6 +1518,7 @@ export class VisualBlood {
           let raw = startFn();
           while (raw.status === STEP_NEED_HOST) {
             const msg = decodeStepMessage(raw.outBytes);
+            trackFreed(msg.fsFreed);
             try {
               releaseAll(host, msg.freed, msg.fsFreed);
             } catch (relErr) {
@@ -1486,9 +1526,13 @@ export class VisualBlood {
               throw relErr;
             }
             const reply = await dispatchHostAsync(host, msg);
+            trackReplyFs(msg, reply);
             raw = driver.step(reply);
           }
           return finalize(raw);
+        } catch (err) {
+          if (this.#dead) drainDeadFsHandles();
+          throw err;
         } finally {
           inFlight = false;
           if (pendingClose) {

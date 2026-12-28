@@ -39,6 +39,25 @@ Private Type ShortCheckRec
     y As Integer
 End Type
 
+Private Type AuditChild
+    v As Long
+End Type
+
+Private Type AuditParent
+    a(1 To 2) As AuditChild
+End Type
+
+Private Type AuditHeader
+    b(0 To 3) As Byte
+    n(1 To 2) As Long
+End Type
+
+Private Type AuditShortVarRec
+    v As Variant
+End Type
+
+Private gFixedVarArr(1 To 2) As Variant
+
 Private Type InnerRec
     code As Integer
     label As String * 4
@@ -1025,8 +1044,99 @@ Public Function FileCopyLargeMultiChunk(ByVal root As String) As String
         Mid$(dst, 1, 1) & Mid$(dst, 65536, 1) & Mid$(dst, 65537, 1) & Mid$(dst, 131072, 1) & Mid$(dst, 131073, 1) & Mid$(dst, 163840, 1)
 End Function
 
+Public Function BinaryGetFixedUdtArraysAndErase(ByVal root As String) As String
+    Dim p1 As String: p1 = root & "\fudt1.bin"
+    Dim p2 As String: p2 = root & "\fudt2.bin"
+    Dim par As AuditParent, h1 As AuditHeader, h2 As AuditHeader
+    Dim f As Integer
+    par.a(2).v = 37
+    f = FreeFile: Open p1 For Binary As #f
+    Put #f, 1, par
+    Get #f, 1, par
+    Get #f, 1, par.a
+    Dim afterGet As Long: afterGet = par.a(2).v
+    Erase par.a
+    Dim afterErase As Long: afterErase = par.a(2).v
+    Dim ub As Long: ub = UBound(par.a)
+    Close #f
+
+    h1.b(0) = 10: h1.b(1) = 20: h1.b(2) = 30: h1.b(3) = 40
+    h1.n(1) = 111: h1.n(2) = 222
+    f = FreeFile: Open p2 For Binary As #f
+    Put #f, 1, h1
+    Get #f, 1, h2.b
+    Get #f, 1, h2
+    Dim n1 As Long: n1 = h2.n(1)
+    Dim n2 As Long: n2 = h2.n(2)
+    Erase h2.b
+    Dim b0 As Byte: b0 = h2.b(0)
+    Dim ub2 As Long: ub2 = UBound(h2.b)
+    Close #f
+    BinaryGetFixedUdtArraysAndErase = CStr(afterGet) & "," & CStr(afterErase) & "," & CStr(ub) & "|" & _
+        CStr(n1) & "," & CStr(n2) & "," & CStr(b0) & "," & CStr(ub2)
+End Function
+
+Public Function BinaryGetGlobalFixedVariantArray(ByVal root As String) As String
+    Dim p As String: p = root & "\gvar.bin"
+    gFixedVarArr(1) = CLng(42)
+    gFixedVarArr(2) = "yes"
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f
+    Put #f, 1, gFixedVarArr
+    Dim sz As Long: sz = LOF(f)
+    Erase gFixedVarArr
+    Get #f, 1, gFixedVarArr
+    Close #f
+    BinaryGetGlobalFixedVariantArray = CStr(sz) & "|" & CStr(gFixedVarArr(1)) & "|" & CStr(gFixedVarArr(2))
+End Function
+
+Public Function BinaryPutVariantExpressionsAndParenlessFn(ByVal root As String) As String
+    Dim f As Integer, mv As Variant, col As New Collection
+    Dim l1 As Long, l2 As Long, l3 As Long, l4 As Long, l5 As Long
+    mv = CInt(7)
+    col.Add CInt(9)
+    f = FreeFile: Open root & "\vf1.bin" For Binary As #f: Put #f, 1, MakeVarValue: l1 = LOF(f): Close #f
+    f = FreeFile: Open root & "\vf2.bin" For Binary As #f: Put #f, 1, MakeVarValue(): l2 = LOF(f): Close #f
+    f = FreeFile: Open root & "\vf3.bin" For Binary As #f: Put #f, 1, (mv): l3 = LOF(f): Close #f
+    f = FreeFile: Open root & "\vf4.bin" For Binary As #f: Put #f, 1, mv + 1: l4 = LOF(f): Close #f
+    f = FreeFile: Open root & "\vf5.bin" For Binary As #f: Put #f, 1, col(1): l5 = LOF(f): Close #f
+    BinaryPutVariantExpressionsAndParenlessFn = CStr(l1) & "|" & CStr(l2) & "|" & CStr(l3) & "|" & CStr(l4) & "|" & CStr(l5)
+End Function
+
+Public Function RandomGetShortRecordPreservesSentinelAndSeek(ByVal root As String) As String
+    Dim p As String: p = root & "\shortrec.bin"
+    Dim z As Long, f As Integer
+    f = FreeFile: Open p For Binary As #f: Put #f, 1, z: Close #f
+
+    Dim a(0 To 1) As Variant
+    f = FreeFile: Open p For Random As #f Len = 2
+    a(1) = 77
+    On Error Resume Next
+    Err.Clear
+    Get #f, 1, a
+    Dim s1 As String: s1 = CStr(Err.Number) & "," & CStr(VarType(a(1))) & "," & CStr(Seek(f))
+    Close #f
+
+    f = FreeFile: Open p For Random As #f Len = 3
+    a(1) = 77
+    Err.Clear
+    Get #f, 1, a
+    Dim s2 As String: s2 = CStr(Err.Number) & "," & CStr(VarType(a(1))) & "," & CStr(Seek(f))
+    Close #f
+
+    Dim r(0 To 1) As AuditShortVarRec
+    f = FreeFile: Open p For Random As #f Len = 2
+    r(1).v = 77
+    Err.Clear
+    Get #f, 1, r
+    Dim s3 As String: s3 = CStr(Err.Number) & "," & CStr(Seek(f))
+    Close #f
+    On Error GoTo 0
+    RandomGetShortRecordPreservesSentinelAndSeek = s1 & "|" & s2 & "|" & s3
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 36) As String
+    Dim names(1 To 40) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -1063,11 +1173,15 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(34) = "BinaryGetIndexSideEffectOnce"
     names(35) = "BinaryPutGetNestedUdtArrays"
     names(36) = "FileCopyLargeMultiChunk"
+    names(37) = "BinaryGetFixedUdtArraysAndErase"
+    names(38) = "BinaryGetGlobalFixedVariantArray"
+    names(39) = "BinaryPutVariantExpressionsAndParenlessFn"
+    names(40) = "RandomGetShortRecordPreservesSentinelAndSeek"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 36
+    For i = 1 To 40
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -1109,6 +1223,10 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 34: val = BinaryGetIndexSideEffectOnce(subDir)
             Case 35: val = BinaryPutGetNestedUdtArrays(subDir)
             Case 36: val = FileCopyLargeMultiChunk(subDir)
+            Case 37: val = BinaryGetFixedUdtArraysAndErase(subDir)
+            Case 38: val = BinaryGetGlobalFixedVariantArray(subDir)
+            Case 39: val = BinaryPutVariantExpressionsAndParenlessFn(subDir)
+            Case 40: val = RandomGetShortRecordPreservesSentinelAndSeek(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf

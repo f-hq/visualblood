@@ -883,3 +883,65 @@ Public Function WorksheetFunctionFloorCeilingMRound() As String
     Note "mr=" & CStr(wf.MRound(10, 3)) & "," & CStr(wf.MRound(-10, -3)) & "," & CStr(wf.MRound(1.3, 0.2))
     WorksheetFunctionFloorCeilingMRound = Finish()
 End Function
+
+Public Function RangeDefaultValueLetAndCellsIndex() As String
+    Range("A1") = 2
+    Cells(1, 2) = 5
+    ActiveSheet.Range("C1") = "hi"
+    ActiveSheet.Cells(2, 1) = 9
+    Note "v=" & CStr(Range("A1").Value) & "," & CStr(Range("B1").Value) & "," & CStr(Range("C1").Value) & "," & CStr(Range("A2").Value)
+    RangeDefaultValueLetAndCellsIndex = Finish()
+End Function
+
+Public Function WorksheetFunctionFloorCeilingMRoundEdge() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note "neg=" & CStr(wf.Ceiling(-2.5, 2)) & "," & CStr(wf.Floor(-2.5, 2)) & "," & CStr(wf.Ceiling(-2.5, 1)) & "," & CStr(wf.Floor(-2.5, 1))
+    Note "eps=" & CStr(wf.Floor(0.9999999999999#, 1)) & "," & CStr(wf.Ceiling(0.0000000000001#, 1)) & "," & CStr(wf.MRound(0.4999999999999#, 1))
+    WorksheetFunctionFloorCeilingMRoundEdge = Finish()
+End Function
+
+Public Function RangeReplaceFormulaAndCountIfBlankRange() As String
+    ActiveSheet.Range("A1").Value = 2
+    ActiveSheet.Range("B1").Formula = "=A1*2"
+    Dim r1 As Boolean, r2 As Boolean
+    r1 = ActiveSheet.Range("B1").Replace(What:="4", Replacement:="5", LookAt:=2)
+    r2 = ActiveSheet.Range("B1").Replace(What:="zzz", Replacement:="qqq", LookAt:=2)
+    Note "rep=" & CStr(r1) & "," & CStr(r2) & "," & ActiveSheet.Range("B1").Formula & "," & CStr(ActiveSheet.Range("B1").Value)
+    ActiveSheet.Range("C1").Value = 0
+    ActiveSheet.Range("C2").Value = ""
+    ActiveSheet.Range("C3").ClearContents
+    ActiveSheet.Range("C4").ClearContents
+    Note "cif=" & CStr(Application.WorksheetFunction.CountIf(ActiveSheet.Range("C1:C3"), ActiveSheet.Range("C4")))
+    RangeReplaceFormulaAndCountIfBlankRange = Finish()
+End Function
+
+Public Function SpecialCellsLastCellWithBoldAndNamesRefersToRange() As String
+    ActiveSheet.Range("B2").Value = 42
+    ActiveSheet.Range("D6").Font.Bold = True
+    Note "last=" & Cells.SpecialCells(11).Address & "," & ActiveSheet.UsedRange.Address
+    ActiveWorkbook.Names.Add Name:="nmb", RefersTo:=ActiveSheet.Range("B2")
+    Note "nm1=" & ActiveWorkbook.Names("nmb").RefersTo
+    ActiveSheet.Name = "Renamed"
+    Note "nm2=" & ActiveWorkbook.Names("nmb").RefersTo & "," & CStr(ActiveSheet.Range("nmb").Value)
+    SpecialCellsLastCellWithBoldAndNamesRefersToRange = Finish()
+End Function
+
+Public Function PasteSpecialTransposeOperationSkipBlanksAndTile() As String
+    ActiveSheet.Range("A1").Value = 3
+    ActiveSheet.Range("A2").Value = 4
+    ActiveSheet.Range("A1:A2").Copy
+    ActiveSheet.Range("B1").PasteSpecial Paste:=-4163, Transpose:=True
+    Note "tr=" & CStr(ActiveSheet.Range("B1").Value) & "," & CStr(ActiveSheet.Range("C1").Value)
+    ActiveSheet.Range("A1").Copy
+    ActiveSheet.Range("D1:D3").PasteSpecial Paste:=-4163
+    ActiveSheet.Range("D2").PasteSpecial Paste:=-4163, Operation:=2
+    Note "tile=" & CStr(ActiveSheet.Range("D1").Value) & "," & CStr(ActiveSheet.Range("D2").Value) & "," & CStr(ActiveSheet.Range("D3").Value)
+    ActiveSheet.Range("E1").Value = 10
+    ActiveSheet.Range("E2").ClearContents
+    ActiveSheet.Range("F1").Value = 88
+    ActiveSheet.Range("F2").Value = 99
+    ActiveSheet.Range("E1:E2").Copy
+    ActiveSheet.Range("F1").PasteSpecial Paste:=-4163, SkipBlanks:=True
+    Note "sb=" & CStr(ActiveSheet.Range("F1").Value) & "," & CStr(ActiveSheet.Range("F2").Value)
+    PasteSpecialTransposeOperationSkipBlanksAndTile = Finish()
+End Function
