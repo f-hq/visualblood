@@ -1862,3 +1862,153 @@ pub fn vba_partition(num_val: VbaValue, start_val: VbaValue, stop_val: VbaValue,
     let hi = if hi_raw > stop { stop } else { hi_raw }
     .Ok(.Str("${pad_left_spaces("$lo", width)}:${pad_left_spaces("$hi", width)}"))
 }
+
+priv fn hex_upper_nibble(v: u32) -> u8 {
+    let n = (v & 0xFu32).to_u8()
+    if n < 10u8 { 0x30u8 + n } else { 0x41u8 + (n - 10u8) }
+}
+
+priv fn hex_val_byte(b: u8) -> Option<u32> {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        .Some((b - 0x30u8).to_u32())
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        .Some((b - 0x41u8 + 10u8).to_u32())
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        .Some((b - 0x61u8 + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn is_escape_safe(cp: u32) -> bool {
+    (cp >= 0x30u32 && cp <= 0x39u32)
+        || (cp >= 0x41u32 && cp <= 0x5Au32)
+        || (cp >= 0x61u32 && cp <= 0x7Au32)
+        || cp == 0x40u32 || cp == 0x2Au32 || cp == 0x5Fu32
+        || cp == 0x2Bu32 || cp == 0x2Du32 || cp == 0x2Eu32 || cp == 0x2Fu32
+}
+
+priv fn push_utf16_escape(mut out: std.text.Builder, unit: u32) {
+    if is_escape_safe(unit) {
+        out.push_byte(unit.to_u8())
+    } else if unit < 0x100u32 {
+        out.push_byte(0x25u8)
+        out.push_byte(hex_upper_nibble(unit >> 4u32))
+        out.push_byte(hex_upper_nibble(unit))
+    } else {
+        out.push_byte(0x25u8)
+        out.push_byte(0x75u8)
+        out.push_byte(hex_upper_nibble(unit >> 12u32))
+        out.push_byte(hex_upper_nibble(unit >> 8u32))
+        out.push_byte(hex_upper_nibble(unit >> 4u32))
+        out.push_byte(hex_upper_nibble(unit))
+    }
+}
+
+/// VBScript `Escape(text)` matching Windows `cscript.exe`.
+pub fn vba_escape(text: str, room: u64) -> str fails { TextTooLong } {
+    let n = text.len()
+    let out = std.text.Builder.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let size = utf8_scalar_bytes(text, i, n)
+        let cp: u32 = if size == 1 {
+            text.byte(i).to_u32()
+        } else if size == 2 {
+            ((text.byte(i) & 0x1Fu8).to_u32() << 6u32) | (text.byte(i + 1) & 0x3Fu8).to_u32()
+        } else if size == 3 {
+            ((text.byte(i) & 0x0Fu8).to_u32() << 12u32)
+                | ((text.byte(i + 1) & 0x3Fu8).to_u32() << 6u32)
+                | (text.byte(i + 2) & 0x3Fu8).to_u32()
+        } else {
+            ((text.byte(i) & 0x07u8).to_u32() << 18u32)
+                | ((text.byte(i + 1) & 0x3Fu8).to_u32() << 12u32)
+                | ((text.byte(i + 2) & 0x3Fu8).to_u32() << 6u32)
+                | (text.byte(i + 3) & 0x3Fu8).to_u32()
+        }
+        if cp <= 0xFFFFu32 {
+            push_utf16_escape(mut out, cp)
+        } else {
+            let adj = cp - 0x10000u32
+            push_utf16_escape(mut out, 0xD800u32 + (adj >> 10u32))
+            push_utf16_escape(mut out, 0xDC00u32 + (adj & 0x3FFu32))
+        }
+        if out.len() > room {
+            fail TextTooLong {}
+        }
+        i = i + size
+    }
+    std.text.Builder.finish(move out)
+}
+
+priv fn push_unicode_scalar(mut out: std.text.Builder, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        let bytes = std.bytes.Bytes.with_capacity(2)
+        bytes.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        bytes.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        out.push_str(bytes.into_str_lossy())
+    } else if cp < 0x10000u32 {
+        let safe = if cp >= 0xD800u32 && cp <= 0xDFFFu32 { 0xFFFDu32 } else { cp }
+        let bytes = std.bytes.Bytes.with_capacity(3)
+        bytes.push_byte((0xE0u32 | (safe >> 12u32)).to_u8())
+        bytes.push_byte((0x80u32 | ((safe >> 6u32) & 0x3Fu32)).to_u8())
+        bytes.push_byte((0x80u32 | (safe & 0x3Fu32)).to_u8())
+        out.push_str(bytes.into_str_lossy())
+    } else {
+        let bytes = std.bytes.Bytes.with_capacity(4)
+        bytes.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        bytes.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        bytes.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        bytes.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        out.push_str(bytes.into_str_lossy())
+    }
+}
+
+/// VBScript `Unescape(text)` matching Windows `cscript.exe`.
+pub fn vba_unescape(text: str, room: u64) -> str fails { TextTooLong } {
+    let n = text.len()
+    let out = std.text.Builder.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == 0x25u8 {
+            if i + 5 < n && (text.byte(i + 1) == 0x75u8 || text.byte(i + 1) == 0x55u8) {
+                if hex_val_byte(text.byte(i + 2)) is .Some(d0)
+                    && hex_val_byte(text.byte(i + 3)) is .Some(d1)
+                    && hex_val_byte(text.byte(i + 4)) is .Some(d2)
+                    && hex_val_byte(text.byte(i + 5)) is .Some(d3)
+                {
+                    let cp = (d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3
+                    push_unicode_scalar(mut out, cp)
+                    i = i + 6
+                    if out.len() > room {
+                        fail TextTooLong {}
+                    }
+                    continue
+                }
+            }
+            if i + 2 < n {
+                if hex_val_byte(text.byte(i + 1)) is .Some(h0) && hex_val_byte(text.byte(i + 2)) is .Some(h1) {
+                    let cp = (h0 << 4u32) | h1
+                    push_unicode_scalar(mut out, cp)
+                    i = i + 3
+                    if out.len() > room {
+                        fail TextTooLong {}
+                    }
+                    continue
+                }
+            }
+            out.push_byte(0x25u8)
+            i = i + 1
+        } else {
+            let size = utf8_scalar_bytes(text, i, n)
+            out.push_str(text[i..i + size])
+            i = i + size
+        }
+        if out.len() > room {
+            fail TextTooLong {}
+        }
+    }
+    std.text.Builder.finish(move out)
+}
