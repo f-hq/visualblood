@@ -2747,3 +2747,78 @@ test("audit 326ce53 regressions: HostValue.Single (VarType 4), Unicode Format$, 
   assert.equal(openedCopy.session.close(), true);
   assert.equal(openFs.size, 0);
 });
+
+test("audit ce32977 regressions: Tree13 lazy UDT templates, immediate host handle release in UDTs, FileDateTime serial bounds, and Put/Get Variant forms", async () => {
+  const SID = 9932977n;
+
+  // 1. Tree13 unallocated dynamic UDT arrays must not allocate multi-MB template trees.
+  const tree13 =
+    "Type T0\n  x As Long\nEnd Type\n" +
+    Array.from({ length: 13 }, (_, i) => `Type T${i + 1}\n  a() As T${i}\n  b() As T${i}\nEnd Type\n`).join("") +
+    "Sub Main()\n  Dim z As T13\n  Debug.Print 17\nEnd Sub\n";
+  const vbTree = await VisualBlood.create(module);
+  const beforeMem = vbTree.memoryBytes;
+  const oTree = vbTree.openProjectHosted(
+    [{ name: "Tree13.bas", kind: "standard", source: tree13 }],
+    { sessionId: SID, roots: [], getRoot: (n) => ({ err: { kind: "unknown_root", name: n } }), invoke: (_r, m) => ({ err: { kind: "unknown_member", name: m } }) },
+    { sessionId: SID, limits: { stringBytes: 4096, instructions: 100 } },
+  );
+  assert.equal(oTree.status, STATUS.OK, oTree.diagnostics);
+  const rTree = oTree.session.call("Main");
+  const afterMem = vbTree.memoryBytes;
+  assert.equal(oTree.session.close(), true);
+  assert.equal(rTree.status, STATUS.OK, rTree.diagnostics);
+  assert.equal(rTree.output, "17\n");
+  assert.ok(afterMem - beforeMem < 256 * 1024, `Tree13 grew memory by ${afterMem - beforeMem} bytes`);
+
+  // 2. Host handles stored in local UDTs / UDT arrays must release immediately on procedure exit.
+  for (const body of [
+    "Dim p As Item\n  Set p.ref = Factory.Make()",
+    "Dim p As Parent\n  Set p.children(1).ref = Factory.Make()",
+  ]) {
+    const refSrc = `Type Item\n  ref As Object\nEnd Type\nType Parent\n  children(1 To 2) As Item\nEnd Type\nSub Fill()\n  ${body}\nEnd Sub\nSub Main()\n  Fill\nEnd Sub\n`;
+    let nextId = 2;
+    const released = [];
+    const oRef = vb.openProjectHosted(
+      [{ name: "Ref.bas", kind: "standard", source: refSrc }],
+      {
+        sessionId: SID,
+        roots: ["Factory"],
+        getRoot: () => ({ sessionId: SID, objectId: 1, generation: 1 }),
+        invoke: (_h, m) => (m === "Make" ? { kind: "object", handle: { sessionId: SID, objectId: nextId++, generation: 1 } } : { kind: "empty" }),
+        releaseHandle: (h) => released.push(h.objectId),
+      },
+      { sessionId: SID, roots: ["Factory"] },
+    );
+    assert.equal(oRef.status, STATUS.OK, oRef.diagnostics);
+    assert.equal(oRef.session.call("Main").status, STATUS.OK);
+    assert.deepEqual(released, [1, 2]);
+    assert.equal(oRef.session.call("Main").status, STATUS.OK);
+    assert.deepEqual(released, [1, 2, 1, 3]);
+    assert.equal(oRef.session.close(), true);
+  }
+
+  // 3. Invalid host mtimeSerial in FileDateTime must be rejected with VB4003.
+  const dtSrc = 'Sub Main()\n  Debug.Print FileDateTime("C:\\a.txt")\nEnd Sub\n';
+  for (const badSerial of [3000000, Number.NaN, -700000, Number.POSITIVE_INFINITY]) {
+    const oDt = vb.openProjectHosted(
+      [{ name: "Dt.bas", kind: "standard", source: dtSrc }],
+      {
+        sessionId: SID,
+        roots: [],
+        getRoot: (n) => ({ err: { kind: "unknown_root", name: n } }),
+        invoke: (_r, m) => ({ err: { kind: "unknown_member", name: m } }),
+        filesystem: {
+          close: () => {},
+          handle: () => ({ kind: "meta", size: 0n, isDir: false, readOnly: false, hidden: false, system: false, archive: false, mtimeSerial: badSerial }),
+        },
+      },
+      { sessionId: SID, capabilities: { filesystem: true } },
+    );
+    assert.equal(oDt.status, STATUS.OK, oDt.diagnostics);
+    const rDt = oDt.session.call("Main");
+    assert.equal(oDt.session.close(), true);
+    assert.equal(rDt.status, STATUS.UNSUPPORTED);
+    assert.equal(rDt.errorCode, "VB4003");
+  }
+});

@@ -197,3 +197,42 @@ test "MockExcelHost: full-sheet Count overflows cleanly, HasFormula/Find are spa
     assert engine.Host.invoke(mut h, b1, "Value", .PropertyLet, [.Error(2042i32)]) == .Ok(.Empty)
     assert engine.Host.invoke(mut h, wsf, "Sum", .Method, [.Obj(b1)]) is .Err(.VbaError { number: 1004i32, .. })
 }
+
+test "MockExcelHost: audit ce32977 UTF-8 Replace/Substitute, Round i32::MIN, Lcm/Combin/Offset/Resize bounds, and Insert shift" {
+    let h = MockExcelHost.new(43u64)
+    let app = expect_handle(engine.Host.resolve_root(mut h, "Application"))
+    let ws = expect_handle(engine.Host.resolve_root(mut h, "ActiveSheet"))
+    let wsf = expect_obj(engine.Host.invoke(mut h, app, "WorksheetFunction", .PropertyGet, []))
+    let a1 = expect_obj(engine.Host.invoke(mut h, ws, "Range", .PropertyGet, [.Str("A1")]))
+
+    // Multi-byte UTF-8 text in Range.Replace and WorksheetFunction.Substitute never traps.
+    assert engine.Host.invoke(mut h, a1, "Value", .PropertyLet, [.Str("café x")]) == .Ok(.Empty)
+    assert engine.Host.invoke(mut h, a1, "Replace", .Method, [.Str("x"), .Str("y")]) == .Ok(.Bool(true))
+    assert engine.Host.invoke(mut h, a1, "Value", .PropertyGet, []) == .Ok(.Str("café y"))
+    assert engine.Host.invoke(mut h, wsf, "Substitute", .Method, [.Str("café x"), .Str("x"), .Str("y")]) == .Ok(.Str("café y"))
+
+    // Numeric overflow and huge-argument guards return catchable VBA Error 1004 instead of trapping or hanging.
+    assert engine.Host.invoke(mut h, wsf, "Round", .Method, [.Double(1.5), .Long(-2147483648i32)]) == .Ok(.Double(0.0))
+    assert engine.Host.invoke(mut h, wsf, "Lcm", .Method, [.Double(9007199254740881.0), .Double(9007199254740847.0)]) is .Err(.VbaError { number: 1004i32, .. })
+    assert engine.Host.invoke(mut h, wsf, "Combin", .Method, [.Double(1e15), .Double(5e14)]) is .Err(.VbaError { number: 1004i32, .. })
+    assert engine.Host.invoke(mut h, a1, "Offset", .PropertyGet, [.Long(2147483647i32), .Long(0i32)]) is .Err(.VbaError { number: 1004i32, .. })
+    assert engine.Host.invoke(mut h, a1, "Resize", .PropertyGet, [.Long(2147483647i32), .Long(1i32)]) is .Err(.VbaError { number: 1004i32, .. })
+
+    // Insert refuses shifting occupied bottom-row cells off the sheet, and shifts row height/hidden metadata.
+    let last = expect_obj(engine.Host.invoke(mut h, ws, "Range", .PropertyGet, [.Str("A1048576")]))
+    assert engine.Host.invoke(mut h, last, "Value", .PropertyLet, [.Long(99i32)]) == .Ok(.Empty)
+    let row1 = expect_obj(engine.Host.invoke(mut h, ws, "Rows", .PropertyGet, [.Long(1i32)]))
+    assert engine.Host.invoke(mut h, row1, "Insert", .Method, []) is .Err(.VbaError { number: 1004i32, .. })
+    assert engine.Host.invoke(mut h, last, "Value", .PropertyGet, []) == .Ok(.Double(99.0))
+    assert engine.Host.invoke(mut h, last, "Value", .PropertyLet, [.Empty]) == .Ok(.Empty)
+
+    let row2 = expect_obj(engine.Host.invoke(mut h, ws, "Rows", .PropertyGet, [.Long(2i32)]))
+    let row3 = expect_obj(engine.Host.invoke(mut h, ws, "Rows", .PropertyGet, [.Long(3i32)]))
+    assert engine.Host.invoke(mut h, row2, "RowHeight", .PropertyLet, [.Double(31.0)]) == .Ok(.Empty)
+    assert engine.Host.invoke(mut h, row2, "Hidden", .PropertyLet, [.Bool(true)]) == .Ok(.Empty)
+    assert engine.Host.invoke(mut h, row1, "Insert", .Method, []) == .Ok(.Bool(true))
+    assert engine.Host.invoke(mut h, row3, "RowHeight", .PropertyGet, []) == .Ok(.Double(31.0))
+    assert engine.Host.invoke(mut h, row3, "Hidden", .PropertyGet, []) == .Ok(.Bool(true))
+    assert engine.Host.invoke(mut h, row2, "RowHeight", .PropertyGet, []) == .Ok(.Double(15.0))
+    assert engine.Host.invoke(mut h, row2, "Hidden", .PropertyGet, []) == .Ok(.Bool(false))
+}

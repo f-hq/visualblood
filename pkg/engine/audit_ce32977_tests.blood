@@ -1,0 +1,188 @@
+/// Regression tests for the Astra & Opus dual milestone audit at ce32977.
+namespace engine
+
+priv fn ce32977_run(mods: [ModuleSource], limits: Limits) -> str {
+    let .Ok(vp) = compile_project(mods, Profile.default(), limits) else { return "COMPILE_FAILED" }
+    match run_entry(vp, "Main", [], limits) {
+        .Completed { output, .. } => move output,
+        .Failed { diagnostics, .. } => if diagnostics.is_empty() { "RUN_FAILED" } else { diagnostics[0].code.clone() },
+    }
+}
+
+priv fn ce32977_run_one(src: str) -> str {
+    ce32977_run([ModuleSource { label: "M1.bas", kind: .Standard, bytes: std.bytes.of_str(src) }], Limits.default())
+}
+
+priv fn join_lines(lines: [str]) -> str {
+    let out = ""
+    for i in 0..lines.len {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(lines[i])
+    }
+    out.push("\n")
+    out
+}
+
+test "audit ce32977 P0-1: objects inside UDT arrays are reference counted without traps, aliasing, or leaks" {
+    let src = join_lines([
+        "Type T",
+        "  c As Collection",
+        "End Type",
+        "Type O",
+        "  k(1 To 2) As T",
+        "End Type",
+        "Sub Main()",
+        "  Dim x As O, y As O",
+        "  Set x.k(1).c = New Collection",
+        "  x.k(1).c.Add \"mine\"",
+        "  y = x",
+        "  Set y.k(1).c = Nothing",
+        "  Dim z As New Collection",
+        "  z.Add \"other\"",
+        "  z.Add \"extra\"",
+        "  Debug.Print x.k(1).c.Count & \" \" & x.k(1).c(1)",
+        "  Set x.k(1).c = Nothing",
+        "  Debug.Print \"ok\"",
+        "End Sub",
+    ])
+    assert ce32977_run_one(src) == "1 mine\nok\n"
+
+    let life_cls = join_lines([
+        "Private Sub Class_Terminate()",
+        "  Debug.Print \"released\"",
+        "End Sub",
+    ])
+    let ref_bas = join_lines([
+        "Type Item",
+        "  ref As Object",
+        "End Type",
+        "Type Parent",
+        "  children(1 To 2) As Item",
+        "End Type",
+        "Sub Fill()",
+        "  Dim p As Parent",
+        "  Set p.children(1).ref = New Life",
+        "  Debug.Print \"done\"",
+        "End Sub",
+        "Sub Main()",
+        "  Fill",
+        "  Debug.Print \"after\"",
+        "End Sub",
+    ])
+    let mods = [
+        ModuleSource { label: "Ref.bas", kind: .Standard, bytes: std.bytes.of_str(ref_bas) },
+        ModuleSource { label: "Life.cls", kind: .Class, bytes: std.bytes.of_str(life_cls) },
+    ]
+    assert ce32977_run(mods, Limits.default()) == "done\nreleased\nafter\n"
+}
+
+test "audit ce32977 P0-3: unallocated dynamic UDT array fields do not allocate template trees" {
+    let src = "Type T0\n  x As Long\nEnd Type\n"
+    for i in 1..14 {
+        src.push("Type T$i\n  a() As T${i - 1}\n  b() As T${i - 1}\nEnd Type\n")
+    }
+    src.push("Sub Main()\n  Dim z As T13\n  Debug.Print 17\nEnd Sub\n")
+    let tight = Limits { max_storage_bytes: 4096, max_instructions: 100, ..Limits.default() }
+    let mods = [ModuleSource { label: "Tree13.bas", kind: .Standard, bytes: std.bytes.of_str(src) }]
+    assert ce32977_run(mods, tight) == "17\n"
+}
+
+test "audit ce32977 P1-1/P1-2/P1-3/P1-7: live UDT refs preserve sibling writes, ByRef, ParamArray, With, fixed Erase, and O(1) perf" {
+    let both_src = join_lines([
+        "Option Explicit",
+        "Type Item",
+        "  a(1 To 2) As Long",
+        "  b(1 To 2) As Long",
+        "  n As Long",
+        "End Type",
+        "Type Group",
+        "  parts(1 To 2) As Item",
+        "  m As Long",
+        "End Type",
+        "Type Rec",
+        "  grp(1 To 2) As Group",
+        "End Type",
+        "Dim root As Rec",
+        "Sub WriteBoth(ByRef a() As Long, ByRef b() As Long)",
+        "  a(1) = 17",
+        "  b(1) = 29",
+        "End Sub",
+        "Sub Bump(ByRef v As Long)",
+        "  v = v + 10",
+        "End Sub",
+        "Sub BumpPA(ParamArray pa() As Variant)",
+        "  pa(0) = pa(0) + 5",
+        "End Sub",
+        "Function Tick() As Long",
+        "  root.grp(1).parts(1).n = 9",
+        "  Tick = 33",
+        "End Function",
+        "Function SideIdx() As Long",
+        "  root.grp(1).m = 99",
+        "  SideIdx = 2",
+        "End Function",
+        "Sub Main()",
+        "  WriteBoth root.grp(1).parts(1).a, root.grp(1).parts(1).b",
+        "  Debug.Print root.grp(1).parts(1).a(1) & \",\" & root.grp(1).parts(1).b(1)",
+        "  root.grp(1).parts(1).a(1) = Tick()",
+        "  root.grp(1).parts(SideIdx()).n = 44",
+        "  Debug.Print root.grp(1).parts(1).n & \",\" & root.grp(1).parts(1).a(1) & \",\" & root.grp(1).m & \",\" & root.grp(1).parts(2).n",
+        "  Bump root.grp(1).parts(1).n",
+        "  Bump root.grp(1).parts(1).b(1)",
+        "  BumpPA root.grp(1).parts(1).n",
+        "  With root.grp(1).parts(2)",
+        "    .a(2) = 77",
+        "  End With",
+        "  Debug.Print root.grp(1).parts(1).n & \",\" & root.grp(1).parts(1).b(1) & \",\" & root.grp(1).parts(2).a(2)",
+        "  Erase root.grp(1).parts(1).a",
+        "  Debug.Print root.grp(1).parts(1).a(1) & \",\" & root.grp(1).parts(1).n",
+        "  Erase root.grp(1).parts",
+        "  Debug.Print root.grp(1).parts(1).n & \",\" & root.grp(1).parts(1).a(1)",
+        "End Sub",
+    ])
+    assert ce32977_run_one(both_src) == "17,29\n9,33,99,44\n24,39,77\n0,24\n0,0\n"
+
+    let perf_src = join_lines([
+        "Option Explicit",
+        "Type R",
+        "  s As String",
+        "  k As Long",
+        "End Type",
+        "Type O",
+        "  h() As R",
+        "End Type",
+        "Sub Main()",
+        "  Dim o As O, i As Long",
+        "  ReDim o.h(1 To 2000)",
+        "  For i = 1 To 2000",
+        "    o.h(i).k = i",
+        "    o.h(i).s = \"abc\"",
+        "  Next",
+        "  Debug.Print o.h(2000).k & \":\" & o.h(2000).s",
+        "End Sub",
+    ])
+    assert ce32977_run_one(perf_src) == "2000:abc\n"
+}
+
+test "audit ce32977 P1-4/P1-10: type suffix checks ambiguity, return type match, and line-number Rem" {
+    let amb_mods = [
+        ModuleSource { label: "Amb.bas", kind: .Standard, bytes: std.bytes.of_str("Option Explicit\nSub Main()\n  Debug.Print Cost$()\nEnd Sub\n") },
+        ModuleSource { label: "A.bas", kind: .Standard, bytes: std.bytes.of_str("Public Function Cost() As String\n  Cost = \"A\"\nEnd Function\n") },
+        ModuleSource { label: "B.bas", kind: .Standard, bytes: std.bytes.of_str("Public Function Cost() As String\n  Cost = \"B\"\nEnd Function\n") },
+    ]
+    match compile_project(amb_mods, Profile.default(), Limits.default()) {
+        .Err(diags) => assert diags.len() > 0 && diags[0].code == "VB2119",
+        .Ok(_) => assert false,
+    }
+
+    let bad_suff = "Option Explicit\nFunction Num() As Long\n  Num = 7\nEnd Function\nSub Main()\n  Debug.Print Num$()\nEnd Sub\n"
+    match compile_project([ModuleSource { label: "Bad.bas", kind: .Standard, bytes: std.bytes.of_str(bad_suff) }], Profile.default(), Limits.default()) {
+        .Err(diags) => assert diags.len() > 0 && diags[0].code == "VB2135",
+        .Ok(_) => assert false,
+    }
+
+    let rem_src = "Option Explicit\nSub Main()\n10 Rem after line number\n  Debug.Print 99\nEnd Sub\n"
+    assert ce32977_run_one(rem_src) == "99\n"
+}

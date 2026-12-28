@@ -82,18 +82,25 @@ fn serialize_put_value(prog: Program, v: VbaValue, in_udt: bool, fixed_len: u32,
                         _ => out.push(0u8),
                     }
                 }
+            } else if info.elem_kind == .Variant {
+                for i in 0..a.item_len() {
+                    serialize_put_variant(prog, a.get_item(i), mut out)?
+                }
             } else {
                 for i in 0..a.item_len() {
                     serialize_put_value(prog, a.get_item(i), in_udt, fixed_len, mut out)?
                 }
             }
         },
-        .Udt(u) => {
-            let rec = u.view()
+        .Udt(rec) => {
             let uinfo = prog.udts[rec.type_id.to_u64()]
             for i in 0..rec.fields.len() {
-                let flen = if i < uinfo.fields.len() { uinfo.fields[i].fixed_len } else { 0u32 }
-                serialize_put_value(prog, rec.fields[i].clone(), true, flen, mut out)?
+                if i < uinfo.fields.len() && uinfo.fields[i].ty == .Variant && uinfo.fields[i].dims.is_empty() && !uinfo.fields[i].is_dynamic_array {
+                    serialize_put_variant(prog, rec.fields[i].clone(), mut out)?
+                } else {
+                    let flen = if i < uinfo.fields.len() { uinfo.fields[i].fixed_len } else { 0u32 }
+                    serialize_put_value(prog, rec.fields[i].clone(), true, flen, mut out)?
+                }
             }
         },
         .Empty => {},
@@ -474,7 +481,7 @@ fn deserialize_udt_packed(prog: Program, udt_id: u16, buf: [u8], mut cursor: u64
         let .Some(val) = val_opt else { return .Ok(.None) }
         fields.push(move val)
     }
-    .Ok(.Some(.Udt(Box.new(VbaUdt { type_id: udt_id, fields: move fields }))))
+    .Ok(.Some(.Udt(VbaUdt { type_id: udt_id, fields: move fields })))
 }
 
 priv fn deserialize_udt_field(prog: Program, fi: UdtFieldInfo, buf: [u8], mut cursor: u64, at_eof: bool) -> Result<Option<VbaValue>, Fault> {
@@ -620,6 +627,7 @@ priv fn deserialize_udt_field(prog: Program, fi: UdtFieldInfo, buf: [u8], mut cu
             .Ok(.Some(.Str(move s)))
         },
         .Udt => deserialize_udt_packed(prog, fi.udt_id, buf, mut cursor, at_eof),
+        .Variant => deserialize_variant_packed(buf, mut cursor, at_eof),
         _ => .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic"))),
     }
 }
@@ -649,11 +657,11 @@ fn Vm.lset_udt(mut vm: Vm, prog: Program, dst: u16, src: u16) -> Result<(), Faul
     let dst_val = vm.vars[base + dst.to_u64()].clone()
     let src_val = vm.vars[base + src.to_u64()].clone()
     let dst_id = match dst_val {
-        .Udt(du) => du.view().type_id,
+        .Udt(du) => du.type_id,
         _ => return .Err(vba_fault(VbaRuntimeErr.new(13i32, "Type mismatch"))),
     }
     let src_id = match src_val {
-        .Udt(su) => su.view().type_id,
+        .Udt(su) => su.type_id,
         _ => return .Err(vba_fault(VbaRuntimeErr.new(13i32, "Type mismatch"))),
     }
     if udt_has_managed_refs(prog, dst_id, 0u32) || udt_has_managed_refs(prog, src_id, 0u32) {

@@ -224,11 +224,47 @@ fn Compiler.find_symbol(c: Compiler, key: str) -> Option<Symbol> {
     .None
 }
 
+/// Maps a trailing VBA identifier type-declaration character to its declared element kind.
+priv fn ident_suffix_kind(name: str) -> Option<VbaArrayElemKind> {
+    if name.len() < 2 {
+        return .None
+    }
+    match name.byte(name.len() - 1) {
+        0x24u8 => .Some(.Str),
+        0x25u8 => .Some(.Integer),
+        0x26u8 => .Some(.Long),
+        0x21u8 => .Some(.Single),
+        0x23u8 => .Some(.Double),
+        0x40u8 => .Some(.Currency),
+        0x5Eu8 => .Some(.LongLong),
+        _ => .None,
+    }
+}
+
+/// Checks that an explicit type-declaration suffix on a user procedure call matches its
+/// declared return type (matching Excel VBA 7.1).
+fn Compiler.check_proc_suffix(mut c: Compiler, name: str, proc_id: u32, span: Span) -> bool {
+    let .Some(want_ty) = ident_suffix_kind(name) else { return true }
+    let sig = c.sigs[proc_id.to_u64()]
+    if !sig.is_function || sig.result != want_ty {
+        c.invalid("VB2135", "type-declaration character does not match declared return type of '$name'", span)
+        return false
+    }
+    true
+}
+
 /// Reports a name that two other modules make public.
 fn Compiler.check_ambiguous(mut c: Compiler, name: str, span: Span) {
     let key = ascii_lower(name)
-    if c.ambiguous.contains(key) && !c.scopes[c.module.to_u64()].names.contains(key) && c.unknown.insert(move key) {
+    if c.ambiguous.contains(key) && !c.scopes[c.module.to_u64()].names.contains(key) && c.unknown.insert(key.clone()) {
         c.invalid("VB2119", "'$name' is public in several modules; write the module name in front of it", span)
+        return
+    }
+    if key.len() > 1 && is_ident_type_suffix_end(key) {
+        let stripped = key[0..key.len() - 1].clone()
+        if c.ambiguous.contains(stripped) && !c.scopes[c.module.to_u64()].names.contains(stripped) && c.unknown.insert(move stripped) {
+            c.invalid("VB2119", "'$name' is public in several modules; write the module name in front of it", span)
+        }
     }
 }
 

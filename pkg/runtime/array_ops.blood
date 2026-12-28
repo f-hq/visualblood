@@ -10,13 +10,13 @@ enum Home {
     Field { object: u64, field: u64 },
 }
 
-/// A value: a variable, or an element of the array in it, and so on inwards.
+/// A value: a variable, an element of an array, or a nested UDT field in it.
 @derive(Copy, Eq)
 struct ValuePlace {
     home: Home,
     /// How many entries of `path` count.
     depth: u8 = 0u8,
-    path: [u32; 3] = [0u32, 0u32, 0u32],
+    path: [u32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
 }
 
 /// A change of the array in a place.
@@ -37,9 +37,9 @@ fn value_text_bytes(v: VbaValue) -> u64 {
     match v {
         .Str(s) => s.len(),
         .Arr(_) => array_bytes(v),
-        .Udt(box) => {
-            let total = box.view().fields.len() * VALUE_BYTES
-            for f in box.view().fields {
+        .Udt(u) => {
+            let total = u.fields.len() * VALUE_BYTES
+            for f in u.fields {
                 total = total + value_text_bytes(f)
             }
             total
@@ -68,16 +68,29 @@ priv fn array_bytes(v: VbaValue) -> u64 {
 
 /// Whether the elements of an array can hold objects.
 fn may_hold_objects(a: VbaArray) -> bool {
-    a.info.view().elem_kind == .Object || a.info.view().elem_kind == .Variant
+    let k = a.info.view().elem_kind
+    k == .Object || k == .Variant || k == .Udt
 }
 
-/// Replaces a value, or an element inside of it. Gives what was there before.
+/// Replaces a value, or an element/UDT field inside of it. Gives what was there before.
 priv fn put_value(mut v: VbaValue, path: [u32], move value: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
     if path.len == 0 {
         return .Ok(std.mem.replace(mut v, move value))
     }
+    let step = path[0]
+    if (step & UDT_FIELD_BIT) != 0u32 {
+        let .Udt(rec) = std.mem.replace(mut v, .Empty) else { return .Err(VbaRuntimeErr.type_mismatch()) }
+        let idx = (step & 0xFFFFu32).to_u64()
+        let result: Result<VbaValue, VbaRuntimeErr> = if idx < rec.fields.len() {
+            put_value(mut rec.fields[idx], path[1..path.len], move value)
+        } else {
+            .Err(VbaRuntimeErr.type_mismatch())
+        }
+        v = .Udt(move rec)
+        return move result
+    }
     let .Arr(arr) = std.mem.replace(mut v, .Empty) else { return .Err(not_an_array()) }
-    let at = path[0].to_u64()
+    let at = step.to_u64()
     let result: Result<VbaValue, VbaRuntimeErr> = if at >= arr.item_len() {
         .Err(VbaRuntimeErr.subscript_out_of_range())
     } else if path.len == 1 {
@@ -89,14 +102,14 @@ priv fn put_value(mut v: VbaValue, path: [u32], move value: VbaValue) -> Result<
     move result
 }
 
-/// Changes the array in a value, or in an element inside of it.
-priv fn edit_value(mut v: VbaValue, path: [u32], move change: Edit) -> Result<(), VbaRuntimeErr> {
+/// Changes the array in a value, or in an element/UDT field inside of it.
+priv fn edit_value(mut v: VbaValue, path: [u32], move change: Edit, udts: [UdtInfo]) -> Result<(), VbaRuntimeErr> {
     if path.len == 0 {
         // The array leaves the value while it changes.
         let .Arr(arr) = std.mem.replace(mut v, .Empty) else { return .Err(not_an_array()) }
         let done: Result<(), VbaRuntimeErr> = match change {
-            .Redim { dims, preserve } => arr.redim(dims.view_of(), preserve),
-            .Erase => arr.erase(),
+            .Redim { dims, preserve } => arr.redim_with_udts(dims.view_of(), preserve, udts),
+            .Erase => arr.erase_with_udts(udts),
             .Lock => {
                 arr.set_locks(arr.info.view().lock_count + 1u32)
                 .Ok(())
@@ -110,10 +123,22 @@ priv fn edit_value(mut v: VbaValue, path: [u32], move change: Edit) -> Result<()
         v = .Arr(move arr)
         return move done
     }
+    let step = path[0]
+    if (step & UDT_FIELD_BIT) != 0u32 {
+        let .Udt(rec) = std.mem.replace(mut v, .Empty) else { return .Err(VbaRuntimeErr.type_mismatch()) }
+        let idx = (step & 0xFFFFu32).to_u64()
+        let result: Result<(), VbaRuntimeErr> = if idx < rec.fields.len() {
+            edit_value(mut rec.fields[idx], path[1..path.len], move change, udts)
+        } else {
+            .Err(VbaRuntimeErr.type_mismatch())
+        }
+        v = .Udt(move rec)
+        return move result
+    }
     let .Arr(arr) = std.mem.replace(mut v, .Empty) else { return .Err(not_an_array()) }
-    let at = path[0].to_u64()
+    let at = step.to_u64()
     let result: Result<(), VbaRuntimeErr> = if at < arr.elements.len() {
-        edit_value(mut arr.elements[at], path[1..path.len], move change)
+        edit_value(mut arr.elements[at], path[1..path.len], move change, udts)
     } else {
         .Err(VbaRuntimeErr.subscript_out_of_range())
     }
@@ -126,8 +151,15 @@ priv fn inner_value(v: VbaValue, path: [u32]) -> view VbaValue from { v } {
     if path.len == 0 {
         return v
     }
+    let step = path[0]
+    if (step & UDT_FIELD_BIT) != 0u32 {
+        return match v {
+            .Udt(u) => inner_value(u.fields[(step & 0xFFFFu32).to_u64()], path[1..path.len]),
+            _ => v,
+        }
+    }
     match v {
-        .Arr(a) => inner_value(a.elements[path[0].to_u64()], path[1..path.len]),
+        .Arr(a) => inner_value(a.elements[step.to_u64()], path[1..path.len]),
         _ => v,
     }
 }
@@ -136,14 +168,23 @@ priv fn check_path(v: VbaValue, path: [u32]) -> Result<(), VbaRuntimeErr> {
     if path.len == 0 {
         return .Ok(())
     }
+    let step = path[0]
+    if (step & UDT_FIELD_BIT) != 0u32 {
+        let .Udt(u) = v else { return .Err(VbaRuntimeErr.type_mismatch()) }
+        let idx = (step & 0xFFFFu32).to_u64()
+        if idx >= u.fields.len() {
+            return .Err(VbaRuntimeErr.type_mismatch())
+        }
+        return check_path(u.fields[idx], path[1..path.len])
+    }
     let .Arr(a) = v else { return .Err(not_an_array()) }
-    if path[0].to_u64() >= a.item_len() {
+    if step.to_u64() >= a.item_len() {
         return .Err(VbaRuntimeErr.subscript_out_of_range())
     }
     if a.info.view().storage != .Boxed {
         return if path.len == 1 { .Ok(()) } else { .Err(not_an_array()) }
     }
-    check_path(a.elements[path[0].to_u64()], path[1..path.len])
+    check_path(a.elements[step.to_u64()], path[1..path.len])
 }
 
 // ---- Places -------------------------------------------------------------
@@ -190,7 +231,7 @@ fn Vm.value_in(vm: Vm, place: ValuePlace) -> view VbaValue {
 /// and live `ParamArray` ByRef slots.
 fn Vm.read_place(vm: Vm, place: ValuePlace) -> Result<VbaValue, Fault> {
     let depth = place.depth.to_u64()
-    if depth > 0 {
+    if depth > 0 && (place.path[depth - 1] & UDT_FIELD_BIT) == 0u32 {
         let parent = ValuePlace { depth: place.depth - 1u8, ..place }
         if vm.value_in(parent) is .Arr(a) {
             let idx = place.path[depth - 1].to_u64()
@@ -252,7 +293,7 @@ fn Vm.put_in(mut vm: Vm, place: ValuePlace, move value: VbaValue) -> Result<VbaV
 }
 
 /// Changes the array in a place.
-priv fn Vm.edit_in(mut vm: Vm, place: ValuePlace, move change: Edit) -> Result<(), Fault> {
+priv fn Vm.edit_in(mut vm: Vm, place: ValuePlace, move change: Edit, udts: [UdtInfo]) -> Result<(), Fault> {
     let path = place.path
     let depth = place.depth.to_u64()
     let done = match place.home {
@@ -260,13 +301,13 @@ priv fn Vm.edit_in(mut vm: Vm, place: ValuePlace, move change: Edit) -> Result<(
             if !vm.marks.is_empty() {
                 vm.forget(.Variant { slot: at })
             }
-            edit_value(mut vm.vars[at], path[0..depth], move change)
+            edit_value(mut vm.vars[at], path[0..depth], move change, udts)
         },
         .Field { object, field } => {
             if !vm.marks.is_empty() {
                 vm.forget(.Field { object, field })
             }
-            edit_value(mut vm.objects[object].fields[field], path[0..depth], move change)
+            edit_value(mut vm.objects[object].fields[field], path[0..depth], move change, udts)
         },
     }
     match done {
@@ -429,16 +470,16 @@ fn accept_value(old: VbaValue, move v: VbaValue) -> Result<VbaValue, VbaRuntimeE
 fn Vm.place_arrays(mut vm: Vm, home: Home, decls: [ArrayDecl], udts: [UdtInfo]) -> Result<(), Fault> {
     for decl in decls {
         let made = VbaArray.new_unallocated_packed(decl.ty)
-        let udt_tpl: Option<VbaUdt> = if decl.ty == .Udt && decl.udt_id != NO_CLASS && decl.udt_id.to_u64() < udts.len() {
-            if default_udt_value_from(udts, decl.udt_id) is .Udt(box) {
-                .Some(box.take())
+        if !decl.dims.is_empty() {
+            let udt_tpl: Option<VbaUdt> = if decl.ty == .Udt && decl.udt_id != NO_CLASS && decl.udt_id.to_u64() < udts.len() {
+                if default_udt_value_from(udts, decl.udt_id) is .Udt(u) {
+                    .Some(move u)
+                } else {
+                    .None
+                }
             } else {
                 .None
             }
-        } else {
-            .None
-        }
-        if !decl.dims.is_empty() {
             let count = match count_elements(decl.dims.view_of()) {
                 .Ok(n) => n,
                 .Err(e) => return .Err(vba_fault(e)),
@@ -463,9 +504,11 @@ fn Vm.place_arrays(mut vm: Vm, home: Home, decls: [ArrayDecl], udts: [UdtInfo]) 
                 .Ok(a) => a,
                 .Err(e) => return .Err(vba_fault(e)),
             }
-        }
-        if move udt_tpl is .Some(tpl) {
-            made.init_udt_elements(decl.udt_id, move tpl)
+            if move udt_tpl is .Some(tpl) {
+                made.init_udt_elements(decl.udt_id, move tpl)
+            }
+        } else if decl.ty == .Udt && decl.udt_id != NO_CLASS {
+            made.set_udt_id(decl.udt_id)
         }
         made.set_declared(if decl.is_loose {
             .No
@@ -483,6 +526,44 @@ fn Vm.place_arrays(mut vm: Vm, home: Home, decls: [ArrayDecl], udts: [UdtInfo]) 
 }
 
 // ---- Elements -----------------------------------------------------------
+
+/// Stores a value in a place (an array element or a UDT field).
+fn Vm.store_place_val(mut vm: Vm, prog: Program, place: ValuePlace, move v: VbaValue, field_ty: VbaArrayElemKind) -> Result<(), Fault> {
+    let depth = place.depth.to_u64()
+    if depth > 0 && (place.path[depth - 1] & UDT_FIELD_BIT) != 0u32 {
+        let ready: VbaValue = if v is .Arr(a) && !a.info.view().param_refs.is_empty() {
+            let .Arr(arr) = move v else { return .Ok(()) }
+            .Arr(vm.materialize_param_array(move arr)?)
+        } else {
+            move v
+        }
+        let kept: VbaValue = if vm.value_in(place) is .Arr(_) || ready is .Arr(_) {
+            if vm.refuse_value(vm.value_in(place)) is .Some(refused) {
+                return move refused
+            }
+            match accept_value(vm.value_in(place), move ready) {
+                .Ok(x) => move x,
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+        } else {
+            match into_elem_value(field_ty, move ready) {
+                .Ok(x) => move x,
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+        }
+        let size = value_text_bytes(kept)
+        if size > 0 {
+            vm.reserve(size)?
+            vm.charge_bytes(size)
+        }
+        vm.retain(kept)
+        let old = vm.put_in(place, move kept)?
+        vm.live_bytes = vm.live_bytes + size - value_text_bytes(old)
+        vm.release(old)
+        return .Ok(())
+    }
+    vm.store_element(prog, place, move v)
+}
 
 /// Stores a value in an element, in the type of the array.
 fn Vm.store_element(mut vm: Vm, prog: Program, place: ValuePlace, move v: VbaValue) -> Result<(), Fault> {
@@ -623,11 +704,41 @@ fn Vm.refer(vm: Vm, array: ArrayId, place: ValuePlace) -> VarRef {
     VarRef { loc, ty, object }
 }
 
+/// Reference to a nested UDT field path starting at `root`.
+fn Vm.refer_udt_path(vm: Vm, root: ArrayId, path: [u16], ty: VbaArrayElemKind) -> Result<VarRef, Fault> {
+    let place = vm.place_at(root)?
+    if place.depth.to_u64() + path.len > MAX_DEPTH {
+        return .Err(.Stop { kind: .UnsupportedFeature, code: "VB2903", message: "nested UDT/array references go only $MAX_DEPTH levels deep yet" })
+    }
+    for f in path {
+        place.path[place.depth.to_u64()] = f.to_u32() | UDT_FIELD_BIT
+        place.depth = place.depth + 1u8
+    }
+    if check_path(vm.home_value(place.home), place.path[0..place.depth.to_u64()]) is .Err(e) {
+        return .Err(vba_fault(e))
+    }
+    let b = vm.frames[vm.top].bases
+    if root.scope == .Reference {
+        let outer = vm.refs[b.refs + root.index.to_u64()]
+        return .Ok(VarRef { loc: RefLocation { depth: place.depth, path: place.path, ..outer.loc }, ty, object: outer.object })
+    }
+    let owner = if root.scope == .Local { vm.top } else { 0 }
+    let object = if root.scope == .Field && vm.vars[b.vars] is .Obj(me) { me } else { NOTHING }
+    let loc = RefLocation {
+        owner_frame: owner.to_u32(),
+        generation: vm.frames[owner].generation,
+        slot: root.index,
+        depth: place.depth,
+        path: place.path,
+    }
+    .Ok(VarRef { loc, ty, object })
+}
+
 // ---- Size ---------------------------------------------------------------
 
 /// `ReDim` with bounds that hold no element. Without `Preserve` the old array is gone, and a
 /// Variant is Empty then. A script keeps the array and has another error.
-priv fn Vm.refuse_bounds(mut vm: Vm, place: ValuePlace, preserve: bool, e: VbaRuntimeErr) -> Result<(), Fault> {
+priv fn Vm.refuse_bounds(mut vm: Vm, place: ValuePlace, preserve: bool, e: VbaRuntimeErr, udts: [UdtInfo]) -> Result<(), Fault> {
     let no_memory = vba_fault(VbaRuntimeErr.numbered(7i32))
     if vm.is_script {
         return .Err(move no_memory)
@@ -636,7 +747,7 @@ priv fn Vm.refuse_bounds(mut vm: Vm, place: ValuePlace, preserve: bool, e: VbaRu
         return .Err(vba_fault(e))
     }
     if vm.value_in(place) is .Arr(a) && (a.info.view().declared != .No || a.info.view().lock_count > 0u32) {
-        vm.erase(place)?
+        vm.erase(place, udts)?
         return .Err(vba_fault(e))
     }
     let old = vm.put_in(place, .Empty)?
@@ -646,14 +757,24 @@ priv fn Vm.refuse_bounds(mut vm: Vm, place: ValuePlace, preserve: bool, e: VbaRu
 }
 
 /// `ReDim`. A variable without an array gets one of `ty`.
-fn Vm.redim(mut vm: Vm, place: ValuePlace, dims: [Bounds], preserve: bool, ty: VbaArrayElemKind) -> Result<(), Fault> {
+fn Vm.redim(mut vm: Vm, place: ValuePlace, dims: [Bounds], preserve: bool, ty: VbaArrayElemKind, udts: [UdtInfo]) -> Result<(), Fault> {
     let count = match count_elements(dims) {
         .Ok(n) => n,
-        .Err(e) => return vm.refuse_bounds(place, preserve, e),
+        .Err(e) => return vm.refuse_bounds(place, preserve, e, udts),
     }
     let elem_bytes = match vm.value_in(place) {
-        .Arr(a) => storage_elem_bytes(a.info.view().storage),
+        .Arr(a) => {
+            let info = a.info.view()
+            if info.elem_kind == .Udt && info.udt_id != NO_CLASS && info.udt_id.to_u64() < udts.len {
+                VALUE_BYTES + value_text_bytes(default_udt_value_from(udts, info.udt_id))
+            } else {
+                storage_elem_bytes(info.storage)
+            }
+        },
         _ => elem_bytes_of(ty),
+    }
+    if elem_bytes > 0 && count > vm.limits.max_storage_bytes / elem_bytes {
+        return .Err(vm.storage_stop())
     }
     vm.reserve(count * elem_bytes)?
     vm.charge_bytes(count * elem_bytes)
@@ -666,12 +787,12 @@ fn Vm.redim(mut vm: Vm, place: ValuePlace, dims: [Bounds], preserve: bool, ty: V
     let dropped: Vec<VbaValue> = []
     if !vm.objects.is_empty() && vm.value_in(place) is .Arr(a) {
         for i in (if preserve { count } else { 0 })..a.elements.len() {
-            if a.elements[i] is .Obj(_) || a.elements[i] is .Arr(_) {
+            if a.elements[i] is .Obj(_) || a.elements[i] is .Arr(_) || a.elements[i] is .Udt(_) {
                 dropped.push(a.elements[i].clone())
             }
         }
     }
-    vm.edit_in(place, .Redim { dims: dims.to_vec(), preserve })?
+    vm.edit_in(place, .Redim { dims: dims.to_vec(), preserve }, udts)?
     vm.live_bytes = vm.live_bytes + value_text_bytes(vm.value_in(place)) - before
     for v in dropped {
         vm.release(v)
@@ -679,7 +800,7 @@ fn Vm.redim(mut vm: Vm, place: ValuePlace, dims: [Bounds], preserve: bool, ty: V
     .Ok(())
 }
 
-fn Vm.erase(mut vm: Vm, place: ValuePlace) -> Result<(), Fault> {
+fn Vm.erase(mut vm: Vm, place: ValuePlace, udts: [UdtInfo]) -> Result<(), Fault> {
     let before = value_text_bytes(vm.value_in(place))
     if before > 0 {
         vm.charge_bytes(before)
@@ -687,12 +808,12 @@ fn Vm.erase(mut vm: Vm, place: ValuePlace) -> Result<(), Fault> {
     let dropped: Vec<VbaValue> = []
     if !vm.objects.is_empty() && vm.value_in(place) is .Arr(a) {
         for v in a.elements {
-            if v is .Obj(_) || v is .Arr(_) {
+            if v is .Obj(_) || v is .Arr(_) || v is .Udt(_) {
                 dropped.push(v.clone())
             }
         }
     }
-    vm.edit_in(place, .Erase)?
+    vm.edit_in(place, .Erase, udts)?
     vm.live_bytes = vm.live_bytes + value_text_bytes(vm.value_in(place)) - before
     for v in dropped {
         vm.release(v)
@@ -701,7 +822,7 @@ fn Vm.erase(mut vm: Vm, place: ValuePlace) -> Result<(), Fault> {
 }
 
 fn Vm.lock_array(mut vm: Vm, place: ValuePlace) -> Result<(), Fault> {
-    vm.edit_in(place, .Lock)
+    vm.edit_in(place, .Lock, [])
 }
 
 /// The variable can have another value by now, and then nothing is locked any more.
@@ -711,7 +832,7 @@ fn Vm.unlock_array(mut vm: Vm, place: ValuePlace) {
         .Field { object, field } => field < vm.objects[object].fields.len(),
     }
     if is_there && vm.home_value(place.home) is .Arr(_) {
-        let _ = vm.edit_in(place, .Unlock)
+        let _ = vm.edit_in(place, .Unlock, [])
     }
 }
 
@@ -881,8 +1002,8 @@ fn Vm.exec_array(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Res
             vm.refs[b.refs + dst.to_u64()] = vm.element_ref(array, vm.indices(index, rank))?
         },
         .ArrayBound { dst, array, is_upper, dim } => vm.longs[b.longs + dst.to_u64()] = vm.bound_of(array, is_upper, vm.longs[b.longs + dim.to_u64()])?,
-        .RedimArray { array, first, rank, preserve, ty } => return vm.redim_to(array, vm.indices(first, rank * 2u8).to_vec().view_of(), preserve, ty),
-        .EraseArray { array } => return vm.erase(vm.place_at(array)?),
+        .RedimArray { array, first, rank, preserve, ty } => return vm.redim_to(array, vm.indices(first, rank * 2u8).to_vec().view_of(), preserve, ty, prog.udts.view_of()),
+        .EraseArray { array } => return vm.erase(vm.place_at(array)?, prog.udts.view_of()),
         .HoldsArray { dst, array } => {
             vm.bools[b.bools + dst.to_u64()] = vm.value_in(vm.place_at(array)?) is .Arr(_)
         },

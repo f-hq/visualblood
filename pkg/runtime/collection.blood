@@ -31,18 +31,16 @@ fn CollectionData.new() -> CollectionData {
 }
 
 /// Where an enumerator takes its items from.
-@derive(Copy)
 enum EnumSource {
     Ended,
     /// `next` is the serial of an item.
     Items { collection: ObjRef },
     /// `next` is an offset. The array stays locked until the enumerator ends.
-    Array { at: ValuePlace },
+    Array { at: Box<ValuePlace> },
     /// The array of a Variant. The enumerator has a copy of it in its first field.
     Copy,
 }
 
-@derive(Copy)
 struct Enumerator {
     source: EnumSource,
     next: u64,
@@ -214,7 +212,7 @@ priv fn Vm.remove_item(mut vm: Vm, object: u64, index: VbaValue) -> Result<(), F
     for r in vm.objects[object].items.enumerators.clone() {
         let i = r.index.to_u64()
         if vm.objects[i].is_alive && vm.objects[i].generation == r.generation && vm.objects[i].cursor.next == gone.serial {
-            vm.objects[i].cursor = Enumerator { next: after, ..vm.objects[i].cursor }
+            vm.objects[i].cursor.next = after
         }
     }
     if gone.has_key {
@@ -332,10 +330,10 @@ fn Vm.drop_items(mut vm: Vm, object: u64) {
 
 // ---- Enumerators --------------------------------------------------------
 
-priv fn Vm.add_enumerator(mut vm: Vm, cursor: Enumerator) -> Result<ObjRef, Fault> {
+priv fn Vm.add_enumerator(mut vm: Vm, move cursor: Enumerator) -> Result<ObjRef, Fault> {
     vm.reserve(OBJECT_BYTES)?
     vm.live_bytes = vm.live_bytes + OBJECT_BYTES
-    .Ok(vm.add_object(Object { cursor, ..Object.new(NO_CLASS, .Enumerator) }))
+    .Ok(vm.add_object(Object { cursor: move cursor, ..Object.new(NO_CLASS, .Enumerator) }))
 }
 
 fn Vm.enumerate_items(mut vm: Vm, object: u64) -> Result<ObjRef, Fault> {
@@ -359,7 +357,7 @@ fn Vm.enumerate_array(mut vm: Vm, at: ValuePlace) -> Result<ObjRef, Fault> {
     if a.info.view().dims.is_empty() && !vm.is_script {
         return .Err(numbered_fault(92i32))
     }
-    let made = vm.add_enumerator(Enumerator { source: .Array { at }, next: 0 })?
+    let made = vm.add_enumerator(Enumerator { source: .Array { at: Box.new(at) }, next: 0 })?
     vm.lock_array(at)?
     .Ok(made)
 }
@@ -379,8 +377,13 @@ priv fn Vm.enumerate_copy(mut vm: Vm, v: VbaValue) -> Result<ObjRef, Fault> {
 /// Ends an enumerator. Its array is still there: an enumerator never leaves the frame
 /// that made it, and that frame holds the array or runs a method of its object.
 fn Vm.end_enumerator(mut vm: Vm, object: u64) {
-    if vm.objects[object].cursor.source is .Array { at } {
-        vm.unlock_array(at)
+    let unlock_at: Option<ValuePlace> = if vm.objects[object].cursor.source is .Array { at } {
+        .Some(at.view().to_owned())
+    } else {
+        .None
+    }
+    if unlock_at is .Some(place) {
+        vm.unlock_array(place)
     }
     vm.objects[object].cursor = Enumerator { source: .Ended, next: 0 }
 }
@@ -441,31 +444,32 @@ fn Vm.next_item(mut vm: Vm, dst: u16, items: u16, wants_object: bool) -> Result<
         return .Err(numbered_fault(92i32))
     }
     let i = r.index.to_u64()
-    let cursor = vm.objects[i].cursor
+    let cur_next = vm.objects[i].cursor.next
     let found: Option<VbaValue> = .None
-    match cursor.source {
+    match vm.objects[i].cursor.source {
         .Ended => {},
         .Array { at } => {
-            if vm.value_in(at) is .Arr(a) && cursor.next < a.item_len() {
-                found = .Some(vm.array_item_live(a, cursor.next)?)
+            let place = at.view()
+            if vm.value_in(place) is .Arr(a) && cur_next < a.item_len() {
+                found = .Some(vm.array_item_live(a, cur_next)?)
             }
-            vm.objects[i].cursor = Enumerator { next: cursor.next + 1, ..cursor }
+            vm.objects[i].cursor.next = cur_next + 1
         },
         .Copy => {
-            if vm.objects[i].fields[0] is .Arr(a) && cursor.next < a.item_len() {
-                found = .Some(a.get_item(cursor.next))
+            if vm.objects[i].fields[0] is .Arr(a) && cur_next < a.item_len() {
+                found = .Some(a.get_item(cur_next))
             }
-            vm.objects[i].cursor = Enumerator { next: cursor.next + 1, ..cursor }
+            vm.objects[i].cursor.next = cur_next + 1
         },
         .Items { collection } => {
             let owner = collection.index.to_u64()
             let is_there = vm.objects[owner].is_alive && vm.objects[owner].generation == collection.generation
-            if is_there && cursor.next != 0 {
-                if vm.offset_of(owner, cursor.next) is .Some(at) {
+            if is_there && cur_next != 0 {
+                if vm.offset_of(owner, cur_next) is .Some(at) {
                     let list = vm.objects[owner].items.items.view_of()
                     found = .Some(list[at].value.clone())
                     let next = if at + 1 < list.len { list[at + 1].serial } else { 0 }
-                    vm.objects[i].cursor = Enumerator { next, ..cursor }
+                    vm.objects[i].cursor.next = next
                 }
             }
         },

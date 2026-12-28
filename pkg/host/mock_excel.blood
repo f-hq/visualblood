@@ -1351,20 +1351,36 @@ priv fn sort_f64_asc(mut items: Vec<f64>) {
     }
 }
 
-priv fn excel_pow10(digits: i32) -> f64 {
+priv fn excel_pow10(digits: i64) -> f64 {
     let p: f64 = 1.0
-    let n = if digits < 0i32 { -digits } else { digits }
-    for _ in 0i32..n {
+    let n = if digits < 0i64 { -digits } else { digits }
+    for _ in 0i64..n {
         p = p * 10.0
     }
     p
 }
 
 priv fn excel_round_away(x: f64, digits: i32, mode: i32) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return x
+    }
+    let d = digits.to_i64()
+    if d >= 309i64 {
+        return x
+    }
+    if d <= -309i64 {
+        return 0.0
+    }
     let sign: f64 = if x < 0.0 { -1.0 } else { 1.0 }
     let mag = std.f64.abs(x)
-    let scale = excel_pow10(digits)
-    let scaled = if digits >= 0i32 { mag * scale } else { mag / scale }
+    let scale = excel_pow10(d)
+    if !scale.is_finite() || scale == 0.0 {
+        return if d >= 0i64 { x } else { 0.0 }
+    }
+    let scaled = if d >= 0i64 { mag * scale } else { mag / scale }
+    if !scaled.is_finite() {
+        return x
+    }
     let res = if mode == 0i32 {
         std.f64.floor(scaled + 0.5)
     } else if mode > 0i32 {
@@ -1373,7 +1389,7 @@ priv fn excel_round_away(x: f64, digits: i32, mode: i32) -> f64 {
     } else {
         std.f64.floor(scaled + 1e-12)
     }
-    let unscaled = if digits >= 0i32 { res / scale } else { res * scale }
+    let unscaled = if d >= 0i64 { res / scale } else { res * scale }
     sign * unscaled
 }
 
@@ -1383,7 +1399,7 @@ priv fn str_replace_all(hay: str, needle: str, repl: str, match_case: bool) -> s
     if nlen == 0 || nlen > hlen {
         return hay.clone()
     }
-    let out = ""
+    let out: Vec<u8> = Vec.with_capacity(hlen)
     let i: u64 = 0
     while i < hlen {
         let matched = if i + nlen <= hlen {
@@ -1400,14 +1416,16 @@ priv fn str_replace_all(hay: str, needle: str, repl: str, match_case: bool) -> s
             false
         }
         if matched {
-            out.push(repl)
+            for j in 0..repl.len() {
+                out.push(repl.byte(j))
+            }
             i = i + nlen
         } else {
-            out.push(hay[i..i + 1])
+            out.push(hay.byte(i))
             i = i + 1
         }
     }
-    out
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn MockExcelHost.replace_in_range(
@@ -1605,7 +1623,18 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         let n = text.len()
         let m = old_s.len()
         while i < n {
-            if i + m <= n && text[i..i + m] == old_s {
+            let matched = if i + m <= n {
+                for j in 0..m {
+                    if text.byte(i + j) != old_s.byte(j) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+            if matched {
                 occ = occ + 1i32
                 if target_occ == 0i32 || occ == target_occ {
                     for j in 0..new_s.len() {
@@ -1664,10 +1693,12 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         if nums.is_empty() {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Gcd/Lcm property of the WorksheetFunction class"))
         }
+        let max_exact_f = 9_007_199_254_740_991.0
+        let max_exact_i: i64 = 9_007_199_254_740_991i64
         let acc: i64 = 0i64
         let first = true
         for x in nums {
-            if x < 0.0 {
+            if !x.is_finite() || x < 0.0 || x > max_exact_f {
                 return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Gcd/Lcm property of the WorksheetFunction class"))
             }
             let v = x.trunc().to_i64()
@@ -1685,7 +1716,11 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
                         a = b
                         b = t
                     }
-                    acc = (acc / a) * v
+                    let q = acc / a
+                    if q > max_exact_i / v {
+                        return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Lcm property of the WorksheetFunction class"))
+                    }
+                    acc = q * v
                 }
             } else {
                 let a = acc
@@ -1707,9 +1742,12 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         let .Some(kx) = wsf_try_number(args[1]) else {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Combin property of the WorksheetFunction class"))
         }
+        if !nx.is_finite() || !kx.is_finite() || nx < 0.0 || kx < 0.0 || kx > nx || nx > 9_007_199_254_740_991.0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Combin property of the WorksheetFunction class"))
+        }
         let n = nx.trunc().to_i64()
         let k = kx.trunc().to_i64()
-        if nx < 0.0 || kx < 0.0 || k > n {
+        if k > n {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Combin property of the WorksheetFunction class"))
         }
         let kk = if k > n - k { n - k } else { k }
@@ -1717,6 +1755,9 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         let i: i64 = 1i64
         while i <= kk {
             res = res * (n - kk + i).to_f64() / i.to_f64()
+            if !res.is_finite() {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Combin property of the WorksheetFunction class"))
+            }
             i = i + 1i64
         }
         return .Ok(.Double(res.round()))
@@ -2405,22 +2446,24 @@ priv fn MockExcelHost.invoke_range(
     if ascii_eq_ci(member, "Offset") {
         let ro = if args.len >= 1 && !(args[0] is .Missing) { arg_i32(args[0])? } else { 0i32 }
         let co = if args.len >= 2 && !(args[1] is .Missing) { arg_i32(args[1])? } else { 0i32 }
-        let nr1 = r1 + ro
-        let nc1 = c1 + co
-        let nr2 = r2 + ro
-        let nc2 = c2 + co
-        if nr1 < 1i32 || nc1 < 1i32 || nr2 > XL_MAX_ROW || nc2 > XL_MAX_COL {
+        let nr1 = r1.to_i64() + ro.to_i64()
+        let nc1 = c1.to_i64() + co.to_i64()
+        let nr2 = r2.to_i64() + ro.to_i64()
+        let nc2 = c2.to_i64() + co.to_i64()
+        if nr1 < 1i64 || nc1 < 1i64 || nr2 > XL_MAX_ROW.to_i64() || nc2 > XL_MAX_COL.to_i64() {
             return .Err(xl_vba_err(XL_ERR_APP, "Application-defined or object-defined error"))
         }
-        return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: nr1, c1: nc1, r2: nr2, c2: nc2 })))
+        return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: nr1.to_i32(), c1: nc1.to_i32(), r2: nr2.to_i32(), c2: nc2.to_i32() })))
     }
     if ascii_eq_ci(member, "Resize") {
         let nr = if args.len >= 1 && !(args[0] is .Missing) { arg_i32(args[0])? } else { rows }
         let nc = if args.len >= 2 && !(args[1] is .Missing) { arg_i32(args[1])? } else { cols }
-        if nr < 1i32 || nc < 1i32 || r1 + nr - 1i32 > XL_MAX_ROW || c1 + nc - 1i32 > XL_MAX_COL {
+        let end_r = r1.to_i64() + nr.to_i64() - 1i64
+        let end_c = c1.to_i64() + nc.to_i64() - 1i64
+        if nr < 1i32 || nc < 1i32 || end_r > XL_MAX_ROW.to_i64() || end_c > XL_MAX_COL.to_i64() {
             return .Err(xl_vba_err(XL_ERR_APP, "Application-defined or object-defined error"))
         }
-        return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1, c1, r2: r1 + nr - 1i32, c2: c1 + nc - 1i32 })))
+        return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1, c1, r2: end_r.to_i32(), c2: end_c.to_i32() })))
     }
     if ascii_eq_ci(member, "Cells") {
         return h.cells_call(sheet_idx, r1, c1, args)
@@ -2428,22 +2471,22 @@ priv fn MockExcelHost.invoke_range(
     if ascii_eq_ci(member, "Rows") {
         if args.len == 1 {
             let idx = arg_i32(args[0])?
-            if idx < 1i32 || r1 + idx - 1i32 > XL_MAX_ROW {
+            let rr = r1.to_i64() + idx.to_i64() - 1i64
+            if idx < 1i32 || rr > XL_MAX_ROW.to_i64() {
                 return .Err(xl_vba_err(XL_ERR_APP, "Application-defined or object-defined error"))
             }
-            let rr = r1 + idx - 1i32
-            return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: rr, c1, r2: rr, c2 })))
+            return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: rr.to_i32(), c1, r2: rr.to_i32(), c2 })))
         }
         return .Ok(.Obj(h.alloc(.RangeRows { sheet_idx, r1, c1, r2, c2 })))
     }
     if ascii_eq_ci(member, "Columns") {
         if args.len == 1 {
             let idx = arg_i32(args[0])?
-            if idx < 1i32 || c1 + idx - 1i32 > XL_MAX_COL {
+            let cc = c1.to_i64() + idx.to_i64() - 1i64
+            if idx < 1i32 || cc > XL_MAX_COL.to_i64() {
                 return .Err(xl_vba_err(XL_ERR_APP, "Application-defined or object-defined error"))
             }
-            let cc = c1 + idx - 1i32
-            return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1, c1: cc, r2, c2: cc })))
+            return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1, c1: cc.to_i32(), r2, c2: cc.to_i32() })))
         }
         return .Ok(.Obj(h.alloc(.RangeCols { sheet_idx, r1, c1, r2, c2 })))
     }
@@ -2756,6 +2799,16 @@ priv fn MockExcelHost.invoke_range(
         for k in h.sheets[sheet_idx].cells.keys_view() { keys.push(k) }
         if is_full_row && !is_full_col {
             let delta = r2 - r1 + 1i32
+            if is_insert {
+                for k in keys {
+                    let cr = (k >> 20).to_i32()
+                    if cr >= r1 && cr.to_i64() + delta.to_i64() > XL_MAX_ROW.to_i64() {
+                        if h.sheets[sheet_idx].cells.lookup(k) is .Some(c) && (!(c.value is .Empty) || !c.formula.is_empty()) {
+                            return .Err(xl_vba_err(XL_ERR_APP, "To prevent possible loss of data, Excel cannot shift nonblank cells off of the worksheet"))
+                        }
+                    }
+                }
+            }
             for k in keys {
                 let cr = (k >> 20).to_i32()
                 let cc = (k & 0xFFFFFu64).to_i32()
@@ -2771,11 +2824,45 @@ priv fn MockExcelHost.invoke_range(
                     next_cells.insert(cell_key(nr, cc), move cell)
                 }
             }
+            let next_hidden: Map<i32, bool> = Map.new()
+            for r in h.sheets[sheet_idx].hidden_rows.keys_view() {
+                let .Some(hv) = h.sheets[sheet_idx].hidden_rows.lookup(r) else { continue }
+                if is_insert {
+                    let nr = if r >= r1 { r + delta } else { r }
+                    if nr <= XL_MAX_ROW { next_hidden.insert(nr, hv) }
+                } else if r < r1 || r > r2 {
+                    let nr = if r > r2 { r - delta } else { r }
+                    next_hidden.insert(nr, hv)
+                }
+            }
+            let next_heights: Map<i32, f64> = Map.new()
+            for r in h.sheets[sheet_idx].row_heights.keys_view() {
+                let .Some(rh) = h.sheets[sheet_idx].row_heights.lookup(r) else { continue }
+                if is_insert {
+                    let nr = if r >= r1 { r + delta } else { r }
+                    if nr <= XL_MAX_ROW { next_heights.insert(nr, rh) }
+                } else if r < r1 || r > r2 {
+                    let nr = if r > r2 { r - delta } else { r }
+                    next_heights.insert(nr, rh)
+                }
+            }
             h.sheets[sheet_idx].cells = move next_cells
+            h.sheets[sheet_idx].hidden_rows = move next_hidden
+            h.sheets[sheet_idx].row_heights = move next_heights
             return .Ok(.Bool(true))
         }
         if is_full_col && !is_full_row {
             let delta = c2 - c1 + 1i32
+            if is_insert {
+                for k in keys {
+                    let cc = (k & 0xFFFFFu64).to_i32()
+                    if cc >= c1 && cc.to_i64() + delta.to_i64() > XL_MAX_COL.to_i64() {
+                        if h.sheets[sheet_idx].cells.lookup(k) is .Some(c) && (!(c.value is .Empty) || !c.formula.is_empty()) {
+                            return .Err(xl_vba_err(XL_ERR_APP, "To prevent possible loss of data, Excel cannot shift nonblank cells off of the worksheet"))
+                        }
+                    }
+                }
+            }
             for k in keys {
                 let cr = (k >> 20).to_i32()
                 let cc = (k & 0xFFFFFu64).to_i32()
@@ -2791,7 +2878,31 @@ priv fn MockExcelHost.invoke_range(
                     next_cells.insert(cell_key(cr, nc), move cell)
                 }
             }
+            let next_hidden: Map<i32, bool> = Map.new()
+            for c in h.sheets[sheet_idx].hidden_cols.keys_view() {
+                let .Some(hv) = h.sheets[sheet_idx].hidden_cols.lookup(c) else { continue }
+                if is_insert {
+                    let nc = if c >= c1 { c + delta } else { c }
+                    if nc <= XL_MAX_COL { next_hidden.insert(nc, hv) }
+                } else if c < c1 || c > c2 {
+                    let nc = if c > c2 { c - delta } else { c }
+                    next_hidden.insert(nc, hv)
+                }
+            }
+            let next_widths: Map<i32, f64> = Map.new()
+            for c in h.sheets[sheet_idx].col_widths.keys_view() {
+                let .Some(cw) = h.sheets[sheet_idx].col_widths.lookup(c) else { continue }
+                if is_insert {
+                    let nc = if c >= c1 { c + delta } else { c }
+                    if nc <= XL_MAX_COL { next_widths.insert(nc, cw) }
+                } else if c < c1 || c > c2 {
+                    let nc = if c > c2 { c - delta } else { c }
+                    next_widths.insert(nc, cw)
+                }
+            }
             h.sheets[sheet_idx].cells = move next_cells
+            h.sheets[sheet_idx].hidden_cols = move next_hidden
+            h.sheets[sheet_idx].col_widths = move next_widths
             return .Ok(.Bool(true))
         }
         return .Err(xl_vba_err(XL_ERR_APP, "Insert/Delete currently supports whole rows or whole columns"))

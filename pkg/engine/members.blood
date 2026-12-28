@@ -426,17 +426,6 @@ priv struct UdtMidStep {
     args: Vec<u32>,
 }
 
-/// Writeback record for one intermediate UDT array element loaded by `open_udt_chain`.
-@derive(Copy)
-struct UdtWritebackStep {
-    parent: ArrayId,
-    arg_start: u32,
-    depth: u8,
-    index_reg: u16,
-    rank: u8,
-    child_reg: u16,
-}
-
 /// Resolves a UDT member chain (`u1.Pt.Y`, `u1.Nums(1)`, `q(2).n`, `a.HF(1).Sub(2).Arr(3)`, or `.Pt.Y` inside `With u1`).
 priv struct UdtChain {
     root_var: Variable,
@@ -616,6 +605,8 @@ fn Compiler.bind_udt_indices(mut c: Compiler, m: Module, args: [u32]) -> Option<
     .Some(first)
 }
 
+/// Resolves all intermediate array/UDT hops in a `UdtChain` into a live `ArrayId`
+/// referencing the parent UDT in place (zero copies, zero deferred writebacks).
 fn Compiler.open_udt_chain(
     mut c: Compiler,
     m: Module,
@@ -624,7 +615,7 @@ fn Compiler.open_udt_chain(
     root_elem_args: [u32],
     mid_steps: [UdtMidStep],
     span: Span,
-) -> Option<(ArrayId, Vec<UdtWritebackStep>)> {
+) -> Option<ArrayId> {
     let cur_root: ArrayId = if root_elem_args.is_empty() {
         udt_root_id(root_var)
     } else {
@@ -632,76 +623,48 @@ fn Compiler.open_udt_chain(
         let .Some(elem_ref) = c.bind_item_ref(m, item, span) else { return .None }
         ArrayId { scope: .Reference, index: elem_ref }
     }
-    let steps: Vec<UdtWritebackStep> = []
     for step in mid_steps {
         let arg_start = c.emit_udt_path_args(step.path.view_of())
         let depth = step.path.len().to_u8()
+        let arr_ref = c.temp(.Ref)
+        c.emit(.RefUdtPath { dst: arr_ref, root: cur_root, arg_start, depth, ty: .Variant })
         let .Some(index_reg) = c.bind_udt_indices(m, step.args.view_of()) else { return .None }
-        let child_reg = c.temp(.Var)
-        c.emit(.LoadUdtElem { dst: child_reg, root: cur_root, arg_start, depth, index: index_reg, rank: step.args.len().to_u8(), ty: .Udt })
-        steps.push(UdtWritebackStep { parent: cur_root, arg_start, depth, index_reg, rank: step.args.len().to_u8(), child_reg })
-        cur_root = ArrayId { scope: .Local, index: child_reg }
+        let elem_ref = c.temp(.Ref)
+        c.emit(.RefElem { dst: elem_ref, array: ArrayId { scope: .Reference, index: arr_ref }, index: index_reg, rank: step.args.len().to_u8() })
+        cur_root = ArrayId { scope: .Reference, index: elem_ref }
     }
-    .Some((cur_root, move steps))
+    .Some(cur_root)
 }
 
-fn Compiler.flush_udt_steps(mut c: Compiler, steps: [UdtWritebackStep]) {
-    let i = steps.len
-    while i > 0 {
-        i = i - 1
-        let s = steps[i]
-        c.emit(.StoreUdtElem {
-            root: s.parent,
-            arg_start: s.arg_start,
-            depth: s.depth,
-            index: s.index_reg,
-            rank: s.rank,
-            src: s.child_reg,
-            ty: .Udt,
-        })
-    }
-}
-
-/// Deferred copy-out writeback after a call returns (UDT array fields passed ByRef).
-@derive(Copy)
-enum CallWriteback {
-    UdtField {
-        root: ArrayId,
-        arg_start: u32,
-        depth: u8,
-        tmp: u16,
-    },
-    UdtElem {
-        step: UdtWritebackStep,
-    },
-}
-
-fn Compiler.flush_udt_writebacks(mut c: Compiler, start: u64) {
-    let total = c.udt_writebacks.len()
-    for i in start..total {
-        match c.udt_writebacks[i] {
-            .UdtField { root, arg_start, depth, tmp } => {
-                c.emit(.StoreUdtPath { root, arg_start, depth, src: tmp, ty: .Variant })
-            },
-            .UdtElem { step } => {
-                c.emit(.StoreUdtElem {
-                    root: step.parent,
-                    arg_start: step.arg_start,
-                    depth: step.depth,
-                    index: step.index_reg,
-                    rank: step.rank,
-                    src: step.child_reg,
-                    ty: .Udt,
-                })
-            },
+/// Emits a live `Ref` register pointing to the leaf field or leaf array element of `chain`.
+fn Compiler.bind_udt_leaf_ref(mut c: Compiler, m: Module, move chain: UdtChain, span: Span) -> Option<u16> {
+    let UdtChain { root_var, root_name, root_elem_args, mid_steps, path, leaf_ty, leaf_udt_id, leaf_is_array, trailing, leaf_fixed } = move chain
+    let .Some(root) = c.open_udt_chain(m, root_var, root_name, root_elem_args.view_of(), mid_steps.view_of(), span) else { return .None }
+    let arg_start = c.emit_udt_path_args(path.view_of())
+    let depth = path.len().to_u8()
+    if !trailing.is_empty() {
+        let arr_ref = c.temp(.Ref)
+        c.emit(.RefUdtPath { dst: arr_ref, root, arg_start, depth, ty: .Variant })
+        let .Some(idx_reg) = c.bind_udt_indices(m, trailing.view_of()) else { return .None }
+        let dst = c.temp(.Ref)
+        c.emit(.RefElem { dst, array: ArrayId { scope: .Reference, index: arr_ref }, index: idx_reg, rank: trailing.len().to_u8() })
+        if (leaf_ty == .Object && leaf_udt_id != NO_CLASS) || (leaf_ty == .Str && leaf_fixed > 0u32) {
+            c.emit(.TagRef { dst, class: if leaf_ty == .Object { leaf_udt_id } else { NO_CLASS }, fixed_len: if leaf_ty == .Str { leaf_fixed } else { 0u32 } })
         }
+        return .Some(dst)
     }
-    c.udt_writebacks.truncate(start)
+    let ref_ty: VbaArrayElemKind = if leaf_is_array { .Variant } else { leaf_ty }
+    let dst = c.temp(.Ref)
+    c.emit(.RefUdtPath { dst, root, arg_start, depth, ty: ref_ty })
+    if !leaf_is_array && ((leaf_ty == .Object && leaf_udt_id != NO_CLASS) || (leaf_ty == .Str && leaf_fixed > 0u32)) {
+        c.emit(.TagRef { dst, class: if leaf_ty == .Object { leaf_udt_id } else { NO_CLASS }, fixed_len: if leaf_ty == .Str { leaf_fixed } else { 0u32 } })
+    }
+    .Some(dst)
 }
 
 fn Compiler.bind_udt_get(mut c: Compiler, m: Module, move chain: UdtChain, want: Option<Value>) -> Option<Value> {
     let UdtChain { root_var, root_name, root_elem_args, mid_steps, path, leaf_ty, leaf_udt_id, leaf_is_array, trailing, .. } = move chain
-    let .Some((root, _)) = c.open_udt_chain(m, root_var, root_name, root_elem_args.view_of(), mid_steps.view_of(), Span { line: c.line, ..Span {} }) else { return .None }
+    let .Some(root) = c.open_udt_chain(m, root_var, root_name, root_elem_args.view_of(), mid_steps.view_of(), Span { line: c.line, ..Span {} }) else { return .None }
     let arg_start = c.emit_udt_path_args(path.view_of())
     let depth = path.len().to_u8()
     if !trailing.is_empty() {
@@ -724,7 +687,7 @@ fn Compiler.bind_udt_get(mut c: Compiler, m: Module, move chain: UdtChain, want:
 
 fn Compiler.bind_udt_put(mut c: Compiler, m: Module, move chain: UdtChain, value: u32) {
     let UdtChain { root_var, root_name, root_elem_args, mid_steps, path, leaf_ty, leaf_udt_id, leaf_is_array, trailing, leaf_fixed } = move chain
-    let .Some((root, steps)) = c.open_udt_chain(m, root_var, root_name, root_elem_args.view_of(), mid_steps.view_of(), Span { line: c.line, ..Span {} }) else { return }
+    let .Some(root) = c.open_udt_chain(m, root_var, root_name, root_elem_args.view_of(), mid_steps.view_of(), Span { line: c.line, ..Span {} }) else { return }
     let arg_start = c.emit_udt_path_args(path.view_of())
     let depth = path.len().to_u8()
     if !trailing.is_empty() {
@@ -738,7 +701,6 @@ fn Compiler.bind_udt_put(mut c: Compiler, m: Module, move chain: UdtChain, value
             rhs.reg
         }
         c.emit(.StoreUdtElem { root, arg_start, depth, index: first_idx, rank: trailing.len().to_u8(), src: src_reg, ty: leaf_ty })
-        c.flush_udt_steps(steps.view_of())
         return
     }
     let store_ty: VbaArrayElemKind = if leaf_is_array { .Variant } else { leaf_ty }
@@ -751,7 +713,6 @@ fn Compiler.bind_udt_put(mut c: Compiler, m: Module, move chain: UdtChain, value
         rhs.reg
     }
     c.emit(.StoreUdtPath { root, arg_start, depth, src: src_reg, ty: store_ty })
-    c.flush_udt_steps(steps.view_of())
 }
 
 /// Binds `object.name(args)`. Without `needs_value` it is a call statement.
@@ -1090,18 +1051,14 @@ priv fn Compiler.bind_method(
         c.invalid("VB2107", "Sub '$name' does not return a value", span)
         return .None
     }
-    let wb_start = c.udt_writebacks.len()
     let .Some(regs) = c.bind_sig_args(m, .Some(proc_id), sig, args, span) else {
-        c.udt_writebacks.truncate(wb_start)
         return .None
     }
     let .Some(packed) = c.pack_args(m, proc_id, owner, regs.view_of()) else {
-        c.udt_writebacks.truncate(wb_start)
         return .None
     }
     if !needs_value {
         c.emit(.Call { proc_id, arg_start: packed.start, arg_count: packed.count, has_dst: false, dst: 0u16 })
-        c.flush_udt_writebacks(wb_start)
         // The caller of a statement ignores this value.
         return .Some(Value { ty: .Long, reg: 0u16 })
     }
@@ -1109,7 +1066,6 @@ priv fn Compiler.bind_method(
     let class = c.sigs[proc_id.to_u64()].result_class
     let dst = c.dest(bank_of(ty), want)
     c.emit(.Call { proc_id, arg_start: packed.start, arg_count: packed.count, has_dst: true, dst })
-    c.flush_udt_writebacks(wb_start)
     .Some(Value { ty, reg: dst, class })
 }
 
@@ -1338,7 +1294,7 @@ fn Compiler.bind_assign_to(mut c: Compiler, m: Module, target: u32, value: u32, 
             if c.udt_chain(m, target) is .Some(uchain) {
                 if !uchain.trailing.is_empty() && !uchain.leaf_is_array && (uchain.leaf_ty == .Object || uchain.leaf_ty == .Variant) {
                     let UdtChain { root_var, root_name, root_elem_args, mid_steps, path, leaf_ty, leaf_udt_id, trailing, .. } = move uchain
-                    let .Some((root, _)) = c.open_udt_chain(m, root_var, root_name, root_elem_args.view_of(), mid_steps.view_of(), span) else { return }
+                    let .Some(root) = c.open_udt_chain(m, root_var, root_name, root_elem_args.view_of(), mid_steps.view_of(), span) else { return }
                     let arg_start = c.emit_udt_path_args(path.view_of())
                     let depth = path.len().to_u8()
                     let load_dst = c.temp(.Var)
@@ -1673,6 +1629,17 @@ fn Compiler.bind_with(mut c: Compiler, m: Module, object: u32, body: [u32], end_
                     let rbank = c.banks.get(.Ref)
                     c.banks.set(.Ref, Bank { base: elem_ref.to_u32() + 1u32, ..rbank })
                     with_var = .Some(Variable { ty: .Udt, place: .Ref { reg: elem_ref }, class: v.class })
+                    pinned_udt_elem = true
+                }
+            }
+        } else if m.exprs[object.to_u64()].kind is .Member { .. } {
+            if c.udt_chain(m, object) is .Some(chain) && chain.leaf_ty == .Udt && chain.leaf_udt_id != NO_CLASS && (!chain.leaf_is_array || !chain.trailing.is_empty()) {
+                c.use_fresh_registers()
+                let udt_id = chain.leaf_udt_id
+                if c.bind_udt_leaf_ref(m, move chain, m.exprs[object.to_u64()].span) is .Some(elem_ref) {
+                    let rbank = c.banks.get(.Ref)
+                    c.banks.set(.Ref, Bank { base: elem_ref.to_u32() + 1u32, ..rbank })
+                    with_var = .Some(Variable { ty: .Udt, place: .Ref { reg: elem_ref }, class: udt_id })
                     pinned_udt_elem = true
                 }
             }

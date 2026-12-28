@@ -1299,6 +1299,12 @@ pub fn Native.udt_bool(mut rt: Native, at: u32, root: ArrayId, path: [u16]) -> b
 }
 
 @inline(never)
+pub fn Native.refer_udt_path(mut rt: Native, at: u32, dst: u16, root: ArrayId, path: [u16], ty: VbaArrayElemKind) -> bool {
+    rt.begin(at)
+    rt.keep_ref(at, dst, rt.vm.refer_udt_path(root, path, ty))
+}
+
+@inline(never)
 pub fn Native.store_udt_path(mut rt: Native, at: u32, root: ArrayId, path: [u16], src: u16, ty: VbaArrayElemKind) -> bool {
     rt.begin(at)
     let r = rt.vm.udt_store_path(root, path, src, ty)
@@ -1308,22 +1314,8 @@ pub fn Native.store_udt_path(mut rt: Native, at: u32, root: ArrayId, path: [u16]
 @inline(never)
 pub fn Native.put_udt_path(mut rt: Native, at: u32, root: ArrayId, path: [u16], move val: VbaValue) -> bool {
     rt.begin(at)
-    let place = match rt.vm.place_at(root) {
-        .Ok(p) => p,
-        .Err(f) => return rt.done(at, .Err(f)),
-    }
-    let whole = match rt.vm.put_in(place, .Empty) {
-        .Ok(w) => move w,
-        .Err(f) => return rt.done(at, .Err(f)),
-    }
-    let res = udt_slot_set(mut whole, path, move val)
-    if rt.vm.put_in(place, move whole) is .Err(f) {
-        return rt.done(at, .Err(f))
-    }
-    rt.done(at, match res {
-        .Ok(_) => .Ok(()),
-        .Err(e) => .Err(vba_fault(e)),
-    })
+    let r = rt.vm.udt_store_path_val(root, path, move val, .Variant)
+    rt.done(at, move r)
 }
 
 @inline(never)
@@ -1430,43 +1422,15 @@ pub fn Native.store_udt_elem(mut rt: Native, at: u32, root: ArrayId, path: [u16]
     rt.begin(at)
     let b = rt.vm.frames[rt.vm.top].bases
     let val = rt.vm.read_slot(ty, b.slot(ty, src))
-    let place = match rt.vm.place_at(root) {
-        .Ok(p) => p,
-        .Err(f) => return rt.done(at, .Err(f)),
-    }
-    let whole = match rt.vm.put_in(place, .Empty) {
-        .Ok(w) => move w,
-        .Err(f) => return rt.done(at, .Err(f)),
-    }
-    let res = udt_elem_write(mut whole, path, indices, move val)
-    if rt.vm.put_in(place, move whole) is .Err(f) {
-        return rt.done(at, .Err(f))
-    }
-    rt.done(at, match res {
-        .Ok(_) => .Ok(()),
-        .Err(e) => .Err(vba_fault(e)),
-    })
+    let r = rt.vm.udt_store_elem_val(root, path, indices, move val)
+    rt.done(at, move r)
 }
 
 @inline(never)
 pub fn Native.put_udt_elem(mut rt: Native, at: u32, root: ArrayId, path: [u16], indices: [i32], move val: VbaValue) -> bool {
     rt.begin(at)
-    let place = match rt.vm.place_at(root) {
-        .Ok(p) => p,
-        .Err(f) => return rt.done(at, .Err(f)),
-    }
-    let whole = match rt.vm.put_in(place, .Empty) {
-        .Ok(w) => move w,
-        .Err(f) => return rt.done(at, .Err(f)),
-    }
-    let res = udt_elem_write(mut whole, path, indices, move val)
-    if rt.vm.put_in(place, move whole) is .Err(f) {
-        return rt.done(at, .Err(f))
-    }
-    rt.done(at, match res {
-        .Ok(_) => .Ok(()),
-        .Err(e) => .Err(vba_fault(e)),
-    })
+    let r = rt.vm.udt_store_elem_val(root, path, indices, move val)
+    rt.done(at, move r)
 }
 
 @inline(never)
@@ -1560,7 +1524,7 @@ pub fn Native.refer_element(mut rt: Native, at: u32, dst: u16, array: ArrayId, i
         let slot = if array.scope == .Local { rt.value_slot(array.index) } else { array.index.to_u64() }
         if offset_in(rt.vm.vars[slot], indices) is .Some(i) {
             let owner = if array.scope == .Local { rt.vm.top } else { 0 }
-            let loc = RefLocation { depth: 1u8, path: [i.to_u32(), 0u32, 0u32], ..RefLocation.local(owner.to_u32(), rt.vm.frames[owner].generation, array.index) }
+            let loc = RefLocation.elem1(RefLocation.local(owner.to_u32(), rt.vm.frames[owner].generation, array.index), i.to_u32())
             rt.vm.refs[rt.vm.frames[rt.vm.top].bases.refs + dst.to_u64()] = VarRef { loc, ty: elem_kind_of(rt.vm.vars[slot]) }
             return false
         }
@@ -1871,15 +1835,17 @@ pub fn Native.bound(mut rt: Native, at: u32, array: ArrayId, is_upper: bool, dim
 @inline(never)
 pub fn Native.redim(mut rt: Native, at: u32, array: ArrayId, bounds: [i32], preserve: bool, ty: VbaArrayElemKind) -> bool {
     rt.begin(at)
-    let r = rt.vm.redim_to(array, bounds, preserve, ty)
+    let udts = rt.vp.program.udts.clone()
+    let r = rt.vm.redim_to(array, bounds, preserve, ty, udts.view_of())
     rt.done(at, move r)
 }
 
 @inline(never)
 pub fn Native.erase(mut rt: Native, at: u32, array: ArrayId) -> bool {
     rt.begin(at)
+    let udts = rt.vp.program.udts.clone()
     let r: Result<(), Fault> = match rt.vm.place_at(array) {
-        .Ok(place) => rt.vm.erase(place),
+        .Ok(place) => rt.vm.erase(place, udts.view_of()),
         .Err(fault) => .Err(fault.clone()),
     }
     rt.done(at, move r)

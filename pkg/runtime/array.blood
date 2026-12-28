@@ -222,8 +222,6 @@ pub struct ArrayInfo {
     pub storage: ArrayStorage = .Boxed,
     /// Index into `Program.udts` when `elem_kind == .Udt`, else `NO_CLASS`.
     pub udt_id: u16 = NO_CLASS,
-    /// Deep-cloned default element template for UDT arrays (`ReDim`/`Erase`).
-    pub udt_template: Option<Box<VbaUdt>> = .None,
     /// Live ByRef element references for a `ParamArray` (empty for ordinary arrays).
     pub param_refs: Vec<Option<VarRef>> = [],
 }
@@ -308,23 +306,28 @@ fn VbaArray.set_declared(mut arr: VbaArray, declared: Declared) {
     info[0].declared = declared
 }
 
-/// Sets the UDT metadata template on an array of UDTs and initializes existing elements.
+/// Records the UDT type ID for an array of UDTs without eagerly allocating elements.
+pub fn VbaArray.set_udt_id(mut arr: VbaArray, udt_id: u16) {
+    let info = arr.info.view_of_mut()
+    info[0].udt_id = udt_id
+}
+
+/// Sets the UDT type ID on an array of UDTs and initializes existing elements.
 pub fn VbaArray.init_udt_elements(mut arr: VbaArray, udt_id: u16, move template: VbaUdt) {
     let info = arr.info.view_of_mut()
     info[0].udt_id = udt_id
-    let boxed = Box.new(move template)
-    for elem in mut arr.elements {
-        elem = .Udt(boxed.clone())
+    if arr.elements.is_empty() {
+        return
     }
-    info[0].udt_template = .Some(move boxed)
+    for elem in mut arr.elements {
+        elem = .Udt(template.clone())
+    }
 }
 
-priv fn default_array_item(arr: VbaArray) -> VbaValue {
+priv fn default_array_item(arr: VbaArray, udts: [UdtInfo]) -> VbaValue {
     let info = arr.info.view()
-    if info.elem_kind == .Udt {
-        if info.udt_template is .Some(tpl) {
-            return .Udt(tpl.clone())
-        }
+    if info.elem_kind == .Udt && info.udt_id != NO_CLASS && info.udt_id.to_u64() < udts.len {
+        return default_udt_value_from(udts, info.udt_id)
     }
     default_elem_value(info.elem_kind)
 }
@@ -487,6 +490,10 @@ pub fn VbaArray.offset(arr: VbaArray, indices: [i32]) -> Result<u64, VbaRuntimeE
 /// Gives the array new bounds. With `preserve` it keeps its elements, and then only the
 /// upper bound of the last dimension may differ.
 pub fn VbaArray.redim(mut arr: VbaArray, dims: [Bounds], preserve: bool) -> Result<(), VbaRuntimeErr> {
+    arr.redim_with_udts(dims, preserve, [])
+}
+
+pub fn VbaArray.redim_with_udts(mut arr: VbaArray, dims: [Bounds], preserve: bool, udts: [UdtInfo]) -> Result<(), VbaRuntimeErr> {
     let storage = arr.info.view().storage
     if arr.info.view().declared == .Fixed || arr.info.view().lock_count > 0u32 {
         return .Err(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked"))
@@ -528,7 +535,7 @@ pub fn VbaArray.redim(mut arr: VbaArray, dims: [Bounds], preserve: bool) -> Resu
                 info[0].param_refs.truncate(count)
                 arr.elements.truncate(count)
                 for _ in arr.elements.len()..count {
-                    arr.elements.push(default_array_item(arr))
+                    arr.elements.push(default_array_item(arr, udts))
                 }
             },
         }
@@ -588,7 +595,7 @@ pub fn VbaArray.redim(mut arr: VbaArray, dims: [Bounds], preserve: bool) -> Resu
             info[0].dims = dims.to_vec()
             arr.elements.truncate(count)
             for _ in arr.elements.len()..count {
-                arr.elements.push(default_array_item(arr))
+                arr.elements.push(default_array_item(arr, udts))
             }
         },
     }
@@ -597,6 +604,10 @@ pub fn VbaArray.redim(mut arr: VbaArray, dims: [Bounds], preserve: bool) -> Resu
 
 /// `Erase`: a fixed array gets default elements, and a dynamic one gives up its storage.
 pub fn VbaArray.erase(mut arr: VbaArray) -> Result<(), VbaRuntimeErr> {
+    arr.erase_with_udts([])
+}
+
+pub fn VbaArray.erase_with_udts(mut arr: VbaArray, udts: [UdtInfo]) -> Result<(), VbaRuntimeErr> {
     if arr.info.view().lock_count > 0u32 {
         return .Err(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked"))
     }
@@ -639,7 +650,7 @@ pub fn VbaArray.erase(mut arr: VbaArray) -> Result<(), VbaRuntimeErr> {
             info[0].param_refs.clear()
             if info[0].declared == .Fixed {
                 for i in 0..arr.elements.len() {
-                    arr.elements[i] = default_array_item(arr)
+                    arr.elements[i] = default_array_item(arr, udts)
                 }
             } else {
                 arr.elements = []
@@ -650,11 +661,15 @@ pub fn VbaArray.erase(mut arr: VbaArray) -> Result<(), VbaRuntimeErr> {
     .Ok(())
 }
 
-/// Most levels of arrays inside arrays that a reference can go into.
-pub const MAX_DEPTH: u64 = 3
+/// Most levels of nested array/UDT hops that a reference can go into.
+pub const MAX_DEPTH: u64 = 8
+
+/// High bit set on a `RefLocation`/`ValuePlace` path entry to denote a UDT field index
+/// (`step & 0xFFFFu32`) rather than an array element offset.
+pub const UDT_FIELD_BIT: u32 = 0x8000_0000u32
 
 /// Generational location handle for safe ByRef aliasing without raw pointers. It names a
-/// variable, or an element of the array in it.
+/// variable, an element of an array, or a nested field inside a UDT/array chain.
 @derive(Copy, Eq, Show)
 pub struct RefLocation {
     pub owner_frame: u32,
@@ -662,12 +677,21 @@ pub struct RefLocation {
     pub slot: u16,
     /// How many entries of `path` count. 0 is the variable itself.
     pub depth: u8 = 0u8,
-    /// Offset of the element in each array on the way.
-    pub path: [u32; 3] = [0u32, 0u32, 0u32],
+    /// Array element offsets or UDT field indices (`UDT_FIELD_BIT | field`) along the way.
+    pub path: [u32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
 }
 
 pub fn RefLocation.local(owner_frame: u32, generation: u32, slot: u16) -> RefLocation {
     RefLocation { owner_frame, generation, slot }
+}
+
+/// Returns a 1-hop element reference location from `base` at array offset `at`.
+pub fn RefLocation.elem1(base: RefLocation, at: u32) -> RefLocation {
+    RefLocation {
+        depth: 1u8,
+        path: [at, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+        ..base
+    }
 }
 
 /// Checks whether a handle still matches the target frame generation.

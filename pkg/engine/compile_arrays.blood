@@ -451,15 +451,10 @@ fn Compiler.bind_redim_member(mut c: Compiler, m: Module, item: RedimItem, targe
             c.invalid("VB2113", "ReDim cannot change the element type of '${item.name}'", item.span)
             return
         }
-        let .Some((root, steps)) = c.open_udt_chain(m, chain.root_var, chain.root_name, chain.root_elem_args.view_of(), chain.mid_steps.view_of(), item.span) else { return }
-        let arg_start = c.emit_udt_path_args(chain.path.view_of())
-        let depth = chain.path.len().to_u8()
+        let leaf_ty = chain.leaf_ty
+        let .Some(field_ref) = c.bind_udt_leaf_ref(m, move chain, item.span) else { return }
         let .Some(first) = c.bind_redim_bounds(m, item) else { return }
-        let tmp = c.temp(.Var)
-        c.emit(.LoadUdtPath { dst: tmp, root, arg_start, depth, ty: .Variant })
-        c.emit(.RedimArray { array: ArrayId { scope: .Local, index: tmp }, first, rank: item.dims.len().to_u8(), preserve, ty: chain.leaf_ty })
-        c.emit(.StoreUdtPath { root, arg_start, depth, src: tmp, ty: .Variant })
-        c.flush_udt_steps(steps.view_of())
+        c.emit(.RedimArray { array: ArrayId { scope: .Reference, index: field_ref }, first, rank: item.dims.len().to_u8(), preserve, ty: leaf_ty })
         return
     }
     let .Member { object, name, args, .. } = m.exprs[target_expr.to_u64()].kind else {
@@ -581,14 +576,8 @@ fn Compiler.bind_erase_member(mut c: Compiler, m: Module, item_name: str, target
             c.invalid("VB2109", "'$item_name' is not an array field", span)
             return
         }
-        let .Some((root, steps)) = c.open_udt_chain(m, chain.root_var, chain.root_name, chain.root_elem_args.view_of(), chain.mid_steps.view_of(), span) else { return }
-        let arg_start = c.emit_udt_path_args(chain.path.view_of())
-        let depth = chain.path.len().to_u8()
-        let tmp = c.temp(.Var)
-        c.emit(.LoadUdtPath { dst: tmp, root, arg_start, depth, ty: .Variant })
-        c.emit(.EraseArray { array: ArrayId { scope: .Local, index: tmp } })
-        c.emit(.StoreUdtPath { root, arg_start, depth, src: tmp, ty: .Variant })
-        c.flush_udt_steps(steps.view_of())
+        let .Some(field_ref) = c.bind_udt_leaf_ref(m, move chain, span) else { return }
+        c.emit(.EraseArray { array: ArrayId { scope: .Reference, index: field_ref } })
         return
     }
     let .Member { object, name, args, .. } = m.exprs[target_expr.to_u64()].kind else {

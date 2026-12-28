@@ -483,6 +483,53 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             vm.files.pending = .Some(.GetVariantRead { file_num, start_pos, max_bytes, buf: move buf, asked: ask_len })
             vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: ask_len })
         },
+        .GetVariantArrayRead { file_num, start_pos, count, dims, max_bytes, buf, asked } => {
+            let chunk = match reply {
+                .Bytes(b) => move b,
+                .Err(e) => return .Err(fs_error_fault(e)),
+                _ => return .Err(bad_file_reply("FileSystem.read_at returned an unexpected reply kind")),
+            }
+            if chunk.len() > asked {
+                return .Err(bad_file_reply("FileSystem.read_at returned more bytes than requested"))
+            }
+            vm.charge_bytes(chunk.len())
+            let got = chunk.len()
+            for byte in chunk {
+                if max_bytes == 0 || buf.len() < max_bytes {
+                    buf.push(byte)
+                }
+            }
+            let hit_record_cap = max_bytes > 0 && buf.len() >= max_bytes
+            let at_eof = got == 0 || hit_record_cap
+            let cursor: u64 = 0
+            let elems: Vec<VbaValue> = Vec.with_capacity(count)
+            let complete = for _ in 0..count {
+                match deserialize_variant_packed(buf.view_of(), mut cursor, at_eof)? {
+                    .Some(val) => elems.push(move val),
+                    .None => break false,
+                }
+            } else {
+                true
+            }
+            if complete {
+                if max_bytes > 0 && cursor > max_bytes {
+                    return .Err(vba_fault(VbaRuntimeErr.new(59i32, "Bad record length")))
+                }
+                if vm.files.open_files.lookup(file_num) is .Some(slot) {
+                    let advance = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { std.num.min(cursor, buf.len()) }
+                    vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + advance, ..slot })
+                }
+                let out_arr = VbaArray.from_values_with_dims(.Variant, move dims, move elems)
+                return vm.store_file_dst(dst, .Arr(move out_arr))
+            }
+            vm.reserve(buf.len())?
+            let slot = vm.require_open_file(file_num)?
+            let next_off = start_pos + buf.len()
+            let want_more = if max_bytes > 0 { max_bytes - buf.len() } else { 4096 }
+            let ask_len = vm.read_chunk_size(want_more)
+            vm.files.pending = .Some(.GetVariantArrayRead { file_num, start_pos, count, dims: move dims, max_bytes, buf: move buf, asked: ask_len })
+            vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: ask_len })
+        },
         .PutWrite { file_num, new_pos, written_end } => {
             match reply {
                 .Unit => {},
@@ -547,7 +594,10 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             _ => .Err(bad_file_reply("FileSystem.metadata returned an unexpected reply kind")),
         },
         .FileDateTimeMeta => match reply {
-            .Meta(m) => vm.store_file_dst(dst, .Date(m.mtime_serial)),
+            .Meta(m) => match checked_date_serial(m.mtime_serial) {
+                .Ok(valid) => vm.store_file_dst(dst, .Date(valid)),
+                .Err(_) => .Err(bad_file_reply("FileSystem.metadata returned an invalid date serial")),
+            },
             .Err(e) => .Err(fs_error_fault(e)),
             _ => .Err(bad_file_reply("FileSystem.metadata returned an unexpected reply kind")),
         },
@@ -1112,7 +1162,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                 return vm.ask_file(.ReadAt { handle: slot.handle, offset: read_pos, len: ask_len })
             }
             if proto is .Udt(u) {
-                let udt_id = u.view().type_id
+                let udt_id = u.type_id
                 let exact_sz = exact_udt_packed_size(prog, udt_id, 0u32)
                 if slot.mode == VBA_OPEN_RANDOM {
                     if exact_sz is .Some(sz) && sz > slot.rec_len {
@@ -1129,6 +1179,18 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                 }
                 let ask_len = vm.read_chunk_size(want_bytes)
                 vm.files.pending = .Some(.GetUdtRead { file_num, start_pos: read_pos, udt_id, max_bytes, buf: [], asked: ask_len })
+                return vm.ask_file(.ReadAt { handle: slot.handle, offset: read_pos, len: ask_len })
+            }
+            if proto is .Arr(a) && a.info.view().elem_kind == .Variant {
+                let count = a.item_len()
+                let dims = a.info.view().dims.clone()
+                if count == 0 {
+                    return vm.store_file_dst(dst, move proto)
+                }
+                let max_bytes: u64 = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { 0 }
+                let want_bytes: u64 = if max_bytes > 0 { max_bytes } else { 4096 }
+                let ask_len = vm.read_chunk_size(want_bytes)
+                vm.files.pending = .Some(.GetVariantArrayRead { file_num, start_pos: read_pos, count, dims: move dims, max_bytes, buf: [], asked: ask_len })
                 return vm.ask_file(.ReadAt { handle: slot.handle, offset: read_pos, len: ask_len })
             }
             let .Some(want_bytes) = fixed_get_byte_size(proto) else {

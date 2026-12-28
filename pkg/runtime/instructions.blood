@@ -202,12 +202,12 @@ fn Vm.bound_of(vm: Vm, array: ArrayId, is_upper: bool, dim: i32) -> Result<i32, 
 }
 
 /// `ReDim`. `numbers` has the lower and the upper bound of each dimension.
-fn Vm.redim_to(mut vm: Vm, array: ArrayId, numbers: [i32], preserve: bool, ty: VbaArrayElemKind) -> Result<(), Fault> {
+fn Vm.redim_to(mut vm: Vm, array: ArrayId, numbers: [i32], preserve: bool, ty: VbaArrayElemKind, udts: [UdtInfo]) -> Result<(), Fault> {
     let dims: Vec<Bounds> = []
     for d in 0..numbers.len / 2 {
         dims.push(Bounds { lower: numbers[2 * d], upper: numbers[2 * d + 1] })
     }
-    vm.redim(vm.place_at(array)?, dims.view_of(), preserve, ty)
+    vm.redim(vm.place_at(array)?, dims.view_of(), preserve, ty, udts)
 }
 
 // ---- Objects ------------------------------------------------------------
@@ -332,7 +332,7 @@ pub fn default_udt_value_from(udts: [UdtInfo], udt_id: u16) -> VbaValue {
 
 priv fn default_udt_value_depth(udts: [UdtInfo], udt_id: u16, depth: u32) -> VbaValue {
     if depth >= 32u32 || udt_id.to_u64() >= udts.len {
-        return .Udt(Box.new(VbaUdt { type_id: udt_id, fields: [] }))
+        return .Udt(VbaUdt { type_id: udt_id, fields: [] })
     }
     let info = udts[udt_id.to_u64()]
     let fields: Vec<VbaValue> = Vec.with_capacity(info.fields.len())
@@ -343,7 +343,7 @@ priv fn default_udt_value_depth(udts: [UdtInfo], udt_id: u16, depth: u32) -> Vba
                     arr.set_declared(.Fixed)
                     if f.ty == .Udt && f.udt_id != NO_CLASS && f.udt_id.to_u64() < udts.len {
                         if default_udt_value_depth(udts, f.udt_id, depth + 1u32) is .Udt(tpl) {
-                            arr.init_udt_elements(f.udt_id, tpl.take())
+                            arr.init_udt_elements(f.udt_id, move tpl)
                         }
                     } else if f.ty == .Str && f.fixed_len > 0u32 {
                         for elem in mut arr.elements {
@@ -357,10 +357,8 @@ priv fn default_udt_value_depth(udts: [UdtInfo], udt_id: u16, depth: u32) -> Vba
         } else if f.is_dynamic_array {
             let arr = VbaArray.new_unallocated_packed(f.ty)
             arr.set_declared(.Dynamic)
-            if f.ty == .Udt && f.udt_id != NO_CLASS && f.udt_id.to_u64() < udts.len {
-                if default_udt_value_depth(udts, f.udt_id, depth + 1u32) is .Udt(tpl) {
-                    arr.init_udt_elements(f.udt_id, tpl.take())
-                }
+            if f.ty == .Udt && f.udt_id != NO_CLASS {
+                arr.set_udt_id(f.udt_id)
             }
             fields.push(.Arr(move arr))
         } else if f.ty == .Udt && f.udt_id != NO_CLASS {
@@ -371,7 +369,7 @@ priv fn default_udt_value_depth(udts: [UdtInfo], udt_id: u16, depth: u32) -> Vba
             fields.push(default_elem_value(f.ty))
         }
     }
-    .Udt(Box.new(VbaUdt { type_id: udt_id, fields: move fields }))
+    .Udt(VbaUdt { type_id: udt_id, fields: move fields })
 }
 
 pub fn default_udt_value(prog: Program, udt_id: u16) -> VbaValue {
@@ -392,73 +390,97 @@ fn Vm.udt_load_path(mut vm: Vm, dst: u16, root: ArrayId, path: [u16], ty: VbaArr
     vm.keep_element(dst, move val, ty)
 }
 
-priv fn udt_slot_set(mut slot: VbaValue, path: [u16], move val: VbaValue) -> Result<(), VbaRuntimeErr> {
+priv fn udt_slot_set(mut slot: VbaValue, path: [u16], move val: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
     udt_set_path(mut slot, path, move val)
 }
 
-fn Vm.udt_store_path(mut vm: Vm, root: ArrayId, path: [u16], src: u16, ty: VbaArrayElemKind) -> Result<(), Fault> {
-    let b = vm.frames[vm.top].bases
-    let raw = vm.read_slot(ty, b.slot(ty, src))
+fn Vm.udt_store_path_val(mut vm: Vm, root: ArrayId, path: [u16], move raw: VbaValue, ty: VbaArrayElemKind) -> Result<(), Fault> {
     let val = match into_elem_value(ty, move raw) {
         .Ok(v) => move v,
         .Err(e) => return .Err(vba_fault(e)),
     }
     let place = vm.place_at(root)?
+    let new_bytes = value_text_bytes(val)
+    if new_bytes > 0 {
+        vm.reserve(new_bytes)?
+        vm.charge_bytes(new_bytes)
+    }
     let whole = vm.put_in(place, .Empty)?
-    let old_bytes = value_text_bytes(whole)
-    let old_field: Option<VbaValue> = match udt_get_path(whole, path) {
-        .Ok(v) => .Some(move v),
-        .Err(_) => .None,
-    }
-    vm.retain(val)
     let res = udt_slot_set(mut whole, path, move val)
-    let new_bytes = value_text_bytes(whole)
-    let _ = vm.put_in(place, move whole)?
-    if res is .Ok(_) {
-        if old_field is .Some(old_v) {
+    match move res {
+        .Ok(old_v) => {
+            // Retain the newly stored value before releasing the old value.
+            if udt_retain_path(mut vm, whole, path) {}
+            let _ = vm.put_in(place, move whole)?
+            let old_bytes = value_text_bytes(old_v)
+            if new_bytes >= old_bytes {
+                vm.live_bytes = vm.live_bytes + (new_bytes - old_bytes)
+            } else {
+                vm.live_bytes = vm.live_bytes - (old_bytes - new_bytes)
+            }
             vm.release(old_v)
+            .Ok(())
+        },
+        .Err(e) => {
+            let _ = vm.put_in(place, move whole)?
+            .Err(vba_fault(e))
+        },
+    }
+}
+
+priv fn udt_retain_path(mut vm: Vm, v: VbaValue, path: [u16]) -> bool {
+    if path.len == 0 {
+        vm.retain(v)
+        return true
+    }
+    if v is .Udt(u) {
+        let idx = path[0].to_u64()
+        if idx < u.fields.len() {
+            return udt_retain_path(mut vm, u.fields[idx], path[1..path.len])
         }
-    } else {
-        vm.release(vm.read_slot(ty, b.slot(ty, src)))
     }
-    let over_limit = false
-    if new_bytes >= old_bytes {
-        let growth = new_bytes - old_bytes
-        if growth > 0 {
-            over_limit = vm.reserve(growth) is .Err(_)
-            vm.charge_bytes(growth)
-        }
-        vm.live_bytes = vm.live_bytes + growth
-    } else {
-        vm.live_bytes = vm.live_bytes - (old_bytes - new_bytes)
-    }
-    if over_limit {
-        return .Err(vm.storage_stop())
-    }
-    match res {
-        .Ok(_) => .Ok(()),
-        .Err(e) => .Err(vba_fault(e)),
-    }
+    false
+}
+
+fn Vm.udt_store_path(mut vm: Vm, root: ArrayId, path: [u16], src: u16, ty: VbaArrayElemKind) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let raw = vm.read_slot(ty, b.slot(ty, src))
+    vm.udt_store_path_val(root, path, move raw, ty)
 }
 
 priv fn udt_elem_read(v: VbaValue, path: [u16], indices: [i32]) -> Result<VbaValue, VbaRuntimeErr> {
-    let arr_val = udt_get_path(v, path)?
-    let .Arr(a) = arr_val else { return .Err(not_an_array()) }
-    let at = a.offset(indices)?
-    .Ok(a.get_item(at))
+    if path.len == 0 {
+        let .Arr(a) = v else { return .Err(not_an_array()) }
+        let at = a.offset(indices)?
+        return .Ok(a.get_item(at))
+    }
+    match v {
+        .Udt(u) => {
+            let idx = path[0].to_u64()
+            if idx >= u.fields.len() {
+                return .Err(VbaRuntimeErr.type_mismatch())
+            }
+            udt_elem_read(u.fields[idx], path[1..path.len], indices)
+        },
+        _ => .Err(VbaRuntimeErr.type_mismatch()),
+    }
 }
 
-priv fn udt_elem_write(mut v: VbaValue, path: [u16], indices: [i32], move val: VbaValue) -> Result<(), VbaRuntimeErr> {
+priv fn udt_elem_write(mut vm: Vm, mut v: VbaValue, path: [u16], indices: [i32], move val: VbaValue) -> Result<(VbaValue, u64), VbaRuntimeErr> {
     if path.len == 0 {
         let .Arr(arr) = std.mem.replace(mut v, .Empty) else { return .Err(not_an_array()) }
         let at = arr.offset(indices)
-        let res: Result<(), VbaRuntimeErr> = match at {
+        let res: Result<(VbaValue, u64), VbaRuntimeErr> = match at {
             .Ok(idx) => {
                 let kind = arr.info.view().elem_kind
                 match into_elem_value(kind, move val) {
-                    .Ok(kept) => match arr.set_item(idx, move kept) {
-                        .Ok(_) => .Ok(()),
-                        .Err(e) => .Err(e),
+                    .Ok(kept) => {
+                        let new_bytes = value_text_bytes(kept)
+                        vm.retain(kept)
+                        match arr.set_item(idx, move kept) {
+                            .Ok(old_v) => .Ok((move old_v, new_bytes)),
+                            .Err(e) => .Err(e),
+                        }
                     },
                     .Err(e) => .Err(e),
                 }
@@ -466,21 +488,19 @@ priv fn udt_elem_write(mut v: VbaValue, path: [u16], indices: [i32], move val: V
             .Err(e) => .Err(e),
         }
         v = .Arr(move arr)
-        return res
+        return move res
     }
-    let .Udt(box) = std.mem.replace(mut v, .Empty) else {
+    let .Udt(rec) = std.mem.replace(mut v, .Empty) else {
         return .Err(VbaRuntimeErr.type_mismatch())
     }
-    let rec = box.take()
     let idx = path[0].to_u64()
-    let res: Result<(), VbaRuntimeErr> = if idx >= rec.fields.len() {
+    let res: Result<(VbaValue, u64), VbaRuntimeErr> = if idx >= rec.fields.len() {
         .Err(VbaRuntimeErr.type_mismatch())
     } else {
-        udt_elem_write(mut rec.fields[idx], path[1..path.len], indices, move val)
+        udt_elem_write(mut vm, mut rec.fields[idx], path[1..path.len], indices, move val)
     }
-    box.set(move rec)
-    v = .Udt(move box)
-    res
+    v = .Udt(move rec)
+    move res
 }
 
 fn Vm.udt_load_elem(mut vm: Vm, dst: u16, root: ArrayId, path: [u16], index: u16, rank: u8, ty: VbaArrayElemKind) -> Result<(), Fault> {
@@ -494,44 +514,38 @@ fn Vm.udt_load_elem(mut vm: Vm, dst: u16, root: ArrayId, path: [u16], index: u16
     vm.keep_element(dst, move val, ty)
 }
 
+fn Vm.udt_store_elem_val(mut vm: Vm, root: ArrayId, path: [u16], indices: [i32], move val: VbaValue) -> Result<(), Fault> {
+    let place = vm.place_at(root)?
+    let whole = vm.put_in(place, .Empty)?
+    let res = udt_elem_write(mut vm, mut whole, path, indices, move val)
+    let _ = vm.put_in(place, move whole)?
+    match move res {
+        .Ok((old_v, new_bytes)) => {
+            let old_bytes = value_text_bytes(old_v)
+            let over_limit = false
+            if new_bytes >= old_bytes {
+                let growth = new_bytes - old_bytes
+                if growth > 0 {
+                    over_limit = vm.reserve(growth) is .Err(_)
+                    vm.charge_bytes(growth)
+                }
+                vm.live_bytes = vm.live_bytes + growth
+            } else {
+                vm.live_bytes = vm.live_bytes - (old_bytes - new_bytes)
+            }
+            vm.release(old_v)
+            if over_limit {
+                return .Err(vm.storage_stop())
+            }
+            .Ok(())
+        },
+        .Err(e) => .Err(vba_fault(e)),
+    }
+}
+
 fn Vm.udt_store_elem(mut vm: Vm, root: ArrayId, path: [u16], index: u16, rank: u8, src: u16, ty: VbaArrayElemKind) -> Result<(), Fault> {
     let b = vm.frames[vm.top].bases
     let indices = vm.longs[b.longs + index.to_u64()..b.longs + index.to_u64() + rank.to_u64()].to_vec()
     let val = vm.read_slot(ty, b.slot(ty, src))
-    let place = vm.place_at(root)?
-    let whole = vm.put_in(place, .Empty)?
-    let old_bytes = value_text_bytes(whole)
-    let old_elem: Option<VbaValue> = match udt_elem_read(whole, path, indices.view_of()) {
-        .Ok(v) => .Some(move v),
-        .Err(_) => .None,
-    }
-    vm.retain(val)
-    let res = udt_elem_write(mut whole, path, indices.view_of(), move val)
-    let new_bytes = value_text_bytes(whole)
-    let _ = vm.put_in(place, move whole)?
-    if res is .Ok(_) {
-        if old_elem is .Some(old_v) {
-            vm.release(old_v)
-        }
-    } else {
-        vm.release(vm.read_slot(ty, b.slot(ty, src)))
-    }
-    let over_limit = false
-    if new_bytes >= old_bytes {
-        let growth = new_bytes - old_bytes
-        if growth > 0 {
-            over_limit = vm.reserve(growth) is .Err(_)
-            vm.charge_bytes(growth)
-        }
-        vm.live_bytes = vm.live_bytes + growth
-    } else {
-        vm.live_bytes = vm.live_bytes - (old_bytes - new_bytes)
-    }
-    if over_limit {
-        return .Err(vm.storage_stop())
-    }
-    match res {
-        .Ok(_) => .Ok(()),
-        .Err(e) => .Err(vba_fault(e)),
-    }
+    vm.udt_store_elem_val(root, path, indices.view_of(), move val)
 }
