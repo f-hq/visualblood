@@ -1022,3 +1022,107 @@ Public Function WorksheetFunctionTransposeColumnAndValueArray2D() As String
     Note "v=" & CStr(LBound(t2)) & ".." & CStr(UBound(t2)) & ":" & CStr(t2(1)) & "," & CStr(t2(3))
     WorksheetFunctionTransposeColumnAndValueArray2D = Finish()
 End Function
+
+Public Function RangeValue2DateSerialVsValue() As String
+    ActiveSheet.Range("A1").Value = DateSerial(2024, 1, 2)
+    ActiveSheet.Range("A2").Value = DateSerial(2024, 1, 5)
+    Dim v1 As Variant: v1 = ActiveSheet.Range("A1").Value
+    Dim v2 As Variant: v2 = ActiveSheet.Range("A1").Value2
+    Dim mat As Variant: mat = ActiveSheet.Range("A1:A2").Value2
+    Note "v1=" & TypeName(v1) & "," & CStr(VarType(v1))
+    Note "v2=" & TypeName(v2) & "," & CStr(VarType(v2)) & "," & CStr(CLng(v2))
+    Note "m=" & TypeName(mat(2, 1)) & "," & CStr(CLng(mat(2, 1)))
+    ActiveSheet.Range("A1:A2").ClearContents
+    RangeValue2DateSerialVsValue = Finish()
+End Function
+
+Public Function RangeFillDownAndFillRightFormulaShift() As String
+    ActiveSheet.Range("A1").Value = 2: ActiveSheet.Range("A2").Value = 5: ActiveSheet.Range("A3").Value = 9
+    ActiveSheet.Range("B1").Formula = "=A1*10"
+    ActiveSheet.Range("B1:B3").FillDown
+    ActiveSheet.Range("C1").Formula = "=B1+1"
+    ActiveSheet.Range("C1:E1").FillRight
+    Note "fd=" & ActiveSheet.Range("B3").Formula & "=" & CStr(ActiveSheet.Range("B3").Value)
+    Note "fr=" & ActiveSheet.Range("E1").Formula & "=" & CStr(ActiveSheet.Range("E1").Value)
+    RangeFillDownAndFillRightFormulaShift = Finish()
+End Function
+
+Public Function RangeRemoveDuplicatesSingleAndMultiCol() As String
+    ActiveSheet.Range("A1").Value = "K": ActiveSheet.Range("B1").Value = "V"
+    ActiveSheet.Range("A2").Value = "a": ActiveSheet.Range("B2").Value = 1
+    ActiveSheet.Range("A3").Value = "A": ActiveSheet.Range("B3").Value = 2
+    ActiveSheet.Range("A4").Value = "b": ActiveSheet.Range("B4").Value = 1
+    ActiveSheet.Range("A5").Value = "a": ActiveSheet.Range("B5").Value = 1
+    ActiveSheet.Range("A1:B5").RemoveDuplicates Columns:=Array(1, 2), Header:=1
+    Note "m=" & ActiveSheet.Range("A2").Value & CStr(ActiveSheet.Range("B2").Value) & "," & ActiveSheet.Range("A3").Value & CStr(ActiveSheet.Range("B3").Value) & "," & ActiveSheet.Range("A4").Value & CStr(ActiveSheet.Range("B4").Value) & ",e=" & CStr(IsEmpty(ActiveSheet.Range("A5").Value))
+    ActiveSheet.Range("A1:B4").RemoveDuplicates Columns:=1, Header:=1
+    Note "s=" & ActiveSheet.Range("A2").Value & CStr(ActiveSheet.Range("B2").Value) & "," & ActiveSheet.Range("A3").Value & CStr(ActiveSheet.Range("B3").Value) & ",e=" & CStr(IsEmpty(ActiveSheet.Range("A4").Value))
+    RangeRemoveDuplicatesSingleAndMultiCol = Finish()
+End Function
+
+Public Function RangeSortMultiKeyHeaderAndBlanksLast() As String
+    ActiveSheet.Range("A1").Value = "Grp": ActiveSheet.Range("B1").Value = "Val"
+    ActiveSheet.Range("A2").Value = "b": ActiveSheet.Range("B2").Value = 10
+    ActiveSheet.Range("A3").Value = "": ActiveSheet.Range("B3").Value = 99
+    ActiveSheet.Range("A4").Value = "A": ActiveSheet.Range("B4").Value = 30
+    ActiveSheet.Range("A5").Value = "a": ActiveSheet.Range("B5").Value = 5
+    ActiveSheet.Range("A6").Value = "b": ActiveSheet.Range("B6").Value = 2
+    ActiveSheet.Range("A1:B6").Sort Key1:=ActiveSheet.Range("A1"), Order1:=1, Key2:=ActiveSheet.Range("B1"), Order2:=2, Header:=1
+    Note "r=" & ActiveSheet.Range("A2").Value & CStr(ActiveSheet.Range("B2").Value) & "," & ActiveSheet.Range("A3").Value & CStr(ActiveSheet.Range("B3").Value) & "," & ActiveSheet.Range("A4").Value & CStr(ActiveSheet.Range("B4").Value) & "," & ActiveSheet.Range("A5").Value & CStr(ActiveSheet.Range("B5").Value) & ",last=" & CStr(IsEmpty(ActiveSheet.Range("A6").Value)) & ":" & CStr(ActiveSheet.Range("B6").Value)
+    RangeSortMultiKeyHeaderAndBlanksLast = Finish()
+End Function
+
+Public Function RangeAutoFilterShowAllDataAndFilterMode() As String
+    ActiveSheet.Range("A1").Value = "Tag": ActiveSheet.Range("B1").Value = "Amt"
+    ActiveSheet.Range("A2").Value = "x": ActiveSheet.Range("B2").Value = 10
+    ActiveSheet.Range("A3").Value = "y": ActiveSheet.Range("B3").Value = 25
+    ActiveSheet.Range("A4").Value = "x": ActiveSheet.Range("B4").Value = 40
+    ActiveSheet.Range("A1:B4").AutoFilter Field:=1, Criteria1:="x"
+    Note "on=" & CStr(ActiveSheet.AutoFilterMode) & "," & CStr(ActiveSheet.FilterMode) & ",h=" & CStr(ActiveSheet.Rows(2).Hidden) & "," & CStr(ActiveSheet.Rows(3).Hidden) & "," & CStr(ActiveSheet.Rows(4).Hidden)
+    ActiveSheet.ShowAllData
+    Note "all=" & CStr(ActiveSheet.AutoFilterMode) & "," & CStr(ActiveSheet.FilterMode) & ",h3=" & CStr(ActiveSheet.Rows(3).Hidden)
+    ActiveSheet.AutoFilterMode = False
+    Note "off=" & CStr(ActiveSheet.AutoFilterMode)
+    RangeAutoFilterShowAllDataAndFilterMode = Finish()
+End Function
+
+Public Function WorksheetFunctionSubtotalWithAutoFilterAndHidden() As String
+    ActiveSheet.Range("A1").Value = "Grp": ActiveSheet.Range("B1").Value = "Val"
+    ActiveSheet.Range("A2").Value = "a": ActiveSheet.Range("B2").Value = 10
+    ActiveSheet.Range("A3").Value = "b": ActiveSheet.Range("B3").Value = 20
+    ActiveSheet.Range("A4").Value = "a": ActiveSheet.Range("B4").Value = 30
+    ActiveSheet.Range("A5").Value = "a": ActiveSheet.Range("B5").Value = 40
+    ActiveSheet.Range("A1:B5").AutoFilter Field:=1, Criteria1:="a"
+    ActiveSheet.Rows(4).Hidden = True
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note "s9=" & CStr(wf.Subtotal(9, ActiveSheet.Range("B2:B5"))) & ",s109=" & CStr(wf.Subtotal(109, ActiveSheet.Range("B2:B5")))
+    Note "c2=" & CStr(wf.Subtotal(2, ActiveSheet.Range("B2:B5"))) & ",c102=" & CStr(wf.Subtotal(102, ActiveSheet.Range("B2:B5")))
+    ActiveSheet.AutoFilterMode = False
+    ActiveSheet.Rows(4).Hidden = True
+    Note "noaf=" & CStr(wf.Subtotal(9, ActiveSheet.Range("B2:B5"))) & "," & CStr(wf.Subtotal(109, ActiveSheet.Range("B2:B5")))
+    ActiveSheet.Rows(4).Hidden = False
+    WorksheetFunctionSubtotalWithAutoFilterAndHidden = Finish()
+End Function
+
+Public Function WorksheetFunctionPercentileQuartileAndMode() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("A2").Value = 20
+    ActiveSheet.Range("A3").Value = 20
+    ActiveSheet.Range("A4").Value = 40
+    ActiveSheet.Range("A5").Value = 50
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim r As Object: Set r = ActiveSheet.Range("A1:A5")
+    Note "p=" & CStr(wf.Percentile(r, 0.25)) & "," & CStr(wf.Percentile_Inc(r, 0.75))
+    Note "q=" & CStr(wf.Quartile(r, 0)) & "," & CStr(wf.Quartile(r, 2)) & "," & CStr(wf.Quartile_Inc(r, 4))
+    Note "m=" & CStr(wf.Mode(r)) & "," & CStr(wf.Mode_Sngl(r))
+    WorksheetFunctionPercentileQuartileAndMode = Finish()
+End Function
+
+Public Function WorksheetFunctionPiRadiansDegreesGeomeanHarmean() As String
+    ActiveSheet.Range("A1").Value = 4
+    ActiveSheet.Range("A2").Value = 16
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note "ang=" & CStr(Round(wf.Pi(), 6)) & "," & CStr(Round(wf.Radians(180), 6)) & "," & CStr(Round(wf.Degrees(wf.Pi() / 2), 6))
+    Note "mean=" & CStr(Round(wf.Geomean(ActiveSheet.Range("A1:A2")), 6)) & "," & CStr(Round(wf.Harmean(ActiveSheet.Range("A1:A2")), 6))
+    WorksheetFunctionPiRadiansDegreesGeomeanHarmean = Finish()
+End Function
