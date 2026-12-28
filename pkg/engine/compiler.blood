@@ -643,8 +643,9 @@ fn Compiler.bind_as(mut c: Compiler, m: Module, id: u32, ty: VbaArrayElemKind) -
 
 // ---- Variables ----------------------------------------------------------
 
-/// A local, the result slot when `name` is the running function, or a module-level
-/// variable.
+/// A local, the result slot when `name` is the running function, a variable in the
+/// current module, a predeclared class/form/document, or a public variable in another
+/// standard module (matches VBA 7.1 resolution precedence).
 fn Compiler.find_variable(c: Compiler, name: str) -> Option<Variable> {
     let key = ascii_lower(name)
     if c.vars.lookup(key) is .Some(v) {
@@ -656,10 +657,16 @@ fn Compiler.find_variable(c: Compiler, name: str) -> Option<Variable> {
     if c.result.is_some() && ascii_eq_ignore_case(name, c.sigs[c.proc_id.to_u64()].name) {
         return c.result
     }
-    if c.find_symbol(key) is .Some(Symbol { kind: .Var { var }, .. }) {
+    if c.find_own_symbol(key) is .Some(sym) {
+        return if sym.kind is .Var { var } { .Some(var) } else { .None }
+    }
+    if c.predeclared.lookup(key) is .Some(v) {
+        return .Some(v)
+    }
+    if c.publics.lookup(key) is .Some(id) && c.symbols[id.to_u64()].kind is .Var { var } {
         return .Some(var)
     }
-    c.predeclared.lookup(key)
+    .None
 }
 
 /// `find_variable` for code that reads or writes it.
@@ -674,11 +681,14 @@ fn Compiler.indexed_variable(c: Compiler, name: str) -> Option<Variable> {
     if c.vars.lookup(key) is .Some(v) {
         return .Some(v)
     }
-    if c.find_symbol(key) is .Some(Symbol { kind: .Var { var }, .. }) {
-        return .Some(var)
+    if c.find_own_symbol(key) is .Some(sym) {
+        return if sym.kind is .Var { var } { .Some(var) } else { .None }
     }
     if c.predeclared.lookup(key) is .Some(v) {
         return .Some(v)
+    }
+    if c.publics.lookup(key) is .Some(id) && c.symbols[id.to_u64()].kind is .Var { var } {
+        return .Some(var)
     }
     if name.len() > 1 && is_ident_type_suffix_end(name) {
         let stripped = ascii_lower(name[0..name.len() - 1].clone())
