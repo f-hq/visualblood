@@ -259,6 +259,8 @@ EXPECTED_CASES = {
     "strings.format-literals-and-tokens",
     "collection.unicode-and-numeric-keys",
     "arrays.erase-fixed-and-dynamic",
+    "strings.format-string-patterns",
+    "types.date-part-add-diff-weeks",
 }
 
 
