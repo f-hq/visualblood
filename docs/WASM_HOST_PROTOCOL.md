@@ -93,9 +93,12 @@ All multi-byte integers are little-endian. Any call may grow linear memory; call
       },
       "capabilities": {
         "filesystem": false
-      }
+      },
+      "on_demand_bodies": false
     }
     ```
+  - `limits.source_bytes` defaults to `8_388_608` (8 MiB, matching `vb check` / `vb run` and `ovba.Limits.max_output_bytes`) for `vb_wasm_inspect_office` and `vb_wasm_session_open_office_hosted` when omitted or `0`, and `1_048_576` (1 MiB) for `vb_wasm_session_open_project_hosted`.
+  - `on_demand_bodies` defaults to `false` (strict whole-project compile). When `true`, procedures whose bodies fail to compile are isolated as runtime-error stubs (`VB2100`) and reported in `program_info.broken_procedures` so valid macros in the same workbook still run (matching Excel/Word on-demand procedure compilation).
   - `capabilities.filesystem` defaults to `false`: unless explicitly enabled, every file statement stops with uncatchable `VB4001` and `0x04 FileRequest` is never emitted.
   - Providing `doc_handles` upfront attaches `ThisDocument` / `ThisWorkbook` immediately so `vb_wasm_session_has_listener` works immediately with zero round-trips. If omitted, the first `begin_call` / `begin_event` lazily emits a `GetRoot("ThisDocument")` step first.
 - `vb_wasm_session_program_info(session: u64) -> u32` — writes `ProgramInfo` JSON to `out`.

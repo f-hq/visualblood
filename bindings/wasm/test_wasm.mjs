@@ -2560,3 +2560,40 @@ test("onDemandBodies isolates broken dead procedures while running healthy macro
   assert.equal(fail.output, "");
   assert.equal(lazy.session.close(), true);
 });
+
+test("sourceBytes defaults to 1 MiB for plain projects and honors explicit overrides on Office containers", () => {
+  const SID = 921n;
+  const host = {
+    sessionId: SID,
+    roots: ["ActiveDocument", "ThisDocument"],
+    getRoot: (name) => ({ err: { kind: "unknown_root", name } }),
+    invoke: (_r, m) => ({ err: { kind: "unknown_member", name: m } }),
+  };
+
+  // Explicit small sourceBytes limit overrides the 8 MiB Office container default.
+  const tooSmall = vb.openOfficeHosted(WORD_EMPTY_DOC_DOCM, host, {
+    typelibs: TYPELIB.WORD,
+    sessionId: SID,
+    limits: { sourceBytes: 16 },
+  });
+  assert.equal(tooSmall.status, STATUS.LIMIT);
+  assert.match(tooSmall.diagnostics, /VB0002/);
+
+  // Plain openProjectHosted keeps the 1 MiB default unless overridden.
+  const bigComment = `' ${"x".repeat(1_100_000)}\nSub Main()\nDebug.Print "big-ok"\nEnd Sub\n`;
+  const plainDefault = vb.openProjectHosted([{ name: "Big.bas", kind: "standard", source: bigComment }], host, {
+    sessionId: SID,
+  });
+  assert.equal(plainDefault.status, STATUS.LIMIT);
+  assert.match(plainDefault.diagnostics, /VB0002/);
+
+  const plainExpanded = vb.openProjectHosted([{ name: "Big.bas", kind: "standard", source: bigComment }], host, {
+    sessionId: SID,
+    limits: { sourceBytes: 2_000_000 },
+  });
+  assert.equal(plainExpanded.status, STATUS.OK, plainExpanded.diagnostics);
+  const res = plainExpanded.session.call("Main");
+  assert.equal(res.status, STATUS.OK, res.diagnostics);
+  assert.equal(res.output, "big-ok\n");
+  assert.equal(plainExpanded.session.close(), true);
+});

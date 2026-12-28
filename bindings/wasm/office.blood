@@ -69,7 +69,7 @@ pub fn inspect_office_unified(data: [u8], typelibs: u32) -> Report {
             constants: ext.constants.clone(),
             ..engine.Profile.default()
         }
-        let limits = engine.Limits.default()
+        let limits = engine.Limits { max_source_bytes: office.OFFICE_MAX_SOURCE_BYTES, ..engine.Limits.default() }
         match engine.compile_project_for_host(ext.modules.view_of(), [], profile, limits) {
             .Ok(vp) => {
                 info_opt = .Some(engine.program_info(vp))
@@ -142,6 +142,7 @@ pub struct HostedConfig {
     pub roots: Vec<str> = [],
     pub doc_handles: Vec<(str, engine.HostHandle)> = [],
     pub limits: engine.Limits = engine.Limits.default(),
+    pub has_source_bytes_limit: bool = false,
     pub allow_filesystem: bool = false,
     pub on_demand_bodies: bool = false,
 }
@@ -420,10 +421,11 @@ priv fn JsonCursor.read_handle_obj(mut c: JsonCursor, data: [u8], default_sid: u
     .Ok(engine.HostHandle { session_id: sid, object_id: oid, generation: gen })
 }
 
-priv fn JsonCursor.read_limits_obj(mut c: JsonCursor, data: [u8]) -> Result<engine.Limits, str> {
+priv fn JsonCursor.read_limits_obj(mut c: JsonCursor, data: [u8]) -> Result<(engine.Limits, bool), str> {
     c.expect(data, 0x7Bu8)?
     let d = engine.Limits.default()
     let source_bytes = d.max_source_bytes
+    let has_source_bytes = false
     let instructions = d.max_instructions
     let output_bytes = d.max_output_bytes
     let string_bytes = d.max_storage_bytes
@@ -432,14 +434,17 @@ priv fn JsonCursor.read_limits_obj(mut c: JsonCursor, data: [u8]) -> Result<engi
     let max_file_requests = d.max_file_requests
     if c.peek(data) == .Some(0x7Du8) {
         c.at = c.at + 1
-        return .Ok(d)
+        return .Ok((d, false))
     }
     loop {
         let key = c.read_string(data)?
         c.expect(data, 0x3Au8)?
         let v = c.read_u64(data)?
         match key {
-            "source_bytes" => if v > 0 { source_bytes = v },
+            "source_bytes" => if v > 0 {
+                source_bytes = v
+                has_source_bytes = true
+            },
             "instructions" => if v > 0 { instructions = v },
             "output_bytes" => if v > 0 { output_bytes = v },
             "string_bytes" => if v > 0 { string_bytes = v },
@@ -459,7 +464,7 @@ priv fn JsonCursor.read_limits_obj(mut c: JsonCursor, data: [u8]) -> Result<engi
             _ => return .Err("expected ',' or '}' in limits object"),
         }
     }
-    .Ok(engine.Limits {
+    .Ok((engine.Limits {
         max_source_bytes: source_bytes,
         max_instructions: instructions,
         max_output_bytes: output_bytes,
@@ -468,7 +473,7 @@ priv fn JsonCursor.read_limits_obj(mut c: JsonCursor, data: [u8]) -> Result<engi
         max_host_requests,
         max_file_requests,
         ..d
-    })
+    }, has_source_bytes))
 }
 
 priv fn JsonCursor.read_bool(mut c: JsonCursor, data: [u8]) -> Result<bool, str> {
@@ -575,7 +580,9 @@ pub fn parse_hosted_config(data: [u8]) -> Result<HostedConfig, str> {
                 }
             },
             "limits" => {
-                cfg.limits = c.read_limits_obj(data)?
+                let (lim, has_src) = c.read_limits_obj(data)?
+                cfg.limits = lim
+                cfg.has_source_bytes_limit = has_src
             },
             "capabilities" => {
                 cfg.allow_filesystem = c.read_capabilities_obj(data)?
