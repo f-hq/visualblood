@@ -42,6 +42,7 @@ SOURCES = (
     ("speechlib.json", "SPEECHLIB"),
     ("wbemscripting.json", "WBEMSCRIPTING"),
     ("wia.json", "WIA"),
+    ("wuapilib.json", "WUAPILIB"),
 )
 
 EXTRA_SOURCES: dict[str, tuple[str, ...]] = {
@@ -78,6 +79,7 @@ SHARED_ORDER = (
     "SPEECHLIB",
     "WBEMSCRIPTING",
     "WIA",
+    "WUAPILIB",
 )
 
 FORBIDDEN_DELIMS = set(",:;=\r\n\"\\$`")

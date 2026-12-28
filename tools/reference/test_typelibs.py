@@ -34,6 +34,7 @@ REQUIRED_FILES = {
     "speechlib.json": "SpeechLib",
     "wbemscripting.json": "WbemScripting",
     "wia.json": "WIA",
+    "wuapilib.json": "WUApiLib",
 }
 FORBIDDEN_TOKENS = ("c:\\", "/home/", "/users/", "appdata\\local")
 
