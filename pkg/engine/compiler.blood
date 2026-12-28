@@ -584,9 +584,19 @@ fn Compiler.convert(mut c: Compiler, v: Value, to: VbaArrayElemKind, want: Optio
     Value { ty: to, reg: dst }
 }
 
-/// `convert` for a conversion that the program asks for by name.
+/// `convert` for a conversion that the program asks for by name (`CInt`, `CLng`, `CDbl`, etc.).
+/// In Excel VBA 7.1, explicit numeric/Boolean conversions accept `CVErr(n)` as its numeric code
+/// while implicit conversions (assignment, `ByVal`, `If`, array indexing) raise Error 13.
 fn Compiler.convert_named(mut c: Compiler, v: Value, to: VbaArrayElemKind, want: Option<Value>) -> Value {
     let from = if v.ty == .LongLong { Value { ty: .Variant, reg: v.reg } } else { v }
+    let accepts_cverr = match to {
+        .Byte | .Integer | .Long | .LongLong | .Single | .Double | .Currency | .Bool => true,
+        _ => false,
+    }
+    if accepts_cverr && (from.ty == .Variant || from.ty == .Object) {
+        let unwrapped = c.emit_builtin_values(.ExplicitErrCode, [from], .Variant)
+        return c.convert(unwrapped, to, want)
+    }
     c.convert(from, to, want)
 }
 

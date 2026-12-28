@@ -548,6 +548,11 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                 .Err(e) => return .Err(fs_error_fault(e)),
                 _ => return .Err(bad_file_reply("FileSystem.open returned an unexpected reply kind")),
             }
+            for n in 1i32..512i32 {
+                if vm.files.open_files.lookup(n) is .Some(existing) && existing.handle == src {
+                    return .Err(bad_file_reply("FileSystem.open returned a duplicate live file handle"))
+                }
+            }
             vm.files.pending = .Some(.CopyOpenDst { src })
             vm.ask_file(.Open { path: move dst_path, mode: .WriteTruncate })
         },
@@ -562,6 +567,19 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                     vm.files.pending = .Some(.CopyCloseDst { err: .Some(bad_file_reply("FileSystem.open returned an unexpected reply kind")) })
                     return vm.ask_file(.Close { handle: src })
                 },
+            }
+            let dup = dst_h == src
+            if !dup {
+                for n in 1i32..512i32 {
+                    if vm.files.open_files.lookup(n) is .Some(existing) && existing.handle == dst_h {
+                        dup = true
+                        break
+                    }
+                }
+            }
+            if dup {
+                vm.files.pending = .Some(.CopyCloseDst { err: .Some(bad_file_reply("FileSystem.open returned a duplicate live file handle")) })
+                return vm.ask_file(.Close { handle: src })
             }
             let ask = vm.read_chunk_size(0)
             vm.files.pending = .Some(.CopyRead { src, dst: dst_h, offset: 0, asked: ask })

@@ -129,23 +129,33 @@ priv fn dec_strip_zeros(d: VbaDecimal) -> VbaDecimal {
 }
 
 /// Aligns two unsigned 96-bit decimals to a common scale (raising the smaller scale
-/// while it fits, otherwise rounding the larger scale down with banker's rounding).
-priv fn dec_align(a: VbaDecimal, b: VbaDecimal) -> (u64, u32, u64, u32, u8) {
+/// while it fits, otherwise truncating the larger scale down while preserving the exact
+/// discarded fractional remainder `(rem, sticky)` for single half-to-even rounding).
+/// `trunc_side`: 0 = neither truncated, 1 = `a` truncated, 2 = `b` truncated.
+priv fn dec_align_exact(a: VbaDecimal, b: VbaDecimal) -> (u64, u32, u64, u32, u8, u8, u32, bool) {
     let a_lo = a.lo
     let a_hi = a.hi
     let a_sc = a.scale
     let b_lo = b.lo
     let b_hi = b.hi
     let b_sc = b.scale
+    let trunc_side: u8 = 0u8
+    let last_rem: u32 = 0u32
+    let sticky = false
     while a_sc < b_sc {
         if u96_mul10(a_lo, a_hi) is .Some((nl, nh)) {
             a_lo = nl
             a_hi = nh
             a_sc = a_sc + 1u8
         } else {
-            let (nl, nh) = u96_round_div10(b_lo, b_hi)
+            trunc_side = 2u8
+            if last_rem != 0u32 {
+                sticky = true
+            }
+            let (nl, nh, r) = u96_div10(b_lo, b_hi)
             b_lo = nl
             b_hi = nh
+            last_rem = r
             b_sc = b_sc - 1u8
         }
     }
@@ -155,13 +165,23 @@ priv fn dec_align(a: VbaDecimal, b: VbaDecimal) -> (u64, u32, u64, u32, u8) {
             b_hi = nh
             b_sc = b_sc + 1u8
         } else {
-            let (nl, nh) = u96_round_div10(a_lo, a_hi)
+            trunc_side = 1u8
+            if last_rem != 0u32 {
+                sticky = true
+            }
+            let (nl, nh, r) = u96_div10(a_lo, a_hi)
             a_lo = nl
             a_hi = nh
+            last_rem = r
             a_sc = a_sc - 1u8
         }
     }
-    (a_lo, a_hi, b_lo, b_hi, a_sc)
+    (a_lo, a_hi, b_lo, b_hi, a_sc, trunc_side, last_rem, sticky)
+}
+
+priv fn dec_align(a: VbaDecimal, b: VbaDecimal) -> (u64, u32, u64, u32, u8) {
+    let (a_lo, a_hi, b_lo, b_hi, sc, _, _, _) = dec_align_exact(a, b)
+    (a_lo, a_hi, b_lo, b_hi, sc)
 }
 
 pub fn VbaDecimal.from_i64(n: i64) -> VbaDecimal {
@@ -422,29 +442,86 @@ pub fn VbaDecimal.add(a: VbaDecimal, b: VbaDecimal) -> Result<VbaDecimal, VbaRun
     if b.is_zero() {
         return .Ok(a)
     }
-    let (a_lo, a_hi, b_lo, b_hi, sc) = dec_align(a, b)
+    let (a_lo, a_hi, b_lo, b_hi, sc, trunc_side, last_rem, sticky) = dec_align_exact(a, b)
     if a.neg == b.neg {
+        let round_up = false
         match u96_add(a_lo, a_hi, b_lo, b_hi) {
-            .Some((lo, hi)) => .Ok(dec_strip_zeros(VbaDecimal { neg: a.neg, scale: sc, lo, hi })),
+            .Some((lo, hi)) => {
+                if trunc_side != 0u8 && (last_rem > 5u32 || (last_rem == 5u32 && (sticky || (lo & 1u64) == 1u64))) {
+                    round_up = true
+                }
+                if !round_up {
+                    return .Ok(dec_strip_zeros(VbaDecimal { neg: a.neg, scale: sc, lo, hi }))
+                }
+                match u96_add(lo, hi, 1u64, 0u32) {
+                    .Some((rl, rh)) => .Ok(dec_strip_zeros(VbaDecimal { neg: a.neg, scale: sc, lo: rl, hi: rh })),
+                    .None => {
+                        if sc == 0u8 {
+                            return .Err(VbaRuntimeErr.overflow())
+                        }
+                        // (lo, hi) == 2^96 - 1 and round_up pushes it to 2^96; dividing by 10 gives rem 6 -> round up.
+                        let (ql, qh, _) = u96_div10(lo, hi)
+                        let (rl, rh) = u96_add(ql, qh, 1u64, 0u32) ?? (ql, qh)
+                        .Ok(dec_strip_zeros(VbaDecimal { neg: a.neg, scale: sc - 1u8, lo: rl, hi: rh }))
+                    },
+                }
+            },
             .None => {
                 if sc == 0u8 {
                     return .Err(VbaRuntimeErr.overflow())
                 }
-                let (ra_lo, ra_hi) = u96_round_div10(a_lo, a_hi)
-                let (rb_lo, rb_hi) = u96_round_div10(b_lo, b_hi)
-                let .Some((lo, hi)) = u96_add(ra_lo, ra_hi, rb_lo, rb_hi) else {
+                // Exact 97-bit sum divided by 10 with single half-to-even rounding.
+                let (qa_lo, qa_hi, ra) = u96_div10(a_lo, a_hi)
+                let (qb_lo, qb_hi, rb) = u96_div10(b_lo, b_hi)
+                let rem_sum = ra + rb
+                let carry_q = (rem_sum / 10u32).to_u64()
+                let rem_digit = rem_sum % 10u32
+                let rem_sticky = sticky || last_rem != 0u32
+                let .Some((s0_lo, s0_hi)) = u96_add(qa_lo, qa_hi, qb_lo, qb_hi) else {
                     return .Err(VbaRuntimeErr.overflow())
                 }
-                .Ok(dec_strip_zeros(VbaDecimal { neg: a.neg, scale: sc - 1u8, lo, hi }))
+                let .Some((s_lo, s_hi)) = u96_add(s0_lo, s0_hi, carry_q, 0u32) else {
+                    return .Err(VbaRuntimeErr.overflow())
+                }
+                if rem_digit > 5u32 || (rem_digit == 5u32 && (rem_sticky || (s_lo & 1u64) == 1u64)) {
+                    let .Some((rl, rh)) = u96_add(s_lo, s_hi, 1u64, 0u32) else {
+                        return .Err(VbaRuntimeErr.overflow())
+                    }
+                    return .Ok(dec_strip_zeros(VbaDecimal { neg: a.neg, scale: sc - 1u8, lo: rl, hi: rh }))
+                }
+                .Ok(dec_strip_zeros(VbaDecimal { neg: a.neg, scale: sc - 1u8, lo: s_lo, hi: s_hi }))
             },
         }
     } else {
         let ord = u96_cmp(a_lo, a_hi, b_lo, b_hi)
         if ord == 0i32 {
+            if trunc_side == 0u8 || (last_rem == 0u32 && !sticky) {
+                return .Ok(VbaDecimal.zero())
+            }
+            if last_rem > 5u32 || (last_rem == 5u32 && sticky) {
+                let neg = if trunc_side == 1u8 { a.neg } else { b.neg }
+                return .Ok(dec_strip_zeros(VbaDecimal { neg, scale: sc, lo: 1u64, hi: 0u32 }))
+            }
             return .Ok(VbaDecimal.zero())
         }
         let (lo, hi) = if ord > 0i32 { u96_sub(a_lo, a_hi, b_lo, b_hi) } else { u96_sub(b_lo, b_hi, a_lo, a_hi) }
         let neg = if ord > 0i32 { a.neg } else { b.neg }
+        let bigger_side: u8 = if ord > 0i32 { 1u8 } else { 2u8 }
+        if trunc_side != 0u8 && (last_rem != 0u32 || sticky) {
+            if trunc_side == bigger_side {
+                if last_rem > 5u32 || (last_rem == 5u32 && (sticky || (lo & 1u64) == 1u64)) {
+                    if u96_add(lo, hi, 1u64, 0u32) is .Some((rl, rh)) {
+                        return .Ok(dec_strip_zeros(VbaDecimal { neg, scale: sc, lo: rl, hi: rh }))
+                    }
+                }
+            } else {
+                // Subtracting the truncated smaller operand's fractional tail reduces magnitude by 1 if > 0.5 (or == 0.5 and odd).
+                if last_rem > 5u32 || (last_rem == 5u32 && (sticky || (lo & 1u64) == 1u64)) {
+                    let (rl, rh) = u96_sub(lo, hi, 1u64, 0u32)
+                    return .Ok(dec_strip_zeros(VbaDecimal { neg, scale: sc, lo: rl, hi: rh }))
+                }
+            }
+        }
         .Ok(dec_strip_zeros(VbaDecimal { neg, scale: sc, lo, hi }))
     }
 }
@@ -516,8 +593,11 @@ pub fn VbaDecimal.mul(a: VbaDecimal, b: VbaDecimal) -> Result<VbaDecimal, VbaRun
             if scale == 0i32 {
                 return .Err(VbaRuntimeErr.overflow())
             }
-            let _ = u192_div10(mut w)
+            let rem2 = u192_div10(mut w)
             scale = scale - 1i32
+            if rem2 > 5u32 || (rem2 == 5u32 && (w[0] & 1u64) == 1u64) {
+                u192_inc(mut w)
+            }
         }
     }
     let lo = (w[0] & 0xFFFFFFFFu64) | ((w[1] & 0xFFFFFFFFu64) << 32)
