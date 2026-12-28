@@ -248,6 +248,11 @@ EXPECTED_CASES = {
     "const.interleaved-const-enum",
     "strings.lset-rset-mid-eval-once",
     "types.cdec-boundaries",
+    "errors.cverr-values",
+    "strings.byte-array-string-roundtrip",
+    "errors.err-property-assign",
+    "strings.vba-submodule-qualifiers",
+    "arrays.func-return-array-byref",
 }
 
 
