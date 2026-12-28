@@ -192,6 +192,7 @@ EXPECTED_CASES = {
     "classes.implements-two-interfaces",
     "classes.late-named-args",
     "classes.predeclared-default-instance",
+    "modules.non-ascii-identifiers",
     "modules.option-private-module",
     "modules.type-suffixes-and-brackets",
     "modules.unicode-identifiers",
