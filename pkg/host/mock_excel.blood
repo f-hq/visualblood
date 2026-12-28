@@ -135,6 +135,7 @@ priv enum ExcelObjKind {
     ListObjects { sheet_idx: u64 },
     ListObject { sheet_idx: u64, lo_id: u32 },
     ListRows { sheet_idx: u64, lo_id: u32 },
+    ListRow { sheet_idx: u64, lo_id: u32, row_idx: i32 },
     ListColumns { sheet_idx: u64, lo_id: u32 },
     ListColumn { sheet_idx: u64, lo_id: u32, col_idx: i32 },
     MultiRange { area_id: u32 },
@@ -2218,6 +2219,7 @@ priv fn MockExcelHost.insert_sheet_at(mut h: MockExcelHost, at: u64, move sheet:
             .ListObjects { sheet_idx } if sheet_idx >= at => s.kind = .ListObjects { sheet_idx: sheet_idx + 1 },
             .ListObject { sheet_idx, lo_id } if sheet_idx >= at => s.kind = .ListObject { sheet_idx: sheet_idx + 1, lo_id },
             .ListRows { sheet_idx, lo_id } if sheet_idx >= at => s.kind = .ListRows { sheet_idx: sheet_idx + 1, lo_id },
+            .ListRow { sheet_idx, lo_id, row_idx } if sheet_idx >= at => s.kind = .ListRow { sheet_idx: sheet_idx + 1, lo_id, row_idx },
             .ListColumns { sheet_idx, lo_id } if sheet_idx >= at => s.kind = .ListColumns { sheet_idx: sheet_idx + 1, lo_id },
             .ListColumn { sheet_idx, lo_id, col_idx } if sheet_idx >= at => s.kind = .ListColumn { sheet_idx: sheet_idx + 1, lo_id, col_idx },
             .RangeAreas { sheet_idx, r1, c1, r2, c2, area_id } if sheet_idx >= at => s.kind = .RangeAreas { sheet_idx: sheet_idx + 1, r1, c1, r2, c2, area_id },
@@ -2292,6 +2294,7 @@ priv fn MockExcelHost.move_sheet_at(mut h: MockExcelHost, src_idx: u64, before_a
             .ListObjects { sheet_idx } => s.kind = .ListObjects { sheet_idx: old_to_new[sheet_idx] },
             .ListObject { sheet_idx, lo_id } => s.kind = .ListObject { sheet_idx: old_to_new[sheet_idx], lo_id },
             .ListRows { sheet_idx, lo_id } => s.kind = .ListRows { sheet_idx: old_to_new[sheet_idx], lo_id },
+            .ListRow { sheet_idx, lo_id, row_idx } => s.kind = .ListRow { sheet_idx: old_to_new[sheet_idx], lo_id, row_idx },
             .ListColumns { sheet_idx, lo_id } => s.kind = .ListColumns { sheet_idx: old_to_new[sheet_idx], lo_id },
             .ListColumn { sheet_idx, lo_id, col_idx } => s.kind = .ListColumn { sheet_idx: old_to_new[sheet_idx], lo_id, col_idx },
             .RangeAreas { sheet_idx, r1, c1, r2, c2, area_id } => s.kind = .RangeAreas { sheet_idx: old_to_new[sheet_idx], r1, c1, r2, c2, area_id },
@@ -2557,6 +2560,23 @@ priv fn MockExcelHost.invoke_list_object(mut h: MockExcelHost, sheet_idx: u64, l
         }
         return .Ok(.Obj(h.alloc(.ListColumns { sheet_idx, lo_id })))
     }
+    if ascii_eq_ci(member, "Resize") && args.len == 1 {
+        let .Obj(rh) = args[0] else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Resize method of ListObject class failed"))
+        }
+        let ridx = h.slot_index(rh)?
+        let .Range { sheet_idx: rsh, r1: nr1, c1: nc1, r2: nr2, c2: nc2 } = h.slots[ridx].kind else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Resize method of ListObject class failed"))
+        }
+        if rsh != sheet_idx || nr1 != lo.r1 || nr2 < nr1 || nc2 < nc1 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Resize method of ListObject class failed"))
+        }
+        h.sheets[sheet_idx].list_objects[idx].r1 = nr1
+        h.sheets[sheet_idx].list_objects[idx].c1 = nc1
+        h.sheets[sheet_idx].list_objects[idx].r2 = nr2
+        h.sheets[sheet_idx].list_objects[idx].c2 = nc2
+        return .Ok(.Empty)
+    }
     if ascii_eq_ci(member, "Delete") {
         let kept: Vec<ExcelListObject> = []
         for i in 0..h.sheets[sheet_idx].list_objects.len() {
@@ -2577,13 +2597,74 @@ priv fn MockExcelHost.invoke_list_rows(mut h: MockExcelHost, sheet_idx: u64, lo_
     if ascii_eq_ci(member, "Count") {
         return .Ok(.Long(cnt))
     }
+    if ascii_eq_ci(member, "Add") {
+        let pos = if args.len >= 1 && !(args[0] is .Missing) { arg_i32(args[0])? } else { cnt + 1i32 }
+        if pos < 1i32 || pos > cnt + 1i32 {
+            return .Err(xl_vba_err(XL_ERR_SUBSCRIPT, "Subscript out of range"))
+        }
+        let target_row = br1 + pos - 1i32
+        // Shift existing table rows down from bottom up when inserting in the middle.
+        if pos <= cnt {
+            let r = lo.r2
+            while r >= target_row {
+                for c in lo.c1..lo.c2 + 1i32 {
+                    let prev_k = cell_key(r, c)
+                    if h.sheets[sheet_idx].cells.lookup(prev_k) is .Some(cell) {
+                        h.sheets[sheet_idx].cells.insert(cell_key(r + 1i32, c), move cell)
+                        let _ = h.sheets[sheet_idx].cells.remove(prev_k)
+                    } else {
+                        let _ = h.sheets[sheet_idx].cells.remove(cell_key(r + 1i32, c))
+                    }
+                }
+                r = r - 1i32
+            }
+        }
+        h.sheets[sheet_idx].list_objects[idx].r2 = lo.r2 + 1i32
+        return .Ok(.Obj(h.alloc(.ListRow { sheet_idx, lo_id, row_idx: pos })))
+    }
     if (member.is_empty() || ascii_eq_ci(member, "Item")) && args.len == 1 {
         let i = arg_i32(args[0])?
         if i < 1i32 || i > cnt {
             return .Err(xl_vba_err(XL_ERR_SUBSCRIPT, "Subscript out of range"))
         }
-        let rr = br1 + i - 1i32
+        return .Ok(.Obj(h.alloc(.ListRow { sheet_idx, lo_id, row_idx: i })))
+    }
+    .Err(.UnknownMember { name: member.clone() })
+}
+
+priv fn MockExcelHost.invoke_list_row(mut h: MockExcelHost, sheet_idx: u64, lo_id: u32, row_idx: i32, member: str, call_kind: engine.InvokeKind, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
+    let _ = call_kind
+    let _ = args
+    let idx = h.find_list_object_idx(sheet_idx, lo_id)?
+    let lo = h.sheets[sheet_idx].list_objects[idx]
+    let br1 = if lo.has_headers { lo.r1 + 1i32 } else { lo.r1 }
+    let cnt = if lo.r2 >= br1 { lo.r2 - br1 + 1i32 } else { 0i32 }
+    if row_idx < 1i32 || row_idx > cnt {
+        return .Err(xl_vba_err(XL_ERR_APP, "Application-defined or object-defined error"))
+    }
+    let rr = br1 + row_idx - 1i32
+    if ascii_eq_ci(member, "Index") {
+        return .Ok(.Long(row_idx))
+    }
+    if ascii_eq_ci(member, "Range") {
         return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: rr, c1: lo.c1, r2: rr, c2: lo.c2 })))
+    }
+    if ascii_eq_ci(member, "Delete") {
+        for r in rr..lo.r2 {
+            for c in lo.c1..lo.c2 + 1i32 {
+                let next_k = cell_key(r + 1i32, c)
+                if h.sheets[sheet_idx].cells.lookup(next_k) is .Some(cell) {
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                } else {
+                    let _ = h.sheets[sheet_idx].cells.remove(cell_key(r, c))
+                }
+            }
+        }
+        for c in lo.c1..lo.c2 + 1i32 {
+            let _ = h.sheets[sheet_idx].cells.remove(cell_key(lo.r2, c))
+        }
+        h.sheets[sheet_idx].list_objects[idx].r2 = lo.r2 - 1i32
+        return .Ok(.Empty)
     }
     .Err(.UnknownMember { name: member.clone() })
 }
@@ -3210,6 +3291,8 @@ priv fn MockExcelHost.invoke_worksheet(mut h: MockExcelHost, sheet_idx: u64, mem
                 .ListObject { sheet_idx: si, lo_id } if si > sheet_idx => s.kind = .ListObject { sheet_idx: si - 1, lo_id },
                 .ListRows { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
                 .ListRows { sheet_idx: si, lo_id } if si > sheet_idx => s.kind = .ListRows { sheet_idx: si - 1, lo_id },
+                .ListRow { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
+                .ListRow { sheet_idx: si, lo_id, row_idx } if si > sheet_idx => s.kind = .ListRow { sheet_idx: si - 1, lo_id, row_idx },
                 .ListColumns { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
                 .ListColumns { sheet_idx: si, lo_id } if si > sheet_idx => s.kind = .ListColumns { sheet_idx: si - 1, lo_id },
                 .ListColumn { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
@@ -3938,6 +4021,221 @@ priv fn MockExcelHost.replace_in_range(
         }
     }
     .Bool(true)
+}
+
+priv fn xl_erf(x: f64) -> f64 {
+    let neg = x < 0.0
+    let ax = std.f64.abs(x)
+    if ax >= 6.0 {
+        return if neg { -1.0 } else { 1.0 }
+    }
+    let val = if ax <= 2.2 {
+        // Convergent power series: erf(x) = (2/sqrt(pi)) * sum_{k>=0} (-1)^k * x^(2k+1) / (k! * (2k+1))
+        let term = ax
+        let sum = ax
+        let x2 = ax * ax
+        for k in 1..40 {
+            term = -term * x2 / k.to_f64()
+            let add = term / (2 * k + 1).to_f64()
+            sum = sum + add
+            if std.f64.abs(add) < 1e-16 * std.f64.abs(sum) { break }
+        }
+        sum * 1.1283791670955126
+    } else {
+        // Continued fraction for erfc(x) = (exp(-x^2)/(x*sqrt(pi))) * (1 / (1 + (1/2)/(x^2 + (2/2)/(1 + ...))))
+        let b = ax * ax + 0.5
+        let c = 1e30
+        let d = 1.0 / b
+        let h = d
+        for i in 1..40 {
+            let fi = i.to_f64()
+            let an = -fi * (fi - 0.5)
+            b = b + 2.0
+            d = an * d + b
+            if std.f64.abs(d) < 1e-30 { d = 1e-30 }
+            c = b + an / c
+            if std.f64.abs(c) < 1e-30 { c = 1e-30 }
+            d = 1.0 / d
+            let del = d * c
+            h = h * del
+            if std.f64.abs(del - 1.0) < 1e-15 { break }
+        }
+        let erfc_val = std.f64.exp(-ax * ax) * ax * 0.5641895835477563 * h
+        1.0 - erfc_val
+    }
+    if neg { -val } else { val }
+}
+
+priv fn xl_radix_to_dec(s: str, base: i64, max_chars: u64) -> Option<i64> {
+    if s.is_empty() || s.len() > max_chars { return .None }
+    let acc: i64 = 0
+    let first_digit: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: i64 = if b >= 0x30u8 && b <= 0x39u8 {
+            (b - 0x30u8).to_i64()
+        } else if b >= 0x41u8 && b <= 0x46u8 {
+            (b - 0x41u8).to_i64() + 10
+        } else if b >= 0x61u8 && b <= 0x66u8 {
+            (b - 0x61u8).to_i64() + 10
+        } else {
+            return .None
+        }
+        if d >= base { return .None }
+        if i == 0 { first_digit = d }
+        acc = acc * base + d
+    }
+    if s.len() == max_chars && first_digit >= (base / 2) {
+        let span: i64 = 1
+        for _ in 0..max_chars { span = span * base }
+        return .Some(acc - span)
+    }
+    .Some(acc)
+}
+
+priv fn xl_dec_to_radix(n: i64, base: i64, places: Option<u64>) -> Option<str> {
+    let half: i64 = 1
+    for _ in 0..9 { half = half * base }
+    half = half * (base / 2)
+    let lo = -half
+    let hi = half - 1
+    if n < lo || n > hi { return .None }
+    let digits = "0123456789ABCDEF"
+    if n < 0 {
+        let span = half * 2
+        let u = n + span
+        let rev: Vec<u8> = []
+        for _ in 0..10 {
+            let rem = (u % base).to_u64()
+            rev.push(digits.byte(rem))
+            u = u / base
+        }
+        let out = ""
+        let i = rev.len()
+        while i > 0 {
+            i = i - 1
+            let ch = rev[i]
+            if ch < 0x80u8 { out.push_byte(ch) }
+        }
+        return .Some(move out)
+    }
+    let rev: Vec<u8> = []
+    if n == 0 {
+        rev.push(0x30u8)
+    } else {
+        let u = n
+        while u > 0 {
+            let rem = (u % base).to_u64()
+            rev.push(digits.byte(rem))
+            u = u / base
+        }
+    }
+    if places is .Some(p) {
+        if p < rev.len() || p > 10 { return .None }
+        if p > rev.len() {
+            rev.resize_u8(p, 0x30u8)
+        }
+    }
+    let out = ""
+    let i = rev.len()
+    while i > 0 {
+        i = i - 1
+        let ch = rev[i]
+        if ch < 0x80u8 { out.push_byte(ch) }
+    }
+    .Some(move out)
+}
+
+priv fn MockExcelHost.collect_matrix_2d(h: MockExcelHost, arg: engine.HostValue) -> Result<Option<(u64, u64, Vec<engine.HostValue>)>, engine.HostError> {
+    match arg {
+        .Obj(handle) => {
+            let sidx = h.slot_index(handle)?
+            let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[sidx].kind else { return .Ok(.None) }
+            let nr = (r2 - r1 + 1i32).to_u64()
+            let nc = (c2 - c1 + 1i32).to_u64()
+            if nr > 16 || nc > 16 { return .Ok(.None) }
+            let vals: Vec<engine.HostValue> = []
+            for r in r1..r2 + 1i32 {
+                for c in c1..c2 + 1i32 {
+                    vals.push(h.cell_value(sheet_idx, r, c))
+                }
+            }
+            .Ok(.Some((nr, nc, move vals)))
+        },
+        .Array2D { rows, cols, items } => .Ok(.Some((rows.to_u64(), cols.to_u64(), items.clone()))),
+        _ => .Ok(.None),
+    }
+}
+
+priv fn xl_matrix_det(mut a: Vec<f64>, n: u64) -> f64 {
+    let sign: f64 = 1.0
+    for col in 0..n {
+        let pivot = col
+        let best = std.f64.abs(a[col * n + col])
+        for row in col + 1..n {
+            let v = std.f64.abs(a[row * n + col])
+            if v > best {
+                best = v
+                pivot = row
+            }
+        }
+        if best == 0.0 { return 0.0 }
+        if pivot != col {
+            for k in col..n {
+                let tmp = a[col * n + k]
+                a[col * n + k] = a[pivot * n + k]
+                a[pivot * n + k] = tmp
+            }
+            sign = -sign
+        }
+        let diag = a[col * n + col]
+        for row in col + 1..n {
+            let factor = a[row * n + col] / diag
+            for k in col + 1..n {
+                a[row * n + k] = a[row * n + k] - factor * a[col * n + k]
+            }
+        }
+    }
+    let det = sign
+    for i in 0..n { det = det * a[i * n + i] }
+    det
+}
+
+priv fn xl_feb_days(y: i64) -> i64 {
+    if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) { 29 } else { 28 }
+}
+
+priv fn xl_serial_to_ymd(serial: i64) -> (i64, i64, i64) {
+    // Civil date from Unix days (serial - 25569), exact for all dates >= 1900-03-01.
+    let z = (serial - 25569) + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let yr = y + (if m <= 2 { 1 } else { 0 })
+    (yr, m, d)
+}
+
+priv fn xl_ymd_to_serial(y: i64, m: i64, d: i64) -> i64 {
+    let yr = y - (if m <= 2 { 1 } else { 0 })
+    let era = (if yr >= 0 { yr } else { yr - 399 }) / 400
+    let yoe = yr - era * 400
+    let mp = m + (if m > 2 { -3 } else { 9 })
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468 + 25569
+}
+
+priv fn xl_iso_week_num(serial: i64) -> i64 {
+    let iso_dow = ((serial - 25569 + 3) % 7 + 7) % 7 + 1
+    let thu = serial + (4 - iso_dow)
+    let (y_thu, _, _) = xl_serial_to_ymd(thu)
+    let jan1 = xl_ymd_to_serial(y_thu, 1, 1)
+    (thu - jan1) / 7 + 1
 }
 
 priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: str, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
@@ -5824,6 +6122,334 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         let e2 = std.f64.exp(2.0 * y)
         return .Ok(.Double((e2 - 1.0) / (e2 + 1.0)))
     }
+    if ascii_eq_ci(member, "Standardize") && args.len == 3 {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Standardize property of the WorksheetFunction class")) }
+        let .Some(mu) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Standardize property of the WorksheetFunction class")) }
+        let .Some(sd) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Standardize property of the WorksheetFunction class")) }
+        if sd <= 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Standardize property of the WorksheetFunction class")) }
+        return .Ok(.Double((x - mu) / sd))
+    }
+    if ascii_eq_ci(member, "Norm_S_Dist") && args.len == 2 {
+        let .Some(z) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Norm_S_Dist property of the WorksheetFunction class")) }
+        let cum = arg_bool(h.unwrap_scalar_arg(args[1]))?
+        if cum {
+            return .Ok(.Double(0.5 * (1.0 + xl_erf(z / 1.4142135623730951))))
+        }
+        return .Ok(.Double(std.f64.exp(-0.5 * z * z) / 2.5066282746310002))
+    }
+    if ascii_eq_ci(member, "Norm_Dist") && args.len == 4 {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Norm_Dist property of the WorksheetFunction class")) }
+        let .Some(mu) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Norm_Dist property of the WorksheetFunction class")) }
+        let .Some(sd) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Norm_Dist property of the WorksheetFunction class")) }
+        let cum = arg_bool(h.unwrap_scalar_arg(args[3]))?
+        if sd <= 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Norm_Dist property of the WorksheetFunction class")) }
+        let z = (x - mu) / sd
+        if cum {
+            return .Ok(.Double(0.5 * (1.0 + xl_erf(z / 1.4142135623730951))))
+        }
+        return .Ok(.Double(std.f64.exp(-0.5 * z * z) / (sd * 2.5066282746310002)))
+    }
+    if ascii_eq_ci(member, "Erf") && (args.len == 1 || args.len == 2) {
+        let .Some(lo) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Erf property of the WorksheetFunction class")) }
+        if args.len == 2 && !(args[1] is .Missing) {
+            let .Some(hi) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Erf property of the WorksheetFunction class")) }
+            return .Ok(.Double(xl_erf(hi) - xl_erf(lo)))
+        }
+        return .Ok(.Double(xl_erf(lo)))
+    }
+    if ascii_eq_ci(member, "Erfc") && args.len == 1 {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Erfc property of the WorksheetFunction class")) }
+        return .Ok(.Double(1.0 - xl_erf(x)))
+    }
+    if ascii_eq_ci(member, "Delta") && (args.len == 1 || args.len == 2) {
+        let .Some(a) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Delta property of the WorksheetFunction class")) }
+        let b = if args.len == 2 && !(args[1] is .Missing) {
+            let .Some(v) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Delta property of the WorksheetFunction class")) }
+            v
+        } else { 0.0 }
+        return .Ok(.Double(if a == b { 1.0 } else { 0.0 }))
+    }
+    if ascii_eq_ci(member, "GeStep") && (args.len == 1 || args.len == 2) {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the GeStep property of the WorksheetFunction class")) }
+        let step = if args.len == 2 && !(args[1] is .Missing) {
+            let .Some(v) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the GeStep property of the WorksheetFunction class")) }
+            v
+        } else { 0.0 }
+        return .Ok(.Double(if x >= step { 1.0 } else { 0.0 }))
+    }
+    if ascii_eq_ci(member, "Bin2Dec") && args.len == 1 {
+        let s = cell_text_for_find(h.unwrap_scalar_arg(args[0])).trim()
+        let .Some(v) = xl_radix_to_dec(s, 2i64, 10) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Bin2Dec property of the WorksheetFunction class")) }
+        return .Ok(.Double(v.to_f64()))
+    }
+    if ascii_eq_ci(member, "Hex2Dec") && args.len == 1 {
+        let s = cell_text_for_find(h.unwrap_scalar_arg(args[0])).trim()
+        let .Some(v) = xl_radix_to_dec(s, 16i64, 10) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Hex2Dec property of the WorksheetFunction class")) }
+        return .Ok(.Double(v.to_f64()))
+    }
+    if ascii_eq_ci(member, "Oct2Dec") && args.len == 1 {
+        let s = cell_text_for_find(h.unwrap_scalar_arg(args[0])).trim()
+        let .Some(v) = xl_radix_to_dec(s, 8i64, 10) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Oct2Dec property of the WorksheetFunction class")) }
+        return .Ok(.Double(v.to_f64()))
+    }
+    if (ascii_eq_ci(member, "Dec2Bin") || ascii_eq_ci(member, "Dec2Hex") || ascii_eq_ci(member, "Dec2Oct")) && (args.len == 1 || args.len == 2) {
+        let .Some(nf) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Dec2* property of the WorksheetFunction class")) }
+        let places: Option<u64> = if args.len == 2 && !(args[1] is .Missing) {
+            let .Some(pf) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Dec2* property of the WorksheetFunction class")) }
+            let pi = std.f64.trunc(pf).to_i64()
+            if pi < 1 || pi > 10 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Dec2* property of the WorksheetFunction class")) }
+            .Some(pi.to_u64())
+        } else { .None }
+        let base: i64 = if ascii_eq_ci(member, "Dec2Bin") { 2 } else if ascii_eq_ci(member, "Dec2Hex") { 16 } else { 8 }
+        let .Some(out) = xl_dec_to_radix(std.f64.trunc(nf).to_i64(), base, places) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Dec2* property of the WorksheetFunction class"))
+        }
+        return .Ok(.Str(move out))
+    }
+    if ascii_eq_ci(member, "Odd") && args.len == 1 {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Odd property of the WorksheetFunction class")) }
+        if x == 0.0 { return .Ok(.Double(1.0)) }
+        let a = std.f64.ceil(std.f64.abs(x)).to_i64()
+        let odd_a = if (a % 2) == 0 { a + 1 } else { a }
+        return .Ok(.Double(if x < 0.0 { -odd_a.to_f64() } else { odd_a.to_f64() }))
+    }
+    if ascii_eq_ci(member, "Even") && args.len == 1 {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Even property of the WorksheetFunction class")) }
+        if x == 0.0 { return .Ok(.Double(0.0)) }
+        let a = std.f64.ceil(std.f64.abs(x)).to_i64()
+        let ev_a = if (a % 2) != 0 { a + 1 } else { a }
+        return .Ok(.Double(if x < 0.0 { -ev_a.to_f64() } else { ev_a.to_f64() }))
+    }
+    if ascii_eq_ci(member, "MDeterm") && args.len == 1 {
+        let .Some((nr, nc, cells)) = h.collect_matrix_2d(args[0])? else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MDeterm property of the WorksheetFunction class"))
+        }
+        if nr == 0 || nr != nc || nr > 16 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MDeterm property of the WorksheetFunction class"))
+        }
+        let mat: Vec<f64> = []
+        for cv in cells {
+            let .Some(v) = wsf_try_number(cv) else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MDeterm property of the WorksheetFunction class"))
+            }
+            mat.push(v)
+        }
+        return .Ok(.Double(xl_matrix_det(mut mat, nr)))
+    }
+    if (ascii_eq_ci(member, "Skew") || ascii_eq_ci(member, "Skew_P") || ascii_eq_ci(member, "Kurt")) && args.len >= 1 {
+        let xs: Vec<f64> = []
+        let ne: u64 = 0
+        let bad = false
+        for arg in args { h.collect_wsf_value(arg, false, mut xs, mut ne, mut bad)? }
+        let n = xs.len().to_f64()
+        let need: u64 = if ascii_eq_ci(member, "Kurt") { 4 } else if ascii_eq_ci(member, "Skew") { 3 } else { 1 }
+        if bad || xs.len() < need {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Skew/Kurt property of the WorksheetFunction class"))
+        }
+        let sum = 0.0
+        for v in xs { sum = sum + v }
+        let mu = sum / n
+        let m2 = 0.0; let m3 = 0.0; let m4 = 0.0
+        for v in xs {
+            let d = v - mu
+            let d2 = d * d
+            m2 = m2 + d2
+            m3 = m3 + d2 * d
+            m4 = m4 + d2 * d2
+        }
+        if m2 == 0.0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Skew/Kurt property of the WorksheetFunction class"))
+        }
+        if ascii_eq_ci(member, "Skew_P") {
+            let sd_p = std.f64.sqrt(m2 / n)
+            return .Ok(.Double((m3 / n) / (sd_p * sd_p * sd_p)))
+        }
+        let sd_s = std.f64.sqrt(m2 / (n - 1.0))
+        if ascii_eq_ci(member, "Skew") {
+            let z3 = m3 / (sd_s * sd_s * sd_s)
+            return .Ok(.Double((n / ((n - 1.0) * (n - 2.0))) * z3))
+        }
+        let z4 = m4 / (sd_s * sd_s * sd_s * sd_s)
+        let term1 = (n * (n + 1.0)) / ((n - 1.0) * (n - 2.0) * (n - 3.0)) * z4
+        let term2 = (3.0 * (n - 1.0) * (n - 1.0)) / ((n - 2.0) * (n - 3.0))
+        return .Ok(.Double(term1 - term2))
+    }
+    if (ascii_eq_ci(member, "Percentile_Exc") || ascii_eq_ci(member, "Quartile_Exc")) && args.len == 2 {
+        let xs: Vec<f64> = []
+        let ne: u64 = 0
+        let bad = false
+        h.collect_wsf_value(args[0], false, mut xs, mut ne, mut bad)?
+        let .Some(param) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Percentile_Exc/Quartile_Exc property of the WorksheetFunction class"))
+        }
+        let k = if ascii_eq_ci(member, "Quartile_Exc") {
+            let q = std.f64.trunc(param)
+            if q < 1.0 || q > 3.0 {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Quartile_Exc property of the WorksheetFunction class"))
+            }
+            q / 4.0
+        } else { param }
+        let n = xs.len()
+        if n == 0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Percentile_Exc property of the WorksheetFunction class"))
+        }
+        let rank = k * (n + 1).to_f64()
+        if rank < 1.0 || rank > n.to_f64() {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Percentile_Exc property of the WorksheetFunction class"))
+        }
+        sort_f64_asc(mut xs)
+        let lo = std.f64.floor(rank).to_u64() - 1
+        let frac = rank - std.f64.floor(rank)
+        let res = if lo + 1 < n { xs[lo] + frac * (xs[lo + 1] - xs[lo]) } else { xs[lo] }
+        return .Ok(.Double(res))
+    }
+    if (ascii_eq_ci(member, "PercentRank") || ascii_eq_ci(member, "PercentRank_Inc")) && (args.len == 2 || args.len == 3) {
+        let xs: Vec<f64> = []
+        let ne: u64 = 0
+        let bad = false
+        h.collect_wsf_value(args[0], false, mut xs, mut ne, mut bad)?
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the PercentRank_Inc property of the WorksheetFunction class"))
+        }
+        let sig = if args.len == 3 && !(args[2] is .Missing) {
+            let .Some(sf) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the PercentRank_Inc property of the WorksheetFunction class"))
+            }
+            std.f64.trunc(sf).to_i32()
+        } else { 3i32 }
+        if xs.is_empty() || sig < 1i32 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the PercentRank_Inc property of the WorksheetFunction class"))
+        }
+        sort_f64_asc(mut xs)
+        let n = xs.len()
+        if x < xs[0] || x > xs[n - 1] {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the PercentRank_Inc property of the WorksheetFunction class"))
+        }
+        let pr: f64 = 0.0
+        if n == 1 {
+            pr = 1.0
+        } else {
+            let found = for i in 0..n {
+                if xs[i] == x {
+                    pr = i.to_f64() / (n - 1).to_f64()
+                    break true
+                }
+            } else { false }
+            if !found {
+                for i in 0..n - 1 {
+                    if xs[i] < x && x < xs[i + 1] {
+                        let frac = (x - xs[i]) / (xs[i + 1] - xs[i])
+                        pr = (i.to_f64() + frac) / (n - 1).to_f64()
+                        break
+                    }
+                }
+            }
+        }
+        let p10 = std.f64.pow(10.0, sig.to_f64())
+        return .Ok(.Double(std.f64.trunc(pr * p10) / p10))
+    }
+    if ascii_eq_ci(member, "Npv") && args.len >= 2 {
+        let .Some(rate) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Npv property of the WorksheetFunction class"))
+        }
+        if rate == -1.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Npv property of the WorksheetFunction class")) }
+        let flows: Vec<f64> = []
+        let ne: u64 = 0
+        let bad = false
+        for i in 1..args.len { h.collect_wsf_value(args[i], false, mut flows, mut ne, mut bad)? }
+        if bad { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Npv property of the WorksheetFunction class")) }
+        let total = 0.0
+        let denom = 1.0 + rate
+        let factor = denom
+        for cf in flows {
+            total = total + cf / factor
+            factor = factor * denom
+        }
+        return .Ok(.Double(total))
+    }
+    if (ascii_eq_ci(member, "Pv") || ascii_eq_ci(member, "Fv") || ascii_eq_ci(member, "Pmt")) && args.len >= 3 && args.len <= 5 {
+        let .Some(rate) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get financial property of WorksheetFunction")) }
+        let .Some(nper) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get financial property of WorksheetFunction")) }
+        let .Some(a3) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get financial property of WorksheetFunction")) }
+        let a4 = if args.len >= 4 && !(args[3] is .Missing) {
+            let .Some(v) = wsf_try_number(h.unwrap_scalar_arg(args[3])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get financial property of WorksheetFunction")) }
+            v
+        } else { 0.0 }
+        let typ = if args.len >= 5 && !(args[4] is .Missing) {
+            let .Some(v) = wsf_try_number(h.unwrap_scalar_arg(args[4])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get financial property of WorksheetFunction")) }
+            if v != 0.0 { 1.0 } else { 0.0 }
+        } else { 0.0 }
+        if ascii_eq_ci(member, "Pv") {
+            if rate == 0.0 { return .Ok(.Double(-(a4 + a3 * nper))) }
+            let pw = std.f64.pow(1.0 + rate, nper)
+            return .Ok(.Double(-(a4 + a3 * (1.0 + rate * typ) * ((pw - 1.0) / rate)) / pw))
+        }
+        if ascii_eq_ci(member, "Fv") {
+            if rate == 0.0 { return .Ok(.Double(-(a4 + a3 * nper))) }
+            let pw = std.f64.pow(1.0 + rate, nper)
+            return .Ok(.Double(-(a4 * pw + a3 * (1.0 + rate * typ) * ((pw - 1.0) / rate))))
+        }
+        if nper == 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Pmt property of the WorksheetFunction class")) }
+        if rate == 0.0 { return .Ok(.Double(-(a3 + a4) / nper)) }
+        let pw = std.f64.pow(1.0 + rate, nper)
+        return .Ok(.Double(-(a3 * pw + a4) / ((1.0 + rate * typ) * ((pw - 1.0) / rate))))
+    }
+    if ascii_eq_ci(member, "Days") && args.len == 2 {
+        let .Some(e) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Days property of the WorksheetFunction class")) }
+        let .Some(s) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Days property of the WorksheetFunction class")) }
+        return .Ok(.Double((std.f64.floor(e) - std.f64.floor(s))))
+    }
+    if ascii_eq_ci(member, "Days360") && (args.len == 2 || args.len == 3) {
+        let .Some(s) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Days360 property of the WorksheetFunction class")) }
+        let .Some(e) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Days360 property of the WorksheetFunction class")) }
+        let euro = if args.len == 3 && !(args[2] is .Missing) { arg_bool(h.unwrap_scalar_arg(args[2]))? } else { false }
+        let (y1, m1, d1) = xl_serial_to_ymd(std.f64.floor(s).to_i64())
+        let (y2, m2, d2) = xl_serial_to_ymd(std.f64.floor(e).to_i64())
+        let dd1 = d1
+        let dd2 = d2
+        if euro {
+            if dd1 == 31 { dd1 = 30 }
+            if dd2 == 31 { dd2 = 30 }
+        } else {
+            let eom1 = (m1 == 2) && (dd1 == xl_feb_days(y1))
+            let eom2 = (m2 == 2) && (dd2 == xl_feb_days(y2))
+            if eom1 || dd1 == 31 { dd1 = 30 }
+            if (eom1 && eom2) || (dd2 == 31 && dd1 >= 30) { dd2 = 30 }
+        }
+        let res = (y2 - y1) * 360 + (m2 - m1) * 30 + (dd2 - dd1)
+        return .Ok(.Double(res.to_f64()))
+    }
+    if ascii_eq_ci(member, "IsoWeekNum") && args.len == 1 {
+        let .Some(d) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the IsoWeekNum property of the WorksheetFunction class")) }
+        return .Ok(.Double(xl_iso_week_num(std.f64.floor(d).to_i64()).to_f64()))
+    }
+    if ascii_eq_ci(member, "WeekNum") && (args.len == 1 || args.len == 2) {
+        let .Some(d) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the WeekNum property of the WorksheetFunction class")) }
+        let rt = if args.len == 2 && !(args[1] is .Missing) {
+            let .Some(v) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the WeekNum property of the WorksheetFunction class")) }
+            std.f64.trunc(v).to_i32()
+        } else { 1i32 }
+        let ser = std.f64.floor(d).to_i64()
+        if rt == 21i32 {
+            return .Ok(.Double(xl_iso_week_num(ser).to_f64()))
+        }
+        let (y, _, _) = xl_serial_to_ymd(ser)
+        let jan1 = xl_ymd_to_serial(y, 1, 1)
+        let start_dow: i64 = match rt {
+            1i32 | 17i32 => 0,
+            2i32 | 11i32 => 1,
+            12i32 => 2,
+            13i32 => 3,
+            14i32 => 4,
+            15i32 => 5,
+            16i32 => 6,
+            _ => return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the WeekNum property of the WorksheetFunction class")),
+        }
+        let jan1_sun = ((jan1 - 25569 + 4) % 7 + 7) % 7
+        let offset = ((jan1_sun - start_dow) % 7 + 7) % 7
+        let wk = (ser - jan1 + offset) / 7 + 1
+        return .Ok(.Double(wk.to_f64()))
+    }
     let nums: Vec<f64> = []
     let non_empty: u64 = 0
     let bad_scalar_str = false
@@ -6266,7 +6892,7 @@ priv fn MockExcelHost.invoke_range(
         h.sheets[sheet_idx].hyperlinks = move kept
         return .Ok(.Empty)
     }
-    if ascii_eq_ci(member, "ClearComments") {
+    if ascii_eq_ci(member, "ClearComments") || ascii_eq_ci(member, "ClearNotes") {
         let hit: Vec<u64> = []
         for k in h.sheets[sheet_idx].cells.keys_view() {
             let cr = (k >> 20).to_i32()
@@ -6282,6 +6908,30 @@ priv fn MockExcelHost.invoke_range(
             }
         }
         return .Ok(.Empty)
+    }
+    if ascii_eq_ci(member, "NoteText") {
+        if args.len >= 1 && !(args[0] is .Missing) {
+            let txt = cell_text_for_find(args[0])
+            let cell = h.get_cell_or_default(sheet_idx, r1, c1)
+            if txt.is_empty() {
+                cell.comment = .None
+            } else {
+                cell.comment = .Some(txt.clone())
+            }
+            h.sheets[sheet_idx].cells.insert(cell_key(r1, c1), move cell)
+            return .Ok(.Str(move txt))
+        }
+        let cell = h.get_cell_or_default(sheet_idx, r1, c1)
+        return .Ok(.Str(cell.comment ?? ""))
+    }
+    if ascii_eq_ci(member, "ListObject") {
+        for lo in h.sheets[sheet_idx].list_objects {
+            let overlaps = !(lo.r2 < r1 || lo.r1 > r2 || lo.c2 < c1 || lo.c1 > c2)
+            if overlaps {
+                return .Ok(.Obj(h.alloc(.ListObject { sheet_idx, lo_id: lo.id })))
+            }
+        }
+        return .Ok(.Nothing)
     }
     if ascii_eq_ci(member, "Comment") {
         let cell = h.get_cell_or_default(sheet_idx, r1, c1)
@@ -7252,6 +7902,22 @@ impl engine.Host for MockExcelHost {
                     || ascii_eq_ci(member, "Covariance_S") || ascii_eq_ci(member, "Forecast")
                     || ascii_eq_ci(member, "Forecast_Linear") || ascii_eq_ci(member, "Fisher")
                     || ascii_eq_ci(member, "FisherInv")
+                    || ascii_eq_ci(member, "Standardize") || ascii_eq_ci(member, "Norm_S_Dist")
+                    || ascii_eq_ci(member, "Norm_Dist") || ascii_eq_ci(member, "Erf")
+                    || ascii_eq_ci(member, "Erfc") || ascii_eq_ci(member, "Delta")
+                    || ascii_eq_ci(member, "GeStep") || ascii_eq_ci(member, "Bin2Dec")
+                    || ascii_eq_ci(member, "Hex2Dec") || ascii_eq_ci(member, "Oct2Dec")
+                    || ascii_eq_ci(member, "Dec2Bin") || ascii_eq_ci(member, "Dec2Hex")
+                    || ascii_eq_ci(member, "Dec2Oct") || ascii_eq_ci(member, "Odd")
+                    || ascii_eq_ci(member, "Even")
+                    || ascii_eq_ci(member, "MDeterm") || ascii_eq_ci(member, "Skew")
+                    || ascii_eq_ci(member, "Skew_P") || ascii_eq_ci(member, "Kurt")
+                    || ascii_eq_ci(member, "Percentile_Exc") || ascii_eq_ci(member, "Quartile_Exc")
+                    || ascii_eq_ci(member, "PercentRank") || ascii_eq_ci(member, "PercentRank_Inc")
+                    || ascii_eq_ci(member, "Npv") || ascii_eq_ci(member, "Pv")
+                    || ascii_eq_ci(member, "Fv") || ascii_eq_ci(member, "Pmt")
+                    || ascii_eq_ci(member, "Days") || ascii_eq_ci(member, "Days360")
+                    || ascii_eq_ci(member, "IsoWeekNum") || ascii_eq_ci(member, "WeekNum")
                 {
                     let res = h.invoke_worksheet_function(member, args)
                     if res is .Err(.VbaError { number, .. }) && number == XL_ERR_APP {
@@ -7844,6 +8510,7 @@ impl engine.Host for MockExcelHost {
             .ListObjects { sheet_idx } => h.invoke_list_objects(sheet_idx, member, call_kind, args),
             .ListObject { sheet_idx, lo_id } => h.invoke_list_object(sheet_idx, lo_id, member, call_kind, args),
             .ListRows { sheet_idx, lo_id } => h.invoke_list_rows(sheet_idx, lo_id, member, call_kind, args),
+            .ListRow { sheet_idx, lo_id, row_idx } => h.invoke_list_row(sheet_idx, lo_id, row_idx, member, call_kind, args),
             .ListColumns { sheet_idx, lo_id } => h.invoke_list_columns(sheet_idx, lo_id, member, call_kind, args),
             .ListColumn { sheet_idx, lo_id, col_idx } => h.invoke_list_column(sheet_idx, lo_id, col_idx, member, call_kind, args),
             .MultiRange { area_id } => {

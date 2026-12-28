@@ -450,3 +450,114 @@ Public Function WorksheetFunctionCovarianceForecastAndFisher() As String
     Note2 "f=" & CStr(wf.Round(wf.Fisher(0.5), 6)) & "," & CStr(wf.Round(wf.FisherInv(wf.Fisher(0.5)), 6))
     WorksheetFunctionCovarianceForecastAndFisher = Finish2()
 End Function
+
+Public Function ListObjectAddDeleteRowResizeAndRangeListObject() As String
+    ActiveSheet.Range("A1").Value = "Item": ActiveSheet.Range("B1").Value = "Qty"
+    ActiveSheet.Range("A2").Value = "Pen": ActiveSheet.Range("B2").Value = 10
+    ActiveSheet.Range("A3").Value = "Book": ActiveSheet.Range("B3").Value = 20
+    Dim lo As ListObject
+    Set lo = ActiveSheet.ListObjects.Add(1, ActiveSheet.Range("A1:B3"), , 1)
+    lo.Name = "InvTbl"
+    Dim lr As Object: Set lr = lo.ListRows.Add
+    lr.Range.Cells(1, 1).Value = "Bag"
+    lr.Range.Cells(1, 2).Value = 30
+    Note2 "add=" & CStr(lo.ListRows.Count) & "," & CStr(lr.Index) & "," & lr.Range.Address(False, False)
+    lo.ListRows(2).Delete
+    Note2 "del=" & CStr(lo.ListRows.Count) & "," & CStr(ActiveSheet.Range("A3").Value) & "," & CStr(ActiveSheet.Range("B3").Value)
+    lo.Resize ActiveSheet.Range("A1:B4")
+    Note2 "rsz=" & lo.Range.Address(False, False) & "|in=" & ActiveSheet.Range("B2").ListObject.Name & "|out=" & CStr(ActiveSheet.Range("D5").ListObject Is Nothing)
+    ListObjectAddDeleteRowResizeAndRangeListObject = Finish2()
+End Function
+
+Public Function RangeNoteTextAndClearNotes() As String
+    Dim r As Range: Set r = ActiveSheet.Range("A1")
+    r.NoteText "first note"
+    Note2 "n1=" & r.NoteText & "|c=" & r.Comment.Text
+    r.ClearNotes
+    Note2 "n2=[" & r.NoteText & "]|none=" & CStr(r.Comment Is Nothing)
+    RangeNoteTextAndClearNotes = Finish2()
+End Function
+
+Public Function WorksheetFunctionStandardizeAndNormDist() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "std=" & CStr(wf.Standardize(42, 40, 2))
+    Note2 "ns=" & CStr(wf.Round(wf.Norm_S_Dist(0, True), 6)) & "," & CStr(wf.Round(wf.Norm_S_Dist(1.96, True), 6)) & "," & CStr(wf.Round(wf.Norm_S_Dist(0, False), 6))
+    Note2 "nd=" & CStr(wf.Round(wf.Norm_Dist(42, 40, 2, True), 6)) & "," & CStr(wf.Round(wf.Norm_Dist(42, 40, 2, False), 6))
+    WorksheetFunctionStandardizeAndNormDist = Finish2()
+End Function
+
+Public Function WorksheetFunctionErfErfcDeltaAndGeStep() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "e=" & CStr(wf.Round(wf.Erf(0.5), 6)) & "," & CStr(wf.Round(wf.Erf(0.25, 0.75), 6)) & "," & CStr(wf.Round(wf.Erfc(1), 6))
+    Note2 "dg=" & CStr(wf.Delta(5, 5)) & "," & CStr(wf.Delta(5, 4)) & "," & CStr(wf.Delta(0)) & "," & CStr(wf.GeStep(5, 4)) & "," & CStr(wf.GeStep(3, 4)) & "," & CStr(wf.GeStep(0))
+    WorksheetFunctionErfErfcDeltaAndGeStep = Finish2()
+End Function
+
+Public Function WorksheetFunctionEngineeringRadixConversions() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "bin=" & CStr(wf.Bin2Dec("1101")) & "," & CStr(wf.Bin2Dec("1111111111")) & "," & wf.Dec2Bin(13, 6) & "," & wf.Dec2Bin(-1)
+    Note2 "hex=" & CStr(wf.Hex2Dec("FF")) & "," & CStr(wf.Hex2Dec("FFFFFFFFFE")) & "," & wf.Dec2Hex(255, 4) & "," & wf.Dec2Hex(-2)
+    Note2 "oct=" & CStr(wf.Oct2Dec("77")) & "," & wf.Dec2Oct(63, 4) & "," & wf.Dec2Oct(-1)
+    WorksheetFunctionEngineeringRadixConversions = Finish2()
+End Function
+
+Public Function WorksheetFunctionOddEvenAndMDeterm() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "oe=" & CStr(wf.Odd(1.5)) & "," & CStr(wf.Odd(-1.5)) & "," & CStr(wf.Odd(0)) & "," & CStr(wf.Even(1.5)) & "," & CStr(wf.Even(-1.5)) & "," & CStr(wf.Even(0))
+    ActiveSheet.Range("A1").Value = 1: ActiveSheet.Range("B1").Value = 2: ActiveSheet.Range("C1").Value = 3
+    ActiveSheet.Range("A2").Value = 0: ActiveSheet.Range("B2").Value = 4: ActiveSheet.Range("C2").Value = 5
+    ActiveSheet.Range("A3").Value = 1: ActiveSheet.Range("B3").Value = 0: ActiveSheet.Range("C3").Value = 6
+    Note2 "det=" & CStr(wf.Round(wf.MDeterm(ActiveSheet.Range("A1:B2")), 6)) & "," & CStr(wf.Round(wf.MDeterm(ActiveSheet.Range("A1:C3")), 6))
+    WorksheetFunctionOddEvenAndMDeterm = Finish2()
+End Function
+
+Public Function WorksheetFunctionSkewSkewPAndKurt() As String
+    ActiveSheet.Range("A1").Value = 3
+    ActiveSheet.Range("A2").Value = 4
+    ActiveSheet.Range("A3").Value = 5
+    ActiveSheet.Range("A4").Value = 2
+    ActiveSheet.Range("A5").Value = 3
+    ActiveSheet.Range("A6").Value = 4
+    ActiveSheet.Range("A7").Value = 5
+    ActiveSheet.Range("A8").Value = 6
+    ActiveSheet.Range("A9").Value = 4
+    ActiveSheet.Range("A10").Value = 7
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim rng As Range: Set rng = ActiveSheet.Range("A1:A10")
+    Note2 "sk=" & CStr(wf.Round(wf.Skew(rng), 6)) & "," & CStr(wf.Round(wf.Skew_P(rng), 6)) & "," & CStr(wf.Round(wf.Kurt(rng), 6))
+    WorksheetFunctionSkewSkewPAndKurt = Finish2()
+End Function
+
+Public Function WorksheetFunctionPercentileQuartileExcAndPercentRank() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("A2").Value = 20
+    ActiveSheet.Range("A3").Value = 30
+    ActiveSheet.Range("A4").Value = 40
+    ActiveSheet.Range("A5").Value = 50
+    ActiveSheet.Range("A6").Value = 60
+    ActiveSheet.Range("A7").Value = 70
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim rng As Range: Set rng = ActiveSheet.Range("A1:A7")
+    Note2 "pe=" & CStr(wf.Percentile_Exc(rng, 0.25)) & "," & CStr(wf.Percentile_Exc(rng, 0.5)) & "," & CStr(wf.Quartile_Exc(rng, 3))
+    Note2 "pr=" & CStr(wf.PercentRank_Inc(rng, 40)) & "," & CStr(wf.PercentRank_Inc(rng, 25, 4))
+    WorksheetFunctionPercentileQuartileExcAndPercentRank = Finish2()
+End Function
+
+Public Function WorksheetFunctionFinancialNpvPvFvAndPmt() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    ActiveSheet.Range("A1").Value = 3000
+    ActiveSheet.Range("A2").Value = 4200
+    ActiveSheet.Range("A3").Value = 6800
+    Note2 "npv=" & CStr(wf.Round(wf.Npv(0.1, ActiveSheet.Range("A1:A3")), 4))
+    Note2 "pfp=" & CStr(wf.Round(wf.Pv(0.05, 10, -100), 4)) & "," & CStr(wf.Round(wf.Fv(0.05, 10, -100, -1000, 1), 4)) & "," & CStr(wf.Round(wf.Pmt(0.05, 10, 1000), 4))
+    WorksheetFunctionFinancialNpvPvFvAndPmt = Finish2()
+End Function
+
+Public Function WorksheetFunctionDaysDays360AndWeekNum() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim d1 As Date: d1 = DateSerial(2024, 1, 31)
+    Dim d2 As Date: d2 = DateSerial(2024, 3, 31)
+    Note2 "d=" & CStr(wf.Days(d2, d1)) & "," & CStr(wf.Days360(d1, d2, False)) & "," & CStr(wf.Days360(d1, d2, True))
+    Note2 "w=" & CStr(wf.IsoWeekNum(DateSerial(2024, 1, 1))) & "," & CStr(wf.IsoWeekNum(DateSerial(2023, 1, 1))) & "," & CStr(wf.WeekNum(DateSerial(2024, 1, 7), 1)) & "," & CStr(wf.WeekNum(DateSerial(2024, 1, 7), 2))
+    WorksheetFunctionDaysDays360AndWeekNum = Finish2()
+End Function
