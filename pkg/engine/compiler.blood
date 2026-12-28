@@ -1118,7 +1118,7 @@ fn Compiler.bind_name(mut c: Compiler, m: Module, name: str, want: Option<Value>
 /// Known Word/Excel document & worksheet host members allowed as bare calls inside a
 /// document module (preventing genuinely undefined procedure names like `Keuze 1` from
 /// silently becoming host calls).
-priv const DOC_HOST_MEMBERS: str = " activate application autofilter bookmarks builtindocumentproperties buttons calculate cells chartobjects charts checkboxes columns comments connections contentcontrols copy customdocumentproperties delete dropdowns exportasfixedformat fields hyperlinks listobjects move names oleobjects paragraphs parent pivottables printout protect querytables range rows saveas sections select shapes sheets styles tables unprotect usedrange variables windows workbooks worksheets "
+priv const DOC_HOST_MEMBERS: str = " activate application autofilter autofiltermode bookmarks builtindocumentproperties buttons calculate cells chartobjects charts checkboxes codename columns comments connections content contentcontrols copy customdocumentproperties delete dropdowns enablecalculation exportasfixedformat fields filtermode formfields fullname hyperlinks index inlineshapes listobjects move name names oleobjects outline pagesetup paragraphs parent path pivottables printout protect protection querytables range rows saveas saved scrollarea sections select shapes sheets sort styles tab tables unprotect usedrange variables visible windows workbooks worksheets "
 
 /// Standard MSForms UserForm host members allowed bare inside a UserForm module.
 priv const FORM_HOST_MEMBERS: str = " backcolor bordercolor borderstyle caption controls enabled forecolor height hide insideheight insidewidth left mousepointer picture repaint scrollheight scrollwidth show specialeffect startupposition tag top visible width zoom "
@@ -1917,8 +1917,8 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
         .For { var_name, from, to, step, body, end_line } => {
             c.bind_for(m, var_name, from, to, step, body.view_of(), end_line, span)
         },
-        .ForEach { var_name, source, body, end_line } => {
-            c.bind_for_each(m, var_name, source, body.view_of(), end_line, span)
+        .ForEach { var_name, indices, source, body, end_line } => {
+            c.bind_for_each(m, var_name, indices.view_of(), source, body.view_of(), end_line, span)
         },
         .RaiseEvent { name, args } => c.bind_raise_event(m, name, args.view_of(), span),
         .Do { head, tail, body, end_line } => c.bind_do(m, head, tail, body.view_of(), end_line),
@@ -3068,17 +3068,27 @@ fn Compiler.close_loop(mut c: Compiler) {
     c.mark_stmt()
 }
 
-/// Type and place of a `For Each` variable: a Variant, or an object for a collection.
-fn Compiler.bind_each_variable(mut c: Compiler, name: str, in_array: bool, span: Span) -> Option<Variable> {
-    for scope in c.loops {
-        if ascii_eq_ignore_case(scope.var_name, name) {
-            c.invalid("VB2112", "For variable '$name' is already in use by an outer loop", span)
-            return .None
+/// Type and place of a `For Each` variable (or array element): a Variant, or an object for a collection.
+priv fn Compiler.bind_each_variable(mut c: Compiler, name: str, has_indices: bool, in_array: bool, span: Span) -> Option<Variable> {
+    if !has_indices {
+        for scope in c.loops {
+            if ascii_eq_ignore_case(scope.var_name, name) {
+                c.invalid("VB2112", "For variable '$name' is already in use by an outer loop", span)
+                return .None
+            }
         }
     }
     let .Some(v) = c.find_or_declare(name) else {
         c.report_unknown(name, false, span)
         return .None
+    }
+    if has_indices {
+        if !v.is_array() || !(v.ty == .Variant || (v.ty == .Object && !in_array)) {
+            let wanted = if in_array { "a Variant array element" } else { "a Variant or object array element" }
+            c.invalid("VB2111", "For Each variable '$name' must be $wanted", span)
+            return .None
+        }
+        return .Some(v)
     }
     if v.is_array() || !(v.ty == .Variant || (v.ty == .Object && !in_array)) {
         let wanted = if in_array { "a Variant for an array" } else { "a Variant or an object" }
@@ -3117,9 +3127,9 @@ fn Compiler.start_each_value(mut c: Compiler, m: Module, source: u32, items: u16
 /// loop leaves it there, so an array stays locked until the procedure ends, as in Excel.
 /// The object of a variable is not kept alive, and the loop ends when it goes. Any other
 /// object is.
-fn Compiler.bind_for_each(mut c: Compiler, m: Module, var_name: str, source: u32, body: [u32], end_line: u32, span: Span) {
+fn Compiler.bind_for_each(mut c: Compiler, m: Module, var_name: str, indices: [u32], source: u32, body: [u32], end_line: u32, span: Span) {
     let array = c.named_array(m, source)
-    let variable = c.bind_each_variable(var_name, array.is_some(), span)
+    let variable = c.bind_each_variable(var_name, !indices.is_empty(), array.is_some(), span)
     c.use_fresh_registers()
     let items = c.temp(.Var)
     let held = c.temp(.Var)
@@ -3140,22 +3150,22 @@ fn Compiler.bind_for_each(mut c: Compiler, m: Module, var_name: str, source: u32
     } else {
         c.start_each_value(m, source, items, held)
     }
-    let exits: Vec<u32> = [c.emit_next_item(variable, items)]
+    let exits: Vec<u32> = [c.emit_next_item(m, var_name, indices, variable, items, span)]
     c.drop_vars()
     c.release_temps()
     let top = c.here()
-    c.loops.push(LoopScope { var_name: if var_name.is_empty() { "?" } else { var_name.clone() }, exits: [] })
+    c.loops.push(LoopScope { var_name: if var_name.is_empty() || !indices.is_empty() { "?" } else { var_name.clone() }, exits: [] })
     c.bind_block(m, body)
     c.line = end_line
     c.mark_stmt()
-    exits.push(c.emit_next_item(variable, items))
+    exits.push(c.emit_next_item(m, var_name, indices, variable, items, span))
     c.drop_vars()
     c.release_temps()
     c.emit(.Jump { target: top })
     // Behind the last item the variable is empty. `Exit For` keeps its value.
     c.patch_all(exits.view_of())
     if variable is .Some(v) {
-        c.clear_variable(v)
+        c.clear_each_target(m, var_name, indices, v, span)
     }
     c.drop_vars()
     c.release_temps()
@@ -3163,26 +3173,36 @@ fn Compiler.bind_for_each(mut c: Compiler, m: Module, var_name: str, source: u32
     c.emit(.DropVars { first: items, count: 2u16 })
 }
 
-/// Loads the next item into the loop variable. Gives the jump that is taken when there
+/// Loads the next item into the loop variable (or array element). Gives the jump that is taken when there
 /// is none.
-fn Compiler.emit_next_item(mut c: Compiler, variable: Option<Variable>, items: u16) -> u32 {
+fn Compiler.emit_next_item(mut c: Compiler, m: Module, var_name: str, indices: [u32], variable: Option<Variable>, items: u16, span: Span) -> u32 {
     let dst = c.temp(.Var)
     let wants_object = variable is .Some(Variable { ty: .Object, .. })
     let at = c.emit_at(.ForEachNext { dst, items, wants_object, target: 0u32 })
     let .Some(v) = variable else { return at }
     if v.class != NO_CLASS {
         // An object of another class leaves Nothing in the variable.
-        c.clear_variable(v)
+        c.clear_each_target(m, var_name, indices, v, span)
         c.emit(.CheckObject { src: dst, class: v.class })
     }
-    c.store_place(v, Value { ty: v.ty, reg: dst, class: v.class })
+    c.store_each_target(m, var_name, indices, v, dst, span)
     at
 }
 
-fn Compiler.clear_variable(mut c: Compiler, v: Variable) {
+priv fn Compiler.store_each_target(mut c: Compiler, m: Module, var_name: str, indices: [u32], v: Variable, src: u16, span: Span) {
+    if indices.is_empty() {
+        c.store_place(v, Value { ty: v.ty, reg: src, class: v.class })
+        return
+    }
+    let .Some(index) = c.bind_indices(m, v, var_name, indices, span) else { return }
+    let rank = indices.len.to_u8()
+    c.emit_on(v, .StoreElem { array: SOME_ARRAY, index, rank, src, ty: v.ty })
+}
+
+priv fn Compiler.clear_each_target(mut c: Compiler, m: Module, var_name: str, indices: [u32], v: Variable, span: Span) {
     let none = c.temp(.Var)
     c.emit(if v.ty == .Object { .ConstNothing { dst: none } } else { .ConstEmpty { dst: none } })
-    c.store_place(v, Value { ty: v.ty, reg: none, class: v.class })
+    c.store_each_target(m, var_name, indices, v, none, span)
 }
 
 /// `RaiseEvent` for an event of the current class.

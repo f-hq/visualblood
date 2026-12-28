@@ -242,6 +242,7 @@ EXPECTED_CASES = {
     "types.redim-declared-udt-and-enum",
     "errors.line-number-and-named-label",
     "types.bracketed-hidden-enum-const",
+    "arrays.for-each-array-element",
 }
 
 
