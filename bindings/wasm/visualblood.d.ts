@@ -55,6 +55,7 @@ export declare const TLV: Readonly<{
   VAL_MISSING: 0x0d;
   VAL_ARRAY_2D: 0x0e;
   VAL_ERROR: 0x0f;
+  VAL_SINGLE: 0x10;
   REPLY_OK: 0x00;
   REPLY_ERR: 0x01;
   REPLY_RAISE_EVENT: 0x02;
@@ -271,6 +272,7 @@ export type HostValue =
   | { kind: "long"; value: number }
   | { kind: "currency"; value: bigint | number }
   | { kind: "date"; value: number }
+  | { kind: "single"; value: number }
   | { kind: "double"; value: number }
   | { kind: "string"; value: string }
   | { kind: "object"; handle: HostHandle }

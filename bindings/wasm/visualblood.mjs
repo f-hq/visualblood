@@ -63,6 +63,7 @@ export const TLV = Object.freeze({
   VAL_MISSING: 0x0d,
   VAL_ARRAY_2D: 0x0e,
   VAL_ERROR: 0x0f,
+  VAL_SINGLE: 0x10,
   REPLY_OK: 0x00,
   REPLY_ERR: 0x01,
   REPLY_RAISE_EVENT: 0x02,
@@ -303,6 +304,12 @@ class TlvWriter {
     this.#len += 8;
   }
 
+  f32(v) {
+    this.#ensure(4);
+    this.#view.setFloat32(this.#len, Number(v), true);
+    this.#len += 4;
+  }
+
   f64(v) {
     this.#ensure(8);
     this.#view.setFloat64(this.#len, Number(v), true);
@@ -377,6 +384,10 @@ class TlvWriter {
       case "date":
         this.u8(TLV.VAL_DATE);
         this.f64(v.value);
+        break;
+      case "single":
+        this.u8(TLV.VAL_SINGLE);
+        this.f32(v.value);
         break;
       case "double":
         this.u8(TLV.VAL_DOUBLE);
@@ -503,6 +514,13 @@ class TlvReader {
     return v;
   }
 
+  f32() {
+    if (this.remaining < 4) throw new RangeError("TLV buffer truncated");
+    const v = this.#view.getFloat32(this.#at, true);
+    this.#at += 4;
+    return v;
+  }
+
   f64() {
     if (this.remaining < 8) throw new RangeError("TLV buffer truncated");
     const v = this.#view.getFloat64(this.#at, true);
@@ -611,6 +629,8 @@ class TlvReader {
       }
       case TLV.VAL_ERROR:
         return { kind: "error", code: this.i32() };
+      case TLV.VAL_SINGLE:
+        return { kind: "single", value: this.f32() };
       default:
         throw new RangeError(`unknown TLV HostValue tag ${tag}`);
     }

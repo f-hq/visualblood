@@ -86,6 +86,7 @@ typedef struct vb_session vb_session;
 #define VB_HOST_VAL_MISSING 13u /* Omitted optional Variant argument (`IsMissing`). */
 #define VB_HOST_VAL_ERROR 14u   /* VBA `CVErr(code)` in `int_val` (i32, != -2147352572). */
 #define VB_HOST_VAL_ARRAY2D 15u /* Row-major 2D matrix in `arr_data`/`arr_len` (`arr_rows * arr_cols`). */
+#define VB_HOST_VAL_SINGLE 16u  /* VBA `Single` (IEEE 754 float32 stored in `float_val`, VarType 4). */
 
 /* Error codes returned by host callbacks. Only VB_HOST_ERR_VBA reaches `On Error`. */
 #define VB_HOST_ERR_OK 0u

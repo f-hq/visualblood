@@ -189,6 +189,8 @@ pub enum HostValue {
     Currency(i64),
     /// VBA `Date` serial number.
     Date(f64),
+    /// VBA `Single` (32-bit IEEE-754 float, `VarType` 4).
+    Single(f32),
     /// VBA `Double`.
     Double(f64),
     /// UTF-8 `String`.

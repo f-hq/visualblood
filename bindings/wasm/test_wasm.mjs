@@ -2650,3 +2650,100 @@ test("Stage 2 WASM TLV: hitting instruction limit right after Close reply never 
     assert.equal(openFs.size, 0, `budget=${budget}: leaked FsHandles ${[...openFs]}`);
   }
 });
+
+test("audit 326ce53 regressions: HostValue.Single (VarType 4), Unicode Format$, 1E+307%, on-demand fast call, and FileCopy duplicate handle", () => {
+  // 1. HostValue.Single (tag 0x10) preserves VarType 4 (Single) in both directions.
+  const SID = 923n;
+  let receivedSingle = null;
+  const singleHost = {
+    sessionId: SID,
+    roots: ["Font"],
+    getRoot: (name) => name === "Font" ? { sessionId: SID, objectId: 1, generation: 1 } : { err: { kind: "unknown_root", name } },
+    invoke: (_r, member, kind, args) => {
+      if (member === "Size" && kind === INVOKE_KIND.PROPERTY_GET) {
+        return { ok: { kind: "single", value: 12.5 } };
+      }
+      if (member === "Size" && kind === INVOKE_KIND.PROPERTY_LET) {
+        receivedSingle = args[0];
+        return { ok: { kind: "empty" } };
+      }
+      return { err: { kind: "unknown_member", name: member } };
+    },
+  };
+  const singleSrc = [
+    "Sub Main()",
+    "  Dim v As Variant",
+    "  v = Font.Size",
+    '  Debug.Print VarType(v) & "|" & TypeName(v) & "|" & CStr(v)',
+    "  Dim s As Single: s = 14.25!",
+    "  Font.Size = s",
+    '  Debug.Print Format$(#2020-05-07#, "yyyy年mm月dd日") & "|" & Format$(1E+307, "0.0E+00%")',
+    "End Sub",
+  ].join("\n");
+  const openedSingle = vb.openProjectHosted([{ name: "Single.bas", kind: "standard", source: singleSrc }], singleHost, {
+    sessionId: SID,
+  });
+  assert.equal(openedSingle.status, STATUS.OK, openedSingle.diagnostics);
+  const rSingle = openedSingle.session.call("Main");
+  assert.equal(rSingle.status, STATUS.OK, rSingle.diagnostics);
+  assert.equal(rSingle.output, "4|Single|12.5\n2020年05月07日|1.0E+309%\n");
+  assert.deepEqual(receivedSingle, { kind: "single", value: 14.25 });
+  assert.equal(openedSingle.session.close(), true);
+
+  // 2. onDemandBodies: calling a broken Sub AFTER a healthy Sub must still report its compile error (not silently succeed).
+  const onDemandSrc = [
+    "Sub Good(): Debug.Print \"ok\": End Sub",
+    "Sub Broken(): If 1 Then: End Sub",
+    "Sub CallBoth(): Good: Broken: End Sub",
+  ].join("\n");
+  const openedOD = vb.openProjectHosted([{ name: "OD.bas", kind: "standard", source: onDemandSrc }], singleHost, {
+    sessionId: SID,
+    onDemandBodies: true,
+  });
+  assert.equal(openedOD.status, STATUS.OK, openedOD.diagnostics);
+  const rOD = openedOD.session.call("CallBoth");
+  assert.equal(rOD.status, STATUS.INVALID);
+  assert.equal(rOD.errorCode, "VB2001");
+  assert.equal(openedOD.session.close(), true);
+
+  // 3. FileCopy duplicate handle returned by faulty FS host -> VB4003 and at most one close per handle.
+  const openFs = new Set();
+  const dupHost = {
+    sessionId: SID,
+    roots: [],
+    getRoot: (n) => ({ err: { kind: "unknown_root", name: n } }),
+    invoke: (_r, m) => ({ err: { kind: "unknown_member", name: m } }),
+    filesystem: {
+      close(h) {
+        const k = `${h.id}:${h.generation}`;
+        assert.equal(openFs.has(k), true, `double close on duplicate handle ${k}`);
+        openFs.delete(k);
+      },
+      handle(req) {
+        if (req.op === "open") {
+          const h = { id: 1, generation: 1 };
+          openFs.add("1:1");
+          return { kind: "handle", handle: h };
+        }
+        if (req.op === "close") {
+          const k = `${req.handle.id}:${req.handle.generation}`;
+          assert.equal(openFs.has(k), true, `double close on duplicate handle ${k}`);
+          openFs.delete(k);
+          return { kind: "unit" };
+        }
+        return { kind: "unit" };
+      },
+    },
+  };
+  const copySrc = 'Sub Main()\n  FileCopy "C:\\a.txt", "C:\\b.txt"\nEnd Sub\n';
+  const openedCopy = vb.openProjectHosted([{ name: "DupCopy.bas", kind: "standard", source: copySrc }], dupHost, {
+    sessionId: SID,
+    capabilities: { filesystem: true },
+  });
+  assert.equal(openedCopy.status, STATUS.OK, openedCopy.diagnostics);
+  const rCopy = openedCopy.session.call("Main");
+  assert.equal(rCopy.status, STATUS.UNSUPPORTED);
+  assert.equal(rCopy.errorCode, "VB4003");
+  assert.equal(openedCopy.session.close(), true);
+  assert.equal(openFs.size, 0);
+});

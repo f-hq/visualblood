@@ -196,6 +196,7 @@ const HOST_VAL_ARRAY: u32 = 12;
 const HOST_VAL_MISSING: u32 = 13;
 const HOST_VAL_ERROR: u32 = 14;
 const HOST_VAL_ARRAY2D: u32 = 15;
+const HOST_VAL_SINGLE: u32 = 16;
 
 const MAX_HOST_ARRAY_DEPTH: usize = 16;
 const MAX_HOST_ARRAY_ELEMS: usize = 65_536;
@@ -285,6 +286,11 @@ fn decode_host_value(raw: &RawHostValue, depth: usize) -> Result<HostValue, Host
             .map(HostValue::Long)
             .map_err(|_| HostError::InvalidArgs("host Long out of range".to_owned())),
         HOST_VAL_DOUBLE => Ok(HostValue::Double(raw.float_val)),
+        HOST_VAL_SINGLE =>
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            Ok(HostValue::Single(raw.float_val as f32))
+        }
         HOST_VAL_BYTE => u8::try_from(raw.int_val)
             .map(HostValue::Byte)
             .map_err(|_| HostError::InvalidArgs("host Byte out of range".to_owned())),
@@ -448,6 +454,10 @@ fn encode_host_value(
         HostValue::Date(d) => {
             raw.kind = HOST_VAL_DATE;
             raw.float_val = d;
+        }
+        HostValue::Single(x) => {
+            raw.kind = HOST_VAL_SINGLE;
+            raw.float_val = f64::from(x);
         }
         HostValue::Double(x) => {
             raw.kind = HOST_VAL_DOUBLE;

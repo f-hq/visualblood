@@ -154,6 +154,7 @@ All multi-byte integers are little-endian. Any call may grow linear memory; call
 | `0x0D` | `Missing` | none |
 | `0x0E` | `Array2D` | `rows: u32 LE` \| `cols: u32 LE` \| `lower_row: i32 LE` \| `lower_col: i32 LE` \| `HostValue[rows * cols]` (row-major; `rows > 0`, `cols > 0`, `rows * cols <= 65536`, upper bounds fit VBA `Long`) |
 | `0x0F` | `Error` | `code: i32 LE` (VBA `CVErr` / Excel cell error value, e.g. `2042` for `#N/A`) |
+| `0x10` | `Single` | `f32 LE` (IEEE-754 32-bit float, VBA `VarType` 4, e.g. Word `Font.Size`) |
 
 ### `HostError` (`tag: u8` + payload)
 | Tag | Variant | Payload | Reaches `On Error`? |

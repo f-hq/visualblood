@@ -1531,6 +1531,20 @@ impl Host for MatrixHost {
             self.written_error = Some(args[0].clone());
             return Ok(HostValue::Empty);
         }
+        if receiver.object_id == 1
+            && member.eq_ignore_ascii_case("FontSize")
+            && kind == InvokeKind::PropertyGet
+        {
+            return Ok(HostValue::Single(12.5));
+        }
+        if receiver.object_id == 1
+            && member.eq_ignore_ascii_case("FontSize")
+            && kind == InvokeKind::PropertyLet
+            && args.len() == 1
+        {
+            assert_eq!(args[0], HostValue::Single(14.25));
+            return Ok(HostValue::Empty);
+        }
         Err(HostError::UnknownMember(member.to_owned()))
     }
 
@@ -1547,6 +1561,10 @@ Public Sub Main()\n\
   m = Sheet.Matrix\n\
   Debug.Print LBound(m, 1) & \":\" & UBound(m, 1) & \",\" & LBound(m, 2) & \":\" & UBound(m, 2)\n\
   Debug.Print m(2, -1) & \"|\" & IsError(m(2, 0)) & \"|\" & CStr(m(2, 0)) & \"|\" & m(3, -1)\n\
+  Dim fs As Variant: fs = Sheet.FontSize\n\
+  Debug.Print VarType(fs) & \"|\" & CStr(fs)\n\
+  Dim s As Single: s = 14.25!\n\
+  Sheet.FontSize = s\n\
   Dim out(1 To 2, 1 To 2) As Variant\n\
   out(1, 1) = 77: out(1, 2) = CVErr(2007): out(2, 1) = \"hi\": out(2, 2) = False\n\
   Sheet.Matrix = out\n\
@@ -1565,7 +1583,7 @@ End Sub\n";
             &mut host,
         )
         .unwrap();
-    assert_eq!(out.printed, "2:3,-1:0\n10|True|Error 2042|ok\n");
+    assert_eq!(out.printed, "2:3,-1:0\n10|True|Error 2042|ok\n4|12.5\n");
     assert_eq!(host.written_error, Some(HostValue::Error(2042)));
     assert_eq!(
         host.written_matrix,

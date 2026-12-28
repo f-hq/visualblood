@@ -163,3 +163,37 @@ test "close invalidates live child handles, rejects cross-session handles, and d
     assert engine.Host.invoke(mut h, r, "Text", .PropertyGet, []) is .Err(.StaleHandle)
     assert engine.Host.invoke(mut h, f, "Bold", .PropertyLet, [.Bool(true)]) is .Err(.StaleHandle)
 }
+
+test "MockExcelHost: full-sheet Count overflows cleanly, HasFormula/Find are sparse with After wrap, and WorksheetFunction handles arrays/strings/errors" {
+    let h = MockExcelHost.new(42u64)
+    let app = expect_handle(engine.Host.resolve_root(mut h, "Application"))
+    let ws = expect_handle(engine.Host.resolve_root(mut h, "ActiveSheet"))
+    let full = expect_obj(engine.Host.invoke(mut h, ws, "Cells", .PropertyGet, []))
+
+    // Full-sheet Count overflows 32-bit Long as catchable Error 6 (never traps); CountLarge returns exact Double.
+    assert engine.Host.invoke(mut h, full, "Count", .PropertyGet, []) is .Err(.VbaError { number: 6i32, .. })
+    assert engine.Host.invoke(mut h, full, "CountLarge", .PropertyGet, []) == .Ok(.Double(17_179_869_184.0))
+
+    // Full-sheet HasFormula is sparse O(occupied cells).
+    assert engine.Host.invoke(mut h, full, "HasFormula", .PropertyGet, []) == .Ok(.Bool(false))
+    let a1 = expect_obj(engine.Host.invoke(mut h, ws, "Range", .PropertyGet, [.Str("A1")]))
+    let a2 = expect_obj(engine.Host.invoke(mut h, ws, "Range", .PropertyGet, [.Str("A2")]))
+    let b1 = expect_obj(engine.Host.invoke(mut h, ws, "Range", .PropertyGet, [.Str("B1")]))
+    assert engine.Host.invoke(mut h, a1, "Formula", .PropertyLet, [.Str("=1+2")]) == .Ok(.Empty)
+    assert engine.Host.invoke(mut h, full, "HasFormula", .PropertyGet, []) == .Ok(.Null)
+
+    // Dense write cap prevents huge loops.
+    assert engine.Host.invoke(mut h, full, "Value", .PropertyLet, [.Long(1i32)]) is .Err(.VbaError { number: 7i32, .. })
+
+    // Find is sparse and wraps around after top-left A1 (so duplicate in A2 is found before A1).
+    assert engine.Host.invoke(mut h, a1, "Value", .PropertyLet, [.Str("hit")]) == .Ok(.Empty)
+    assert engine.Host.invoke(mut h, a2, "Value", .PropertyLet, [.Str("hit")]) == .Ok(.Empty)
+    let found = expect_obj(engine.Host.invoke(mut h, full, "Find", .Method, [.Str("hit")]))
+    assert engine.Host.invoke(mut h, found, "Address", .PropertyGet, []) == .Ok(.Str("$$A$$2"))
+
+    // WorksheetFunction supports Array, Array2D, direct scalar numeric strings, and Error propagation.
+    let wsf = expect_obj(engine.Host.invoke(mut h, app, "WorksheetFunction", .PropertyGet, []))
+    assert engine.Host.invoke(mut h, wsf, "Sum", .Method, [.Array([.Long(1i32), .Single(2.5f32)]), .Str("3.5")]) == .Ok(.Double(7.0))
+    assert engine.Host.invoke(mut h, b1, "Value", .PropertyLet, [.Error(2042i32)]) == .Ok(.Empty)
+    assert engine.Host.invoke(mut h, wsf, "Sum", .Method, [.Obj(b1)]) is .Err(.VbaError { number: 1004i32, .. })
+}
