@@ -129,3 +129,122 @@ Public Function RangeFontStrikethroughAndIndentLevel() As String
     Note2 "off=" & CStr(ActiveSheet.Range("A1").Font.Strikethrough) & "," & CStr(ActiveSheet.Range("A1").IndentLevel)
     RangeFontStrikethroughAndIndentLevel = Finish2()
 End Function
+
+Public Function RangeSpecialCellsVisibleWithHiddenRowsAndAutoFilter() As String
+    ActiveSheet.Range("A1").Value = "Grp": ActiveSheet.Range("B1").Value = "Val"
+    ActiveSheet.Range("A2").Value = "a": ActiveSheet.Range("B2").Value = 10
+    ActiveSheet.Range("A3").Value = "b": ActiveSheet.Range("B3").Value = 20
+    ActiveSheet.Range("A4").Value = "a": ActiveSheet.Range("B4").Value = 30
+    ActiveSheet.Range("A5").Value = "b": ActiveSheet.Range("B5").Value = 40
+    ActiveSheet.Rows(3).Hidden = True
+    Dim v1 As Range: Set v1 = ActiveSheet.Range("B2:B5").SpecialCells(12)
+    Note2 "m=" & CStr(v1.Areas.Count) & "|" & v1.Address(False, False) & "|" & CStr(v1.Count)
+    ActiveSheet.Rows(3).Hidden = False
+    ActiveSheet.Range("A1:B5").AutoFilter Field:=1, Criteria1:="a"
+    Dim v2 As Range: Set v2 = ActiveSheet.Range("B2:B5").SpecialCells(12)
+    Dim sum As Long, c As Range
+    For Each c In v2
+        sum = sum + c.Value
+    Next c
+    Note2 "af=" & CStr(v2.Areas.Count) & "|" & v2.Address(False, False) & "|sum=" & CStr(sum)
+    RangeSpecialCellsVisibleWithHiddenRowsAndAutoFilter = Finish2()
+End Function
+
+Public Function FormulaEvalIfMinMaxCountAverageAbsRound() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("A2").Value = 25
+    ActiveSheet.Range("A3").Value = 5
+    ActiveSheet.Range("A4").Value = 40
+    ActiveSheet.Range("B1").Formula = "=IF(A2>20, A2*2, A2+1)"
+    ActiveSheet.Range("B2").Formula = "=IF(A3>=10, 1, 9)"
+    ActiveSheet.Range("B3").Formula = "=MIN(A1:A4)+MAX(A1:A4)+COUNT(A1:A4)+AVERAGE(A1:A4)"
+    ActiveSheet.Range("B4").Formula = "=ABS(-7.5)+ROUND(3.456, 2)"
+    Note2 "if=" & CStr(ActiveSheet.Range("B1").Value) & "," & CStr(ActiveSheet.Range("B2").Value)
+    Note2 "agg=" & CStr(ActiveSheet.Range("B3").Value) & "|ar=" & CStr(ActiveSheet.Range("B4").Value)
+    FormulaEvalIfMinMaxCountAverageAbsRound = Finish2()
+End Function
+
+Public Function RangeFindLookInFormulasVsValues() As String
+    ActiveSheet.Range("A1").Value = 12
+    ActiveSheet.Range("A2").Formula = "=A1*3"
+    ActiveSheet.Range("A3").Value = 99
+    Dim f1 As Range: Set f1 = ActiveSheet.Range("A1:A3").Find(What:="A1*3", LookIn:=-4123, LookAt:=2)
+    Dim f2 As Range: Set f2 = ActiveSheet.Range("A1:A3").Find(What:="36", LookIn:=-4163, LookAt:=1)
+    Dim f3 As Range: Set f3 = ActiveSheet.Range("A1:A3").Find(What:="A1*3", LookIn:=-4163, LookAt:=2)
+    Note2 "f=" & f1.Address(False, False) & "|v=" & f2.Address(False, False) & "|miss=" & CStr(f3 Is Nothing)
+    RangeFindLookInFormulasVsValues = Finish2()
+End Function
+
+Public Function WorksheetFunctionLogSqrtPiSumSqAveDevDevSq() As String
+    ActiveSheet.Range("A1").Value = 2
+    ActiveSheet.Range("A2").Value = 4
+    ActiveSheet.Range("A3").Value = 6
+    ActiveSheet.Range("A4").Value = 8
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "l=" & CStr(wf.Round(wf.Ln(2.71828182845905), 6)) & "," & CStr(wf.Log10(1000)) & "," & CStr(wf.Log(8, 2)) & "," & CStr(wf.Round(wf.SqrtPi(4), 6))
+    Note2 "s=" & CStr(wf.SumSq(ActiveSheet.Range("A1:A4"))) & "," & CStr(wf.AveDev(ActiveSheet.Range("A1:A4"))) & "," & CStr(wf.DevSq(ActiveSheet.Range("A1:A4")))
+    WorksheetFunctionLogSqrtPiSumSqAveDevDevSq = Finish2()
+End Function
+
+Public Function WorksheetFunctionChooseAndIfError() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    ActiveSheet.Range("A1").Value = "k1"
+    ActiveSheet.Range("A2").Value = "k2"
+    Dim mHit As Variant: mHit = Application.Match("k2", ActiveSheet.Range("A1:A2"), 0)
+    Dim mMiss As Variant: mMiss = Application.Match("zzz", ActiveSheet.Range("A1:A2"), 0)
+    Note2 "ch=" & CStr(wf.Choose(2, "red", "green", "blue")) & "," & CStr(wf.Choose(3.9, 10, 20, 30))
+    Note2 "ie=" & CStr(wf.IfError(mHit, -1)) & "," & CStr(wf.IfError(mMiss, -1))
+    WorksheetFunctionChooseAndIfError = Finish2()
+End Function
+
+Public Function RangeFontAndInteriorColorIndex() As String
+    Dim r As Range: Set r = ActiveSheet.Range("A1")
+    Note2 "def=" & CStr(r.Font.ColorIndex) & "," & CStr(r.Interior.ColorIndex)
+    r.Font.ColorIndex = 3
+    r.Interior.ColorIndex = 6
+    Note2 "set=" & CStr(r.Font.ColorIndex) & ":" & CStr(r.Font.Color) & "|" & CStr(r.Interior.ColorIndex) & ":" & CStr(r.Interior.Color)
+    r.Interior.ColorIndex = -4142
+    r.Font.ColorIndex = -4105
+    Note2 "clr=" & CStr(r.Font.ColorIndex) & ":" & CStr(r.Font.Color) & "|" & CStr(r.Interior.ColorIndex) & ":" & CStr(r.Interior.Color)
+    RangeFontAndInteriorColorIndex = Finish2()
+End Function
+
+Public Function WorksheetNextAndPreviousNavigation() As String
+    Dim s1 As Worksheet: Set s1 = ActiveSheet
+    Dim s2 As Worksheet: Set s2 = Worksheets.Add(After:=s1): s2.Name = "Mid"
+    Dim s3 As Worksheet: Set s3 = Worksheets.Add(After:=s2): s3.Name = "Last"
+    Note2 "n=" & s1.Next.Name & "," & s2.Next.Name & "," & CStr(s3.Next Is Nothing)
+    Note2 "p=" & CStr(s1.Previous Is Nothing) & "," & s2.Previous.Name & "," & s3.Previous.Name
+    WorksheetNextAndPreviousNavigation = Finish2()
+End Function
+
+Public Function RangeAddressR1C1AbsoluteAndRelative() As String
+    Dim r As Range: Set r = ActiveSheet.Range("B2:D4")
+    Note2 "abs=" & r.Address(True, True, -4150)
+    Note2 "rel=" & r.Address(False, False, -4150, False, ActiveSheet.Range("A1"))
+    Note2 "row=" & ActiveSheet.Rows(3).Address(True, True, -4150)
+    Note2 "col=" & ActiveSheet.Columns(2).Address(True, True, -4150)
+    RangeAddressR1C1AbsoluteAndRelative = Finish2()
+End Function
+
+Public Function RangeLockedAndFormulaHiddenDefaultsAndMixed() As String
+    Dim r As Range: Set r = ActiveSheet.Range("A1:A2")
+    Note2 "def=" & CStr(r.Locked) & "," & CStr(r.FormulaHidden)
+    ActiveSheet.Range("A1").Locked = False
+    ActiveSheet.Range("A2").FormulaHidden = True
+    Note2 "mix=" & CStr(IsNull(r.Locked)) & "," & CStr(IsNull(r.FormulaHidden)) & "|" & CStr(ActiveSheet.Range("A1").Locked) & "," & CStr(ActiveSheet.Range("A2").FormulaHidden)
+    r.Locked = True
+    r.FormulaHidden = False
+    Note2 "rst=" & CStr(r.Locked) & "," & CStr(r.FormulaHidden)
+    RangeLockedAndFormulaHiddenDefaultsAndMixed = Finish2()
+End Function
+
+Public Function RangeColumnsAndRowsAutoFit() As String
+    ActiveSheet.Range("A1").Value = "A very long heading text for autofit check"
+    ActiveSheet.Columns("A").ColumnWidth = 2
+    ActiveSheet.Columns("A").AutoFit
+    ActiveSheet.Rows(1).RowHeight = 5
+    ActiveSheet.Rows(1).AutoFit
+    Note2 "w=" & CStr(ActiveSheet.Columns("A").ColumnWidth > 10) & "|h=" & CStr(ActiveSheet.Rows(1).RowHeight >= 14)
+    RangeColumnsAndRowsAutoFit = Finish2()
+End Function
