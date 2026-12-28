@@ -164,12 +164,15 @@ fn Compiler.bind_sig_args(
     }
     let .Some(regs) = c.bind_arg_regs(m, callee, sig.params.view_of()[0..fixed], fixed_slots.view_of()) else { return .None }
     let var_regs: Vec<u16> = []
+    let pa_wbs: Vec<(i32, u16, u16, u32)> = []
     if args.len > fixed {
         let tail = args[fixed..args.len]
         for i in 0..tail.len {
-            let .Some(v) = c.bind_expr(m, tail[i], .None) else { return .None }
-            let held = c.hold(v, m, tail[i + 1..tail.len])
-            var_regs.push(c.convert(c.read_late(m, tail[i], held, tail[i + 1..tail.len]), .Variant, .None).reg)
+            let .Some((val_reg, wb)) = c.bind_param_array_tail_arg(m, tail[i], tail[i + 1..tail.len]) else { return .None }
+            var_regs.push(val_reg)
+            if wb is .Some((dst_ref, class, fixed_len)) {
+                pa_wbs.push((i.to_i32(), dst_ref, class, fixed_len))
+            }
         }
     }
     let start = c.call_arg_regs.len().to_u32()
@@ -178,8 +181,66 @@ fn Compiler.bind_sig_args(
     }
     let arr_dst = c.temp(.Var)
     c.emit(.MakeArray { dst: arr_dst, arg_start: start, count: var_regs.len().to_u16() })
+    for (index, dst_ref, class, fixed_len) in pa_wbs {
+        c.udt_writebacks.push(.ParamElem { arr_reg: arr_dst, index, dst_ref, class, fixed_len })
+    }
     regs.push(c.ref_to(Value { ty: .Variant, reg: arr_dst }))
     .Some(move regs)
+}
+
+/// Evaluates one argument going into a `ParamArray`, also capturing its `ByRef` target
+/// when the argument is a direct writable variable or array element (not parenthesized).
+priv fn Compiler.bind_param_array_tail_arg(
+    mut c: Compiler,
+    m: Module,
+    id: u32,
+    later: [u32],
+) -> Option<(u16, Option<(u16, u16, u32)>)> {
+    let expr = m.exprs[id.to_u64()]
+    if !c.is_script && c.item_chain(m, id) is .Some(chain) && chain.v.is_array() && chain.v.ty != .Udt {
+        let .Some(r) = c.bind_item_ref(m, chain, expr.span) else { return .None }
+        let val_reg = c.temp(.Var)
+        c.emit(.LoadRef { dst: val_reg, src: r, ty: .Variant })
+        return .Some((val_reg, .Some((r, chain.v.class, chain.v.fixed_len))))
+    }
+    let .Some(v) = c.bind_expr(m, id, .None) else { return .None }
+    let held = c.hold(v, m, later)
+    let val_reg = c.convert(c.read_late(m, id, held, later), .Variant, .None).reg
+    if c.is_script {
+        return .Some((val_reg, .None))
+    }
+    let wb: Option<(u16, u16, u32)> = match expr.kind {
+        .Name { name } => {
+            let key = ascii_lower(name)
+            if !c.is_form_control(name) && c.named_const(key).is_none() && !ascii_eq_ignore_case(name, "err") {
+                match c.find_variable(name) {
+                    .Some(var) if !var.is_array() && var.ty != .Udt => .Some((c.ref_variable(var), var.class, var.fixed_len)),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        .Member { object, name, args, .. } if args.is_empty() => {
+            if c.owner_of(m, whole(object)) is .Module { module } {
+                match c.module_symbol(module, name) {
+                    .Some(Symbol { kind: .Var { var }, .. }) if !var.is_array() && var.ty != .Udt => {
+                        .Some((c.ref_variable(var), var.class, var.fixed_len))
+                    },
+                    _ => .None,
+                }
+            } else if m.exprs[object.to_u64()].kind is .Me && !c.is_form_control(name) {
+                match c.find_variable(name) {
+                    .Some(var) if !var.is_array() && var.ty != .Udt => .Some((c.ref_variable(var), var.class, var.fixed_len)),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+    .Some((val_reg, wb))
 }
 
 /// Evaluates arguments left to right into registers. `callee` has the defaults of the

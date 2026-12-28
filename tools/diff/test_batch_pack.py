@@ -272,6 +272,10 @@ EXPECTED_CASES = {
     "types.decimal-mixed-and-scale",
     "collection.before-after-and-foreach-mutate",
     "errors.stack-propagation-and-resume",
+    "calls.paramarray-and-optional",
+    "static.class-and-proc-static",
+    "events.withevents-byref-multi",
+    "classes.indexed-optional-property",
 }
 
 

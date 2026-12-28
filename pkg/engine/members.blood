@@ -556,22 +556,57 @@ fn Compiler.udt_chain_root(mut c: Compiler, m: Module, chain: UdtChain, span: Sp
     .Some(ArrayId { scope: .Reference, index: elem_ref })
 }
 
-/// Deferred copy-out writeback for a UDT array field passed `ByRef`.
+/// Deferred copy-out writeback after a call returns (UDT array fields and `ParamArray` ByRef elements).
 @derive(Copy)
-struct UdtWriteback {
-    root: ArrayId,
-    arg_start: u32,
-    depth: u8,
-    tmp: u16,
+enum CallWriteback {
+    UdtField {
+        root: ArrayId,
+        arg_start: u32,
+        depth: u8,
+        tmp: u16,
+    },
+    ParamElem {
+        arr_reg: u16,
+        index: i32,
+        dst_ref: u16,
+        class: u16,
+        fixed_len: u32,
+    },
 }
 
 fn Compiler.flush_udt_writebacks(mut c: Compiler, start: u64) {
-    while c.udt_writebacks.len() > start {
-        let idx = c.udt_writebacks.len() - 1
-        let wb = c.udt_writebacks[idx]
-        c.udt_writebacks.truncate(idx)
-        c.emit(.StoreUdtPath { root: wb.root, arg_start: wb.arg_start, depth: wb.depth, src: wb.tmp, ty: .Variant })
+    let total = c.udt_writebacks.len()
+    for i in start..total {
+        match c.udt_writebacks[i] {
+            .UdtField { root, arg_start, depth, tmp } => {
+                c.emit(.StoreUdtPath { root, arg_start, depth, src: tmp, ty: .Variant })
+            },
+            .ParamElem { arr_reg, index, dst_ref, class, fixed_len } => {
+                let idx_reg = c.temp(.Long)
+                c.emit(.ConstLong { dst: idx_reg, val: index })
+                let elem_reg = c.temp(.Var)
+                c.emit(.LoadElem {
+                    dst: elem_reg,
+                    array: ArrayId { scope: .Local, index: arr_reg },
+                    index: idx_reg,
+                    rank: 1u8,
+                    ty: .Variant,
+                })
+                if class != NO_CLASS {
+                    c.emit(.CheckObject { src: elem_reg, class })
+                }
+                if fixed_len > 0u32 {
+                    let s = c.convert(Value { ty: .Variant, reg: elem_reg }, .Str, .None)
+                    let fixed = c.temp(.Str)
+                    c.emit(.FixStr { dst: fixed, src: s.reg, len: fixed_len })
+                    c.emit(.StoreRef { dst: dst_ref, src: fixed, ty: .Str })
+                } else {
+                    c.emit(.StoreRef { dst: dst_ref, src: elem_reg, ty: .Variant })
+                }
+            },
+        }
     }
+    c.udt_writebacks.truncate(start)
 }
 
 fn Compiler.bind_udt_get(mut c: Compiler, m: Module, move chain: UdtChain, want: Option<Value>) -> Option<Value> {
