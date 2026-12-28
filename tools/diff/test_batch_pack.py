@@ -298,6 +298,11 @@ EXPECTED_CASES = {
     "errors.nested-on-error-and-exit-sub",
     "math.conversions-overflow-and-bankers",
     "classes.friend-default-and-with-nesting",
+    "controlflow.gosub-return-and-nested",
+    "strings.format-dates-and-time-tokens",
+    "bitwise.imp-eqv-xor-and-nulls",
+    "classes.property-set-let-and-nothing",
+    "types.currency-boundaries-and-scale",
 }
 
 
