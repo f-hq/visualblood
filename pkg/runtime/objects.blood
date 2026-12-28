@@ -71,7 +71,7 @@ fn Object.new(class: u16, kind: ObjectKind) -> Object {
         cursor: Enumerator { source: .Ended, next: 0 },
         handle: HostHandle { session_id: 0, object_id: 0u32, generation: 0u32 },
         has_host: false,
-        owns_handle: false,
+        owns_handle: kind == .Host,
     }
 }
 
@@ -299,7 +299,10 @@ fn Vm.free_object(mut vm: Vm, index: u64) {
         .Host => {
             let handle = vm.objects[index].handle
             let _ = vm.host_ids.remove(handle_key(handle))
-            vm.push_freed_handle(handle)
+            if vm.objects[index].owns_handle {
+                vm.push_freed_handle(handle)
+                vm.objects[index].owns_handle = false
+            }
         },
         .ErrObj => {},
         .Instance => {
@@ -482,7 +485,15 @@ fn Vm.exec_object(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Re
             let args = prog.args_of(vm.frames[vm.top].proc_id, arg_start, arg_count.to_u64())
             return vm.raise_event(prog, linked, event, cursor, args)
         },
-        .HostRoot { dst, name } => return vm.ask_host(.Root { name: prog.host_roots[name.to_u64()].clone() }, dst),
+        .HostRoot { dst, name } => {
+            let root_name = prog.host_roots[name.to_u64()]
+            if vm.empty_doc_objs.lookup(ascii_lower(root_name)) is .Some(obj_ref) {
+                if obj_ref.index.to_u64() < vm.objects.len() && vm.objects[obj_ref.index.to_u64()].is_alive {
+                    return vm.store_var(b.vars + dst.to_u64(), .Obj(obj_ref))
+                }
+            }
+            return vm.ask_host(.Root { name: root_name.clone() }, dst)
+        },
         .CreateObject { dst, prog_id, has_server, server } => {
             if has_server && !vm.strs[b.strs + server.to_u64()].is_empty() {
                 return .Err(vba_fault(VbaRuntimeErr.new(429i32, "ActiveX component can't create object")))

@@ -36,10 +36,14 @@ pub struct MemoryFileSystem {
     pub total_closed: u64,
 }
 
+priv fn MemoryFileSystem.node_bytes(node: MemNode) -> u64 {
+    node.data.len() + node.path.len()
+}
+
 priv fn MemoryFileSystem.put_node(mut fs: MemoryFileSystem, move key: str, move node: MemNode) {
-    let added = node.data.len()
+    let added = MemoryFileSystem.node_bytes(node)
     let prev = match fs.nodes.lookup(key) {
-        .Some(old) => old.data.len(),
+        .Some(old) => MemoryFileSystem.node_bytes(old),
         .None => {
             fs.keys.push(key.clone())
             0
@@ -51,7 +55,12 @@ priv fn MemoryFileSystem.put_node(mut fs: MemoryFileSystem, move key: str, move 
 
 priv fn MemoryFileSystem.del_node(mut fs: MemoryFileSystem, key: str) {
     if fs.nodes.lookup(key) is .Some(old) {
-        fs.total_bytes = fs.total_bytes - old.data.len()
+        let sz = MemoryFileSystem.node_bytes(old)
+        if fs.total_bytes >= sz {
+            fs.total_bytes = fs.total_bytes - sz
+        } else {
+            fs.total_bytes = 0
+        }
     }
     let _ = fs.nodes.remove(key)
     let next: Vec<str> = Vec.with_capacity(fs.keys.len())
@@ -61,6 +70,19 @@ priv fn MemoryFileSystem.del_node(mut fs: MemoryFileSystem, key: str) {
         }
     }
     fs.keys = move next
+}
+
+priv fn MemoryFileSystem.has_open_handle_under(fs: MemoryFileSystem, key: str, is_dir: bool) -> bool {
+    let prefix = "$key\\"
+    for h in fs.handles {
+        if !h.is_open {
+            continue
+        }
+        if h.key == key || (is_dir && h.key.starts_with(prefix)) {
+            return true
+        }
+    }
+    false
 }
 
 /// UTF-8-safe ASCII case folding + slash normalization (preserves multi-byte UTF-8 sequences verbatim).
@@ -261,8 +283,15 @@ impl engine.FileSystem for MemoryFileSystem {
             }
         }
         let existing = fs.nodes.lookup(key)
-        if existing.is_none() && fs.keys.len() >= fs.max_nodes {
-            return .Err(.IoError("virtual filesystem node quota exceeded"))
+        if existing.is_none() {
+            if fs.keys.len() >= fs.max_nodes {
+                return .Err(.IoError("virtual filesystem node quota exceeded"))
+            }
+            if mode != .Read && mode != .ReadWrite {
+                if norm.len() > fs.max_total_bytes || fs.total_bytes > fs.max_total_bytes - norm.len() {
+                    return .Err(.IoError("virtual filesystem byte quota exceeded"))
+                }
+            }
         }
         match mode {
             .Read => match existing {
@@ -447,6 +476,9 @@ impl engine.FileSystem for MemoryFileSystem {
             .Some(_) => {},
             .None => return .Err(.NotFound),
         }
+        if fs.has_open_handle_under(key, false) {
+            return .Err(.PermissionDenied)
+        }
         fs.del_node(key)
         .Ok(())
     }
@@ -460,35 +492,63 @@ impl engine.FileSystem for MemoryFileSystem {
             return .Err(.Denied("path blocked by policy"))
         }
         let .Some(node) = fs.nodes.lookup(old_key) else { return .Err(.NotFound) }
-        if fs.nodes.lookup(new_key).is_some() {
-            return .Err(.AlreadyExists)
+        if fs.has_open_handle_under(old_key, node.is_dir) {
+            return .Err(.PermissionDenied)
         }
-        if parent_of(new_norm) is .Some(par) {
-            match fs.nodes.lookup(fs_lower(par)) {
-                .Some(pnode) if pnode.is_dir => {},
-                _ => return .Err(.PathNotFound),
-            }
+        let is_case_only = old_key == new_key
+        if !is_case_only && fs.nodes.lookup(new_key).is_some() {
+            return .Err(.AlreadyExists)
         }
         if node.is_dir {
             let prefix = "$old_key\\"
-            let to_move: Vec<(str, str)> = []
+            if new_key.starts_with(prefix) {
+                return .Err(.PermissionDenied)
+            }
+        }
+        if !is_case_only {
+            if parent_of(new_norm) is .Some(par) {
+                match fs.nodes.lookup(fs_lower(par)) {
+                    .Some(pnode) if pnode.is_dir => {},
+                    _ => return .Err(.PathNotFound),
+                }
+            }
+        }
+        let extra_bytes: u64 = if new_norm.len() > old_norm.len() { new_norm.len() - old_norm.len() } else { 0 }
+        let to_move: Vec<(str, str)> = []
+        if node.is_dir {
+            let prefix = "$old_key\\"
             for k in fs.keys {
                 if k.starts_with(prefix) {
                     if fs.nodes.lookup(k) is .Some(child) {
                         let tail = child.path[old_norm.len()..child.path.len()].clone()
-                        to_move.push((k.clone(), "$new_norm$tail"))
+                        let target_path = "$new_norm$tail"
+                        if target_path.len() > child.path.len() {
+                            let d = target_path.len() - child.path.len()
+                            if d > fs.max_total_bytes || extra_bytes > fs.max_total_bytes - d {
+                                return .Err(.IoError("virtual filesystem byte quota exceeded"))
+                            }
+                            extra_bytes = extra_bytes + d
+                        }
+                        to_move.push((k.clone(), move target_path))
                     }
                 }
             }
-            for pair in to_move {
-                if fs.nodes.lookup(pair.0) is .Some(child) {
+        }
+        if extra_bytes > fs.max_total_bytes || fs.total_bytes > fs.max_total_bytes - extra_bytes {
+            return .Err(.IoError("virtual filesystem byte quota exceeded"))
+        }
+        for pair in to_move {
+            if fs.nodes.lookup(pair.0) is .Some(child) {
+                if !is_case_only {
                     fs.del_node(pair.0)
-                    let nk = fs_lower(pair.1)
-                    fs.put_node(move nk, MemNode { path: pair.1.clone(), ..child })
                 }
+                let nk = fs_lower(pair.1)
+                fs.put_node(move nk, MemNode { path: pair.1.clone(), ..child })
             }
         }
-        fs.del_node(old_key)
+        if !is_case_only {
+            fs.del_node(old_key)
+        }
         fs.put_node(move new_key, MemNode { path: move new_norm, ..node })
         .Ok(())
     }
@@ -504,6 +564,9 @@ impl engine.FileSystem for MemoryFileSystem {
         }
         if fs.keys.len() >= fs.max_nodes {
             return .Err(.IoError("virtual filesystem node quota exceeded"))
+        }
+        if norm.len() > fs.max_total_bytes || fs.total_bytes > fs.max_total_bytes - norm.len() {
+            return .Err(.IoError("virtual filesystem byte quota exceeded"))
         }
         if parent_of(norm) is .Some(par) {
             match fs.nodes.lookup(fs_lower(par)) {
@@ -525,6 +588,9 @@ impl engine.FileSystem for MemoryFileSystem {
             .Some(node) if node.is_dir => {},
             .Some(_) => return .Err(.PathNotFound),
             .None => return .Err(.PathNotFound),
+        }
+        if fs.has_open_handle_under(key, true) {
+            return .Err(.PermissionDenied)
         }
         for k in fs.keys {
             if k != key {

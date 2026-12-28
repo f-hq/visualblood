@@ -88,7 +88,8 @@ All multi-byte integers are little-endian. Any call may grow linear memory; call
         "output_bytes": 0,
         "string_bytes": 0,
         "call_frames": 0,
-        "max_host_requests": 10000
+        "max_host_requests": 10000,
+        "max_file_requests": 16384
       },
       "capabilities": {
         "filesystem": false
@@ -96,10 +97,10 @@ All multi-byte integers are little-endian. Any call may grow linear memory; call
     }
     ```
   - `capabilities.filesystem` defaults to `false`: unless explicitly enabled, every file statement stops with uncatchable `VB4001` and `0x04 FileRequest` is never emitted.
-  - Providing `doc_handles` upfront attaches `ThisDocument` / `ThisWorkbook` immediately so `vb_wasm_session_has_listener` works in O(1) with zero round-trips. If omitted, the first `begin_call` / `begin_event` lazily emits a `GetRoot("ThisDocument")` step first.
+  - Providing `doc_handles` upfront attaches `ThisDocument` / `ThisWorkbook` immediately so `vb_wasm_session_has_listener` works immediately with zero round-trips. If omitted, the first `begin_call` / `begin_event` lazily emits a `GetRoot("ThisDocument")` step first.
 - `vb_wasm_session_program_info(session: u64) -> u32` — writes `ProgramInfo` JSON to `out`.
 - `vb_wasm_session_attach_host(session: u64, root_ptr: u32, root_len: u32, session_id: u64, object_id: u32, generation: u32, owns: u32) -> u32`
-- `vb_wasm_session_has_listener(session: u64, session_id: u64, object_id: u32, generation: u32, event_ptr: u32, event_len: u32) -> u32` — returns `1` or `0` (pure O(1) query).
+- `vb_wasm_session_has_listener(session: u64, session_id: u64, object_id: u32, generation: u32, event_ptr: u32, event_len: u32) -> u32` — returns `1` or `0` (pure synchronous query, valid both when idle and while paused mid-run; scans live VM objects).
 - `vb_wasm_session_begin_call(session: u64, entry_ptr: u32, entry_len: u32, args_ptr: u32, args_len: u32) -> u32` — `args` uses the packed length-prefixed UTF-8 format (`u32 len | bytes`). Returns `100` (`STEP_NEED_HOST`) or final `STATUS_*`.
 - `vb_wasm_session_begin_event(session: u64, session_id: u64, object_id: u32, generation: u32, event_ptr: u32, event_len: u32, args_tlv_ptr: u32, args_tlv_len: u32) -> u32` — `args_tlv` is `EventArgsInput` TLV v1 (empty / `len = 0` for no args). Returns `100` (`STEP_NEED_HOST`) or final `STATUS_*`.
 - `vb_wasm_session_step(session: u64, reply_tlv_ptr: u32, reply_tlv_len: u32) -> u32` — supplies `HostReply` TLV v1 for the paused request. Returns `100` (`STEP_NEED_HOST`) or final `STATUS_*`.
@@ -211,7 +212,8 @@ All messages begin with `version: u8 = 1` | `kind: u8`:
 ## Mid-run `RaiseEvent` / `EventDone` semantics
 
 - **Unhandled VBA errors in a handler:** Event handler frames set `stops_errors = true` (matching Microsoft Excel/Word). If a handler catches its own error (`On Error`), execution completes normally and the host receives `0x05 EventDone`. If an error goes unhandled inside a mid-run handler, it does **not** produce `0x05 EventDone` and does **not** unwind into the outer macro's `On Error` handler; instead the active run aborts cleanly, closes all paused event cells, and returns **`0x10 Finished`** with `status = 4` (`STATUS_VBA_ERROR`), `ended = 0` (the session stays usable for later calls), exact `vba_error_number` / `error_code` / `error_line`, and all live call handles in `FreedList`.
-- **Shared limits and nesting depth:** A mid-run `RaiseEvent` handler runs on top of the paused macro and shares the outer run's active `instructions`, `output_bytes`, `string_bytes`, `max_host_requests`, and `call_frames` budgets (unlike top-level idle `vb_wasm_session_begin_event`, which resets per-invocation `instructions`, `output_bytes`, and `max_host_requests`). Maximum `RaiseEvent` nesting depth is bounded by `limits.call_frames` (default `256`, minus currently active VBA frames — each nested `RaiseEvent` pushes at least one handler frame and stops with `VB5001` if exceeded).
+- **Shared limits and nesting depth:** A mid-run `RaiseEvent` handler runs on top of the paused macro and shares the outer run's active `instructions`, `output_bytes`, `string_bytes`, `max_host_requests`, `max_file_requests`, and `call_frames` budgets (unlike top-level idle `vb_wasm_session_begin_event`, which resets per-invocation `instructions`, `output_bytes`, `max_host_requests`, and `max_file_requests`). Maximum `RaiseEvent` nesting depth is bounded by `limits.call_frames` (default `256`, minus currently active VBA frames — each nested `RaiseEvent` pushes at least one handler frame and stops with `VB5001` if exceeded).
+- **Malformed/rejected inbound handle rollback:** When an inbound TLV frame fails validation or is rejected (such as `RaiseEvent` during `GetRoot`, or a mismatched `FileReply`), only handles that are NOT already live in the session are placed in `freed`; live handles stay owned by the VM until the session terminates or releases them once.
 - **Refused `RaiseEvent` handle release:** If `RaiseEvent` is refused (invalid state such as paused on `FileRequest` or `AttachDocs`, malformed TLV, foreign `session_id`, missing required handler parameters `Err 449`, or a resource limit `VB5001`/`VB5003`), every same-session `Obj` handle carried in `RaiseEvent.args` is rolled back and included (deduplicated) in `Finished.freed` so the host's `HashSet<HostHandle>` leaks zero handles. When `RaiseEvent` has zero matching listeners, `0x05 EventDone` is returned immediately with `handlers_run = 0` and the original `args` echoed back (the VM never takes ownership of any handles in `args`).
 
 ## Handle lifecycle invariant

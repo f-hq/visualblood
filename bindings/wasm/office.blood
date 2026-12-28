@@ -384,6 +384,14 @@ priv fn JsonCursor.skip_value(mut c: JsonCursor, data: [u8], depth: u32) -> Resu
     }
 }
 
+priv fn JsonCursor.read_u32(mut c: JsonCursor, data: [u8], label: str) -> Result<u32, str> {
+    let v = c.read_u64(data)?
+    if v > 0xFFFF_FFFFu64 {
+        return .Err("$label exceeds 32-bit unsigned integer range")
+    }
+    .Ok(v.to_u32())
+}
+
 priv fn JsonCursor.read_handle_obj(mut c: JsonCursor, data: [u8], default_sid: u64) -> Result<engine.HostHandle, str> {
     c.expect(data, 0x7Bu8)?
     let sid = default_sid
@@ -398,8 +406,8 @@ priv fn JsonCursor.read_handle_obj(mut c: JsonCursor, data: [u8], default_sid: u
         c.expect(data, 0x3Au8)?
         match key {
             "session_id" => sid = c.read_u64(data)?,
-            "object_id" => oid = c.read_u64(data)?.to_u32(),
-            "generation" => gen = c.read_u64(data)?.to_u32(),
+            "object_id" => oid = c.read_u32(data, "object_id")?,
+            "generation" => gen = c.read_u32(data, "generation")?,
             _ => c.skip_value(data, 2u32)?,
         }
         match c.peek(data) {
@@ -420,6 +428,7 @@ priv fn JsonCursor.read_limits_obj(mut c: JsonCursor, data: [u8]) -> Result<engi
     let string_bytes = d.max_storage_bytes
     let call_frames = d.max_call_frames
     let max_host_requests = d.max_host_requests
+    let max_file_requests = d.max_file_requests
     if c.peek(data) == .Some(0x7Du8) {
         c.at = c.at + 1
         return .Ok(d)
@@ -433,8 +442,14 @@ priv fn JsonCursor.read_limits_obj(mut c: JsonCursor, data: [u8]) -> Result<engi
             "instructions" => if v > 0 { instructions = v },
             "output_bytes" => if v > 0 { output_bytes = v },
             "string_bytes" => if v > 0 { string_bytes = v },
-            "call_frames" => if v > 0 { call_frames = v.to_u32() },
+            "call_frames" => if v > 0 {
+                if v > 0xFFFF_FFFFu64 {
+                    return .Err("call_frames exceeds 32-bit unsigned integer range")
+                }
+                call_frames = v.to_u32()
+            },
             "max_host_requests" => if v > 0 { max_host_requests = v },
+            "max_file_requests" => if v > 0 { max_file_requests = v },
             _ => {},
         }
         match c.peek(data) {
@@ -450,6 +465,7 @@ priv fn JsonCursor.read_limits_obj(mut c: JsonCursor, data: [u8]) -> Result<engi
         max_storage_bytes: string_bytes,
         max_call_frames: call_frames,
         max_host_requests,
+        max_file_requests,
         ..d
     })
 }

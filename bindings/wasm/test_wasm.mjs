@@ -2129,3 +2129,149 @@ test("Stage 2 WASM TLV: interleaved FileRequest inside mid-run RaiseEvent + nest
   assert.equal(openHandles.size, 0, "outer #1 and inner #2 FsHandles drained on nested VB4001");
   assert.equal(live.size, 0, "all COM HostHandles drained on nested VB4001");
 });
+
+test("audit d965dfe regressions: explicit filesystem consent, BOM, u32/error bounds, hasListener paused, releaseAll isolation, and protocol guards", () => {
+  // 1. Providing host.filesystem WITHOUT explicit options.capabilities.filesystem === true stays deny-only VB4001.
+  const openSrc = `
+Sub Main()
+  Open "C:\\a.txt" For Output As #1
+End Sub
+`;
+  let fsCalled = false;
+  const hostWithFs = {
+    sessionId: 901n,
+    roots: [],
+    getRoot() { return { err: { kind: "denied", message: "no" } }; },
+    invoke() { return { err: { kind: "denied", message: "no" } }; },
+    filesystem: {
+      handle() { fsCalled = true; return { kind: "err", error: "denied", message: "no" }; },
+      close() {},
+    },
+  };
+  const deniedOpen = vb.openProjectHosted([{ name: "M.bas", kind: "standard", source: openSrc }], hostWithFs, { sessionId: 901n });
+  assert.equal(deniedOpen.status, STATUS.OK, deniedOpen.diagnostics);
+  const deniedRun = deniedOpen.session.call("Main");
+  assert.equal(deniedRun.status, STATUS.LIMIT);
+  assert.equal(deniedRun.errorCode, "VB4001");
+  assert.equal(fsCalled, false, "filesystem callback must never be invoked without explicit capabilities.filesystem === true");
+  assert.equal(deniedOpen.session.close(), true);
+
+  // 2. Non-boolean capabilities.filesystem (e.g. "false") throws TypeError instead of coercing truthy.
+  assert.throws(
+    () => vb.openProjectHosted([{ name: "M.bas", kind: "standard", source: openSrc }], hostWithFs, { sessionId: 901n, capabilities: { filesystem: "false" } }),
+    TypeError,
+  );
+
+  // 3. Out-of-range u32 handle fields and reserved CVErr(-2147352572) throw RangeError.
+  assert.throws(
+    () => encodeHostReply({ ok: { kind: "object", handle: { sessionId: 1n, objectId: 0x1_0000_0000, generation: 1 } } }),
+    RangeError,
+  );
+  assert.throws(
+    () => encodeHostReply({ ok: { kind: "error", code: -2147352572 } }),
+    RangeError,
+  );
+
+  // 4. Leading UTF-8 BOM (\uFEFF) is preserved verbatim across TLV strings.
+  const bomSrc = `
+Sub Main()
+  Dim s As String
+  s = Root.Echo(ChrW(&HFEFF) & "abc")
+  Debug.Print Len(s); "|"; AscW(Left$(s, 1))
+End Sub
+`;
+  const bomHost = {
+    sessionId: 902n,
+    roots: ["Root"],
+    getRoot() { return { sessionId: 902n, objectId: 1, generation: 1 }; },
+    invoke(_recv, _mem, _kind, args) {
+      assert.equal(args[0].kind, "string");
+      assert.equal(args[0].value, "\uFEFFabc");
+      return { ok: { kind: "string", value: args[0].value } };
+    },
+  };
+  const bomOpened = vb.openProjectHosted([{ name: "M.bas", kind: "standard", source: bomSrc }], bomHost, { sessionId: 902n });
+  assert.equal(bomOpened.status, STATUS.OK, bomOpened.diagnostics);
+  const bomRes = bomOpened.session.call("Main");
+  assert.equal(bomRes.status, STATUS.OK, bomRes.diagnostics);
+  assert.equal(bomRes.output.trim(), "4|-257");
+  assert.equal(bomOpened.session.close(), true);
+
+  // 5. hasListener returns true while paused mid-run, AND raising without onEventDone reports an error cleanly.
+  const docSrc = `
+Sub Document_Open()
+  Debug.Print "doc-open"
+End Sub
+`;
+  const mainSrc = `
+Sub Main()
+  Dim x
+  x = ThisDocument.Trigger()
+End Sub
+`;
+  const docH = { sessionId: 903n, objectId: 1, generation: 1 };
+  let pausedHasListener = false;
+  let sessionRef = null;
+  const pausedHost = {
+    sessionId: 903n,
+    roots: ["ThisDocument"],
+    getRoot() { return docH; },
+    invoke() {
+      pausedHasListener = sessionRef.hasListener(docH, "Open");
+      return { raise: { source: docH, eventName: "Open", args: [] } };
+    },
+  };
+  const pausedOpened = vb.openProjectHosted(
+    [
+      { name: "ThisDocument", kind: "document", source: docSrc },
+      { name: "Mod1.bas", kind: "standard", source: mainSrc },
+    ],
+    pausedHost,
+    { sessionId: 903n, typelibs: TYPELIB.WORD, docHandles: { ThisDocument: docH } },
+  );
+  assert.equal(pausedOpened.status, STATUS.OK, pausedOpened.diagnostics);
+  sessionRef = pausedOpened.session;
+  const pausedRun = pausedOpened.session.call("Mod1.Main");
+  assert.equal(pausedHasListener, true, "hasListener must return true while paused mid-run");
+  assert.equal(pausedRun.status, STATUS.UNSUPPORTED, "raising without onEventDone must report VB4003 instead of silently returning Empty");
+  assert.equal(pausedRun.errorCode, "VB4003");
+  assert.equal(pausedOpened.session.close(), true);
+
+  // 6. Throwing releaseHandle still drains remaining host handles AND fsFreed handles before rethrowing.
+  const fsLeakSrc = `
+Sub Main()
+  Open "C:\\z.txt" For Output As #1
+  Dim x
+  x = Root.Fail()
+End Sub
+`;
+  const closedFs = [];
+  const releasedHosts = [];
+  const throwingHost = {
+    sessionId: 904n,
+    roots: ["Root"],
+    getRoot() { return { sessionId: 904n, objectId: 1, generation: 1 }; },
+    invoke() { return { err: { kind: "denied", message: "stop" } }; },
+    releaseHandle(h) {
+      releasedHosts.push(h.objectId);
+      throw new Error("releaseHandle boom");
+    },
+    filesystem: {
+      handle(msg) {
+        if (msg.op === "open") return { kind: "handle", handle: { id: 55, generation: 1 } };
+        return { kind: "unit" };
+      },
+      close(fh) { closedFs.push(fh.id); },
+    },
+  };
+  const throwOpened = vb.openProjectHosted(
+    [{ name: "M.bas", kind: "standard", source: fsLeakSrc }],
+    throwingHost,
+    { sessionId: 904n, capabilities: { filesystem: true } },
+  );
+  assert.equal(throwOpened.status, STATUS.OK, throwOpened.diagnostics);
+  assert.throws(() => throwOpened.session.call("Main"), /releaseHandle boom/);
+  assert.deepEqual(releasedHosts, [1]);
+  assert.deepEqual(closedFs, [55], "fsFreed handle must still be closed even if releaseHandle throws");
+  assert.equal(throwOpened.session.close(), true);
+});

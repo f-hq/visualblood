@@ -1540,6 +1540,93 @@ static void test_alpha_abi_features(void) {
     vb_session_close(&s);
 }
 
+static void *cancel_pure_loop_worker(void *arg) {
+    vb_session *s = (vb_session *)arg;
+    /* Busy-spin briefly so vb_session_call enters the pure VBA loop, then cancel. */
+    struct timespec ts = {0, 15000000L}; /* 15 ms */
+    nanosleep(&ts, NULL);
+    vb_session_cancel(s);
+    return NULL;
+}
+
+static void test_audit_d965dfe_c_regressions(void) {
+    /* 1. C ABI pure-loop cooperative cancellation via background thread (Opus P1-4). */
+    const char *spin_src =
+        "Sub Spin()\n"
+        "  Dim i As Long\n"
+        "  For i = 1 To 100000000\n"
+        "    If i = 99999999 Then Debug.Print i\n"
+        "  Next i\n"
+        "End Sub\n";
+    vb_limits big = {.struct_size = sizeof(vb_limits), .max_instructions = 500000000u};
+    vb_session *s = NULL;
+    vb_result *r = vb_session_open(bytes(spin_src), strlen(spin_src), &big, &s);
+    CHECK(vb_result_status(r) == VB_STATUS_OK && s != NULL);
+    vb_result_free(&r);
+    pthread_t tid;
+    CHECK(pthread_create(&tid, NULL, cancel_pure_loop_worker, s) == 0);
+    r = vb_session_call(s, bytes("Spin"), 4u, NULL, 0u);
+    CHECK(pthread_join(tid, NULL) == 0);
+    CHECK(vb_result_status(r) == VB_STATUS_LIMIT);
+    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB5004"));
+    vb_result_free(&r);
+    vb_session_close(&s);
+
+    /* 2. ByRef event args returning CVErr or 2D array must fail VB4003 instead of silent Empty/flatten (Opus P1-3). */
+    const char *ev_cls =
+        "Option Explicit\n"
+        "Public WithEvents App As Word.Application\n"
+        "Private Sub App_ErrOut(ByRef v As Variant)\n"
+        "  v = CVErr(2042)\n"
+        "End Sub\n"
+        "Private Sub App_MatOut(ByRef v As Variant)\n"
+        "  Dim m(1 To 2, 1 To 2) As Long\n"
+        "  m(1, 1) = 7\n"
+        "  v = m\n"
+        "End Sub\n";
+    const char *ev_mod =
+        "Option Explicit\n"
+        "Private w As Listener\n"
+        "Public Sub Init()\n"
+        "  Set w = New Listener\n"
+        "  Set w.App = Doc\n"
+        "End Sub\n";
+    vb_module_source mods[2] = {
+        module("Listener.cls", VB_MODULE_CLASS, ev_cls),
+        module("Main.bas", VB_MODULE_STANDARD, ev_mod),
+    };
+    test_a16_host st = {.session_id = 321u};
+    vb_text roots[1] = {{bytes("Doc"), 3u}};
+    vb_host host = {
+        .session_id = 321u,
+        .roots = roots,
+        .root_count = 1u,
+        .user_data = &st,
+        .get_root = c_a16_get_root,
+        .invoke = c_a16_invoke,
+        .release_handle = c_a16_release,
+    };
+    vb_host_options opts = {.typelibs = VB_TYPELIB_WORD};
+    r = vb_session_open_with_host_options(mods, 2u, NULL, &host, &opts, &s);
+    CHECK(vb_result_status(r) == VB_STATUS_OK && s != NULL);
+    vb_result_free(&r);
+    r = vb_session_call(s, bytes("Init"), 4u, NULL, 0u);
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    vb_result_free(&r);
+    vb_host_handle doc_h = {.session_id = 321u, .object_id = 1u, .generation = 1u};
+    vb_host_value arg = {.kind = VB_HOST_VAL_EMPTY};
+    r = vb_session_raise_event(s, doc_h, bytes("ErrOut"), 6u, &arg, 1u);
+    CHECK(vb_result_status(r) == VB_STATUS_UNSUPPORTED);
+    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB4003"));
+    vb_result_free(&r);
+    r = vb_session_raise_event(s, doc_h, bytes("MatOut"), 6u, &arg, 1u);
+    CHECK(vb_result_status(r) == VB_STATUS_UNSUPPORTED);
+    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB4003"));
+    vb_result_free(&r);
+    vb_session_close(&s);
+    CHECK(st.live_mask == 0u);
+}
+
 int main(int argc, char **argv) {
     if (argc != 7) {
         fprintf(stderr, "usage: %s hello.bas fibonacci.bas workbook.xlsm vbaProject.bin VbaProbes.bas rows\n", argv[0]);
@@ -1574,6 +1661,7 @@ int main(int argc, char **argv) {
     test_host_array_inputbox_and_office(files[2], files[3]);
     test_host_safety_regressions();
     test_alpha_abi_features();
+    test_audit_d965dfe_c_regressions();
     for (int i = 0; i < 6; i++) {
         free(files[i].data);
     }

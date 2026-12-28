@@ -1,0 +1,390 @@
+/// Regression tests for the Astra & Opus dual audit at d965dfe.
+namespace engine
+
+priv fn audit_compile(src: str) -> Result<VerifiedProgram, Vec<Diagnostic>> {
+    let mods = [ModuleSource { label: "M1.bas", kind: .Standard, bytes: std.bytes.of_str(src) }]
+    compile_project(mods, Profile.default(), Limits.default())
+}
+
+priv fn audit_run_str(src: str) -> str {
+    let .Ok(vp) = audit_compile(src) else { return "COMPILE_FAILED" }
+    match run_entry(vp, "Main", [], Limits.default()) {
+        .Completed { output, .. } => move output,
+        .Failed { .. } => "RUN_FAILED",
+    }
+}
+
+priv fn mini_lib(name: str, type_name: str, global_name: str) -> TypeLibrary {
+    let globals: Vec<TypeLibGlobal> = if global_name.is_empty() {
+        []
+    } else {
+        [TypeLibGlobal { name: global_name.clone(), type_name: type_name.clone() }]
+    }
+    TypeLibrary {
+        name: name.clone(),
+        globals: move globals,
+        types: [type_name.clone()],
+        enums: [],
+    }
+}
+
+test "audit P0-1: 40-const chain depending on Enum member compiles linearly without hang" {
+    let src = "Option Explicit\n"
+    src.push("Const C0 = EVal\n")
+    for i in 1..40 {
+        src.push("Const C$i = C${i - 1} + C${i - 1} - C${i - 1}\n")
+    }
+    src.push("Enum MyEnum\n  EVal = 7\nEnd Enum\n")
+    src.push("Sub Main()\n  Debug.Print C39\nEnd Sub\n")
+    assert audit_run_str(src) == "7\n"
+}
+
+test "audit Astra-11: Application.Evaluate does not fold in Const, bracket shorthand does" {
+    let profile = Profile {
+        type_libraries: [mini_lib("Excel", "Application", "Application")],
+        ..Profile.default()
+    }
+    let bad = "Const K = 42\nConst X = Application.Evaluate(\"K\")\nSub Main()\nEnd Sub\n"
+    let bad_res = compile_project_for_host(
+        [ModuleSource { label: "M1.bas", kind: .Standard, bytes: std.bytes.of_str(bad) }],
+        ["Application"],
+        profile,
+        Limits.default(),
+    )
+    assert bad_res is .Err(_)
+
+    let good = "Const K = 42\nConst X = [K]\nSub Main()\n  Debug.Print X\nEnd Sub\n"
+    let good_res = compile_project_for_host(
+        [ModuleSource { label: "M1.bas", kind: .Standard, bytes: std.bytes.of_str(good) }],
+        ["Application"],
+        profile,
+        Limits.default(),
+    )
+    assert good_res is .Ok(_)
+}
+
+test "audit Opus P1-9: LSet, RSet, and Mid evaluate array index expression exactly once" {
+    let src = "Option Explicit\n"
+    src.push("Dim calls As Long\n")
+    src.push("Function NextIdx() As Long\n  calls = calls + 1\n  NextIdx = 1\nEnd Function\n")
+    src.push("Sub Main()\n")
+    src.push("  Dim a(1 To 2) As String\n")
+    src.push("  a(1) = \"abcd\"\n")
+    src.push("  LSet a(NextIdx()) = \"XY\"\n")
+    src.push("  Debug.Print calls; \":\"; a(1)\n")
+    src.push("  RSet a(NextIdx()) = \"Z\"\n")
+    src.push("  Debug.Print calls; \":\"; a(1)\n")
+    src.push("  Mid(a(NextIdx()), 2, 2) = \"PQ\"\n")
+    src.push("  Debug.Print calls; \":\"; a(1)\n")
+    src.push("End Sub\n")
+    assert audit_run_str(src) == "1:XY  \n2:   Z\n3: PQZ\n"
+}
+
+test "audit Astra-12: invisible and bidi code points are rejected in identifiers" {
+    let bad_cp: [u32; 4] = [0x061Cu32, 0x034Fu32, 0x3164u32, 0xFE00u32]
+    for cp in bad_cp {
+        let buf = std.bytes.Bytes.with_capacity(32)
+        buf.push_str("Sub Main()\nDim a")
+        let _ = buf.push_scalar(cp)
+        buf.push_str(" As Long\nEnd Sub\n")
+        let src = buf.into_str_lossy()
+        assert audit_compile(src) is .Err(_)
+    }
+}
+
+test "audit Astra P0-1: reattaching document handle H1->H2->H1 unqueues H1 from freed_handles" {
+    let doc_src = "Attribute VB_Name = \"ThisDocument\"\nAttribute VB_PredeclaredId = True\nOption Explicit\nSub Document_Open()\n  Debug.Print \"ok\"\nEnd Sub\n"
+    let profile = Profile {
+        type_libraries: [mini_lib("Word", "Document", "ActiveDocument")],
+        ..Profile.default()
+    }
+    let .Ok(vp) = compile_project_for_host(
+        [ModuleSource { label: "ThisDocument", kind: .Class, is_document: true, host_type: "Word.Document", bytes: std.bytes.of_str(doc_src) }],
+        ["ThisDocument"],
+        profile,
+        Limits.default(),
+    ) else { assert false; return }
+    let .Ok(s) = Session.open_hosted(move vp, Limits.default(), ["ThisDocument"]) else { assert false; return }
+    let h1 = HostHandle { session_id: 1u64, object_id: 1u32, generation: 1u32 }
+    let h2 = HostHandle { session_id: 1u64, object_id: 2u32, generation: 1u32 }
+    assert s.attach_host_object("ThisDocument", h1, true) is .Ok(_)
+    assert s.attach_host_object("ThisDocument", h2, true) is .Ok(_)
+    // H1 is queued in freed_handles; reattaching H1 must remove H1 and queue H2 instead.
+    assert s.attach_host_object("ThisDocument", h1, true) is .Ok(_)
+    let freed = s.take_freed_host_handles()
+    assert freed.len() == 1 && handles_same_object(freed[0], h2)
+    let (term_h, _) = s.terminate()
+    assert term_h.len() == 1 && handles_same_object(term_h[0], h1)
+    let _ = s.close()
+}
+
+test "audit Opus P1-1: failed mid-run open_event_cells unwinds VM so session never wedges" {
+    let doc_src = "Attribute VB_Name = \"ThisDocument\"\nAttribute VB_PredeclaredId = True\nOption Explicit\nSub Document_Bad(ByRef d As Variant)\nEnd Sub\n"
+    let mod_src = "Option Explicit\nSub Main()\n  Dim x\n  x = ThisDocument.Ping()\nEnd Sub\n"
+    let profile = Profile {
+        type_libraries: [mini_lib("Word", "Document", "ActiveDocument")],
+        ..Profile.default()
+    }
+    let .Ok(vp) = compile_project_for_host(
+        [
+            ModuleSource { label: "ThisDocument", kind: .Class, is_document: true, host_type: "Word.Document", bytes: std.bytes.of_str(doc_src) },
+            ModuleSource { label: "Mod1.bas", kind: .Standard, bytes: std.bytes.of_str(mod_src) },
+        ],
+        ["ThisDocument"],
+        profile,
+        Limits.default(),
+    ) else { assert false; return }
+    let .Ok(s) = Session.open_hosted(move vp, Limits.default(), ["ThisDocument"]) else { assert false; return }
+    let h1 = HostHandle { session_id: 7u64, object_id: 1u32, generation: 1u32 }
+    assert s.attach_host_object("ThisDocument", h1, true) is .Ok(_)
+    assert s.begin_host_call("Main", []) is .Ok(_)
+    match s.step_host_call() {
+        .Request { request: .Root { name }, .. } => {
+            assert name == "ThisDocument"
+            s.supply_host_reply(.Ok(.Obj(h1)))
+        },
+        _ => assert false,
+    }
+    match s.step_host_call() {
+        .Request { request: .Invoke { member, .. }, .. } => assert member == "Ping",
+        _ => assert false,
+    }
+    // Out-of-range Date (1e300) fails conversion with Overflow (6), unwinds VM, and keeps session healthy.
+    let res = s.supply_host_raise(h1, "Bad", [.Date(1.0e300)])
+    assert res is .Err(.Failed { .. })
+    assert !s.is_ended()
+    // Next call starts cleanly without VB5005.
+    assert s.begin_host_call("Main", []) is .Ok(_)
+    match s.step_host_call() {
+        .Request { request: .Root { name }, .. } => {
+            assert name == "ThisDocument"
+            s.supply_host_reply(.Ok(.Obj(h1)))
+        },
+        _ => assert false,
+    }
+    match s.step_host_call() {
+        .Request { request: .Invoke { member, .. }, .. } => assert member == "Ping",
+        _ => assert false,
+    }
+    s.supply_host_reply(.Ok(.Long(1i32)))
+    assert s.step_host_call() is .Finished { outcome: .Completed { .. }, .. }
+    let _ = s.terminate()
+    let _ = s.close()
+}
+
+test "audit Astra-8: attached empty document module resolves directly without Host.get_root" {
+    let mod_src = "Option Explicit\nSub Main()\n  Debug.Print Sheet1.Name\nEnd Sub\n"
+    let profile = Profile {
+        type_libraries: [mini_lib("Excel", "Worksheet", "")],
+        ..Profile.default()
+    }
+    let .Ok(vp) = compile_project_for_host(
+        [
+            ModuleSource { label: "Mod1.bas", kind: .Standard, bytes: std.bytes.of_str(mod_src) },
+            ModuleSource { label: "Sheet1", kind: .Class, is_document: true, is_empty_document: true, host_type: "Excel.Worksheet", bytes: [] },
+        ],
+        ["Sheet1"],
+        profile,
+        Limits.default(),
+    ) else { assert false; return }
+    let .Ok(s) = Session.open_hosted(move vp, Limits.default(), ["Sheet1"]) else { assert false; return }
+    let sh = HostHandle { session_id: 9u64, object_id: 42u32, generation: 1u32 }
+    assert s.attach_host_object("Sheet1", sh, true) is .Ok(_)
+    assert s.begin_host_call("Main", []) is .Ok(_)
+    match s.step_host_call() {
+        .Request { request: .Invoke { receiver, member, .. }, .. } => {
+            assert handles_same_object(receiver, sh)
+            assert member == "Name"
+        },
+        _ => assert false,
+    }
+    s.supply_host_reply(.Ok(.Str("Sales")))
+    match s.step_host_call() {
+        .Finished { outcome: .Completed { output, .. }, .. } => assert output == "Sales\n",
+        _ => assert false,
+    }
+    let (term_h, _) = s.terminate()
+    assert term_h.len() == 1 && handles_same_object(term_h[0], sh)
+    let _ = s.close()
+}
+
+test "audit Astra-9: HostValue.Error(-2147352572) is rejected cleanly as VB4003" {
+    let src = "Option Explicit\nSub Main()\n  Dim x\n  x = Root.GetErr()\nEnd Sub\n"
+    let .Ok(vp) = compile_project_for_host(
+        [ModuleSource { label: "M1.bas", kind: .Standard, bytes: std.bytes.of_str(src) }],
+        ["Root"],
+        Profile.default(),
+        Limits.default(),
+    ) else { assert false; return }
+    let .Ok(s) = Session.open_hosted(move vp, Limits.default(), ["Root"]) else { assert false; return }
+    let h = HostHandle { session_id: 1u64, object_id: 1u32, generation: 1u32 }
+    assert s.begin_host_call("Main", []) is .Ok(_)
+    assert s.step_host_call() is .Request { .. }
+    s.supply_host_reply(.Ok(.Obj(h)))
+    assert s.step_host_call() is .Request { .. }
+    s.supply_host_reply(.Ok(.Error(-2147352572i32)))
+    match s.step_host_call() {
+        .Finished { outcome: .Failed { diagnostics, .. }, ended, .. } => {
+            assert ended
+            assert diagnostics[0].code == "VB4003"
+        },
+        _ => assert false,
+    }
+    let _ = s.close()
+}
+
+test "audit Astra P0-2: Input$ on Binary Access Write file raises Error 75 without ReadAt" {
+    let src = "Option Explicit\nSub Main()\n  On Error Resume Next\n  Open \"C:\\a.bin\" For Binary Access Write As #1\n  Dim s As String\n  s = Input$(1, #1)\n  Debug.Print Err.Number\n  Close #1\nEnd Sub\n"
+    let .Ok(vp) = audit_compile(src) else { assert false; return }
+    let .Ok(s) = Session.open(move vp, Limits.default()) else { assert false; return }
+    s.enable_filesystem()
+    assert s.begin_host_call("Main", []) is .Ok(_)
+    let fh = FsHandle { id: 1u32, generation: 1u32 }
+    let saw_read = false
+    loop {
+        match s.step_io_call() {
+            .FileRequest { request: .Open { .. }, .. } => s.supply_file_reply(.Handle(fh)),
+            .FileRequest { request: .Metadata { .. }, .. } => s.supply_file_reply(.Meta(FsMetadata { size: 4 })),
+            .FileRequest { request: .ReadAt { .. }, .. } => {
+                saw_read = true
+                s.supply_file_reply(.Bytes([65u8]))
+            },
+            .FileRequest { request: .Close { .. }, .. } => s.supply_file_reply(.Unit),
+            .Finished { outcome: .Completed { output, .. }, .. } => {
+                assert !saw_read
+                assert output == "75\n"
+                break
+            },
+            _ => {
+                assert false
+                break
+            },
+        }
+    }
+    let _ = s.terminate()
+    let _ = s.close()
+}
+
+test "audit Astra P0-3: Random Get with short Len raises Error 59 instead of shifting UDT fields" {
+    let src = "Option Explicit\nType Rec\n  x As Long\n  y As Integer\nEnd Type\nSub Main()\n  On Error Resume Next\n  Open \"C:\\r.dat\" For Random As #1 Len = 2\n  Dim r As Rec\n  r.y = 99\n  Get #1, 1, r\n  Debug.Print Err.Number; \",\"; r.x; \",\"; r.y\n  Close #1\nEnd Sub\n"
+    let .Ok(vp) = audit_compile(src) else { assert false; return }
+    let .Ok(s) = Session.open(move vp, Limits.default()) else { assert false; return }
+    s.enable_filesystem()
+    assert s.begin_host_call("Main", []) is .Ok(_)
+    let fh = FsHandle { id: 1u32, generation: 1u32 }
+    loop {
+        match s.step_io_call() {
+            .FileRequest { request: .Open { .. }, .. } => s.supply_file_reply(.Handle(fh)),
+            .FileRequest { request: .Metadata { .. }, .. } => s.supply_file_reply(.Meta(FsMetadata { size: 2 })),
+            .FileRequest { request: .ReadAt { .. }, .. } => s.supply_file_reply(.Bytes([65u8, 0u8])),
+            .FileRequest { request: .Close { .. }, .. } => s.supply_file_reply(.Unit),
+            .Finished { outcome: .Completed { output, .. }, .. } => {
+                assert output == "59,0,99\n"
+                break
+            },
+            _ => {
+                assert false
+                break
+            },
+        }
+    }
+    let _ = s.terminate()
+    let _ = s.close()
+}
+
+test "audit Opus P1-6: CP1252 Put/Get preserves Jose in String*4 and variable UDT string" {
+    let src = "Option Explicit\nType Person\n  tag As String * 4\n  full As String\nEnd Type\nSub Main()\n  Dim a As Person, b As Person\n  a.tag = \"Jos\" & ChrW(233)\n  a.full = \"Caf\" & ChrW(233)\n  Open \"C:\\p.bin\" For Binary As #1\n  Put #1, 1, a\n  Get #1, 1, b\n  Close #1\n  Debug.Print b.tag; \"|\"; b.full; \"|\"; Len(b.tag)\nEnd Sub\n"
+    let .Ok(vp) = audit_compile(src) else { assert false; return }
+    let .Ok(s) = Session.open(move vp, Limits.default()) else { assert false; return }
+    s.enable_filesystem()
+    assert s.begin_host_call("Main", []) is .Ok(_)
+    let fh = FsHandle { id: 1u32, generation: 1u32 }
+    let disk: Vec<u8> = []
+    loop {
+        match s.step_io_call() {
+            .FileRequest { request: .Open { .. }, .. } => s.supply_file_reply(.Handle(fh)),
+            .FileRequest { request: .Metadata { .. }, .. } => s.supply_file_reply(.Meta(FsMetadata { size: disk.len() })),
+            .FileRequest { request: .WriteAt { offset, data, .. }, .. } => {
+                let end = offset + data.len()
+                if end > disk.len() {
+                    disk.resize_u8(end, 0u8)
+                }
+                for i in 0..data.len() {
+                    disk[offset + i] = data[i]
+                }
+                s.supply_file_reply(.Unit)
+            },
+            .FileRequest { request: .ReadAt { offset, len, .. }, .. } => {
+                let out: Vec<u8> = []
+                if offset < disk.len() {
+                    let end = std.num.min(disk.len(), offset + len)
+                    for i in offset..end {
+                        out.push(disk[i])
+                    }
+                }
+                s.supply_file_reply(.Bytes(move out))
+            },
+            .FileRequest { request: .Close { .. }, .. } => s.supply_file_reply(.Unit),
+            .Finished { outcome: .Completed { output, .. }, .. } => {
+                // Packed CP1252 bytes: "Jos\xE9" (4) + u16(4) (2) + "Caf\xE9" (4) = 10 bytes.
+                assert disk.len() == 10
+                assert output == "José|Café|4\n"
+                break
+            },
+            _ => {
+                assert false
+                break
+            },
+        }
+    }
+    let _ = s.terminate()
+    let _ = s.close()
+}
+
+test "audit Astra-6: strict FileReply validation rejects bogus Meta/ReadAt and drains Close handle" {
+    let src = "Option Explicit\nSub Main()\n  Open \"C:\\a.txt\" For Input As #1\nEnd Sub\n"
+    let .Ok(vp) = audit_compile(src) else { assert false; return }
+    let .Ok(s) = Session.open(move vp, Limits.default()) else { assert false; return }
+    s.enable_filesystem()
+    assert s.begin_host_call("Main", []) is .Ok(_)
+    let fh = FsHandle { id: 7u32, generation: 1u32 }
+    assert s.step_io_call() is .FileRequest { request: .Open { .. }, .. }
+    s.supply_file_reply(.Handle(fh))
+    assert s.step_io_call() is .FileRequest { request: .Metadata { .. }, .. }
+    s.supply_file_reply(.Unit)
+    match s.step_io_call() {
+        .Finished { outcome: .Failed { diagnostics, .. }, ended, .. } => {
+            assert ended
+            assert diagnostics[0].code == "VB4003"
+            let fs_freed = s.take_freed_fs_handles()
+            assert fs_freed.len() == 1 && fs_freed[0] == fh
+        },
+        _ => assert false,
+    }
+    let _ = s.close()
+}
+
+test "audit Opus P2: duplicate Output open and Kill open file raise Error 55" {
+    let src = "Option Explicit\nSub Main()\n  On Error Resume Next\n  Open \"C:\\x.txt\" For Output As #1\n  Open \"C:\\x.txt\" For Output As #2\n  Debug.Print \"dup=\"; Err.Number\n  Err.Clear\n  Kill \"C:\\x.txt\"\n  Debug.Print \"kill=\"; Err.Number\n  Close #1\nEnd Sub\n"
+    let .Ok(vp) = audit_compile(src) else { assert false; return }
+    let .Ok(s) = Session.open(move vp, Limits.default()) else { assert false; return }
+    s.enable_filesystem()
+    assert s.begin_host_call("Main", []) is .Ok(_)
+    let fh = FsHandle { id: 1u32, generation: 1u32 }
+    loop {
+        match s.step_io_call() {
+            .FileRequest { request: .Open { .. }, .. } => s.supply_file_reply(.Handle(fh)),
+            .FileRequest { request: .Close { .. }, .. } => s.supply_file_reply(.Unit),
+            .Finished { outcome: .Completed { output, .. }, .. } => {
+                assert output == "dup=55\nkill=55\n"
+                break
+            },
+            _ => {
+                assert false
+                break
+            },
+        }
+    }
+    let _ = s.terminate()
+    let _ = s.close()
+}

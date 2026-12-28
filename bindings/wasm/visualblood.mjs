@@ -109,9 +109,10 @@ export const TLV = Object.freeze({
 
 const VERSION = 6;
 const MAX_INPUT_BYTES = 64 * 1024 * 1024;
+const RESERVED_MISSING_ERROR_CODE = -2147352572;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-const strictDecoder = new TextDecoder("utf-8", { fatal: true });
+const strictDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function checkBudget(maxInstructions) {
   if (typeof maxInstructions === "bigint") {
@@ -129,6 +130,28 @@ function checkBudget(maxInstructions) {
     throw new RangeError("maxInstructions must be a non-negative integer");
   }
   return BigInt(maxInstructions);
+}
+
+function toU32(value, label) {
+  if (typeof value === "bigint") {
+    if (value < 0n || value > 0xffffffffn) throw new RangeError(`${label} out of u32 range`);
+    return Number(value);
+  }
+  if (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffffffff) {
+    return value;
+  }
+  throw new RangeError(`${label} must be an integer in [0, 4294967295]`);
+}
+
+function toI32(value, label) {
+  if (typeof value === "bigint") {
+    if (value < -0x80000000n || value > 0x7fffffffn) throw new RangeError(`${label} out of i32 range`);
+    return Number(value);
+  }
+  if (typeof value === "number" && Number.isInteger(value) && value >= -2147483648 && value <= 2147483647) {
+    return value;
+  }
+  throw new RangeError(`${label} must be an integer in [-2147483648, 2147483647]`);
 }
 
 function toU64BigInt(value, label) {
@@ -295,14 +318,16 @@ class TlvWriter {
   }
 
   handle(h) {
+    if (!h || typeof h !== "object") throw new TypeError("HostHandle must be an object");
     this.u64(h.sessionId ?? h.session_id ?? 0n);
-    this.u32(h.objectId ?? h.object_id ?? 0);
-    this.u32(h.generation ?? 0);
+    this.u32(toU32(h.objectId ?? h.object_id ?? 0, "handle.objectId"));
+    this.u32(toU32(h.generation ?? 0, "handle.generation"));
   }
 
   fsHandle(h) {
-    this.u32(h.id ?? 0);
-    this.u32(h.generation ?? 0);
+    if (!h || typeof h !== "object") throw new TypeError("FsHandle must be an object");
+    this.u32(toU32(h.id ?? 0, "fsHandle.id"));
+    this.u32(toU32(h.generation ?? 0, "fsHandle.generation"));
   }
 
   bytes(arr) {
@@ -404,10 +429,15 @@ class TlvWriter {
         for (const item of items) this.value(item, depth + 1);
         break;
       }
-      case "error":
+      case "error": {
+        const code = checkIntRange(v.code, -2147483648, 2147483647, "error.code");
+        if (code === RESERVED_MISSING_ERROR_CODE) {
+          throw new RangeError("error.code -2147352572 is reserved for Missing; use { kind: \"missing\" }");
+        }
         this.u8(TLV.VAL_ERROR);
-        this.i32(checkIntRange(v.code, -2147483648, 2147483647, "error.code"));
+        this.i32(code);
         break;
+      }
       default:
         throw new TypeError(`unknown HostValue kind "${v.kind}"`);
     }
@@ -623,7 +653,7 @@ export function encodeHostReply(reply) {
         break;
       case "vba":
         w.u8(TLV.ERR_VBA);
-        w.i32(err.number ?? 0);
+        w.i32(toI32(err.number ?? 0, "err.number"));
         w.str(err.message ?? "");
         break;
       default:
@@ -866,16 +896,17 @@ export function decodeStepMessage(bytes) {
 
 function serializeConfig(config) {
   const out = {};
-  if (config.typelibs !== undefined) out.typelibs = config.typelibs >>> 0;
+  if (config.typelibs !== undefined) out.typelibs = toU32(config.typelibs, "typelibs");
   if (config.sessionId !== undefined) out.session_id = String(toU64BigInt(config.sessionId, "sessionId"));
   if (config.roots !== undefined) out.roots = [...config.roots];
   if (config.docHandles !== undefined) {
     out.doc_handles = {};
     for (const [root, h] of Object.entries(config.docHandles)) {
+      if (!h || typeof h !== "object") throw new TypeError(`docHandles["${root}"] must be an object`);
       out.doc_handles[root] = {
         session_id: String(toU64BigInt(h.sessionId ?? h.session_id ?? config.sessionId ?? 0n, "docHandle.sessionId")),
-        object_id: (h.objectId ?? h.object_id ?? 0) >>> 0,
-        generation: (h.generation ?? 0) >>> 0,
+        object_id: toU32(h.objectId ?? h.object_id ?? 0, "docHandle.objectId"),
+        generation: toU32(h.generation ?? 0, "docHandle.generation"),
       };
     }
   }
@@ -886,24 +917,52 @@ function serializeConfig(config) {
     if (l.instructions !== undefined) out.limits.instructions = String(toU64BigInt(l.instructions, "limits.instructions"));
     if (l.outputBytes !== undefined) out.limits.output_bytes = String(toU64BigInt(l.outputBytes, "limits.outputBytes"));
     if (l.stringBytes !== undefined) out.limits.string_bytes = String(toU64BigInt(l.stringBytes, "limits.stringBytes"));
-    if (l.callFrames !== undefined) out.limits.call_frames = String(toU64BigInt(l.callFrames, "limits.callFrames"));
+    if (l.callFrames !== undefined) out.limits.call_frames = String(toU32(l.callFrames, "limits.callFrames"));
     if (l.maxHostRequests !== undefined) out.limits.max_host_requests = String(toU64BigInt(l.maxHostRequests, "limits.maxHostRequests"));
+    if (l.maxFileRequests !== undefined) out.limits.max_file_requests = String(toU64BigInt(l.maxFileRequests, "limits.maxFileRequests"));
   }
   if (config.capabilities !== undefined) {
-    out.capabilities = { filesystem: Boolean(config.capabilities.filesystem) };
+    if (config.capabilities === null || typeof config.capabilities !== "object") {
+      throw new TypeError("capabilities must be an object");
+    }
+    const fsCap = config.capabilities.filesystem;
+    if (fsCap !== undefined && typeof fsCap !== "boolean") {
+      throw new TypeError("capabilities.filesystem must be a boolean");
+    }
+    out.capabilities = { filesystem: fsCap === true };
   }
   return JSON.stringify(out);
 }
 
 function releaseAll(host, handles, fsHandles) {
+  let firstErr = null;
   if (host?.releaseHandle && handles?.length) {
-    for (const h of handles) host.releaseHandle(h);
+    for (const h of handles) {
+      try {
+        host.releaseHandle(h);
+      } catch (err) {
+        if (firstErr === null) firstErr = err;
+      }
+    }
   }
   if (host?.filesystem?.close && fsHandles?.length) {
-    for (const fh of fsHandles) host.filesystem.close(fh);
+    for (const fh of fsHandles) {
+      try {
+        host.filesystem.close(fh);
+      } catch (err) {
+        if (firstErr === null) firstErr = err;
+      }
+    }
   } else if (host?.releaseFsHandle && fsHandles?.length) {
-    for (const fh of fsHandles) host.releaseFsHandle(fh);
+    for (const fh of fsHandles) {
+      try {
+        host.releaseFsHandle(fh);
+      } catch (err) {
+        if (firstErr === null) firstErr = err;
+      }
+    }
   }
+  if (firstErr !== null) throw firstErr;
 }
 
 function normalizeStepReply(res) {
@@ -924,7 +983,7 @@ function dispatchHostSync(host, msg) {
     }
     if (msg.kind === "event_done") {
       if (typeof host.onEventDone !== "function") {
-        return { ok: { kind: "empty" } };
+        return { err: { kind: "invalid_args", message: "host raised an event without implementing onEventDone" } };
       }
       return normalizeStepReply(host.onEventDone(msg));
     }
@@ -1161,7 +1220,7 @@ export class VisualBlood {
       typelibs: options.typelibs ?? TYPELIB.NONE,
       docHandles: options.docHandles,
       limits: options.limits,
-      capabilities: options.capabilities ?? (host.filesystem ? { filesystem: true } : undefined),
+      capabilities: options.capabilities,
     };
     const res = this.#call([data, serializeConfig(config)], this.#exports.vb_wasm_session_open_office_hosted);
     return this.#openHosted(res, host);
@@ -1175,7 +1234,7 @@ export class VisualBlood {
       typelibs: options.typelibs ?? TYPELIB.NONE,
       docHandles: options.docHandles,
       limits: options.limits,
-      capabilities: options.capabilities ?? (host.filesystem ? { filesystem: true } : undefined),
+      capabilities: options.capabilities,
     };
     const res = this.#call([packModules(modules, true), serializeConfig(config)], this.#exports.vb_wasm_session_open_project_hosted);
     return this.#openHosted(res, host);
@@ -1286,23 +1345,29 @@ export class VisualBlood {
       },
       attachHost: (rootName, h, owns) => {
         const sid = toU64BigInt(h.sessionId ?? h.session_id ?? 0n, "handle.sessionId");
+        const oid = toU32(h.objectId ?? h.object_id ?? 0, "handle.objectId");
+        const gen = toU32(h.generation ?? 0, "handle.generation");
         return this.#call([rootName], (ptr, len) =>
-          this.#exports.vb_wasm_session_attach_host(handle, ptr, len, sid, (h.objectId ?? h.object_id ?? 0) >>> 0, (h.generation ?? 0) >>> 0, owns ? 1 : 0)
+          this.#exports.vb_wasm_session_attach_host(handle, ptr, len, sid, oid, gen, owns ? 1 : 0)
         );
       },
       hasListener: (source, eventName) => {
         const sid = toU64BigInt(source.sessionId ?? source.session_id ?? 0n, "source.sessionId");
+        const oid = toU32(source.objectId ?? source.object_id ?? 0, "source.objectId");
+        const gen = toU32(source.generation ?? 0, "source.generation");
         return this.#callRaw([eventName], (ptr, len) =>
-          this.#exports.vb_wasm_session_has_listener(handle, sid, (source.objectId ?? source.object_id ?? 0) >>> 0, (source.generation ?? 0) >>> 0, ptr, len)
+          this.#exports.vb_wasm_session_has_listener(handle, sid, oid, gen, ptr, len)
         ).status === 1;
       },
       beginCall: (entry, args) =>
         this.#callRaw([entry, packArgs(args)], (...inputs) => this.#exports.vb_wasm_session_begin_call(handle, ...inputs)),
       beginEvent: (source, eventName, args) => {
         const sid = toU64BigInt(source.sessionId ?? source.session_id ?? 0n, "source.sessionId");
+        const oid = toU32(source.objectId ?? source.object_id ?? 0, "source.objectId");
+        const gen = toU32(source.generation ?? 0, "source.generation");
         const argsTlv = args.length === 0 ? new Uint8Array(0) : encodeEventArgs(args);
         return this.#callRaw([eventName, argsTlv], (evPtr, evLen, argPtr, argLen) =>
-          this.#exports.vb_wasm_session_begin_event(handle, sid, (source.objectId ?? source.object_id ?? 0) >>> 0, (source.generation ?? 0) >>> 0, evPtr, evLen, argPtr, argLen)
+          this.#exports.vb_wasm_session_begin_event(handle, sid, oid, gen, evPtr, evLen, argPtr, argLen)
         );
       },
       step: (reply) => this.#callRaw([safeEncodeReply(reply)], (ptr, len) => this.#exports.vb_wasm_session_step(handle, ptr, len)),

@@ -2345,6 +2345,8 @@ enum Progress {
     Waiting,
     WaitingFile,
     EventDone { args: Vec<HostValue>, handlers_run: u64 },
+    /// Cooperative slice budget reached (`slice_steps > 0`); caller may poll cancel and resume.
+    SliceDone,
 }
 
 /// Runs one procedure to its end. Module-level variables keep their values for the
@@ -2368,7 +2370,7 @@ fn vm_run_to_end(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>) -> Re
             let line = vm.line_of(vp.program, vp.linked, vm.frames[vm.top].ip)
             .Err(run_diag(vp.program.label_of(vm.frames[vm.top].proc_id), line, .PolicyStop, "VB4001", "file/OS access is denied by sandbox"))
         },
-        .EventDone { .. } => {
+        .EventDone { .. } | .SliceDone => {
             let line = vm.line_of(vp.program, vp.linked, vm.frames[vm.top].ip)
             .Err(run_diag(vp.program.label_of(vm.frames[vm.top].proc_id), line, .InternalDefect, "VB5906", "unexpected mid-run event completion in standalone run"))
         },
@@ -2452,8 +2454,21 @@ fn vm_push_event_handler(mut vm: Vm, prog: Program, linked: Linked, listener_ref
 /// Runs until the procedure ends, or until it needs the host. `lent` has the texts that
 /// slots may stand for.
 fn vm_advance(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>) -> Result<Progress, Diagnostic> {
+    vm_advance_sliced(mut vm, vp, mut lent, 0)
+}
+
+/// Runs up to `slice_steps` instructions (`0` = unlimited) before yielding `.SliceDone`,
+/// allowing native/C embeddings to poll cooperative cancellation inside pure VBA loops.
+fn vm_advance_sliced(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>, slice_steps: u64) -> Result<Progress, Diagnostic> {
     let prog = vp.program
     let linked = vp.linked
+    let slice_end: u64 = if slice_steps == 0 {
+        vm.limits.max_instructions
+    } else if vm.limits.max_instructions > vm.steps {
+        std.num.min(vm.limits.max_instructions, vm.steps + slice_steps)
+    } else {
+        vm.limits.max_instructions
+    }
     loop {
         // A reply finishes its instruction. Then objects end, then an error moves on,
         // and only then does code run.
@@ -2507,7 +2522,12 @@ fn vm_advance(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>) -> Resul
                 } })
             }
             if !vm.cancelled {
+                let saved_max = vm.limits.max_instructions
+                if slice_steps > 0 && slice_end < saved_max {
+                    vm.limits.max_instructions = slice_end
+                }
                 vm.run_fast(prog, linked)
+                vm.limits.max_instructions = saved_max
             }
         }
         let id = vm.frames[vm.top].proc_id
@@ -2518,6 +2538,9 @@ fn vm_advance(mut vm: Vm, vp: VerifiedProgram, mut lent: Vec<LentText>) -> Resul
             }
             vm.abandon(prog, linked)
             return .Err(run_diag(prog.label_of(id), line, .PolicyStop, "VB5004", "execution cancelled"))
+        }
+        if slice_steps > 0 && vm.steps >= slice_end && vm.steps < vm.limits.max_instructions && reply.is_none() && !has_file_reply && !is_settling && !has_error {
+            return .Ok(.SliceDone)
         }
         if vm.steps >= vm.limits.max_instructions {
             if reply is .Some(answer) {

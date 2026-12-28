@@ -593,11 +593,14 @@ HTML_TEMPLATE = r"""<!doctype html>
         unlocked: (dv.unlocked || 0) + (xv.unlocked || 0) + (sv.total || 0),
         unlocked_non_empty: (dv.unlocked_non_empty || 0) + (xv.unlocked_non_empty || 0) + (sv.total || 0),
         check_readable: (dv.check_readable ?? dv.unlocked_non_empty ?? dv.total ?? 0) + (xv.check_readable ?? xv.unlocked_non_empty ?? xv.total ?? 0) + (sv.total || 0),
+        raw_check_readable: (dv.raw_check_readable ?? ((dv.check_readable ?? dv.unlocked_non_empty ?? dv.total ?? 0) + (dv.excluded_broken || 0))) + (xv.raw_check_readable ?? ((xv.check_readable ?? xv.unlocked_non_empty ?? xv.total ?? 0) + (xv.excluded_broken || 0))) + (sv.total || 0),
         view_locked: (dv.view_locked ?? dv.protected ?? 0) + (xv.view_locked ?? xv.protected ?? 0),
         no_std_module: (dv.no_std_module || 0) + (xv.no_std_module || 0),
         protected: (dv.protected || 0) + (xv.protected || 0),
         timed_out: (dv.timed_out || 0) + (xv.timed_out || 0) + (sv.timed_out || 0),
+        check_host_timeouts: (dv.check_host_timeouts || 0) + (xv.check_host_timeouts || 0) + (sv.timed_out || 0),
         damaged: (dv.damaged || 0) + (xv.damaged || 0),
+        damaged_host_fail: (dv.damaged_host_fail ?? dv.damaged ?? 0) + (xv.damaged_host_fail ?? xv.damaged ?? 0),
         excluded_broken,
         excluded_by_reason,
         pass_count: (dv.pass_count || 0) + (xv.pass_count || 0) + (sv.pass_count || 0),
@@ -665,6 +668,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       const excelScenarios = suiteStatus(conf.excel_scenarios);
 
       const readable = readableCount(v);
+      const rawReadable = v.raw_check_readable ?? (readable + (v.excluded_broken || 0));
       const valReadable = val ? readableCount(val) : null;
       const passed = v.pass_count || 0;
       const sandboxCount = v.buckets?.sandbox_os_io ?? (v.top_blockers || []).filter(b => b.bucket === "sandbox_os_io").reduce((a, b) => a + b.count, 0);
@@ -679,12 +683,15 @@ HTML_TEMPLATE = r"""<!doctype html>
           unit: "files",
           valPart: val ? val.pass_count : null,
           valWhole: valReadable,
-          valLabel: "Validation",
+          valLabel: "Blind validation (unfiltered)",
           extra: [
+            (v.excluded_broken || 0) > 0
+              ? `Visible raw (before ${fmtInt(v.excluded_broken)} exclusions): ${fmtPct(passed, rawReadable)} (${fmtInt(passed)} of ${fmtInt(rawReadable)} files)`
+              : null,
             nonSandboxDenom > 0 && sandboxCount > 0
               ? `Excluding sandbox refusals: ${fmtPct(passed, nonSandboxDenom)} (${fmtInt(passed)} of ${fmtInt(nonSandboxDenom)} files)`
               : null,
-            val ? `Validation: ${fmtInt(val.pass_count)} of ${fmtInt(valReadable)} readable files` : "Validation: not measured"
+            val ? `Blind validation (unfiltered): ${fmtPct(val.pass_count, valReadable)} (${fmtInt(val.pass_count)} of ${fmtInt(valReadable)} files)` : "Validation: not measured"
           ].filter(Boolean)
         },
         {
@@ -891,10 +898,13 @@ HTML_TEMPLATE = r"""<!doctype html>
         ? `main <span class="mono">${esc(String(meta.commit).slice(0, 7))}</span>, measured <span title="${esc(meta.measured_at || meta.date || "")}">${esc(relAgo(meta.measured_at || meta.date))}</span>`
         : "not measured";
 
+      const docmTotal = ((data.datasets || {})["f-office-docm"]?.visible?.total || 0) + ((data.datasets || {})["f-office-docm"]?.validation?.total || 0);
+      const xlsmTotal = ((data.datasets || {})["f-office-xlsm"]?.visible?.total || 0) + ((data.datasets || {})["f-office-xlsm"]?.validation?.total || 0);
+      const srcTotal = ((data.datasets || {})["f-office-vba-source"]?.visible?.total || 0) + ((data.datasets || {})["f-office-vba-source"]?.validation?.total || 0);
       const aboutHtml = help ? `<div role="note" aria-label="About this page" class="about">
-        <p>Visual Blood coverage tracks real-world macro compatibility across 2,166 curated Office and VBA files (1,000 Word .docm/.dotm, 416 Excel .xlsm/.xlam, 750 VBA/VBScript source) split by source domain into visible (70%), validation (15%), and holdout (15%).</p>
-        <p>This page reads coverage.json and holds aggregate totals and visible blocker counts only — never a document ID, filename, or URL. Validation and holdout splits are measured as aggregate counts only and stay unopened during development.</p>
-        <p>The target switch at the top changes every card on the page. Non-OS-I/O unlocked pass excludes password-protected files, empty boilerplate modules, and intentional sandbox refusals (Open, Dir, Shell, GetObject, ChDir) that stay denied in caps: [] mode.</p>
+        <p>Visual Blood coverage tracks real-world macro compatibility across curated Office and VBA files (${fmtInt(docmTotal)} Word .docm/.dotm, ${fmtInt(xlsmTotal)} Excel .xlsm/.xlam, ${fmtInt(srcTotal)} VBA/VBScript source measured in visible + validation splits) split by source domain into visible (70%), validation (15%), and holdout (15%).</p>
+        <p>This page reads coverage.json and holds aggregate totals and visible blocker counts only — never a document ID, filename, or URL. Validation and holdout splits stay unopened and unfiltered during development (zero manual exclusions).</p>
+        <p>Timeouts and crashes remain in the denominator as failures. View-locked projects are compiled just like Word and Excel, so they remain in the denominator too.</p>
       </div>` : "";
 
       const kpiHtml = `<section aria-label="Headline coverage" class="kpi-grid tabular">` +
@@ -921,6 +931,7 @@ HTML_TEMPLATE = r"""<!doctype html>
 
       // Documents card rows (plain, readable files only; locked/empty noted quietly below)
       const readable = readableCount(v);
+      const rawReadable = v.raw_check_readable ?? (readable + (v.excluded_broken || 0));
       const valReadable = val ? readableCount(val) : null;
       const sandboxCount = v.buckets?.sandbox_os_io ?? 0;
       const nonSandboxDenom = Math.max(0, readable - sandboxCount);
@@ -940,12 +951,13 @@ HTML_TEMPLATE = r"""<!doctype html>
       const excludedParts = [];
       const viewLocked = v.view_locked ?? v.protected ?? 0;
       const emptyCount = v.no_std_module ?? Math.max(0, (v.unlocked || 0) - (v.unlocked_non_empty || v.unlocked || 0));
+      const damagedExcluded = v.damaged_host_fail ?? v.damaged ?? 0;
       if (emptyCount) excludedParts.push(`${fmtInt(emptyCount)} empty`);
-      if (v.damaged) excludedParts.push(`${fmtInt(v.damaged)} damaged`);
-      if (v.timed_out) excludedParts.push(`${fmtInt(v.timed_out)} timed out`);
+      if (damagedExcluded) excludedParts.push(`${fmtInt(damagedExcluded)} damaged`);
       for (const part of reasonParts) excludedParts.push(part);
       const infoParts = [];
       if (viewLocked) infoParts.push(`${fmtInt(viewLocked)} view-locked`);
+      if (v.check_host_timeouts) infoParts.push(`${fmtInt(v.check_host_timeouts)} timed out (counted as fail)`);
       for (const part of excludedParts) infoParts.push(part);
 
       const docRows = [
@@ -957,6 +969,15 @@ HTML_TEMPLATE = r"""<!doctype html>
           count: readable
         }
       ];
+      if ((v.excluded_broken || 0) > 0 && rawReadable > readable) {
+        docRows.push({
+          name: "Visible raw (before exclusions)",
+          hint: ` (includes ${fmtInt(v.excluded_broken)} excluded broken/external files)`,
+          standalone: [v.check_standalone_pass ?? v.pass_count ?? 0, rawReadable],
+          host: [v.pass_count || 0, rawReadable],
+          count: rawReadable
+        });
+      }
       if (sandboxCount > 0 && nonSandboxDenom > 0) {
         docRows.push({
           name: "Excluding sandbox refusals",
@@ -968,8 +989,8 @@ HTML_TEMPLATE = r"""<!doctype html>
       }
       if (val && valReadable > 0) {
         docRows.push({
-          name: "Validation split",
-          hint: " (unopened aggregate only)",
+          name: "Blind validation split (unfiltered)",
+          hint: " (unopened aggregate only, zero manual exclusions)",
           standalone: [val.check_standalone_pass ?? val.pass_count ?? 0, valReadable],
           host: [val.pass_count || 0, valReadable],
           count: valReadable

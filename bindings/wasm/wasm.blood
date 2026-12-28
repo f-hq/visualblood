@@ -317,7 +317,8 @@ priv enum ActiveStep {
 priv enum PausedKind {
     None,
     AttachDocs,
-    HostRequest,
+    HostRoot,
+    HostInvoke,
     FileRequest,
     EventDone,
 }
@@ -703,7 +704,7 @@ pub fn vb_wasm_session_attach_host(
 }
 
 /// Reports whether any alive listener handles `event_name` on `(session_id, object_id, generation)`.
-/// Returns 1 if a listener exists, 0 otherwise. Pure synchronous O(1) query.
+/// Returns 1 if a listener exists, 0 otherwise. Safe to query both when idle and while paused mid-run.
 @export("vb_wasm_session_has_listener")
 pub fn vb_wasm_session_has_listener(
     session: u64,
@@ -721,7 +722,7 @@ pub fn vb_wasm_session_has_listener(
         let .Some(live) = std.hot.try_box_take<WasmSession>(session) else {
             return 0u32
         }
-        let has = if live.active is .None {
+        let has = if !live.session.is_ended() {
             live.session.has_listener(engine.HostHandle { session_id, object_id, generation }, ev_name)
         } else {
             false
@@ -799,6 +800,14 @@ priv fn append_fs_handles(mut dst: Vec<engine.FsHandle>, src: [engine.FsHandle])
     }
 }
 
+priv fn collect_pending_start_handles(start: PendingStart, mut out: Vec<engine.HostHandle>) {
+    if start is .Event { args, .. } {
+        for arg in args {
+            collect_host_handles(arg, mut out)
+        }
+    }
+}
+
 priv fn fail_step_and_terminate(
     mut live: WasmSession,
     code: str,
@@ -807,8 +816,9 @@ priv fn fail_step_and_terminate(
     move acc_freed: Vec<engine.HostHandle>,
     move acc_fs_freed: Vec<engine.FsHandle>,
 ) -> (u32, Vec<u8>, str) {
+    let safe_freed = live.session.reconcile_rollback_handles(acc_freed.view_of())
     let (term_freed, term_fs) = live.session.terminate()
-    append_unique_handles(mut acc_freed, term_freed.view_of())
+    append_unique_handles(mut safe_freed, term_freed.view_of())
     append_fs_handles(mut acc_fs_freed, term_fs.view_of())
     live.active = .None
     live.paused = .None
@@ -820,7 +830,7 @@ priv fn fail_step_and_terminate(
         module_name: "",
         span: engine.Span {},
     }
-    encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, acc_freed.view_of(), acc_fs_freed.view_of(), true, [])
+    encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, safe_freed.view_of(), acc_fs_freed.view_of(), true, [])
 }
 
 priv fn encode_request_or_fail(
@@ -849,8 +859,9 @@ priv fn advance_active(
     loop {
         match live.session.step_io_call() {
             .HostRequest { request, freed } => {
-                append_handles(mut acc_freed, freed.view_of())
-                return encode_request_or_fail(mut live, request, move acc_freed, move acc_fs_freed, .HostRequest)
+                append_unique_handles(mut acc_freed, freed.view_of())
+                let pkind: PausedKind = if request is .Root { .. } { .HostRoot } else { .HostInvoke }
+                return encode_request_or_fail(mut live, request, move acc_freed, move acc_fs_freed, pkind)
             },
             .FileRequest { request, freed } => {
                 append_handles(mut acc_freed, freed.view_of())
@@ -932,13 +943,16 @@ priv fn start_pending(
                     advance_active(mut live, move pending_freed, [])
                 },
                 .Err(outcome) => {
-                    let ended = false
-                    if outcome is .Failed { diagnostics, .. } {
-                        if !diagnostics.is_empty() && diagnostics[0].code == "VB5005" {
-                            ended = true
-                        }
+                    let ended = live.session.is_ended()
+                    let fs_freed = live.session.take_freed_fs_handles()
+                    if ended {
+                        let (term_h, term_fs) = live.session.terminate()
+                        append_unique_handles(mut pending_freed, term_h.view_of())
+                        append_fs_handles(mut fs_freed, term_fs.view_of())
+                    } else {
+                        append_unique_handles(mut pending_freed, live.session.take_freed_host_handles().view_of())
                     }
-                    encode_step_finished(outcome, pending_freed.view_of(), [], ended, [])
+                    encode_step_finished(outcome, pending_freed.view_of(), fs_freed.view_of(), ended, [])
                 },
             }
         },
@@ -949,14 +963,16 @@ priv fn start_pending(
                     advance_active(mut live, move pending_freed, [])
                 },
                 .Err(ev_done) => {
-                    let ended = false
-                    if ev_done.outcome is .Failed { diagnostics, .. } {
-                        if !diagnostics.is_empty() && diagnostics[0].code == "VB5005" {
-                            ended = true
-                        }
+                    let ended = live.session.is_ended()
+                    let fs_freed = live.session.take_freed_fs_handles()
+                    if ended {
+                        let (term_h, term_fs) = live.session.terminate()
+                        append_unique_handles(mut pending_freed, term_h.view_of())
+                        append_fs_handles(mut fs_freed, term_fs.view_of())
+                    } else {
+                        append_unique_handles(mut pending_freed, live.session.take_freed_host_handles().view_of())
                     }
-                    append_unique_handles(mut pending_freed, live.session.take_freed_host_handles().view_of())
-                    encode_step_finished(ev_done.outcome, pending_freed.view_of(), live.session.take_freed_fs_handles().view_of(), ended, ev_done.updated_args.view_of())
+                    encode_step_finished(ev_done.outcome, pending_freed.view_of(), fs_freed.view_of(), ended, ev_done.updated_args.view_of())
                 },
             }
         },
@@ -964,6 +980,22 @@ priv fn start_pending(
 }
 
 priv fn begin_pending_or_attach(mut live: WasmSession, move start: PendingStart) -> (u32, Vec<u8>, str) {
+    if live.session.is_ended() {
+        let raw_seen: Vec<engine.HostHandle> = []
+        collect_pending_start_handles(start, mut raw_seen)
+        let freed = live.session.reconcile_rollback_handles(raw_seen.view_of())
+        append_unique_handles(mut freed, live.session.take_freed_host_handles().view_of())
+        let fs_freed = live.session.take_freed_fs_handles()
+        let diag = engine.Diagnostic {
+            kind: .PolicyStop,
+            stage: .Run,
+            code: "VB5005",
+            message: "the session has ended after an earlier stop",
+            module_name: "",
+            span: engine.Span {},
+        }
+        return encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, freed.view_of(), fs_freed.view_of(), true, [])
+    }
     if !live.doc_hosts_attached && !live.doc_roots.is_empty() {
         let first = live.doc_roots[0].clone()
         let rem: Vec<str> = []
@@ -1055,6 +1087,7 @@ pub fn vb_wasm_session_begin_event(
         let decoded = match decode_event_args(raw_args.view_of(), expected_sid, live.max_str_bytes) {
             .Ok(v) => move v,
             .Err((msg, seen)) => {
+                let safe_seen = live.session.reconcile_rollback_handles(seen.view_of())
                 let diag = engine.Diagnostic {
                     kind: .InvalidSource,
                     stage: .Run,
@@ -1063,7 +1096,7 @@ pub fn vb_wasm_session_begin_event(
                     module_name: "",
                     span: engine.Span {},
                 }
-                let (st, tlv, dt) = encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, seen.view_of(), [], false, [])
+                let (st, tlv, dt) = encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, safe_seen.view_of(), [], false, [])
                 std.hot.box_put<WasmSession>(session, move live)
                 return publish_bytes(st, tlv.view_of(), dt)
             },
@@ -1157,21 +1190,25 @@ pub fn vb_wasm_session_step(
                     },
                 }
                 if attach_fatal is .Some(diag) {
+                    collect_pending_start_handles(after, mut extra_freed)
+                    let safe_freed = live.session.reconcile_rollback_handles(extra_freed.view_of())
                     let (term_freed, term_fs) = live.session.terminate()
-                    append_handles(mut extra_freed, term_freed.view_of())
-                    encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, extra_freed.view_of(), term_fs.view_of(), true, [])
+                    append_unique_handles(mut safe_freed, term_freed.view_of())
+                    encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, safe_freed.view_of(), term_fs.view_of(), true, [])
                 } else if !remaining.is_empty() {
+                    let safe_extra = live.session.reconcile_rollback_handles(extra_freed.view_of())
                     let next = remaining[0].clone()
                     let rest: Vec<str> = []
                     for i: u64 in 1u64..remaining.len() {
                         rest.push(remaining[i].clone())
                     }
                     live.active = .AttachDocs { remaining: move rest, current: next.clone(), after: move after }
-                    encode_request_or_fail(mut live, .Root { name: move next }, move extra_freed, [], .AttachDocs)
+                    encode_request_or_fail(mut live, .Root { name: move next }, move safe_extra, [], .AttachDocs)
                 } else {
+                    let safe_extra = live.session.reconcile_rollback_handles(extra_freed.view_of())
                     live.doc_hosts_attached = true
                     live.doc_roots = []
-                    start_pending(mut live, move after, move extra_freed)
+                    start_pending(mut live, move after, move safe_extra)
                 }
             },
             .Call => {
@@ -1253,7 +1290,7 @@ priv fn step_running_session(
                 advance_active(mut live, [], [])
             },
             .Ok(.RaiseEvent { source, event_name, args }) => {
-                if paused == .AttachDocs {
+                if paused != .HostInvoke && paused != .EventDone {
                     let seen: Vec<engine.HostHandle> = []
                     for a in args {
                         collect_host_handles(a, mut seen)
@@ -1262,7 +1299,7 @@ priv fn step_running_session(
                         mut live,
                         "VB4003",
                         .UnsupportedFeature,
-                        "unexpected RaiseEvent (0x02) while attaching document roots",
+                        "unexpected RaiseEvent (0x02) outside Invoke, InvokeNamed, or EventDone",
                         move seen,
                         [],
                     )
@@ -1282,10 +1319,7 @@ priv fn step_running_session(
                     },
                     .Ok(_) => advance_active(mut live, [], []),
                     .Err(outcome) => {
-                        let ended = match outcome {
-                            .Failed { diagnostics, .. } => diagnostics.is_empty() || diagnostics[0].kind != .VbaError,
-                            _ => false,
-                        }
+                        let ended = live.session.is_ended()
                         let (freed, fs_freed) = if ended {
                             live.session.terminate()
                         } else {
@@ -1306,10 +1340,11 @@ priv fn step_running_session(
                 [],
             ),
             .Err((msg, seen)) => {
+                let safe_seen = live.session.reconcile_rollback_handles(seen.view_of())
                 let is_foreign = msg.contains("another session")
                 let err: engine.HostError = if is_foreign { .StaleHandle } else { .InvalidArgs { message: msg } }
                 live.session.supply_host_reply(.Err(move err))
-                advance_active(mut live, move seen, [])
+                advance_active(mut live, move safe_seen, [])
             },
         }
     }
@@ -1342,7 +1377,13 @@ pub fn vb_wasm_session_close_hosted(session: u64) -> u32 {
         let .Some(live) = std.hot.try_box_into_inner<WasmSession>(session) else {
             return 0u32
         }
-        let (handles, fs_handles) = live.session.terminate()
+        let pending_raw: Vec<engine.HostHandle> = []
+        if live.active is .AttachDocs { after, .. } {
+            collect_pending_start_handles(after, mut pending_raw)
+        }
+        let handles = live.session.reconcile_rollback_handles(pending_raw.view_of())
+        let (term_handles, fs_handles) = live.session.terminate()
+        append_unique_handles(mut handles, term_handles.view_of())
         let tlv = encode_close_freed(handles.view_of(), fs_handles.view_of())
         let _ = live.session.close()
         let _ = publish_bytes(STATUS_OK, tlv.view_of(), "")

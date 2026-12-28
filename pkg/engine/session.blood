@@ -7,9 +7,6 @@ pub struct Session {
     priv vm: Vm,
     /// Set after a policy stop or a defect, which can leave a call half done.
     priv has_ended: bool,
-    /// Pinned `.Host` objects for owned handles attached to empty document modules
-    /// (which have no compiled `ClassInfo` singleton). Released once on `terminate()`.
-    priv empty_doc_objs: Map<str, ObjRef> = Map.new(),
 }
 
 /// What was still alive when a session closed.
@@ -109,14 +106,38 @@ pub fn Session.take_freed_fs_handles(mut s: Session) -> Vec<FsHandle> {
     std.mem.take(mut s.vm.files.freed_handles)
 }
 
+/// Returns deduplicated handles from `handles` that are NOT currently live in this session.
+/// Used by bindings when rejecting malformed or mismatched inbound TLV frames so live
+/// handles owned by the VM are never emitted in `freed`.
+pub fn Session.reconcile_rollback_handles(s: Session, handles: [HostHandle]) -> Vec<HostHandle> {
+    let out: Vec<HostHandle> = []
+    for h in handles {
+        if s.vm.is_handle_live(h) {
+            continue
+        }
+        let dup = for cur in out {
+            if handles_same_object(cur, h) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            out.push(h)
+        }
+    }
+    out
+}
+
 /// Single authoritative terminal transition: unwinds every open frame, clears paused calls
 /// and pending replies, marks the session permanently ended (`VB5005` on future calls), and
 /// returns all host handles and file handles still owned by the session.
 pub fn Session.terminate(mut s: Session) -> (Vec<HostHandle>, Vec<FsHandle>) {
+    s.vm.clear_read_bufs()
     s.vm.abandon(s.program.program, s.program.linked)
     s.has_ended = true
     s.vm.cancelled = false
-    s.empty_doc_objs = Map.new()
+    s.vm.empty_doc_objs = Map.new()
     let host_handles = s.vm.drain_handles()
     let fs_handles = s.vm.files.drain_handles()
     (move host_handles, move fs_handles)
@@ -170,6 +191,7 @@ pub fn Session.attach_host_object(mut s: Session, host_root: str, handle: HostHa
         if s.vm.objects[idx].has_host && handles_same_object(s.vm.objects[idx].handle, handle) {
             // Identical reattachment is idempotent; keep ownership if already owned.
             s.vm.objects[idx].owns_handle = s.vm.objects[idx].owns_handle || owns
+            s.vm.unqueue_freed_handle(handle)
             s.vm.host_ids.insert(handle_key(handle), obj_ref.index)
             continue
         }
@@ -180,6 +202,7 @@ pub fn Session.attach_host_object(mut s: Session, host_root: str, handle: HostHa
                 s.vm.push_freed_handle(old_h)
             }
         }
+        s.vm.unqueue_freed_handle(handle)
         s.vm.objects[idx].handle = handle
         s.vm.objects[idx].has_host = true
         s.vm.objects[idx].owns_handle = owns
@@ -197,25 +220,32 @@ pub fn Session.attach_host_object(mut s: Session, host_root: str, handle: HostHa
             return .Err(run_diag(prog.module_name, 1u32, .InvalidSource, "VB2134", "the program has no document/form module for host root '$host_root'"))
         }
         let key = ascii_lower(host_root)
-        if s.empty_doc_objs.lookup(key) is .Some(old_ref) {
+        if s.vm.empty_doc_objs.lookup(key) is .Some(old_ref) {
             let old_idx = old_ref.index.to_u64()
             if old_idx < s.vm.objects.len() && s.vm.objects[old_idx].is_alive && handles_same_object(s.vm.objects[old_idx].handle, handle) {
+                s.vm.objects[old_idx].owns_handle = s.vm.objects[old_idx].owns_handle || owns
+                s.vm.unqueue_freed_handle(handle)
                 return .Ok(())
             }
-            let _ = s.empty_doc_objs.remove(key)
+            let _ = s.vm.empty_doc_objs.remove(key)
             s.vm.release(.Obj(old_ref))
             while !s.vm.dying.is_empty() {
                 let _ = s.vm.settle_next(prog, s.program.linked, false)
             }
         }
-        if owns {
-            let obj_ref = match s.vm.host_object(handle) {
-                .Ok(r) => r,
-                .Err(fault) => return .Err(s.vm.stop_diag(prog, prog.procs.len().to_u32(), 1u32, fault)),
-            }
-            s.vm.retain(.Obj(obj_ref))
-            s.empty_doc_objs.insert(key, obj_ref)
+        let already_live = s.vm.is_handle_live(handle)
+        let obj_ref = match s.vm.host_object(handle) {
+            .Ok(r) => r,
+            .Err(fault) => return .Err(s.vm.stop_diag(prog, prog.procs.len().to_u32(), 1u32, fault)),
         }
+        let obj_idx = obj_ref.index.to_u64()
+        if already_live {
+            s.vm.objects[obj_idx].owns_handle = s.vm.objects[obj_idx].owns_handle || owns
+        } else {
+            s.vm.objects[obj_idx].owns_handle = owns
+        }
+        s.vm.retain(.Obj(obj_ref))
+        s.vm.empty_doc_objs.insert(key, obj_ref)
     }
     .Ok(())
 }
@@ -260,12 +290,44 @@ fn Session.collect_host_listeners(s: Session, source: HostHandle, event_name: st
 
 /// Reports whether any alive listener handles `event_name` on `source`.
 pub fn Session.has_listener(s: Session, source: HostHandle, event_name: str) -> bool {
-    !s.collect_host_listeners(source, event_name).is_empty()
+    let prog = s.program.program
+    for i in 0..s.vm.objects.len() {
+        let obj = s.vm.objects[i]
+        if !obj.is_alive || obj.kind != .Instance || obj.is_ending {
+            continue
+        }
+        if obj.class == NO_CLASS || obj.class.to_u64() >= prog.classes.len() {
+            continue
+        }
+        let class = prog.classes[obj.class.to_u64()]
+        if class.host_handlers.is_empty() {
+            continue
+        }
+        for hh in class.host_handlers {
+            if !ascii_eq_ignore_case(hh.event_name, event_name) {
+                continue
+            }
+            if hh.field == NO_FIELD {
+                if obj.has_host && handles_same_object(obj.handle, source) {
+                    return true
+                }
+            } else if hh.field.to_u64() < obj.fields.len() {
+                if obj.fields[hh.field.to_u64()] is .Obj(fr) && !fr.is_nothing() {
+                    let fobj = s.vm.objects[fr.index.to_u64()]
+                    if fobj.is_alive && (fobj.kind == .Host || fobj.has_host) && handles_same_object(fobj.handle, source) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Allocates a temporary object whose fields serve as shared `ByRef` cells for an event dispatch.
 fn Session.open_event_cells(mut s: Session, args: [HostValue]) -> Result<ObjRef, RunOutcome> {
     let prog = s.program.program
+    let linked = s.program.linked
     let cell_values: Vec<VbaValue> = Vec.with_capacity(args.len)
     for i in 0..args.len {
         match s.vm.host_to_vba_value(args[i].clone(), 0u32) {
@@ -274,6 +336,9 @@ fn Session.open_event_cells(mut s: Session, args: [HostValue]) -> Result<ObjRef,
                 // Free any newly created zero-refcount host objects and release unimported handles.
                 for j in i..args.len {
                     s.vm.rollback_failed_host_value(args[j].clone())
+                }
+                if s.vm.top > 0 || !s.vm.paused_host_calls.is_empty() {
+                    s.vm.abandon(prog, linked)
                 }
                 return .Err(s.finish(.Err(s.vm.stop_diag(prog, prog.procs.len().to_u32(), 1u32, fault))))
             },
@@ -284,6 +349,9 @@ fn Session.open_event_cells(mut s: Session, args: [HostValue]) -> Result<ObjRef,
         .Err(fault) => {
             for arg in args {
                 s.vm.rollback_failed_host_value(arg)
+            }
+            if s.vm.top > 0 || !s.vm.paused_host_calls.is_empty() {
+                s.vm.abandon(prog, linked)
             }
             .Err(s.finish(.Err(s.vm.stop_diag(prog, prog.procs.len().to_u32(), 1u32, fault))))
         },
@@ -367,6 +435,7 @@ pub struct EventRunState {
 priv fn Session.reset_for_idle_event(mut s: Session) {
     s.vm.steps = 0
     s.vm.host_requests = 0
+    s.vm.file_requests = 0
     s.vm.output = ""
     s.vm.result = .None
     s.vm.err.clear()

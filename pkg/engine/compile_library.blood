@@ -450,6 +450,33 @@ fn Compiler.bind_library_function_ordered(
     .Some(c.convert(Value { ty: .Variant, reg: raw }, ty, want))
 }
 
+/// Emits a `CallBuiltin` from already-bound argument values (avoids re-evaluating
+/// targets in `Mid(...) = ...` and `LSet`/`RSet` statements).
+fn Compiler.emit_builtin_values(mut c: Compiler, id: Builtin, values: [Value], result: VbaArrayElemKind) -> Value {
+    let banks: [TextBank; 3] = [.Variant, .Variant, .Variant]
+    let regs: Vec<u16> = []
+    for i in 0..values.len {
+        if values[i].ty == .Str && i < banks.len {
+            banks[i] = .Text
+            regs.push(values[i].reg)
+        } else {
+            regs.push(c.convert(values[i], .Variant, .None).reg)
+        }
+    }
+    let start = c.call_arg_regs.len().to_u32()
+    for reg in regs {
+        c.call_arg_regs.push(reg)
+    }
+    let is_text = result == .Str
+    let raw = c.temp(if is_text { .Str } else { .Var })
+    c.emit(.CallBuiltin { call: BuiltinCall { id, is_text, dst: raw, arg_start: start, arg_count: values.len.to_u8(), banks, text_compare: c.option_compare_text } })
+    if is_text {
+        Value { ty: .Str, reg: raw }
+    } else {
+        c.convert(Value { ty: .Variant, reg: raw }, result, .None)
+    }
+}
+
 /// Binds argument `i` of a library function, or its default when the call leaves it out.
 priv fn Compiler.bind_library_arg(mut c: Compiler, m: Module, id: Builtin, args: [u32], i: u64) -> Option<Value> {
     if args[i] == MISSING_ARG_SENTINEL || m.exprs[args[i].to_u64()].kind is .Missing {

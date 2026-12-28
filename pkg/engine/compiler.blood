@@ -1716,7 +1716,7 @@ fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, param: ParamSig) -
                 }
             }
         },
-        .Member { object, name, args } if args.is_empty() => {
+        .Member { object, name, args, .. } if args.is_empty() => {
             if !param.is_array {
                 let is_me_ctrl = m.exprs[object.to_u64()].kind is .Me && c.is_form_control(name)
                 let form_mod: Option<u32> = if m.exprs[object.to_u64()].kind is .Name { name: obj_name } {
@@ -2250,7 +2250,8 @@ fn Compiler.bind_print(mut c: Compiler, m: Module, items: [PrintItem]) {
 }
 
 /// Binds `Mid(target, start[, length]) = value` by computing the replaced string via
-/// `Builtin.MidAssign` and storing it back into the target variable/element/field.
+/// `Builtin.MidAssign` and storing it back into the target variable/element/field,
+/// evaluating array indices and UDT roots only once.
 priv fn Compiler.bind_mid_assign(
     mut c: Compiler,
     m: Module,
@@ -2261,19 +2262,18 @@ priv fn Compiler.bind_mid_assign(
     is_bytes: bool,
     span: Span,
 ) {
-    let args: Vec<u32> = [target, start]
-    if length is .Some(len_id) {
-        args.push(len_id)
-    }
-    args.push(value)
     let op: Builtin = if is_bytes { .MidBAssign } else { .MidAssign }
-    let .Some(updated) = c.bind_library_function_ordered(m, op, .Str, args.view_of(), .None) else { return }
     match m.exprs[target.to_u64()].kind {
         .Name { name } => {
             let .Some(v) = c.use_variable(name) else {
                 c.report_unknown(name, false, span)
                 return
             }
+            let .Some(cur_raw) = c.bind_expr(m, target, .None) else { return }
+            let cur = c.plain(m, target, cur_raw, .Operand)
+            let vals = c.bind_mid_rhs(m, cur, start, length, value)
+            let .Some(args) = move vals else { return }
+            let updated = c.emit_builtin_values(op, args.view_of(), .Str)
             c.store_place(v, c.convert(updated, v.ty, .None))
         },
         .Call { name, args: idx_args } => {
@@ -2282,14 +2282,55 @@ priv fn Compiler.bind_mid_assign(
                 return
             }
             if v.ty == .Object && !v.is_array() {
+                let args: Vec<u32> = [target, start]
+                if length is .Some(len_id) {
+                    args.push(len_id)
+                }
+                args.push(value)
+                let .Some(updated) = c.bind_library_function_ordered(m, op, .Str, args.view_of(), .None) else { return }
                 c.bind_default_put(m, .Variable { v }, idx_args.view_of(), NewValue { id: value, bound: .Some(updated) }, false, span)
             } else {
+                let .Some(raw_idx) = c.bind_indices(m, v, name, idx_args.view_of(), span) else { return }
+                let index = if idx_args.len() == 1 && c.is_kept(Value { ty: .Long, reg: raw_idx }) {
+                    c.copy_to_temp(Value { ty: .Long, reg: raw_idx }).reg
+                } else {
+                    raw_idx
+                }
+                let rank = idx_args.len().to_u8()
+                let cur_reg = c.temp(bank_of(v.ty))
+                c.emit_on(v, .LoadElem { dst: cur_reg, array: SOME_ARRAY, index, rank, ty: v.ty })
+                let cur = c.plain(m, target, Value { ty: v.ty, reg: cur_reg, class: v.class }, .Operand)
+                let vals = c.bind_mid_rhs(m, cur, start, length, value)
+                let .Some(args) = move vals else { return }
+                let updated = c.emit_builtin_values(op, args.view_of(), .Str)
                 let converted = c.convert(updated, v.ty, .None)
-                let .Some(index) = c.bind_put_indices(m, ItemChain { v: c.shadowed(name, v), name: name.clone(), groups: [idx_args.clone()] }, value, span) else { return }
-                c.emit_on(v, .StoreElem { array: SOME_ARRAY, index, rank: idx_args.len().to_u8(), src: converted.reg, ty: v.ty })
+                c.emit_on(v, .StoreElem { array: SOME_ARRAY, index, rank, src: converted.reg, ty: v.ty })
             }
         },
-        .Member { object, name, args: margs } => {
+        .Member { object, name, args: margs, .. } => {
+            if c.udt_chain(m, target) is .Some(uchain) && uchain.trailing.is_empty() {
+                let UdtChain { root_var, root_name, root_elem_args, path, leaf_ty, leaf_udt_id, leaf_is_array, leaf_fixed, .. } = move uchain
+                let root_info = UdtChain { root_var, root_name, root_elem_args, path: [], leaf_ty, leaf_udt_id, leaf_is_array: false, trailing: [], leaf_fixed }
+                let .Some(root) = c.udt_chain_root(m, root_info, span) else { return }
+                let arg_start = c.emit_udt_path_args(path.view_of())
+                let depth = path.len().to_u8()
+                let store_ty: VbaArrayElemKind = if leaf_is_array { .Variant } else { leaf_ty }
+                let cur_reg = c.temp(bank_of(store_ty))
+                c.emit(.LoadUdtPath { dst: cur_reg, root, arg_start, depth, ty: store_ty })
+                let cur = c.plain(m, target, Value { ty: store_ty, reg: cur_reg, class: leaf_udt_id }, .Operand)
+                let vals = c.bind_mid_rhs(m, cur, start, length, value)
+                let .Some(args) = move vals else { return }
+                let updated = c.emit_builtin_values(op, args.view_of(), .Str)
+                let stored = c.convert(updated, store_ty, .None)
+                c.emit(.StoreUdtPath { root, arg_start, depth, src: stored.reg, ty: store_ty })
+                return
+            }
+            let args: Vec<u32> = [target, start]
+            if length is .Some(len_id) {
+                args.push(len_id)
+            }
+            args.push(value)
+            let .Some(updated) = c.bind_library_function_ordered(m, op, .Str, args.view_of(), .None) else { return }
             let new = NewValue { id: value, bound: .Some(updated) }
             match c.owner_of(m, whole(object)) {
                 .Module { module } => {
@@ -2317,34 +2358,56 @@ priv fn Compiler.bind_mid_assign(
     }
 }
 
-/// Binds `LSet target = value` and `RSet target = value` for strings and UDTs.
-priv fn Compiler.bind_lset(mut c: Compiler, m: Module, target: u32, value: u32, is_right: bool, span: Span) {
-    let .Some(cur) = c.bind_expr(m, target, .None) else { return }
-    let updated: Value = if cur.ty == .Udt {
+priv fn Compiler.bind_mid_rhs(mut c: Compiler, m: Module, cur: Value, start: u32, length: Option<u32>, value: u32) -> Option<Vec<Value>> {
+    let vals: Vec<Value> = [cur]
+    let .Some(s_raw) = c.bind_expr(m, start, .None) else { return .None }
+    let s_val = c.plain(m, start, s_raw, .Operand)
+    vals.push(if c.is_kept(s_val) { c.copy_to_temp(s_val) } else { s_val })
+    if length is .Some(len_id) {
+        let .Some(l_raw) = c.bind_expr(m, len_id, .None) else { return .None }
+        let l_val = c.plain(m, len_id, l_raw, .Operand)
+        vals.push(if c.is_kept(l_val) { c.copy_to_temp(l_val) } else { l_val })
+    }
+    let .Some(v_raw) = c.bind_expr(m, value, .None) else { return .None }
+    vals.push(c.plain(m, value, v_raw, .Operand))
+    .Some(move vals)
+}
+
+/// Computes the updated value for `LSet` or `RSet` given the already-loaded target value `cur`.
+priv fn Compiler.bind_lset_compute(mut c: Compiler, m: Module, cur: Value, value: u32, is_right: bool, span: Span) -> Option<Value> {
+    if cur.ty == .Udt {
         if is_right {
             c.invalid("VB2108", "'RSet' cannot assign to a user-defined type", span)
-            return
+            return .None
         }
-        let .Some(rhs) = c.bind_expr(m, value, .None) else { return }
+        let .Some(rhs) = c.bind_expr(m, value, .None) else { return .None }
         if rhs.ty != .Udt {
             c.invalid("VB2108", "'LSet' requires both sides to be user-defined types", span)
-            return
+            return .None
         }
         let dst = c.copy_to_temp(cur)
         c.emit(.LSetUdt { dst: dst.reg, src: rhs.reg })
-        dst
-    } else {
-        let op: Builtin = if is_right { .RSetStr } else { .LSetStr }
-        let args: Vec<u32> = [target, value]
-        let .Some(res) = c.bind_library_function_ordered(m, op, .Str, args.view_of(), .None) else { return }
-        res
+        return .Some(dst)
     }
+    let cur_held = if c.is_kept(cur) { c.copy_to_temp(cur) } else { cur }
+    let .Some(rhs_raw) = c.bind_expr(m, value, .None) else { return .None }
+    let rhs = c.plain(m, value, rhs_raw, .Operand)
+    let op: Builtin = if is_right { .RSetStr } else { .LSetStr }
+    .Some(c.emit_builtin_values(op, [cur_held, rhs], .Str))
+}
+
+/// Binds `LSet target = value` and `RSet target = value` for strings and UDTs,
+/// evaluating array indices and UDT roots only once.
+priv fn Compiler.bind_lset(mut c: Compiler, m: Module, target: u32, value: u32, is_right: bool, span: Span) {
     match m.exprs[target.to_u64()].kind {
         .Name { name } => {
             let .Some(v) = c.use_variable(name) else {
                 c.report_unknown(name, false, span)
                 return
             }
+            let .Some(cur_raw) = c.bind_expr(m, target, .None) else { return }
+            let cur = if cur_raw.ty == .Udt { cur_raw } else { c.plain(m, target, cur_raw, .Operand) }
+            let .Some(updated) = c.bind_lset_compute(m, cur, value, is_right, span) else { return }
             let stored = if v.ty == .Udt { updated } else { c.convert(updated, v.ty, .None) }
             c.store_place(v, stored)
         },
@@ -2354,14 +2417,28 @@ priv fn Compiler.bind_lset(mut c: Compiler, m: Module, target: u32, value: u32, 
                 return
             }
             if v.ty == .Object && !v.is_array() {
+                let .Some(cur_raw) = c.bind_expr(m, target, .None) else { return }
+                let cur = if cur_raw.ty == .Udt { cur_raw } else { c.plain(m, target, cur_raw, .Operand) }
+                let .Some(updated) = c.bind_lset_compute(m, cur, value, is_right, span) else { return }
                 c.bind_default_put(m, .Variable { v }, idx_args.view_of(), NewValue { id: value, bound: .Some(updated) }, false, span)
             } else {
+                let .Some(raw_idx) = c.bind_indices(m, v, name, idx_args.view_of(), span) else { return }
+                let index = if idx_args.len() == 1 && c.is_kept(Value { ty: .Long, reg: raw_idx }) {
+                    c.copy_to_temp(Value { ty: .Long, reg: raw_idx }).reg
+                } else {
+                    raw_idx
+                }
+                let rank = idx_args.len().to_u8()
+                let cur_reg = c.temp(bank_of(v.ty))
+                c.emit_on(v, .LoadElem { dst: cur_reg, array: SOME_ARRAY, index, rank, ty: v.ty })
+                let cur_raw = Value { ty: v.ty, reg: cur_reg, class: v.class }
+                let cur = if cur_raw.ty == .Udt { cur_raw } else { c.plain(m, target, cur_raw, .Operand) }
+                let .Some(updated) = c.bind_lset_compute(m, cur, value, is_right, span) else { return }
                 let converted = if v.ty == .Udt { updated } else { c.convert(updated, v.ty, .None) }
-                let .Some(index) = c.bind_put_indices(m, ItemChain { v: c.shadowed(name, v), name: name.clone(), groups: [idx_args.clone()] }, value, span) else { return }
-                c.emit_on(v, .StoreElem { array: SOME_ARRAY, index, rank: idx_args.len().to_u8(), src: converted.reg, ty: v.ty })
+                c.emit_on(v, .StoreElem { array: SOME_ARRAY, index, rank, src: converted.reg, ty: v.ty })
             }
         },
-        .Member { object, name, args: margs } => {
+        .Member { object, name, args: margs, .. } => {
             if c.udt_chain(m, target) is .Some(uchain) && uchain.trailing.is_empty() {
                 let UdtChain { root_var, root_name, root_elem_args, path, leaf_ty, leaf_udt_id, leaf_is_array, leaf_fixed, .. } = move uchain
                 let root_info = UdtChain { root_var, root_name, root_elem_args, path: [], leaf_ty, leaf_udt_id, leaf_is_array: false, trailing: [], leaf_fixed }
@@ -2369,10 +2446,18 @@ priv fn Compiler.bind_lset(mut c: Compiler, m: Module, target: u32, value: u32, 
                 let arg_start = c.emit_udt_path_args(path.view_of())
                 let depth = path.len().to_u8()
                 let store_ty: VbaArrayElemKind = if leaf_is_array { .Variant } else { leaf_ty }
+                let cur_reg = c.temp(bank_of(store_ty))
+                c.emit(.LoadUdtPath { dst: cur_reg, root, arg_start, depth, ty: store_ty })
+                let cur_raw = Value { ty: store_ty, reg: cur_reg, class: leaf_udt_id }
+                let cur = if cur_raw.ty == .Udt { cur_raw } else { c.plain(m, target, cur_raw, .Operand) }
+                let .Some(updated) = c.bind_lset_compute(m, cur, value, is_right, span) else { return }
                 let stored = if store_ty == .Udt { updated } else { c.convert(updated, store_ty, .None) }
                 c.emit(.StoreUdtPath { root, arg_start, depth, src: stored.reg, ty: store_ty })
                 return
             }
+            let .Some(cur_raw) = c.bind_expr(m, target, .None) else { return }
+            let cur = if cur_raw.ty == .Udt { cur_raw } else { c.plain(m, target, cur_raw, .Operand) }
+            let .Some(updated) = c.bind_lset_compute(m, cur, value, is_right, span) else { return }
             let new = NewValue { id: value, bound: .Some(updated) }
             match c.owner_of(m, whole(object)) {
                 .Module { module } => {

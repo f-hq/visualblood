@@ -30,10 +30,13 @@ export declare const TLV: Readonly<{
   VERSION: 1;
   MAX_DEPTH: 16;
   MAX_ARRAY_LEN: 65536;
+  MAX_TOTAL_NODES: 262144;
   MAX_ARGS: 64;
   MSG_GET_ROOT: 0x01;
   MSG_INVOKE: 0x02;
   MSG_INVOKE_NAMED: 0x03;
+  MSG_FILE_REQUEST: 0x04;
+  MSG_EVENT_DONE: 0x05;
   MSG_FINISHED: 0x10;
   MSG_CLOSED: 0x11;
   VAL_EMPTY: 0x00;
@@ -50,14 +53,45 @@ export declare const TLV: Readonly<{
   VAL_ARRAY: 0x0b;
   VAL_NOTHING: 0x0c;
   VAL_MISSING: 0x0d;
+  VAL_ARRAY_2D: 0x0e;
+  VAL_ERROR: 0x0f;
   REPLY_OK: 0x00;
   REPLY_ERR: 0x01;
+  REPLY_RAISE_EVENT: 0x02;
+  REPLY_FILE: 0x03;
   ERR_DENIED: 0x01;
   ERR_STALE_HANDLE: 0x02;
   ERR_UNKNOWN_ROOT: 0x03;
   ERR_UNKNOWN_MEMBER: 0x04;
   ERR_INVALID_ARGS: 0x05;
   ERR_VBA: 0x06;
+  FS_OPEN: 0x01;
+  FS_CLOSE: 0x02;
+  FS_READ_AT: 0x03;
+  FS_WRITE_AT: 0x04;
+  FS_SET_LENGTH: 0x05;
+  FS_METADATA: 0x06;
+  FS_LIST: 0x07;
+  FS_CREATE_FOLDER: 0x08;
+  FS_REMOVE_FOLDER: 0x09;
+  FS_REMOVE_FILE: 0x0a;
+  FS_RENAME: 0x0b;
+  FS_SET_ATTRIBUTES: 0x0c;
+  FREPLY_UNIT: 0x00;
+  FREPLY_HANDLE: 0x01;
+  FREPLY_BYTES: 0x02;
+  FREPLY_META: 0x03;
+  FREPLY_ENTRIES: 0x04;
+  FREPLY_ERR: 0x05;
+  FSERR_NOT_FOUND: 0x01;
+  FSERR_PATH_NOT_FOUND: 0x02;
+  FSERR_PERMISSION_DENIED: 0x03;
+  FSERR_ALREADY_EXISTS: 0x04;
+  FSERR_IS_DIRECTORY: 0x05;
+  FSERR_NOT_EMPTY: 0x06;
+  FSERR_INVALID_PATH: 0x07;
+  FSERR_IO_ERROR: 0x08;
+  FSERR_DENIED: 0x09;
 }>;
 
 export interface RunResult {
@@ -148,6 +182,77 @@ export interface HostHandle {
   generation: number;
 }
 
+export interface FsHandle {
+  id: number;
+  generation: number;
+}
+
+export type FsOpenMode = "read" | "write_truncate" | "write_append" | "read_write" | "read_write_create";
+
+export type FsErrorKind =
+  | "not_found"
+  | "path_not_found"
+  | "permission_denied"
+  | "already_exists"
+  | "is_directory"
+  | "not_empty"
+  | "invalid_path"
+  | "io_error"
+  | "denied";
+
+export interface FsEntry {
+  name: string;
+  isDir?: boolean;
+  readOnly?: boolean;
+  hidden?: boolean;
+  system?: boolean;
+  archive?: boolean;
+}
+
+export type FileRequestMessage =
+  | { kind: "file_request"; freed: HostHandle[]; fsFreed: FsHandle[]; op: "open"; path: string; mode: FsOpenMode }
+  | { kind: "file_request"; freed: HostHandle[]; fsFreed: FsHandle[]; op: "close"; handle: FsHandle }
+  | { kind: "file_request"; freed: HostHandle[]; fsFreed: FsHandle[]; op: "read_at"; handle: FsHandle; offset: bigint; len: bigint }
+  | { kind: "file_request"; freed: HostHandle[]; fsFreed: FsHandle[]; op: "write_at"; handle: FsHandle; offset: bigint; data: Uint8Array }
+  | { kind: "file_request"; freed: HostHandle[]; fsFreed: FsHandle[]; op: "set_length"; handle: FsHandle; len: bigint }
+  | { kind: "file_request"; freed: HostHandle[]; fsFreed: FsHandle[]; op: "metadata"; path: string }
+  | { kind: "file_request"; freed: HostHandle[]; fsFreed: FsHandle[]; op: "list"; dirPath: string }
+  | { kind: "file_request"; freed: HostHandle[]; fsFreed: FsHandle[]; op: "create_folder"; path: string }
+  | { kind: "file_request"; freed: HostHandle[]; fsFreed: FsHandle[]; op: "remove_folder"; path: string }
+  | { kind: "file_request"; freed: HostHandle[]; fsFreed: FsHandle[]; op: "remove_file"; path: string }
+  | { kind: "file_request"; freed: HostHandle[]; fsFreed: FsHandle[]; op: "rename"; oldPath: string; newPath: string }
+  | { kind: "file_request"; freed: HostHandle[]; fsFreed: FsHandle[]; op: "set_attributes"; path: string; attrs: number };
+
+export type FileReply =
+  | { kind: "unit" }
+  | { kind: "handle"; handle: FsHandle }
+  | { kind: "bytes"; data: Uint8Array }
+  | { kind: "meta"; size?: bigint | number; isDir?: boolean; readOnly?: boolean; hidden?: boolean; system?: boolean; archive?: boolean; mtimeSerial?: number }
+  | { kind: "entries"; entries: FsEntry[] }
+  | { kind: "err"; error: FsErrorKind; message?: string };
+
+export interface EventDoneMessage {
+  kind: "event_done";
+  freed: HostHandle[];
+  fsFreed: FsHandle[];
+  handlersRun: number;
+  args: HostValue[];
+}
+
+export interface HostCapabilities {
+  filesystem?: boolean;
+}
+
+export interface SyncFileSystemHost {
+  handle(msg: FileRequestMessage): FileReply;
+  close?(handle: FsHandle): void;
+}
+
+export interface AsyncFileSystemHost {
+  handle(msg: FileRequestMessage): FileReply | Promise<FileReply>;
+  close?(handle: FsHandle): void;
+}
+
 export type HostValue =
   | { kind: "empty" }
   | { kind: "null" }
@@ -161,8 +266,10 @@ export type HostValue =
   | { kind: "string"; value: string }
   | { kind: "object"; handle: HostHandle }
   | { kind: "array"; items: HostValue[] }
+  | { kind: "array2d"; rows: number; cols: number; lowerRow?: number; lowerCol?: number; items: HostValue[] }
   | { kind: "nothing" }
-  | { kind: "missing" };
+  | { kind: "missing" }
+  | { kind: "error"; code: number };
 
 export type HostError =
   | { kind: "denied"; message: string }
@@ -172,7 +279,14 @@ export type HostError =
   | { kind: "invalid_args"; message: string }
   | { kind: "vba"; number: number; message: string };
 
+export interface RaiseEventPayload {
+  source: HostHandle;
+  eventName: string;
+  args?: ReadonlyArray<HostValue>;
+}
+
 export type HostReply = { ok: HostValue } | { err: HostError };
+export type HostStepReply = HostReply | { raise: RaiseEventPayload };
 
 export interface NamedArg {
   name: string;
@@ -186,6 +300,7 @@ export interface HostLimits {
   stringBytes?: number | bigint;
   callFrames?: number | bigint;
   maxHostRequests?: number | bigint;
+  maxFileRequests?: number | bigint;
 }
 
 export interface HostedOptions {
@@ -194,21 +309,25 @@ export interface HostedOptions {
   roots?: ReadonlyArray<string>;
   docHandles?: Record<string, HostHandle>;
   limits?: HostLimits;
+  capabilities?: HostCapabilities;
 }
 
 export interface SyncHost {
   sessionId?: bigint | number;
   roots?: ReadonlyArray<string>;
   getRoot(name: string): HostHandle | { err: HostError };
-  invoke(receiver: HostHandle, member: string, invokeKind: InvokeKindCode, args: HostValue[]): HostValue | HostReply;
+  invoke(receiver: HostHandle, member: string, invokeKind: InvokeKindCode, args: HostValue[]): HostValue | HostStepReply;
   invokeNamed?(
     receiver: HostHandle,
     member: string,
     invokeKind: InvokeKindCode,
     positional: HostValue[],
     named: NamedArg[]
-  ): HostValue | HostReply;
+  ): HostValue | HostStepReply;
+  onEventDone?(msg: EventDoneMessage): HostValue | HostStepReply;
   releaseHandle?(handle: HostHandle): void;
+  releaseFsHandle?(handle: FsHandle): void;
+  filesystem?: SyncFileSystemHost;
 }
 
 export interface AsyncHost {
@@ -220,15 +339,18 @@ export interface AsyncHost {
     member: string,
     invokeKind: InvokeKindCode,
     args: HostValue[]
-  ): HostValue | HostReply | Promise<HostValue | HostReply>;
+  ): HostValue | HostStepReply | Promise<HostValue | HostStepReply>;
   invokeNamed?(
     receiver: HostHandle,
     member: string,
     invokeKind: InvokeKindCode,
     positional: HostValue[],
     named: NamedArg[]
-  ): HostValue | HostReply | Promise<HostValue | HostReply>;
+  ): HostValue | HostStepReply | Promise<HostValue | HostStepReply>;
+  onEventDone?(msg: EventDoneMessage): HostValue | HostStepReply | Promise<HostValue | HostStepReply>;
   releaseHandle?(handle: HostHandle): void;
+  releaseFsHandle?(handle: FsHandle): void;
+  filesystem?: AsyncFileSystemHost;
 }
 
 export interface HostedRunResult {
@@ -253,6 +375,8 @@ export interface OpenHostedSessionResult extends RunResult {
 
 export declare function encodeHostReply(reply: HostReply): Uint8Array;
 export declare function encodeEventArgs(args?: ReadonlyArray<HostValue>): Uint8Array;
+export declare function encodeRaiseEvent(source: HostHandle, eventName: string, args?: ReadonlyArray<HostValue>): Uint8Array;
+export declare function encodeFileReply(reply: FileReply): Uint8Array;
 export declare function decodeStepMessage(bytes: Uint8Array): Record<string, unknown>;
 
 export declare class Session {

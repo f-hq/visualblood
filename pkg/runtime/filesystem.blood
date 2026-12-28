@@ -200,7 +200,10 @@ const VB_ATTR_DIRECTORY: i32 = 16i32
 const VB_ATTR_ARCHIVE: i32 = 32i32
 
 /// Chunk size for incremental sequential reads (`Line Input #`, `Input #`, `FileCopy`).
-const FS_CHUNK_SIZE: u64 = 4096
+const FS_CHUNK_SIZE: u64 = 65_536
+
+/// Upper bound on host-reported file sizes to prevent `u64` offset arithmetic overflow.
+const MAX_SAFE_FILE_SIZE: u64 = 1_152_921_504_606_846_976
 
 /// One open VBA file slot (`#1..#511`).
 @derive(Copy, Eq, Show)
@@ -227,13 +230,13 @@ struct FileReadBuf {
 enum FilePending {
     OpenWaitHandle { file_num: i32, path: str, mode: i32, access: i32, rec_len: u64 },
     OpenWaitMeta { file_num: i32, path: str, handle: FsHandle, mode: i32, access: i32, rec_len: u64 },
-    CloseList { remaining: Vec<FsHandle> },
+    CloseList { remaining: Vec<FsHandle>, first_err: Option<Fault> },
     WriteWait { file_num: i32, new_pos: u64, written_end: u64, new_col: u64 },
-    LineInputRead { file_num: i32, start_pos: u64, buf: Vec<u8> },
-    InputTokenRead { file_num: i32, start_pos: u64, buf: Vec<u8> },
+    LineInputRead { file_num: i32, start_pos: u64, buf: Vec<u8>, scan_from: u64, asked: u64 },
+    InputTokenRead { file_num: i32, start_pos: u64, buf: Vec<u8>, asked: u64 },
     InputCharsRead { file_num: i32, want: u64, is_bytes: bool },
     GetRead { file_num: i32, start_pos: u64, want_bytes: u64, proto: VbaValue },
-    GetUdtRead { file_num: i32, start_pos: u64, udt_id: u16, max_bytes: u64, buf: Vec<u8> },
+    GetUdtRead { file_num: i32, start_pos: u64, udt_id: u16, max_bytes: u64, buf: Vec<u8>, asked: u64 },
     PutWrite { file_num: i32, new_pos: u64, written_end: u64 },
     DirList { pattern: str, attr_mask: i32 },
     FileLenMeta,
@@ -244,7 +247,7 @@ enum FilePending {
     MkDirOp,
     CopyOpenSrc { dst_path: str },
     CopyOpenDst { src: FsHandle },
-    CopyRead { src: FsHandle, dst: FsHandle, offset: u64 },
+    CopyRead { src: FsHandle, dst: FsHandle, offset: u64, asked: u64 },
     CopyWrite { src: FsHandle, dst: FsHandle, offset: u64, wrote: u64 },
     CopyCloseSrc { dst: FsHandle, err: Option<Fault> },
     CopyCloseDst { err: Option<Fault> },
@@ -299,7 +302,7 @@ fn VmFileState.drain_handles(mut st: VmFileState) -> Vec<FsHandle> {
     if std.mem.take(mut st.pending) is .Some(p) {
         match p {
             .OpenWaitMeta { handle, .. } => out.push(handle),
-            .CloseList { remaining } => {
+            .CloseList { remaining, .. } => {
                 for h in remaining {
                     out.push(h)
                 }

@@ -237,8 +237,54 @@ class CoverageTests(unittest.TestCase):
                 result["total"],
             )
             self.assertEqual(result["check_host_timeouts"], 1)
+            # Timeouts remain in check_readable as failures (not subtracted from denominator).
+            self.assertEqual(result["check_readable"], 3)
             self.assertEqual(result["buckets"]["timed_out"], 1)
             self.assertEqual(result["buckets"]["protected_or_empty_or_damaged"], 2)
+
+    def test_load_exclusions_validates_keys_and_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.json"
+            bad.write_text(json.dumps({
+                "split": "visible",
+                "datasets": {"f-office-docm": {"a.docm": {"reason": "broken_syntax", "note": "   "}}},
+            }), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                collect.load_exclusions(bad)
+            bad.write_text(json.dumps({
+                "split": "visible",
+                "datasets": {"f-office-docm": {"a.docm": {"reason": "broken_syntax", "note": "ok", "extra": 1}}},
+            }), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                collect.load_exclusions(bad)
+
+    def test_damaged_file_passing_host_check_is_not_double_subtracted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            split_dir = Path(tmp) / "visible"
+            split_dir.mkdir()
+            for name in ("ok.docm", "weird_pass.docm", "dmg_fail.docm", "slow.docm"):
+                (split_dir / name).write_bytes(b"x")
+
+            def fake_run(vb: Path, args: list[str], path: Path, timeout: int) -> tuple[int, str]:
+                if args == ["inspect"]:
+                    if path.name in ("weird_pass.docm", "dmg_fail.docm"):
+                        return 3, "damaged VBA project (OvbaError.Cfb)"
+                    return 0, ""
+                if path.name == "dmg_fail.docm":
+                    return 3, "damaged VBA project (OvbaError.Cfb)"
+                if path.name == "slow.docm":
+                    return 124, "timeout after 30s"
+                return 0, ""
+
+            with mock.patch.object(collect, "_run_vb", side_effect=fake_run):
+                result = collect.measure_office_split(Path("vb"), split_dir, "word", 2, 30, record_blockers=True)
+
+            self.assertEqual(result["check_host_pass"], 2)
+            self.assertEqual(result["damaged_host_fail"], 1)
+            self.assertEqual(result["check_host_timeouts"], 1)
+            # Only dmg_fail leaves the denominator; weird_pass and slow both stay in!
+            self.assertEqual(result["check_readable"], 3)
+            self.assertEqual(result["raw_check_readable"], 3)
 
     def test_check_readable_includes_view_locked_files_and_never_undercounts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

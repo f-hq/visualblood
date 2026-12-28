@@ -53,22 +53,23 @@ fn serialize_put_value(prog: Program, v: VbaValue, in_udt: bool, fixed_len: u32,
         .Date(d) => push_u64_le(mut out, std.f64.to_bits(d)),
         .Currency(raw) => push_u64_le(mut out, raw.to_u64()),
         .Str(s) => {
+            let ansi = str_to_cp1252_bytes(s)
             if fixed_len > 0u32 {
                 let target = fixed_len.to_u64()
                 for i in 0..target {
-                    out.push(if i < s.len() { s.byte(i) } else { 0x20u8 })
+                    out.push(if i < ansi.len() { ansi[i] } else { 0x20u8 })
                 }
             } else if in_udt {
-                if s.len() > 65535 {
+                if ansi.len() > 65535 {
                     return .Err(vba_fault(VbaRuntimeErr.new(6i32, "Overflow")))
                 }
-                push_u16_le(mut out, s.len().to_u16())
-                for i in 0..s.len() {
-                    out.push(s.byte(i))
+                push_u16_le(mut out, ansi.len().to_u16())
+                for b in ansi {
+                    out.push(b)
                 }
             } else {
-                for i in 0..s.len() {
-                    out.push(s.byte(i))
+                for b in ansi {
+                    out.push(b)
                 }
             }
         },
@@ -108,7 +109,13 @@ fn fixed_get_byte_size(proto: VbaValue) -> Option<u64> {
         .Integer(_) | .Bool(_) => .Some(2),
         .Long(_) | .Single(_) => .Some(4),
         .LongLong(_) | .Double(_) | .Date(_) | .Currency(_) => .Some(8),
-        .Str(s) => .Some(s.len()),
+        .Str(s) => {
+            let count: u64 = 0
+            for _ in s.chars() {
+                count = count + 1
+            }
+            .Some(count)
+        },
         .Arr(a) => {
             let info = a.info.view()
             let elem_sz: u64 = match info.elem_kind {
@@ -143,7 +150,7 @@ fn deserialize_get_fixed(proto: VbaValue, bytes: [u8]) -> Result<VbaValue, Fault
             .Err(e) => .Err(vba_fault(e)),
         },
         .Currency(_) => .Ok(.Currency(read_u64_le(pad8.view_of(), 0).to_i64())),
-        .Str(_) => .Ok(.Str(raw_bytes_to_str(bytes))),
+        .Str(_) => .Ok(.Str(cp1252_bytes_to_str(bytes))),
         .Arr(a) => {
             let info = a.info.view()
             let count = a.item_len()
@@ -254,49 +261,81 @@ priv fn deserialize_udt_field(prog: Program, fi: UdtFieldInfo, buf: [u8], mut cu
     }
     match fi.ty {
         .Byte => {
-            if cursor + 1 > buf.len { return if at_eof { .Ok(.Some(.Byte(0u8))) } else { .Ok(.None) } }
+            if cursor + 1 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 1
+                return .Ok(.Some(.Byte(0u8)))
+            }
             let b = buf[cursor]
             cursor = cursor + 1
             .Ok(.Some(.Byte(b)))
         },
         .Integer => {
-            if cursor + 2 > buf.len { return if at_eof { .Ok(.Some(.Integer(0i16))) } else { .Ok(.None) } }
+            if cursor + 2 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 2
+                return .Ok(.Some(.Integer(0i16)))
+            }
             let v = read_u16_le(buf, cursor).to_i16()
             cursor = cursor + 2
             .Ok(.Some(.Integer(v)))
         },
         .Bool => {
-            if cursor + 2 > buf.len { return if at_eof { .Ok(.Some(.Bool(false))) } else { .Ok(.None) } }
+            if cursor + 2 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 2
+                return .Ok(.Some(.Bool(false)))
+            }
             let v = read_u16_le(buf, cursor) != 0u16
             cursor = cursor + 2
             .Ok(.Some(.Bool(v)))
         },
         .Long => {
-            if cursor + 4 > buf.len { return if at_eof { .Ok(.Some(.Long(0i32))) } else { .Ok(.None) } }
+            if cursor + 4 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 4
+                return .Ok(.Some(.Long(0i32)))
+            }
             let v = read_u32_le(buf, cursor).to_i32()
             cursor = cursor + 4
             .Ok(.Some(.Long(v)))
         },
         .Single => {
-            if cursor + 4 > buf.len { return if at_eof { .Ok(.Some(.Single(0.0f32))) } else { .Ok(.None) } }
+            if cursor + 4 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 4
+                return .Ok(.Some(.Single(0.0f32)))
+            }
             let v = std.f32.from_bits(read_u32_le(buf, cursor))
             cursor = cursor + 4
             .Ok(.Some(.Single(v)))
         },
         .LongLong => {
-            if cursor + 8 > buf.len { return if at_eof { .Ok(.Some(.LongLong(0))) } else { .Ok(.None) } }
+            if cursor + 8 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 8
+                return .Ok(.Some(.LongLong(0)))
+            }
             let v = read_u64_le(buf, cursor).to_i64()
             cursor = cursor + 8
             .Ok(.Some(.LongLong(v)))
         },
         .Double => {
-            if cursor + 8 > buf.len { return if at_eof { .Ok(.Some(.Double(0.0))) } else { .Ok(.None) } }
+            if cursor + 8 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 8
+                return .Ok(.Some(.Double(0.0)))
+            }
             let v = std.f64.from_bits(read_u64_le(buf, cursor))
             cursor = cursor + 8
             .Ok(.Some(.Double(v)))
         },
         .Date => {
-            if cursor + 8 > buf.len { return if at_eof { .Ok(.Some(.Date(0.0))) } else { .Ok(.None) } }
+            if cursor + 8 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 8
+                return .Ok(.Some(.Date(0.0)))
+            }
             let raw = std.f64.from_bits(read_u64_le(buf, cursor))
             let v = match checked_date_serial(raw) {
                 .Ok(valid) => valid,
@@ -306,7 +345,11 @@ priv fn deserialize_udt_field(prog: Program, fi: UdtFieldInfo, buf: [u8], mut cu
             .Ok(.Some(.Date(v)))
         },
         .Currency => {
-            if cursor + 8 > buf.len { return if at_eof { .Ok(.Some(.Currency(0))) } else { .Ok(.None) } }
+            if cursor + 8 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 8
+                return .Ok(.Some(.Currency(0)))
+            }
             let v = read_u64_le(buf, cursor).to_i64()
             cursor = cursor + 8
             .Ok(.Some(.Currency(v)))
@@ -316,23 +359,27 @@ priv fn deserialize_udt_field(prog: Program, fi: UdtFieldInfo, buf: [u8], mut cu
                 let flen = fi.fixed_len.to_u64()
                 if cursor + flen > buf.len {
                     if !at_eof { return .Ok(.None) }
-                    let avail = if cursor < buf.len { raw_bytes_to_str(buf[cursor..buf.len]) } else { "" }
-                    cursor = buf.len
+                    let avail = if cursor < buf.len { cp1252_bytes_to_str(buf[cursor..buf.len]) } else { "" }
+                    cursor = cursor + flen
                     return .Ok(.Some(.Str(vba_fixed_str(avail, fi.fixed_len))))
                 }
-                let s = raw_bytes_to_str(buf[cursor..cursor + flen])
+                let s = cp1252_bytes_to_str(buf[cursor..cursor + flen])
                 cursor = cursor + flen
                 return .Ok(.Some(.Str(move s)))
             }
-            if cursor + 2 > buf.len { return if at_eof { .Ok(.Some(.Str(""))) } else { .Ok(.None) } }
+            if cursor + 2 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 2
+                return .Ok(.Some(.Str("")))
+            }
             let slen = read_u16_le(buf, cursor).to_u64()
             if cursor + 2 + slen > buf.len {
                 if !at_eof { return .Ok(.None) }
-                let s = raw_bytes_to_str(buf[cursor + 2..buf.len])
-                cursor = buf.len
+                let s = cp1252_bytes_to_str(buf[cursor + 2..buf.len])
+                cursor = cursor + 2 + slen
                 return .Ok(.Some(.Str(move s)))
             }
-            let s = raw_bytes_to_str(buf[cursor + 2..cursor + 2 + slen])
+            let s = cp1252_bytes_to_str(buf[cursor + 2..cursor + 2 + slen])
             cursor = cursor + 2 + slen
             .Ok(.Some(.Str(move s)))
         },

@@ -697,6 +697,23 @@ priv fn align8(n: u64) -> u64 {
     if rem == 0u64 { n } else { n + (8u64 - rem) }
 }
 
+priv fn validate_c_event_value(v: engine.HostValue, depth: u64) -> Result<(), str> {
+    if depth > MAX_HOST_ARRAY_DEPTH {
+        return .Err("event argument array nesting exceeds limit")
+    }
+    match v {
+        .Error(_) => .Err("VBA Error values (CVErr) are not supported in C ABI event arguments"),
+        .Array2D { .. } => .Err("2D arrays are not supported in C ABI event arguments"),
+        .Array(items) => {
+            for item in items {
+                validate_c_event_value(item, depth + 1u64)?
+            }
+            .Ok(())
+        },
+        _ => .Ok(()),
+    }
+}
+
 priv fn event_value_extra_bytes(v: engine.HostValue, depth: u64) -> u64 {
     if depth > MAX_HOST_ARRAY_DEPTH {
         return 0u64
@@ -1378,6 +1395,41 @@ priv fn take_session_cancelled(raw: u64) -> bool {
     }
 }
 
+priv const C_CANCEL_SLICE_STEPS: u64 = 65_536
+
+priv fn call_unhosted(
+    mut session: engine.Session,
+    entry: str,
+    move args: Vec<engine.VbaValue>,
+    session_box: u64,
+) -> Report {
+    if session.begin_host_call(entry, move args) is .Err(outcome) {
+        return report_of(move outcome)
+    }
+    loop {
+        if take_session_cancelled(session_box) {
+            let _ = session.terminate()
+            return refuse_coded(STATUS_POLICY, "VB5004", "session call was cancelled")
+        }
+        match session.step_host_slice(C_CANCEL_SLICE_STEPS) {
+            .Yielded { .. } => {},
+            .Request { request, .. } => {
+                let _ = session.terminate()
+                let name = match request {
+                    .Root { name } => name,
+                    .Invoke { member, .. } | .InvokeNamed { member, .. } => member,
+                }
+                return refuse_coded(STATUS_POLICY, "VB4001", "no host offers '$name'")
+            },
+            .EventDone { .. } => {
+                let _ = session.terminate()
+                return refuse_coded(STATUS_INTERNAL, "VB5906", "unexpected mid-run event completion in standalone call")
+            },
+            .Finished { outcome, .. } => return report_of(move outcome),
+        }
+    }
+}
+
 priv fn call_hosted(
     mut session: engine.Session,
     host: CHostState,
@@ -1397,7 +1449,13 @@ priv fn call_hosted(
             }
             return refuse_coded(STATUS_POLICY, "VB5004", "session call was cancelled")
         }
-        match session.step_host_call() {
+        match session.step_host_slice(C_CANCEL_SLICE_STEPS) {
+            .Yielded { freed } => {
+                for h in freed {
+                    tracker_remove(host.tracker_ptr, h)
+                    release_c_handle(host, h)
+                }
+            },
             .Request { request, freed } => {
                 for h in freed {
                     tracker_remove(host.tracker_ptr, h)
@@ -1446,9 +1504,32 @@ priv fn raise_hosted_event(
     }
     loop {
         if take_session_cancelled(session_box) {
-            session.cancel()
+            let (rest, _) = session.terminate()
+            for h in rest {
+                tracker_remove(host.tracker_ptr, h)
+                release_c_handle(host, h)
+            }
+            let diag = engine.Diagnostic {
+                kind: .PolicyStop,
+                stage: .Run,
+                code: "VB5004",
+                message: "session event was cancelled",
+                module_name: "",
+                span: engine.Span {},
+            }
+            return engine.EventResult {
+                outcome: .Failed { diagnostics: [move diag], output: "" },
+                updated_args: [],
+                handlers_run: 0u64,
+            }
         }
-        match session.step_host_call() {
+        match session.step_host_slice(C_CANCEL_SLICE_STEPS) {
+            .Yielded { freed } => {
+                for h in freed {
+                    tracker_remove(host.tracker_ptr, h)
+                    release_c_handle(host, h)
+                }
+            },
             .Request { request, freed } => {
                 for h in freed {
                     tracker_remove(host.tracker_ptr, h)
@@ -2168,10 +2249,13 @@ priv fn call_live(
         .Ok(v) => move v,
         .Err(r) => return move r,
     }
-    match live.host {
-        .None => report_of(live.session.call_entry(proc, move values)),
+    let report = match live.host {
+        .None => call_unhosted(mut live.session, proc, move values, session_box),
         .Some(hs) => call_hosted(mut live.session, hs, proc, move values, session_box),
     }
+    // Retire any late mid-call cancel signal that raced with normal completion so it does not poison the next call.
+    let _ = take_session_cancelled(session_box)
+    move report
 }
 
 priv fn set_session_state(raw: u64, next_state: u32) {
@@ -2398,7 +2482,18 @@ pub fn vb_session_raise_event(
                         live.session.raise_event(from_c_handle(source), ev_name, move decoded)
                     }
                     let report = report_of(move ev.outcome)
-                    report.event_args = move ev.updated_args
+                    if report.status == STATUS_OK {
+                        for arg in ev.updated_args {
+                            if validate_c_event_value(arg, 0u64) is .Err(msg) {
+                                report = refuse_coded(STATUS_UNSUPPORTED, "VB4003", msg)
+                                break
+                            }
+                        }
+                    }
+                    if report.status == STATUS_OK {
+                        report.event_args = move ev.updated_args
+                    }
+                    let _ = take_session_cancelled(s.raw())
                     std.hot.box_put<LiveSession>(sref.live_box, move live)
                     set_session_state(s.raw(), SESSION_IDLE)
                     publish(report)

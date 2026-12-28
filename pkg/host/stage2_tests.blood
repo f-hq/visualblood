@@ -591,3 +591,30 @@ test "stage2: attach_host_object accepts empty document module with exact-once r
     assert final_handles.len() == 1 && final_handles[0].object_id == 2u32
     let _ = sess.close()
 }
+
+test "audit Astra-14: MemoryFileSystem rename/open-handle/quota safety" {
+    let fs = MemoryFileSystem.new()
+    assert engine.FileSystem.create_folder(mut fs, "C:\\dir").is_ok()
+    assert engine.FileSystem.create_folder(mut fs, "C:\\dir\\sub").is_ok()
+    fs.seed_text("C:\\dir\\sub\\f.txt", "hi")
+    // Cannot rename folder into its own descendant.
+    assert engine.FileSystem.rename(mut fs, "C:\\dir", "C:\\dir\\sub\\moved") is .Err(.PermissionDenied)
+    // Case-only rename on file and folder succeeds.
+    assert engine.FileSystem.rename(mut fs, "C:\\dir\\sub\\f.txt", "C:\\dir\\sub\\F.TXT").is_ok()
+    assert engine.FileSystem.rename(mut fs, "C:\\dir", "C:\\DIR").is_ok()
+    // Cannot rename or remove an open file or a folder containing an open file.
+    let .Ok(fh) = engine.FileSystem.open(mut fs, "C:\\DIR\\sub\\F.TXT", .Read) else {
+        assert false
+        return
+    }
+    assert engine.FileSystem.rename(mut fs, "C:\\DIR\\sub\\F.TXT", "C:\\DIR\\sub\\g.txt") is .Err(.PermissionDenied)
+    assert engine.FileSystem.rename(mut fs, "C:\\DIR", "C:\\OTHER") is .Err(.PermissionDenied)
+    assert engine.FileSystem.remove_file(mut fs, "C:\\DIR\\sub\\F.TXT") is .Err(.PermissionDenied)
+    engine.FileSystem.close(mut fs, fh)
+    assert engine.FileSystem.rename(mut fs, "C:\\DIR", "C:\\OTHER").is_ok()
+    assert fs.read_text("C:\\OTHER\\sub\\F.TXT") == .Some("hi")
+    // Path bytes count toward max_total_bytes.
+    let tiny = MemoryFileSystem.new()
+    tiny.max_total_bytes = 32
+    assert engine.FileSystem.create_folder(mut tiny, "C:\\this_folder_name_is_far_longer_than_32_bytes") is .Err(.IoError(_))
+}

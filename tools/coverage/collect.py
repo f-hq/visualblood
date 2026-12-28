@@ -230,15 +230,21 @@ def load_exclusions(path: Path | None) -> dict[str, dict[str, dict[str, str]]]:
     cleaned: dict[str, dict[str, dict[str, str]]] = {}
     for ds_name, entries in raw_datasets.items():
         if not isinstance(entries, dict):
-            continue
+            raise ValueError(f"Invalid dataset entry map for {ds_name!r} in exclusion manifest: {path}")
         ds_map: dict[str, dict[str, str]] = {}
         for filename, meta in entries.items():
             if not isinstance(meta, dict):
                 raise ValueError(f"Invalid exclusion entry for {ds_name}: {meta!r}")
+            unknown_keys = set(meta.keys()) - {"reason", "note"}
+            if unknown_keys:
+                raise ValueError(f"Unknown keys {sorted(unknown_keys)!r} in exclusion entry {ds_name}/{filename}")
             reason = str(meta.get("reason") or "")
             if reason not in EXCLUSION_REASONS:
                 raise ValueError(f"Invalid exclusion reason {reason!r} in {ds_name}")
-            ds_map[str(filename)] = {"reason": reason, "note": str(meta.get("note") or "")}
+            note = str(meta.get("note") or "").strip()
+            if not note:
+                raise ValueError(f"Missing non-empty note for exclusion entry {ds_name}/{filename}")
+            ds_map[str(filename)] = {"reason": reason, "note": note}
         cleaned[str(ds_name)] = ds_map
     return cleaned
 
@@ -285,41 +291,50 @@ def measure_office_split(
     unlocked = len(files) - protected
     check_pass = sum(1 for rc, _ in chk_res if rc == 0)
     check_standalone_timeouts = sum(1 for rc, _ in chk_res if rc == 124)
-    check_host_pass = sum(1 for rc, _ in host_res if rc == 0)
-    check_host_timeouts = sum(1 for rc, _ in host_res if rc == 124)
-    no_std_indices = {
-        idx
-        for idx, (rc, err) in enumerate(host_res)
-        if rc != 0 and rc != 124 and "file has no standard module" in err.lower()
-    }
-    no_std_module = len(no_std_indices)
-    unlocked_non_empty = max(0, unlocked - no_std_module)
 
+    # Single disjoint per-file disposition for `vb check --host` so denominators never
+    # double-subtract and timeouts/crashes always remain in the denominator as failures.
+    check_host_pass = 0
+    check_host_timeouts = 0
+    no_std_module = 0
+    damaged_host_fail = 0
+    excluded_broken = 0
+    other_failures = 0
     excluded_by_reason: Counter[str] = Counter()
     excluded_indices: set[int] = set()
+    no_std_indices: set[int] = set()
     for idx, path in enumerate(files):
-        entry = active_exclusions.get(path.name)
-        if entry is None:
-            continue
-        if idx in damaged_indices or idx in timeout_indices or idx in no_std_indices:
-            continue
-        rc, _ = host_res[idx]
+        rc, err = host_res[idx]
         if rc == 0:
-            continue
-        excluded_indices.add(idx)
-        excluded_by_reason[entry["reason"]] += 1
-    excluded_broken = len(excluded_indices)
+            check_host_pass += 1
+        elif rc == 124:
+            # Timeouts count as failures in the denominator (never silently excluded).
+            check_host_timeouts += 1
+        elif "file has no standard module" in err.lower():
+            no_std_module += 1
+            no_std_indices.add(idx)
+        elif idx in damaged_indices:
+            damaged_host_fail += 1
+        else:
+            entry = active_exclusions.get(path.name)
+            if entry is not None:
+                excluded_indices.add(idx)
+                excluded_broken += 1
+                excluded_by_reason[entry["reason"]] += 1
+            else:
+                other_failures += 1
+
     for reason in EXCLUSION_REASONS:
         excluded_by_reason.setdefault(reason, 0)
 
-    # Since vb check compiles view-locked (CMG/DPB) projects like Word and Excel,
-    # the honest denominator includes view-locked files and only excludes empty,
-    # damaged, timed-out, and verified broken/external visible files.
-    # Never drop below check_host_pass.
-    check_readable = max(
-        check_host_pass,
-        len(files) - no_std_module - damaged - inspect_timeouts - excluded_broken,
-    )
+    unlocked_non_empty = max(0, unlocked - no_std_module)
+    # Honest denominators derived from the exact disjoint partition above:
+    # - raw_check_readable excludes only empty containers and damaged containers that fail check.
+    # - check_readable additionally excludes verified broken/external visible entries.
+    # Timeouts and crashes remain inside both denominators as failures.
+    raw_check_readable = len(files) - no_std_module - damaged_host_fail
+    check_readable = raw_check_readable - excluded_broken
+    assert check_readable == check_host_pass + check_host_timeouts + other_failures
 
     base = {
         "total": len(files),
@@ -327,6 +342,7 @@ def measure_office_split(
         "protected": protected,
         "view_locked": protected,
         "damaged": damaged,
+        "damaged_host_fail": damaged_host_fail,
         "no_std_module": no_std_module,
         "timed_out": inspect_timeouts,
         "inspect_timeouts": inspect_timeouts,
@@ -337,6 +353,7 @@ def measure_office_split(
         "check_standalone_pass": check_pass,
         "check_host_pass": check_host_pass,
         "unlocked_non_empty": unlocked_non_empty,
+        "raw_check_readable": raw_check_readable,
         "check_readable": check_readable,
         "excluded_broken": excluded_broken,
         "excluded_by_reason": {r: int(excluded_by_reason[r]) for r in EXCLUSION_REASONS},

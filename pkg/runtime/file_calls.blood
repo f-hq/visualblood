@@ -7,16 +7,101 @@ priv fn Vm.ask_file(mut vm: Vm, move req: FileRequest) -> Result<(), Fault> {
     // Mandatory `.Close` cleanup runs outside the guest request budget so handles never leak.
     let is_close = req is .Close { .. }
     if !is_close {
-        let max = vm.limits.max_host_requests
-        if vm.host_requests >= max {
-            return .Err(host_stop(.PolicyStop, "VB5006", "host request count exceeds limit of $max"))
+        let max = vm.limits.max_file_requests
+        if vm.file_requests >= max {
+            return .Err(host_stop(.PolicyStop, "VB5006", "file request count exceeds limit of $max"))
         }
-        vm.host_requests = vm.host_requests + 1
+        vm.file_requests = vm.file_requests + 1
     }
     // Re-point IP at this `FileCall` so the instruction resumes when `file_reply` arrives.
     vm.frames[vm.top].ip = vm.frames[vm.top].ip - 1u32
     vm.files.request = .Some(move req)
     .Ok(())
+}
+
+priv fn bad_file_reply(msg: str) -> Fault {
+    host_stop(.UnsupportedFeature, "VB4003", msg)
+}
+
+priv fn checked_u64_to_vba_long(v: u64) -> Result<i32, Fault> {
+    if v > 2_147_483_647 {
+        return .Err(vba_fault(VbaRuntimeErr.new(6i32, "Overflow")))
+    }
+    .Ok(v.to_i32())
+}
+
+/// Accounts retained `read_bufs` bytes in `vm.live_bytes`, replacing any prior cache for `file_num`.
+priv fn Vm.set_read_buf(mut vm: Vm, file_num: i32, move rbuf: FileReadBuf) -> Result<(), Fault> {
+    let added = rbuf.data.len()
+    let prev: u64 = match vm.files.read_bufs.lookup(file_num) {
+        .Some(old) => old.data.len(),
+        .None => 0,
+    }
+    if added > prev {
+        vm.reserve(added - prev)?
+        vm.live_bytes = vm.live_bytes + (added - prev)
+    } else if prev > added {
+        vm.live_bytes = vm.live_bytes - (prev - added)
+    }
+    vm.files.read_bufs.insert(file_num, move rbuf)
+    .Ok(())
+}
+
+priv fn Vm.remove_read_buf(mut vm: Vm, file_num: i32) {
+    if vm.files.read_bufs.remove(file_num) is .Some(old) {
+        let n = old.data.len()
+        if vm.live_bytes >= n {
+            vm.live_bytes = vm.live_bytes - n
+        } else {
+            vm.live_bytes = 0
+        }
+    }
+}
+
+fn Vm.clear_read_bufs(mut vm: Vm) {
+    for n in 1i32..512i32 {
+        vm.remove_read_buf(n)
+    }
+    vm.files.read_bufs = Map.new()
+}
+
+/// Deterministic O(N log N) bottom-up merge sort by ASCII-lowercased name.
+priv fn sort_dir_entries(mut items: Vec<(str, str)>) {
+    let n = items.len()
+    if n <= 1 {
+        return
+    }
+    let width: u64 = 1
+    while width < n {
+        let out: Vec<(str, str)> = Vec.with_capacity(n)
+        let left: u64 = 0
+        while left < n {
+            let mid = std.num.min(left + width, n)
+            let right = std.num.min(left + width * 2, n)
+            let i = left
+            let j = mid
+            while i < mid && j < right {
+                if items[i].0 <= items[j].0 {
+                    out.push(items[i].clone())
+                    i = i + 1
+                } else {
+                    out.push(items[j].clone())
+                    j = j + 1
+                }
+            }
+            while i < mid {
+                out.push(items[i].clone())
+                i = i + 1
+            }
+            while j < right {
+                out.push(items[j].clone())
+                j = j + 1
+            }
+            left = right
+        }
+        items = move out
+        width = width * 2
+    }
 }
 
 priv fn Vm.check_file_num(v: VbaValue) -> Result<i32, Fault> {
@@ -65,7 +150,7 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             let handle = match reply {
                 .Handle(h) => h,
                 .Err(e) => return .Err(fs_error_fault(e)),
-                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+                _ => return .Err(bad_file_reply("FileSystem.open returned an unexpected reply kind")),
             }
             if mode == VBA_OPEN_OUTPUT {
                 vm.files.open_files.insert(file_num, OpenFileSlot { handle, mode, access, pos: 0, len: 0, rec_len, col: 0, width: 0 })
@@ -77,35 +162,59 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
         },
         .OpenWaitMeta { file_num, path, handle, mode, access, rec_len } => {
             let size: u64 = match reply {
-                .Meta(m) => m.size,
+                .Meta(m) => {
+                    if m.size > MAX_SAFE_FILE_SIZE {
+                        vm.files.freed_handles.push(handle)
+                        return .Err(bad_file_reply("FileSystem.metadata reported an out-of-range file size"))
+                    }
+                    m.size
+                },
                 .Err(e) => {
                     vm.files.freed_handles.push(handle)
                     return .Err(fs_error_fault(e))
                 },
-                _ => 0,
+                _ => {
+                    vm.files.freed_handles.push(handle)
+                    return .Err(bad_file_reply("FileSystem.metadata returned an unexpected reply kind"))
+                },
             }
             let pos = if mode == VBA_OPEN_APPEND { size } else { 0 }
             vm.files.open_files.insert(file_num, OpenFileSlot { handle, mode, access, pos, len: size, rec_len, col: 0, width: 0 })
             vm.files.open_paths.insert(file_num, ascii_lower(path))
             .Ok(())
         },
-        .CloseList { remaining } => {
+        .CloseList { remaining, first_err } => {
+            let err_acc = move first_err
+            match reply {
+                .Unit => {},
+                .Err(e) => if err_acc.is_none() {
+                    err_acc = .Some(fs_error_fault(e))
+                },
+                _ => if err_acc.is_none() {
+                    err_acc = .Some(bad_file_reply("FileSystem.close returned an unexpected reply kind"))
+                },
+            }
             if remaining.is_empty() {
-                return .Ok(())
+                return match err_acc {
+                    .Some(f) => .Err(move f),
+                    .None => .Ok(()),
+                }
             }
             let next_h = remaining[0]
             let rest: Vec<FsHandle> = []
             for i in 1..remaining.len() {
                 rest.push(remaining[i])
             }
-            vm.files.pending = .Some(.CloseList { remaining: move rest })
+            vm.files.pending = .Some(.CloseList { remaining: move rest, first_err: move err_acc })
             vm.ask_file(.Close { handle: next_h })
         },
         .WriteWait { file_num, new_pos, written_end, new_col } => {
-            if reply is .Err(e) {
-                return .Err(fs_error_fault(e))
+            match reply {
+                .Unit => {},
+                .Err(e) => return .Err(fs_error_fault(e)),
+                _ => return .Err(bad_file_reply("FileSystem.write_at returned an unexpected reply kind")),
             }
-            let _ = vm.files.read_bufs.remove(file_num)
+            vm.remove_read_buf(file_num)
             if vm.files.open_files.lookup(file_num) is .Some(slot) {
                 let updated = OpenFileSlot {
                     pos: new_pos,
@@ -117,25 +226,33 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             }
             .Ok(())
         },
-        .LineInputRead { file_num, start_pos, buf } => {
+        .LineInputRead { file_num, start_pos, buf, scan_from, asked } => {
             let chunk = match reply {
                 .Bytes(b) => move b,
                 .Err(e) => return .Err(fs_error_fault(e)),
-                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+                _ => return .Err(bad_file_reply("FileSystem.read_at returned an unexpected reply kind")),
+            }
+            if chunk.len() > asked {
+                return .Err(bad_file_reply("FileSystem.read_at returned more bytes than requested"))
             }
             vm.charge_bytes(chunk.len())
             let got = chunk.len()
+            let prev_len = buf.len()
             for byte in chunk {
                 buf.push(byte)
             }
-            let at_eof = got < FS_CHUNK_SIZE
-            if scan_line_in_buf(buf.view_of(), 0, at_eof) is .Some((line, consumed)) {
+            let at_eof = got < asked
+            let next_scan = if prev_len > 0 && buf[prev_len - 1] == 0x0Du8 { prev_len - 1 } else { scan_from }
+            if scan_line_in_buf_from(buf.view_of(), 0, next_scan, at_eof) is .Some((line, consumed)) {
                 if vm.files.open_files.lookup(file_num) is .Some(slot) {
                     vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + consumed, ..slot })
                 }
-                // Cache the remainder of this chunk so subsequent lines skip host calls!
+                // Cache only the unconsumed suffix so already-read bytes are freed immediately.
                 if consumed < buf.len() || at_eof {
-                    vm.files.read_bufs.insert(file_num, FileReadBuf { offset: start_pos, data: move buf, at_eof })
+                    let rem = buf[consumed..buf.len()].to_vec()
+                    vm.set_read_buf(file_num, FileReadBuf { offset: start_pos + consumed, data: move rem, at_eof })?
+                } else {
+                    vm.remove_read_buf(file_num)
                 }
                 return vm.store_file_dst(dst, .Str(move line))
             }
@@ -145,27 +262,34 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             vm.reserve(buf.len())?
             let slot = vm.require_open_file(file_num)?
             let next_off = start_pos + buf.len()
-            vm.files.pending = .Some(.LineInputRead { file_num, start_pos, buf: move buf })
+            let next_scan_from = if buf.len() > 0 && buf[buf.len() - 1] == 0x0Du8 { buf.len() - 1 } else { buf.len() }
+            vm.files.pending = .Some(.LineInputRead { file_num, start_pos, buf: move buf, scan_from: next_scan_from, asked: FS_CHUNK_SIZE })
             vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: FS_CHUNK_SIZE })
         },
-        .InputTokenRead { file_num, start_pos, buf } => {
+        .InputTokenRead { file_num, start_pos, buf, asked } => {
             let chunk = match reply {
                 .Bytes(b) => move b,
                 .Err(e) => return .Err(fs_error_fault(e)),
-                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+                _ => return .Err(bad_file_reply("FileSystem.read_at returned an unexpected reply kind")),
+            }
+            if chunk.len() > asked {
+                return .Err(bad_file_reply("FileSystem.read_at returned more bytes than requested"))
             }
             vm.charge_bytes(chunk.len())
             let got = chunk.len()
             for byte in chunk {
                 buf.push(byte)
             }
-            let at_eof = got < FS_CHUNK_SIZE
+            let at_eof = got < asked
             if parse_input_token(buf.view_of(), at_eof) is .Some((val, consumed)) {
                 if vm.files.open_files.lookup(file_num) is .Some(slot) {
                     vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + consumed, ..slot })
                 }
                 if consumed < buf.len() || at_eof {
-                    vm.files.read_bufs.insert(file_num, FileReadBuf { offset: start_pos, data: move buf, at_eof })
+                    let rem = buf[consumed..buf.len()].to_vec()
+                    vm.set_read_buf(file_num, FileReadBuf { offset: start_pos + consumed, data: move rem, at_eof })?
+                } else {
+                    vm.remove_read_buf(file_num)
                 }
                 return vm.store_file_dst(dst, move val)
             }
@@ -175,14 +299,17 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             vm.reserve(buf.len())?
             let slot = vm.require_open_file(file_num)?
             let next_off = start_pos + buf.len()
-            vm.files.pending = .Some(.InputTokenRead { file_num, start_pos, buf: move buf })
+            vm.files.pending = .Some(.InputTokenRead { file_num, start_pos, buf: move buf, asked: FS_CHUNK_SIZE })
             vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: FS_CHUNK_SIZE })
         },
         .InputCharsRead { file_num, want, is_bytes } => {
             let bytes = match reply {
                 .Bytes(b) => move b,
                 .Err(e) => return .Err(fs_error_fault(e)),
-                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+                _ => return .Err(bad_file_reply("FileSystem.read_at returned an unexpected reply kind")),
+            }
+            if bytes.len() > want {
+                return .Err(bad_file_reply("FileSystem.read_at returned more bytes than requested"))
             }
             vm.charge_bytes(bytes.len())
             if bytes.len() < want {
@@ -201,7 +328,10 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             let bytes = match reply {
                 .Bytes(b) => move b,
                 .Err(e) => return .Err(fs_error_fault(e)),
-                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+                _ => return .Err(bad_file_reply("FileSystem.read_at returned an unexpected reply kind")),
+            }
+            if bytes.len() > want_bytes {
+                return .Err(bad_file_reply("FileSystem.read_at returned more bytes than requested"))
             }
             vm.charge_bytes(bytes.len())
             let val = deserialize_get_fixed(proto, bytes.view_of())?
@@ -211,11 +341,14 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             }
             vm.store_file_dst(dst, move val)
         },
-        .GetUdtRead { file_num, start_pos, udt_id, max_bytes, buf } => {
+        .GetUdtRead { file_num, start_pos, udt_id, max_bytes, buf, asked } => {
             let chunk = match reply {
                 .Bytes(b) => move b,
                 .Err(e) => return .Err(fs_error_fault(e)),
-                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+                _ => return .Err(bad_file_reply("FileSystem.read_at returned an unexpected reply kind")),
+            }
+            if chunk.len() > asked {
+                return .Err(bad_file_reply("FileSystem.read_at returned more bytes than requested"))
             }
             vm.charge_bytes(chunk.len())
             let got = chunk.len()
@@ -225,14 +358,14 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                 }
             }
             let hit_record_cap = max_bytes > 0 && buf.len() >= max_bytes
-            let at_eof = got < FS_CHUNK_SIZE || hit_record_cap
+            let at_eof = got < asked || hit_record_cap
             let cursor: u64 = 0
             if deserialize_udt_packed(prog, udt_id, buf.view_of(), mut cursor, at_eof)? is .Some(val) {
                 if max_bytes > 0 && cursor > max_bytes {
                     return .Err(vba_fault(VbaRuntimeErr.new(59i32, "Bad record length")))
                 }
                 if vm.files.open_files.lookup(file_num) is .Some(slot) {
-                    let advance = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { cursor }
+                    let advance = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { std.num.min(cursor, buf.len()) }
                     vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + advance, ..slot })
                 }
                 return vm.store_file_dst(dst, move val)
@@ -241,14 +374,16 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             let slot = vm.require_open_file(file_num)?
             let next_off = start_pos + buf.len()
             let ask_len = if max_bytes > 0 { std.num.min(FS_CHUNK_SIZE, max_bytes - buf.len()) } else { FS_CHUNK_SIZE }
-            vm.files.pending = .Some(.GetUdtRead { file_num, start_pos, udt_id, max_bytes, buf: move buf })
+            vm.files.pending = .Some(.GetUdtRead { file_num, start_pos, udt_id, max_bytes, buf: move buf, asked: ask_len })
             vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: ask_len })
         },
         .PutWrite { file_num, new_pos, written_end } => {
-            if reply is .Err(e) {
-                return .Err(fs_error_fault(e))
+            match reply {
+                .Unit => {},
+                .Err(e) => return .Err(fs_error_fault(e)),
+                _ => return .Err(bad_file_reply("FileSystem.write_at returned an unexpected reply kind")),
             }
-            let _ = vm.files.read_bufs.remove(file_num)
+            vm.remove_read_buf(file_num)
             if vm.files.open_files.lookup(file_num) is .Some(slot) {
                 let updated = OpenFileSlot {
                     pos: new_pos,
@@ -268,9 +403,9 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                     return vm.store_file_dst(dst, .Str(""))
                 },
                 .Err(e) => return .Err(fs_error_fault(e)),
-                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+                _ => return .Err(bad_file_reply("FileSystem.list returned an unexpected reply kind")),
             }
-            let matched: Vec<str> = []
+            let keyed: Vec<(str, str)> = []
             for e in entries {
                 if e.is_dir && (attr_mask & VB_ATTR_DIRECTORY) == 0i32 {
                     continue
@@ -282,18 +417,14 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                     continue
                 }
                 if wildcard_match_ci(pattern, e.name) {
-                    matched.push(e.name.clone())
+                    keyed.push((ascii_lower(e.name), e.name.clone()))
                 }
             }
-            // Deterministic insertion sort by lowercased name
-            for i in 1..matched.len() {
-                let j = i
-                while j > 0 && ascii_lower(matched[j]) < ascii_lower(matched[j - 1]) {
-                    let tmp = matched[j].clone()
-                    matched[j] = matched[j - 1].clone()
-                    matched[j - 1] = move tmp
-                    j = j - 1
-                }
+            vm.charge_bytes(keyed.len() * 16)
+            sort_dir_entries(mut keyed)
+            let matched: Vec<str> = Vec.with_capacity(keyed.len())
+            for pair in keyed {
+                matched.push(pair.1.clone())
             }
             vm.files.dir_entries = move matched
             vm.files.dir_cursor = 0
@@ -305,19 +436,19 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             vm.store_file_dst(dst, .Str(move first))
         },
         .FileLenMeta => match reply {
-            .Meta(m) => vm.store_file_dst(dst, .Long(m.size.to_i32())),
+            .Meta(m) => vm.store_file_dst(dst, .Long(checked_u64_to_vba_long(m.size)?)),
             .Err(e) => .Err(fs_error_fault(e)),
-            _ => .Err(vba_fault(VbaRuntimeErr.new(53i32, "File not found"))),
+            _ => .Err(bad_file_reply("FileSystem.metadata returned an unexpected reply kind")),
         },
         .FileDateTimeMeta => match reply {
             .Meta(m) => vm.store_file_dst(dst, .Str(format_vba_date(m.mtime_serial, .EnUs))),
             .Err(e) => .Err(fs_error_fault(e)),
-            _ => .Err(vba_fault(VbaRuntimeErr.new(53i32, "File not found"))),
+            _ => .Err(bad_file_reply("FileSystem.metadata returned an unexpected reply kind")),
         },
         .GetAttrMeta => match reply {
             .Meta(m) => vm.store_file_dst(dst, .Integer(metadata_to_vba_attrs(m).to_i16())),
             .Err(e) => .Err(fs_error_fault(e)),
-            _ => .Err(vba_fault(VbaRuntimeErr.new(53i32, "File not found"))),
+            _ => .Err(bad_file_reply("FileSystem.metadata returned an unexpected reply kind")),
         },
         .ChDirMeta { drive, path } => match reply {
             .Meta(m) => {
@@ -329,24 +460,24 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             },
             .Err(.NotFound) => .Err(vba_fault(VbaRuntimeErr.new(76i32, "Path not found"))),
             .Err(e) => .Err(fs_error_fault(e)),
-            _ => .Err(vba_fault(VbaRuntimeErr.new(76i32, "Path not found"))),
+            _ => .Err(bad_file_reply("FileSystem.metadata returned an unexpected reply kind")),
         },
         .UnitOp => match reply {
             .Unit => .Ok(()),
             .Err(e) => .Err(fs_error_fault(e)),
-            _ => .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+            _ => .Err(bad_file_reply("FileSystem operation returned an unexpected reply kind")),
         },
         .MkDirOp => match reply {
             .Unit => .Ok(()),
             .Err(.AlreadyExists) => .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
             .Err(e) => .Err(fs_error_fault(e)),
-            _ => .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+            _ => .Err(bad_file_reply("FileSystem.create_folder returned an unexpected reply kind")),
         },
         .CopyOpenSrc { dst_path } => {
             let src = match reply {
                 .Handle(h) => h,
                 .Err(e) => return .Err(fs_error_fault(e)),
-                _ => return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))),
+                _ => return .Err(bad_file_reply("FileSystem.open returned an unexpected reply kind")),
             }
             vm.files.pending = .Some(.CopyOpenDst { src })
             vm.ask_file(.Open { path: move dst_path, mode: .WriteTruncate })
@@ -359,14 +490,14 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                     return vm.ask_file(.Close { handle: src })
                 },
                 _ => {
-                    vm.files.pending = .Some(.CopyCloseDst { err: .Some(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))) })
+                    vm.files.pending = .Some(.CopyCloseDst { err: .Some(bad_file_reply("FileSystem.open returned an unexpected reply kind")) })
                     return vm.ask_file(.Close { handle: src })
                 },
             }
-            vm.files.pending = .Some(.CopyRead { src, dst: dst_h, offset: 0 })
+            vm.files.pending = .Some(.CopyRead { src, dst: dst_h, offset: 0, asked: FS_CHUNK_SIZE })
             vm.ask_file(.ReadAt { handle: src, offset: 0, len: FS_CHUNK_SIZE })
         },
-        .CopyRead { src, dst: dst_h, offset } => {
+        .CopyRead { src, dst: dst_h, offset, asked } => {
             let bytes = match reply {
                 .Bytes(b) => move b,
                 .Err(e) => {
@@ -374,9 +505,13 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                     return vm.ask_file(.Close { handle: src })
                 },
                 _ => {
-                    vm.files.pending = .Some(.CopyCloseSrc { dst: dst_h, err: .Some(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error"))) })
+                    vm.files.pending = .Some(.CopyCloseSrc { dst: dst_h, err: .Some(bad_file_reply("FileSystem.read_at returned an unexpected reply kind")) })
                     return vm.ask_file(.Close { handle: src })
                 },
+            }
+            if bytes.len() > asked {
+                vm.files.pending = .Some(.CopyCloseSrc { dst: dst_h, err: .Some(bad_file_reply("FileSystem.read_at returned more bytes than requested")) })
+                return vm.ask_file(.Close { handle: src })
             }
             if bytes.is_empty() {
                 vm.files.pending = .Some(.CopyCloseSrc { dst: dst_h, err: .None })
@@ -388,25 +523,46 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             vm.ask_file(.WriteAt { handle: dst_h, offset, data: move bytes })
         },
         .CopyWrite { src, dst: dst_h, offset, wrote } => {
-            if reply is .Err(e) {
-                vm.files.pending = .Some(.CopyCloseSrc { dst: dst_h, err: .Some(fs_error_fault(e)) })
-                return vm.ask_file(.Close { handle: src })
+            match reply {
+                .Unit => {},
+                .Err(e) => {
+                    vm.files.pending = .Some(.CopyCloseSrc { dst: dst_h, err: .Some(fs_error_fault(e)) })
+                    return vm.ask_file(.Close { handle: src })
+                },
+                _ => {
+                    vm.files.pending = .Some(.CopyCloseSrc { dst: dst_h, err: .Some(bad_file_reply("FileSystem.write_at returned an unexpected reply kind")) })
+                    return vm.ask_file(.Close { handle: src })
+                },
             }
             let next_off = offset + wrote
             if wrote < FS_CHUNK_SIZE {
                 vm.files.pending = .Some(.CopyCloseSrc { dst: dst_h, err: .None })
                 return vm.ask_file(.Close { handle: src })
             }
-            vm.files.pending = .Some(.CopyRead { src, dst: dst_h, offset: next_off })
+            vm.files.pending = .Some(.CopyRead { src, dst: dst_h, offset: next_off, asked: FS_CHUNK_SIZE })
             vm.ask_file(.ReadAt { handle: src, offset: next_off, len: FS_CHUNK_SIZE })
         },
         .CopyCloseSrc { dst: dst_h, err } => {
-            vm.files.pending = .Some(.CopyCloseDst { err: move err })
+            let next_err = move err
+            match reply {
+                .Unit => {},
+                .Err(e) => if next_err.is_none() { next_err = .Some(fs_error_fault(e)) },
+                _ => if next_err.is_none() { next_err = .Some(bad_file_reply("FileSystem.close returned an unexpected reply kind")) },
+            }
+            vm.files.pending = .Some(.CopyCloseDst { err: move next_err })
             vm.ask_file(.Close { handle: dst_h })
         },
-        .CopyCloseDst { err } => match err {
-            .Some(f) => .Err(move f),
-            .None => .Ok(()),
+        .CopyCloseDst { err } => {
+            let final_err = move err
+            match reply {
+                .Unit => {},
+                .Err(e) => if final_err.is_none() { final_err = .Some(fs_error_fault(e)) },
+                _ => if final_err.is_none() { final_err = .Some(bad_file_reply("FileSystem.close returned an unexpected reply kind")) },
+            }
+            match final_err {
+                .Some(f) => .Err(move f),
+                .None => .Ok(()),
+            }
         },
     }
 }
@@ -508,6 +664,19 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                 }
             }
             let (_, path) = vm.files.resolve_path(raw_path)?
+            let path_low = ascii_lower(path)
+            for n in 1i32..512i32 {
+                if vm.files.open_paths.lookup(n) is .Some(open_low) && open_low == path_low {
+                    if mode == VBA_OPEN_OUTPUT || mode == VBA_OPEN_APPEND {
+                        return .Err(vba_fault(VbaRuntimeErr.new(55i32, "File already open")))
+                    }
+                    if mode == VBA_OPEN_INPUT {
+                        if vm.files.open_files.lookup(n) is .Some(oslot) && (oslot.mode == VBA_OPEN_OUTPUT || oslot.mode == VBA_OPEN_APPEND) {
+                            return .Err(vba_fault(VbaRuntimeErr.new(55i32, "File already open")))
+                        }
+                    }
+                }
+            }
             let fs_mode: FsOpenMode = match mode {
                 1i32 => .Read,
                 2i32 => .WriteTruncate,
@@ -527,7 +696,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                 }
                 vm.files.open_files = Map.new()
                 vm.files.open_paths = Map.new()
-                vm.files.read_bufs = Map.new()
+                vm.clear_read_bufs()
             } else {
                 // Validate ALL file numbers before mutating open_files so a bad number never leaks earlier handles.
                 let nums: Vec<i32> = Vec.with_capacity(args.len)
@@ -539,7 +708,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                         handles.push(slot.handle)
                         let _ = vm.files.open_files.remove(fnum)
                         let _ = vm.files.open_paths.remove(fnum)
-                        let _ = vm.files.read_bufs.remove(fnum)
+                        vm.remove_read_buf(fnum)
                     }
                 }
             }
@@ -551,7 +720,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
             for i in 1..handles.len() {
                 rest.push(handles[i])
             }
-            vm.files.pending = .Some(.CloseList { remaining: move rest })
+            vm.files.pending = .Some(.CloseList { remaining: move rest, first_err: .None })
             vm.ask_file(.Close { handle: first })
         },
         .Reset => {
@@ -563,7 +732,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
             }
             vm.files.open_files = Map.new()
             vm.files.open_paths = Map.new()
-            vm.files.read_bufs = Map.new()
+            vm.clear_read_bufs()
             if handles.is_empty() {
                 return .Ok(())
             }
@@ -572,7 +741,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
             for i in 1..handles.len() {
                 rest.push(handles[i])
             }
-            vm.files.pending = .Some(.CloseList { remaining: move rest })
+            vm.files.pending = .Some(.CloseList { remaining: move rest, first_err: .None })
             vm.ask_file(.Close { handle: first })
         },
         .Print => {
@@ -690,7 +859,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                     }
                 }
             }
-            vm.files.pending = .Some(.LineInputRead { file_num, start_pos: slot.pos, buf: [] })
+            vm.files.pending = .Some(.LineInputRead { file_num, start_pos: slot.pos, buf: [], scan_from: 0, asked: FS_CHUNK_SIZE })
             vm.ask_file(.ReadAt { handle: slot.handle, offset: slot.pos, len: FS_CHUNK_SIZE })
         },
         .Input => {
@@ -715,7 +884,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                     }
                 }
             }
-            vm.files.pending = .Some(.InputTokenRead { file_num, start_pos: slot.pos, buf: [] })
+            vm.files.pending = .Some(.InputTokenRead { file_num, start_pos: slot.pos, buf: [], asked: FS_CHUNK_SIZE })
             vm.ask_file(.ReadAt { handle: slot.handle, offset: slot.pos, len: FS_CHUNK_SIZE })
         },
         .InputChars | .InputBytes => {
@@ -731,6 +900,9 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
             let slot = vm.require_open_file(file_num)?
             if slot.mode != VBA_OPEN_INPUT && slot.mode != VBA_OPEN_BINARY {
                 return .Err(vba_fault(VbaRuntimeErr.new(54i32, "Bad file mode")))
+            }
+            if (slot.access & 1i32) == 0i32 {
+                return .Err(vba_fault(VbaRuntimeErr.new(75i32, "Path/File access error")))
             }
             vm.reserve(count)?
             if count == 0 {
@@ -804,7 +976,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                 let udt_id = u.view().type_id
                 let max_bytes: u64 = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { 0 }
                 let ask_len = if max_bytes > 0 { std.num.min(FS_CHUNK_SIZE, max_bytes) } else { FS_CHUNK_SIZE }
-                vm.files.pending = .Some(.GetUdtRead { file_num, start_pos: read_pos, udt_id, max_bytes, buf: [] })
+                vm.files.pending = .Some(.GetUdtRead { file_num, start_pos: read_pos, udt_id, max_bytes, buf: [], asked: ask_len })
                 return vm.ask_file(.ReadAt { handle: slot.handle, offset: read_pos, len: ask_len })
             }
             let .Some(want_bytes) = fixed_get_byte_size(proto) else {
@@ -834,7 +1006,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
             }
             let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
             let slot = vm.require_open_file(file_num)?
-            vm.store_file_dst(dst, .Long(slot.len.to_i32()))
+            vm.store_file_dst(dst, .Long(checked_u64_to_vba_long(slot.len)?))
         },
         .Loc => {
             if args.len != 1 {
@@ -849,7 +1021,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
             } else {
                 slot.pos / 128
             }
-            vm.store_file_dst(dst, .Long(loc_val.to_i32()))
+            vm.store_file_dst(dst, .Long(checked_u64_to_vba_long(loc_val)?))
         },
         .SeekFn => {
             if args.len != 1 {
@@ -862,7 +1034,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
             } else {
                 slot.pos + 1
             }
-            vm.store_file_dst(dst, .Long(pos_1based.to_i32()))
+            vm.store_file_dst(dst, .Long(checked_u64_to_vba_long(pos_1based)?))
         },
         .SeekStmt => {
             if args.len != 2 {
@@ -1045,6 +1217,12 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                 return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
             }
             let (_, path) = vm.files.resolve_path(fs_val_to_str(vm.file_arg(args, 0)))?
+            let path_low = ascii_lower(path)
+            for n in 1i32..512i32 {
+                if vm.files.open_paths.lookup(n) is .Some(open_low) && open_low == path_low {
+                    return .Err(vba_fault(VbaRuntimeErr.new(55i32, "File already open")))
+                }
+            }
             vm.files.pending = .Some(.UnitOp)
             vm.ask_file(.RemoveFile { path: move path })
         },

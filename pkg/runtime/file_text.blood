@@ -83,6 +83,98 @@ fn format_write_value(v: VbaValue) -> str {
     }
 }
 
+/// Encodes a Unicode `str` to Windows-1252 (CP1252) single-byte ANSI for VBA `Put #` / `Get #`.
+/// Characters in `U+0000..U+007F` and `U+00A0..U+00FF` map 1:1; the 27 CP1252 `0x80..0x9F`
+/// code points map to their Windows-1252 byte; unmappable scalars become `'?'` (`0x3F`).
+fn str_to_cp1252_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for cp in s.chars() {
+        let b: u8 = if cp < 0x80u32 || (cp >= 0xA0u32 && cp <= 0xFFu32) {
+            cp.to_u8()
+        } else {
+            match cp {
+                0x20ACu32 => 0x80u8,
+                0x201Au32 => 0x82u8,
+                0x0192u32 => 0x83u8,
+                0x201Eu32 => 0x84u8,
+                0x2026u32 => 0x85u8,
+                0x2020u32 => 0x86u8,
+                0x2021u32 => 0x87u8,
+                0x02C6u32 => 0x88u8,
+                0x2030u32 => 0x89u8,
+                0x0160u32 => 0x8Au8,
+                0x2039u32 => 0x8Bu8,
+                0x0152u32 => 0x8Cu8,
+                0x017Du32 => 0x8Eu8,
+                0x2018u32 => 0x91u8,
+                0x2019u32 => 0x92u8,
+                0x201Cu32 => 0x93u8,
+                0x201Du32 => 0x94u8,
+                0x2022u32 => 0x95u8,
+                0x2013u32 => 0x96u8,
+                0x2014u32 => 0x97u8,
+                0x02DCu32 => 0x98u8,
+                0x2122u32 => 0x99u8,
+                0x0161u32 => 0x9Au8,
+                0x203Au32 => 0x9Bu8,
+                0x0153u32 => 0x9Cu8,
+                0x017Eu32 => 0x9Eu8,
+                0x0178u32 => 0x9Fu8,
+                _ => 0x3Fu8,
+            }
+        }
+        out.push(b)
+    }
+    out
+}
+
+/// Decodes Windows-1252 (CP1252) single-byte ANSI bytes into a Unicode `str`.
+fn cp1252_bytes_to_str(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for b in bytes {
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            let cp: u32 = if b >= 0xA0u8 {
+                b.to_u32()
+            } else {
+                match b {
+                    0x80u8 => 0x20ACu32,
+                    0x82u8 => 0x201Au32,
+                    0x83u8 => 0x0192u32,
+                    0x84u8 => 0x201Eu32,
+                    0x85u8 => 0x2026u32,
+                    0x86u8 => 0x2020u32,
+                    0x87u8 => 0x2021u32,
+                    0x88u8 => 0x02C6u32,
+                    0x89u8 => 0x2030u32,
+                    0x8Au8 => 0x0160u32,
+                    0x8Bu8 => 0x2039u32,
+                    0x8Cu8 => 0x0152u32,
+                    0x8Eu8 => 0x017Du32,
+                    0x91u8 => 0x2018u32,
+                    0x92u8 => 0x2019u32,
+                    0x93u8 => 0x201Cu32,
+                    0x94u8 => 0x201Du32,
+                    0x95u8 => 0x2022u32,
+                    0x96u8 => 0x2013u32,
+                    0x97u8 => 0x2014u32,
+                    0x98u8 => 0x02DCu32,
+                    0x99u8 => 0x2122u32,
+                    0x9Au8 => 0x0161u32,
+                    0x9Bu8 => 0x203Au32,
+                    0x9Cu8 => 0x0153u32,
+                    0x9Eu8 => 0x017Eu32,
+                    0x9Fu8 => 0x0178u32,
+                    _ => b.to_u32(),
+                }
+            }
+            let _ = out.push_scalar(cp)
+        }
+    }
+    out.into_str_lossy()
+}
+
 /// Converts a `str` to raw bytes (`Vec<u8>`).
 fn str_to_raw_bytes(s: str) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(s.len())
@@ -328,10 +420,15 @@ priv fn parse_f64_decimal(s: str) -> Option<f64> {
 }
 
 
-/// Tries to satisfy a `Line Input #` directly from `buf` starting at `rel_off`.
+/// Tries to satisfy a `Line Input #` directly from `buf` starting at `rel_off`, scanning
+/// for a CR delimiter starting at `scan_start` (so multi-chunk reads stay O(N)).
 /// Matches Microsoft Excel 7.1: splits only on CR (`0x0D`) or CRLF (`0x0D 0x0A`), keeping bare LF inside the line.
 fn scan_line_in_buf(buf: [u8], rel_off: u64, at_eof: bool) -> Option<(str, u64)> {
-    let i = rel_off
+    scan_line_in_buf_from(buf, rel_off, rel_off, at_eof)
+}
+
+fn scan_line_in_buf_from(buf: [u8], rel_off: u64, scan_start: u64, at_eof: bool) -> Option<(str, u64)> {
+    let i = if scan_start > rel_off { scan_start } else { rel_off }
     while i < buf.len {
         let b = buf[i]
         if b == 0x0Du8 {

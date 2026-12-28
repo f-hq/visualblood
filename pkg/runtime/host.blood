@@ -156,6 +156,31 @@ fn Vm.push_freed_handle(mut vm: Vm, handle: HostHandle) {
     vm.freed_handles.push(handle)
 }
 
+/// Removes `handle` from `vm.freed_handles` when it becomes live again before a release is sent.
+fn Vm.unqueue_freed_handle(mut vm: Vm, handle: HostHandle) {
+    if vm.freed_handles.is_empty() {
+        return
+    }
+    let kept: Vec<HostHandle> = Vec.with_capacity(vm.freed_handles.len())
+    for existing in vm.freed_handles {
+        if !handles_same_object(existing, handle) {
+            kept.push(existing)
+        }
+    }
+    vm.freed_handles = move kept
+}
+
+/// Reports whether `handle` is currently attached to an alive VM object.
+fn Vm.is_handle_live(vm: Vm, handle: HostHandle) -> bool {
+    if vm.host_ids.lookup(handle_key(handle)) is .Some(index) {
+        let i = index.to_u64()
+        if i < vm.objects.len() && vm.objects[i].is_alive && handles_same_object(vm.objects[i].handle, handle) {
+            return true
+        }
+    }
+    false
+}
+
 /// Releases any handles inside a host reply that the VM cannot accept (for example,
 /// when the instruction limit triggers right after a host callback, or conversion fails midway).
 fn Vm.release_unaccepted_reply(mut vm: Vm, reply: Result<HostValue, HostError>) {
@@ -244,7 +269,12 @@ fn Vm.host_to_vba_value(mut vm: Vm, hv: HostValue, depth: u32) -> Result<VbaValu
         .Str(s) => .Ok(.Str(s.clone())),
         .Nothing => .Ok(.Obj(NOTHING)),
         .Missing => .Ok(MISSING.clone()),
-        .Error(code) => .Ok(.ErrVal(code)),
+        .Error(code) => {
+            if code == MISSING_CODE {
+                return .Err(host_stop(.UnsupportedFeature, "VB4003", "host error code -2147352572 is reserved for Missing"))
+            }
+            .Ok(.ErrVal(code))
+        },
         .Obj(handle) => .Ok(.Obj(vm.host_object(handle)?)),
         .Array(items) => {
             let count = items.len()
@@ -288,6 +318,7 @@ fn Vm.host_to_vba_value(mut vm: Vm, hv: HostValue, depth: u32) -> Result<VbaValu
 
 /// The object of a handle. One handle has one object, so `Is` compares objects.
 fn Vm.host_object(mut vm: Vm, handle: HostHandle) -> Result<ObjRef, Fault> {
+    vm.unqueue_freed_handle(handle)
     if vm.host_ids.lookup(handle_key(handle)) is .Some(index) {
         let i = index.to_u64()
         if vm.objects[i].is_alive && handles_same_object(vm.objects[i].handle, handle) {
@@ -439,12 +470,13 @@ fn Vm.drain_handles(mut vm: Vm) -> Vec<HostHandle> {
         }
     }
     for i in 0..vm.objects.len() {
-        if vm.objects[i].is_alive && (vm.objects[i].kind == .Host || (vm.objects[i].has_host && vm.objects[i].owns_handle)) {
+        if vm.objects[i].is_alive && (vm.objects[i].kind == .Host || vm.objects[i].has_host) && vm.objects[i].owns_handle {
             vm.objects[i].is_alive = false
             vm.objects[i].owns_handle = false
             vm.push_freed_handle(vm.objects[i].handle)
         }
     }
     vm.host_ids = Map.new()
+    vm.empty_doc_objs = Map.new()
     std.mem.take(mut vm.freed_handles)
 }
