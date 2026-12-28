@@ -268,6 +268,10 @@ EXPECTED_CASES = {
     "errors.resume-and-goto-neg1",
     "types.decimal-arithmetic-and-compare",
     "classes.property-returning-array",
+    "strings.option-compare-text-funcs",
+    "types.decimal-mixed-and-scale",
+    "collection.before-after-and-foreach-mutate",
+    "errors.stack-propagation-and-resume",
 }
 
 
