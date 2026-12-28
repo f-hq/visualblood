@@ -1603,6 +1603,31 @@ fn Parser.parse_err_stmt(mut p: Parser, in_call: bool) -> Option<u32> {
     p.add_stmt(.ErrRaise { number: num, source, description, help_file, help_context }, start)
 }
 
+/// Returns true when the token at `p.pos + offset` is `'('` and the token immediately
+/// after its matching `')'` is `'.'` (for example `Record(r).Dimension(2 To n)`).
+priv fn Parser.lparen_followed_by_dot(p: Parser, offset: u64) -> bool {
+    let idx = p.pos + offset
+    if idx >= p.toks.len() || p.toks[idx].kind != .LParen {
+        return false
+    }
+    let depth: u32 = 0u32
+    while idx < p.toks.len() {
+        let k = p.toks[idx].kind
+        if k == .LParen {
+            depth = depth + 1u32
+        } else if k == .RParen {
+            depth = depth - 1u32
+            if depth == 0u32 {
+                return idx + 1 < p.toks.len() && p.toks[idx + 1].kind == .Dot
+            }
+        } else if k == .Newline || k == .Eof {
+            return false
+        }
+        idx = idx + 1
+    }
+    false
+}
+
 fn Parser.parse_redim(mut p: Parser) -> Option<u32> {
     let start = p.span()
     p.advance()
@@ -1612,23 +1637,39 @@ fn Parser.parse_redim(mut p: Parser) -> Option<u32> {
         let span = p.span()
         let name: str = ""
         let target: Option<u32> = .None
-        if p.kind() == .Dot || (p.kind() == .Ident && p.kind_at(1) == .Dot) {
+        let is_member_target = p.kind() == .Dot ||
+            (p.kind() == .Ident && (p.kind_at(1) == .Dot || p.lparen_followed_by_dot(1)))
+        if is_member_target {
             let base: Option<u32> = if p.kind() == .Dot {
                 p.module.uses_objects = true
                 p.add_expr(.WithTarget, span, 0u32)
-            } else if p.eat_word("me") {
+            } else if p.kind_at(1) == .Dot && p.eat_word("me") {
                 p.module.uses_objects = true
                 p.add_expr(.Me, span, 0u32)
             } else {
                 let .Some(root_name) = p.parse_name("an array name") else { return .None }
-                p.add_expr(.Name { name: move root_name }, span, 0u32)
+                if p.lparen_followed_by_dot(0) {
+                    let args: Vec<u32> = []
+                    if !p.parse_paren_args(mut args) {
+                        return .None
+                    }
+                    p.add_expr(.Call { name: move root_name, args: move args }, p.span_from(span), 1u32)
+                } else {
+                    p.add_expr(.Name { name: move root_name }, span, 0u32)
+                }
             }
             let .Some(cur) = base else { return .None }
             let member_name = ""
             while p.eat(.Dot) {
                 let .Some(seg) = p.parse_name("a member name") else { return .None }
                 member_name = seg.clone()
-                let .Some(next) = p.add_expr(.Member { object: cur, name: move seg, args: [] }, p.span_from(span), p.height_of(cur) + 1u32) else { return .None }
+                let margs: Vec<u32> = []
+                if p.lparen_followed_by_dot(0) {
+                    if !p.parse_paren_args(mut margs) {
+                        return .None
+                    }
+                }
+                let .Some(next) = p.add_expr(.Member { object: cur, name: move seg, args: move margs }, p.span_from(span), p.height_of(cur) + 1u32) else { return .None }
                 cur = next
             }
             name = move member_name
