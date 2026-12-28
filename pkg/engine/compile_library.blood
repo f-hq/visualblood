@@ -152,7 +152,7 @@ fn Compiler.bind_host_library_call(
     }
 }
 
-/// Binds `CreateObject(progId[, server])` and emits `Instr.CreateObject`.
+/// Binds `CreateObject(Class[, ServerName])` and emits `Instr.CreateObject`.
 priv fn Compiler.bind_create_object(
     mut c: Compiler,
     m: Module,
@@ -161,17 +161,27 @@ priv fn Compiler.bind_create_object(
     want: Option<Value>,
     span: Span,
 ) -> Option<Value> {
-    if !c.check_arg_count(name, args.len, 1, 2, span) {
+    let pnames: Vec<str> = ["Class", "ServerName"]
+    let ordered = c.order_named_args(m, pnames.view_of(), name, args, span)?
+    if !c.check_arg_count(name, ordered.len(), 1, 2, span) {
         return .None
     }
-    let .Some(prog_val) = c.bind_expr(m, args[0], .None) else { return .None }
-    let prog_held = c.hold(prog_val, m, args[1..args.len])
-    let prog_str = c.convert(c.plain(m, args[0], prog_held, .Operand), .Str, .None)
-    let has_server = args.len == 2
+    if ordered[0] == MISSING_ARG_SENTINEL || m.exprs[ordered[0].to_u64()].kind is .Missing {
+        c.invalid("VB2105", "'$name' requires argument 'Class'", span)
+        return .None
+    }
+    let has_server = ordered.len() == 2 && ordered[1] != MISSING_ARG_SENTINEL && !(m.exprs[ordered[1].to_u64()].kind is .Missing)
+    let .Some(prog_val) = c.bind_expr(m, ordered[0], .None) else { return .None }
+    let prog_held = if has_server {
+        c.hold(prog_val, m, ordered[1..ordered.len()])
+    } else {
+        prog_val
+    }
+    let prog_str = c.convert(c.plain(m, ordered[0], prog_held, .Operand), .Str, .None)
     let server_reg = 0u16
     if has_server {
-        let .Some(srv_val) = c.bind_expr(m, args[1], .None) else { return .None }
-        server_reg = c.convert(c.plain(m, args[1], srv_val, .Operand), .Str, .None).reg
+        let .Some(srv_val) = c.bind_expr(m, ordered[1], .None) else { return .None }
+        server_reg = c.convert(c.plain(m, ordered[1], srv_val, .Operand), .Str, .None).reg
     }
     let dst = c.dest(.Var, want)
     c.emit(.CreateObject { dst, prog_id: prog_str.reg, has_server, server: server_reg })
