@@ -819,8 +819,107 @@ Public Function FileCopyResetAndFreeFileRanges(ByVal root As String) As String
     FileCopyResetAndFreeFileRanges = fl & "|" & ReadAllHex(p2) & "|dir=" & aDir & ",file=" & aFile & "|ff=" & fLow1 & "," & fLow2 & "," & fHi1 & "," & fHi2 & "|reset=" & afterResetLow & "," & afterResetHi
 End Function
 
+Public Function BinaryPutGetByteArrayAndFixedString(ByVal root As String) As String
+    Dim p As String
+    p = root & "\bytes.bin"
+    Dim src(1 To 4) As Byte
+    src(1) = &H41: src(2) = &H0: src(3) = &H7F: src(4) = &HFF
+    Dim fs As String * 6
+    fs = "Hi"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Binary As #f
+    Put #f, 1, src
+    Put #f, , fs
+    Dim totalLen As Long: totalLen = LOF(f)
+    Close #f
+
+    Dim dst(1 To 4) As Byte
+    Dim fs2 As String * 6
+    f = FreeFile
+    Open p For Binary Access Read As #f
+    Get #f, 1, dst
+    Get #f, , fs2
+    Close #f
+    BinaryPutGetByteArrayAndFixedString = CStr(totalLen) & "|" & CStr(dst(1)) & "," & CStr(dst(2)) & "," & CStr(dst(3)) & "," & CStr(dst(4)) & "|[" & fs2 & "]|" & ReadAllHex(p)
+End Function
+
+Public Function BinaryPutGetSingleLongLongAndNull(ByVal root As String) As String
+    Dim p As String
+    p = root & "\sgl_ll.bin"
+    Dim sgl As Single: sgl = 1.5!
+    Dim ll As LongLong: ll = 900000000000^
+    Dim vEmpty As Variant, vNull As Variant, vSgl As Variant, vLl As Variant
+    vNull = Null
+    vSgl = 2.25!
+    vLl = -123456789012^
+    Dim f As Integer
+    f = FreeFile
+    Open p For Binary As #f
+    Put #f, 1, sgl
+    Put #f, , ll
+    Put #f, , vEmpty
+    Put #f, , vNull
+    Put #f, , vSgl
+    Put #f, , vLl
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+
+    Dim sgl2 As Single, ll2 As LongLong
+    Dim gEmpty As Variant, gNull As Variant, gSgl As Variant, gLl As Variant
+    f = FreeFile
+    Open p For Binary Access Read As #f
+    Get #f, 1, sgl2
+    Get #f, , ll2
+    Get #f, , gEmpty
+    Get #f, , gNull
+    Get #f, , gSgl
+    Get #f, , gLl
+    Close #f
+    BinaryPutGetSingleLongLongAndNull = CStr(sz) & "|" & CStr(sgl2) & "|" & CStr(ll2) & "|" & _
+        CStr(VarType(gEmpty)) & "," & CStr(VarType(gNull)) & "," & CStr(VarType(gSgl)) & ":" & CStr(gSgl) & "," & CStr(VarType(gLl)) & ":" & CStr(gLl)
+End Function
+
+Public Function InputLineRewindSeekAndEof(ByVal root As String) As String
+    Dim p As String
+    p = root & "\lines.txt"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Output As #f
+    Print #f, "first"
+    Print #f, ""
+    Print #f, "third  "
+    Close #f
+
+    Dim l1 As String, l2 As String, l3 As String, lAgain As String
+    f = FreeFile
+    Open p For Input As #f
+    Line Input #f, l1
+    Line Input #f, l2
+    Dim eMid As Boolean: eMid = EOF(f)
+    Line Input #f, l3
+    Dim eEnd As Boolean: eEnd = EOF(f)
+    Seek #f, 1
+    Dim eRew As Boolean: eRew = EOF(f)
+    Line Input #f, lAgain
+    Close #f
+    InputLineRewindSeekAndEof = "[" & l1 & "]|[" & l2 & "]|[" & l3 & "]|" & CStr(eMid) & "," & CStr(eEnd) & "," & CStr(eRew) & "|[" & lAgain & "]"
+End Function
+
+Public Function SetAttrAndFileDateTime(ByVal root As String) As String
+    Dim p As String
+    p = root & "\attr.txt"
+    WriteRawBytes p, "abc"
+    SetAttr p, vbReadOnly
+    Dim aRo As Long: aRo = (GetAttr(p) And vbReadOnly)
+    SetAttr p, vbNormal
+    Dim aNorm As Long: aNorm = (GetAttr(p) And vbReadOnly)
+    Dim dt As Variant: dt = FileDateTime(p)
+    SetAttrAndFileDateTime = "ro=" & CStr(aRo) & "|norm=" & CStr(aNorm) & "|isDate=" & CStr(IsDate(dt)) & "|vt=" & CStr(VarType(dt))
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 28) As String
+    Dim names(1 To 32) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -849,11 +948,15 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(26) = "SeekLocLofAcrossModes"
     names(27) = "InputCsvQuotesAndSpecials"
     names(28) = "FileCopyResetAndFreeFileRanges"
+    names(29) = "BinaryPutGetByteArrayAndFixedString"
+    names(30) = "BinaryPutGetSingleLongLongAndNull"
+    names(31) = "InputLineRewindSeekAndEof"
+    names(32) = "SetAttrAndFileDateTime"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 28
+    For i = 1 To 32
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -887,6 +990,10 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 26: val = SeekLocLofAcrossModes(subDir)
             Case 27: val = InputCsvQuotesAndSpecials(subDir)
             Case 28: val = FileCopyResetAndFreeFileRanges(subDir)
+            Case 29: val = BinaryPutGetByteArrayAndFixedString(subDir)
+            Case 30: val = BinaryPutGetSingleLongLongAndNull(subDir)
+            Case 31: val = InputLineRewindSeekAndEof(subDir)
+            Case 32: val = SetAttrAndFileDateTime(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf
