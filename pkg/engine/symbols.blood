@@ -153,43 +153,56 @@ fn Compiler.find_udt(c: Compiler, name: str) -> Option<u16> {
     .None
 }
 
+/// Strips a leading `<project_name>.` qualifier from a type or class name when present.
+fn Compiler.strip_project_prefix(c: Compiler, name: str) -> str {
+    let proj = c.profile.project_name
+    if c.is_script || proj.is_empty() || name.len() <= proj.len() + 1 {
+        return name.clone()
+    }
+    if name.byte(proj.len()) == 0x2Eu8 && ascii_eq_ignore_case(name[0..proj.len()], proj) {
+        return name[proj.len() + 1..name.len()].clone()
+    }
+    name.clone()
+}
+
 /// Resolves a `TypeRef` across primitives, `Enum`s (as Long), `Type` UDTs, classes,
 /// and loaded `TypeLibrary` descriptors.
 fn Compiler.resolve_type(mut c: Compiler, ty: TypeRef, span: Span) -> Option<(VbaArrayElemKind, u16)> {
     if ty.class_name.is_empty() {
         return .Some((ty.kind, NO_CLASS))
     }
+    let resolved_name = c.strip_project_prefix(ty.class_name)
     if !ty.is_new {
-        if c.find_enum(ty.class_name).is_some() {
+        if c.find_enum(resolved_name).is_some() {
             return .Some((.Long, NO_CLASS))
         }
-        if c.find_udt(ty.class_name) is .Some(udt_id) {
+        if c.find_udt(resolved_name) is .Some(udt_id) {
             return .Some((.Udt, udt_id))
         }
-        if !c.is_script && is_vba_enum_type(ascii_lower(ty.class_name)) {
+        if !c.is_script && is_vba_enum_type(ascii_lower(resolved_name)) {
             return .Some((.Long, NO_CLASS))
         }
-        if !c.is_script && ascii_eq_ignore_case(ty.class_name, "errobject") {
+        if !c.is_script && ascii_eq_ignore_case(resolved_name, "errobject") {
             return .Some((.Object, NO_CLASS))
         }
-        let has_user_class = c.module_ids.lookup(ascii_lower(ty.class_name)) is .Some(module) && c.scopes[module.to_u64()].class != NO_CLASS
-        if !has_user_class && c.module_ids.lookup(ascii_lower(ty.class_name)) is .Some(empty_mod) && c.scopes[empty_mod.to_u64()].is_empty_document {
+        let has_user_class = c.module_ids.lookup(ascii_lower(resolved_name)) is .Some(module) && c.scopes[module.to_u64()].class != NO_CLASS
+        if !has_user_class && c.module_ids.lookup(ascii_lower(resolved_name)) is .Some(empty_mod) && c.scopes[empty_mod.to_u64()].is_empty_document {
             return .Some((.Object, NO_CLASS))
         }
-        if !has_user_class && !ascii_eq_ignore_case(ty.class_name, "collection") {
-            if c.profile.resolve_typelib_type(ty.class_name) is .Some(kind) {
+        if !has_user_class && !ascii_eq_ignore_case(resolved_name, "collection") {
+            if c.profile.resolve_typelib_type(resolved_name) is .Some(kind) {
                 return .Some((kind, NO_CLASS))
             }
         }
     } else {
-        let has_user_class = c.module_ids.lookup(ascii_lower(ty.class_name)) is .Some(module) && c.scopes[module.to_u64()].class != NO_CLASS
-        if !has_user_class && !ascii_eq_ignore_case(ty.class_name, "collection") {
-            if c.profile.resolve_typelib_creatable(ty.class_name).is_some() {
+        let has_user_class = c.module_ids.lookup(ascii_lower(resolved_name)) is .Some(module) && c.scopes[module.to_u64()].class != NO_CLASS
+        if !has_user_class && !ascii_eq_ignore_case(resolved_name, "collection") {
+            if c.profile.resolve_typelib_creatable(resolved_name).is_some() {
                 return .Some((.Object, NO_CLASS))
             }
         }
     }
-    let .Some(class) = c.class_named(ty.class_name, span) else { return .None }
+    let .Some(class) = c.class_named(resolved_name, span) else { return .None }
     .Some((ty.kind, class))
 }
 

@@ -222,3 +222,38 @@ test "document module thunks do not shift proc sig indices or block localized sh
         .Err(diags) => assert diags[0].code == "VB2123",
     }
 }
+
+test "project-qualified forms, modules, public members, enums, and classes" {
+    let form_src = "Attribute VB_Name = \"MyForm\"\nAttribute VB_PredeclaredId = True\nOption Explicit\nPublic Function UserVal() As Long\nUserVal = 23\nEnd Function\n"
+    let mod_src = "Attribute VB_Name = \"Mod1\"\nOption Explicit\nPublic Enum Mode\nAlpha = 7\nEnd Enum\nPublic Counter As Long\nPublic Function DoubleIt(ByVal x As Long) As Long\nDoubleIt = x * 2\nEnd Function\n"
+    let cls_src = "Attribute VB_Name = \"Box\"\nOption Explicit\nPublic V As Long\n"
+    let main_src = "Option Explicit\nSub Main()\nDim b As VBAProject.Box\nSet b = New VBAProject.Box\nb.V = VBAProject.Mode.Alpha\nVBAProject.Counter = VBAProject.Mod1.DoubleIt(b.V)\nDebug.Print VBAProject.MyForm.UserVal() & \"|\" & VBAProject.Counter & \"|\" & VBAProject.DoubleIt(5)\nEnd Sub\n"
+    let mods = [
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(main_src) },
+        ModuleSource { label: "Mod1.bas", kind: .Standard, bytes: std.bytes.of_str(mod_src) },
+        ModuleSource { label: "Box.cls", kind: .Class, bytes: std.bytes.of_str(cls_src) },
+        ModuleSource { label: "MyForm.frm", kind: .Class, bytes: std.bytes.of_str(form_src), is_form: true },
+    ]
+    let .Ok(vp) = compile_project(mods, Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    assert run_main(vp, Limits.default()) is .Completed { output: "23|14|10\n", .. }
+
+    // Unload VBAProject.MyForm compiles and denies at runtime with VB4001 standalone,
+    // and custom Profile.project_name works identically.
+    let unload_src = "Option Explicit\nSub Main()\nUnload CustomProj.MyForm\nEnd Sub\n"
+    let umods = [
+        ModuleSource { label: "Main.bas", kind: .Standard, bytes: std.bytes.of_str(unload_src) },
+        ModuleSource { label: "MyForm.frm", kind: .Class, bytes: std.bytes.of_str(form_src), is_form: true },
+    ]
+    let custom = Profile { project_name: "CustomProj", ..Profile.default() }
+    let .Ok(uvp) = compile_project(umods, custom, Limits.default()) else {
+        assert false
+        return
+    }
+    match run_main(uvp, Limits.default()) {
+        .Failed { diagnostics, .. } => assert diagnostics[0].code == "VB4001",
+        .Completed { .. } => assert false,
+    }
+}

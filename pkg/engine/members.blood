@@ -26,6 +26,8 @@ enum Owner {
     Script,
     /// A loaded TypeLibrary qualifier such as `Word` or `Excel`.
     TypeLib,
+    /// The active VBA project qualifier such as `VBAProject`.
+    Project,
     Object { class: u16 },
 }
 
@@ -106,6 +108,16 @@ fn Compiler.symbol_of(c: Compiler, m: Module, id: u32) -> Option<Symbol> {
         },
         .Member { object, name, .. } => match c.owner_of(m, whole(object)) {
             .Module { module } => c.module_symbol(module, name),
+            .Project => {
+                let key = ascii_lower(name)
+                if c.predeclared.lookup(key) is .Some(var) {
+                    .Some(Symbol { module: c.module, is_public: true, kind: .Var { var } })
+                } else if c.publics.lookup(key) is .Some(sid) {
+                    .Some(c.symbols[sid.to_u64()])
+                } else {
+                    .None
+                }
+            },
             .Library | .Script | .TypeLib => .None,
             .Object { class } => if class == NO_CLASS { .None } else { c.class_symbol(class, name) },
         },
@@ -218,23 +230,38 @@ priv fn Compiler.is_collection(c: Compiler, class: u16) -> bool {
 }
 
 fn Compiler.owner_of(c: Compiler, m: Module, r: Receiver) -> Owner {
-    if r is .Expr { id, is_bare: false } && m.exprs[id.to_u64()].kind is .Name { name } {
-        if c.find_variable(name).is_none() {
-            if c.is_script && ascii_eq_ignore_case(name, "wscript") {
-                return .Script
-            }
-            if c.find_module(name) is .Some(module) {
-                return .Module { module }
-            }
-            if ascii_eq_ignore_case(name, "vba") && !c.is_script && !c.is_procedure("vba") {
-                return .Library
-            }
-            if !c.is_script && word_in(VBA_SUBMODULES, ascii_lower(name)) && !c.is_procedure(ascii_lower(name)) {
-                return .Library
-            }
-            if !c.is_script && c.profile.has_typelib(name) {
-                return .TypeLib
-            }
+    if r is .Expr { id, is_bare: false } {
+        match m.exprs[id.to_u64()].kind {
+            .Name { name } => {
+                if c.find_variable(name).is_none() {
+                    if c.is_script && ascii_eq_ignore_case(name, "wscript") {
+                        return .Script
+                    }
+                    if c.find_module(name) is .Some(module) {
+                        return .Module { module }
+                    }
+                    if ascii_eq_ignore_case(name, "vba") && !c.is_script && !c.is_procedure("vba") {
+                        return .Library
+                    }
+                    if !c.is_script && word_in(VBA_SUBMODULES, ascii_lower(name)) && !c.is_procedure(ascii_lower(name)) {
+                        return .Library
+                    }
+                    if !c.is_script && c.profile.has_typelib(name) {
+                        return .TypeLib
+                    }
+                    if !c.is_script && !c.profile.project_name.is_empty() && ascii_eq_ignore_case(name, c.profile.project_name) && !c.is_procedure(ascii_lower(name)) {
+                        return .Project
+                    }
+                }
+            },
+            .Member { object, name, args, .. } => {
+                if args.is_empty() && c.owner_of(m, whole(object)) == .Project {
+                    if c.find_module(name) is .Some(module) {
+                        return .Module { module }
+                    }
+                }
+            },
+            _ => {},
         }
     }
     let t = c.receiver_type(m, r)
@@ -341,16 +368,17 @@ fn Compiler.emit_new(mut c: Compiler, class: u16, dst: u16) {
 }
 
 fn Compiler.bind_new(mut c: Compiler, class_name: str, span: Span) -> Option<Value> {
-    let has_user_class = c.module_ids.lookup(ascii_lower(class_name)) is .Some(module) && c.scopes[module.to_u64()].class != NO_CLASS
-    if !has_user_class && !ascii_eq_ignore_case(class_name, "collection") {
-        if c.profile.resolve_typelib_creatable(class_name) is .Some(qualified) {
+    let resolved = c.strip_project_prefix(class_name)
+    let has_user_class = c.module_ids.lookup(ascii_lower(resolved)) is .Some(module) && c.scopes[module.to_u64()].class != NO_CLASS
+    if !has_user_class && !ascii_eq_ignore_case(resolved, "collection") {
+        if c.profile.resolve_typelib_creatable(resolved) is .Some(qualified) {
             let prog_id = c.emit_str(qualified, .None)
             let dst = c.temp(.Var)
             c.emit(.CreateObject { dst, prog_id: prog_id.reg, has_server: false, server: 0u16 })
             return .Some(Value { ty: .Object, reg: dst, class: NO_CLASS })
         }
     }
-    let .Some(class) = c.class_named(class_name, span) else { return .None }
+    let .Some(class) = c.class_named(resolved, span) else { return .None }
     let dst = c.temp(.Var)
     c.emit_new(class, dst)
     .Some(Value { ty: .Object, reg: dst, class })
@@ -396,17 +424,18 @@ fn Compiler.bind_is(mut c: Compiler, m: Module, lhs: u32, rhs: u32, want: Option
 
 fn Compiler.bind_type_of(mut c: Compiler, m: Module, operand: u32, class_name: str, want: Option<Value>, span: Span) -> Option<Value> {
     let .Some(v) = c.bind_object(m, operand, NO_CLASS) else { return .None }
-    let has_user_class = c.module_ids.lookup(ascii_lower(class_name)) is .Some(module) && c.scopes[module.to_u64()].class != NO_CLASS
-    if !has_user_class && !ascii_eq_ignore_case(class_name, "collection") {
-        let is_empty_doc = c.module_ids.lookup(ascii_lower(class_name)) is .Some(em) && c.scopes[em.to_u64()].is_empty_document
-        if is_empty_doc || c.profile.resolve_typelib_type(class_name) is .Some(.Object) {
+    let resolved = c.strip_project_prefix(class_name)
+    let has_user_class = c.module_ids.lookup(ascii_lower(resolved)) is .Some(module) && c.scopes[module.to_u64()].class != NO_CLASS
+    if !has_user_class && !ascii_eq_ignore_case(resolved, "collection") {
+        let is_empty_doc = c.module_ids.lookup(ascii_lower(resolved)) is .Some(em) && c.scopes[em.to_u64()].is_empty_document
+        if is_empty_doc || c.profile.resolve_typelib_type(resolved) is .Some(.Object) {
             let dst = c.dest(.Bool, want)
             c.emit(.RequireObject { src: v.reg })
             c.emit(.ConstBool { dst, val: false })
             return .Some(Value { ty: .Bool, reg: dst })
         }
     }
-    let .Some(class) = c.class_named(class_name, span) else { return .None }
+    let .Some(class) = c.class_named(resolved, span) else { return .None }
     let dst = c.dest(.Bool, want)
     if class == NO_CLASS {
         // `TypeOf x Is Object` holds for every object.
@@ -783,6 +812,13 @@ fn Compiler.bind_member(
                         return c.emit_const(.Long(val), want)
                     }
                 }
+                if !c.is_script && !c.profile.project_name.is_empty() && ascii_eq_ignore_case(lib_name, c.profile.project_name) {
+                    if c.find_enum(enum_name) is .Some(eid) {
+                        if c.enums[eid.to_u64()].members.lookup(ascii_lower(name)) is .Some(val) {
+                            return c.emit_const(.Long(val), want)
+                        }
+                    }
+                }
                 if c.profile.find_typelib_lib_enum_const(lib_name, enum_name, name) is .Some(val) {
                     return c.emit_const(.Long(val), want)
                 }
@@ -862,6 +898,28 @@ fn Compiler.bind_member_of(
                 }
             }
             c.report_unknown(name, true, span)
+            return .None
+        },
+        .Project => {
+            let key = ascii_lower(name)
+            if c.predeclared.lookup(key) is .Some(v) {
+                if args.len > 0 {
+                    let .Some(obj) = c.read_variable(v, name, .None, span) else { return .None }
+                    return c.bind_default_get(m, obj, args, needs_value, want, span)
+                }
+                return c.read_variable(v, name, want, span)
+            }
+            if c.publics.lookup(key) is .Some(sid) {
+                return c.bind_module_member(m, c.symbols[sid.to_u64()], name, args, needs_value, want, span)
+            }
+            if c.is_host_root(key) {
+                let root = c.bind_host_root(name)
+                if args.len > 0 {
+                    return c.bind_default_get(m, root, args, needs_value, want, span)
+                }
+                return .Some(root)
+            }
+            c.invalid("VB2123", "project '${c.profile.project_name}' has no public member '$name'", span)
             return .None
         },
         .Module { module } => {
@@ -1348,6 +1406,21 @@ fn Compiler.bind_assign_to(mut c: Compiler, m: Module, target: u32, value: u32, 
                         }
                     } else {
                         c.invalid("VB2108", "cannot assign to '$name'", span)
+                    }
+                },
+                .Project => {
+                    let key = ascii_lower(name)
+                    let symbol: Option<Symbol> = if c.publics.lookup(key) is .Some(sid) {
+                        .Some(c.symbols[sid.to_u64()])
+                    } else if c.predeclared.lookup(key) is .Some(v) {
+                        .Some(Symbol { module: c.module, is_public: true, kind: .Var { var: v } })
+                    } else {
+                        .None
+                    }
+                    if symbol is .Some(Symbol { kind: .Var { var }, .. }) {
+                        c.bind_put_variable(m, var, name, args.view_of(), value, is_set, span)
+                    } else if !c.bind_result_put(m, target, args.view_of(), value, is_set, span) {
+                        c.bind_property_put(m, symbol, name, .Own, args.view_of(), NewValue { id: value }, is_set, span)
                     }
                 },
                 .Library | .Script => c.invalid("VB2108", "cannot assign to '$name'", span),

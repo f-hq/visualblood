@@ -1731,7 +1731,7 @@ priv fn office_error_status(k: office.ErrorKind) -> u32 {
     }
 }
 
-priv fn extract_office_modules(data: [u8]) -> Result<(Vec<engine.ModuleSource>, Vec<engine.CondConst>, Vec<str>), Report> {
+priv fn extract_office_modules(data: [u8]) -> Result<(Vec<engine.ModuleSource>, Vec<engine.CondConst>, Vec<str>, str), Report> {
     let loaded = match office.load_project(data, office.LoadOptions {}) {
         .Ok(l) => move l,
         .Err(e) => return .Err(refuse(office_error_status(e.kind), e.message)),
@@ -1739,7 +1739,7 @@ priv fn extract_office_modules(data: [u8]) -> Result<(Vec<engine.ModuleSource>, 
     if !loaded.has_runnable {
         return .Err(refuse(STATUS_INVALID, "file has no standard module"))
     }
-    .Ok((move loaded.modules, move loaded.constants, move loaded.references))
+    .Ok((move loaded.modules, move loaded.constants, move loaded.references, move loaded.project_name))
 }
 
 priv fn read_host_options(options_ptr: Option<std.ffi.Ptr<CHostOptions>>) -> Result<(u32, u64), Report> needs { std.Unsafe } {
@@ -1811,13 +1811,14 @@ priv fn open_hosted_live(
     typelibs: u32,
     track_handles: bool,
 ) -> Result<LiveSession, Report> needs { CMemory, std.Unsafe } {
-    open_hosted_live_with_constants(modules, [], [], limits, host_state, roots, typelibs, track_handles)
+    open_hosted_live_with_constants(modules, [], [], "", limits, host_state, roots, typelibs, track_handles)
 }
 
 priv fn open_hosted_live_with_constants(
     modules: [engine.ModuleSource],
     move constants: Vec<engine.CondConst>,
     references: [str],
+    project_name: str,
     limits: engine.Limits,
     host_state: CHostState,
     roots: [str],
@@ -1836,7 +1837,9 @@ priv fn open_hosted_live_with_constants(
     } else {
         move loaded_libs
     }
-    let profile = engine.Profile { type_libraries: move merged_libs, constants: move constants, ..engine.Profile.default() }
+    let base_profile = engine.Profile.default()
+    let eff_project = if project_name.is_empty() { base_profile.project_name } else { project_name.clone() }
+    let profile = engine.Profile { type_libraries: move merged_libs, constants: move constants, project_name: move eff_project, ..base_profile }
     let program = match engine.compile_project_for_host(modules, roots, profile, limits) {
         .Ok(p) => move p,
         .Err(diagnostics) => return .Err(failed(diagnostics)),
@@ -2307,7 +2310,7 @@ pub fn vb_session_open_office_with_host(
             .Err(r) => return publish(r),
         }
         publish_session(slot, match extract_office_modules(raw.view_of()) {
-            .Ok((sources, constants, references)) => open_hosted_live_with_constants(sources.view_of(), move constants, references.view_of(), bounds, host_state, roots.view_of(), typelibs, true),
+            .Ok((sources, constants, references, project_name)) => open_hosted_live_with_constants(sources.view_of(), move constants, references.view_of(), project_name, bounds, host_state, roots.view_of(), typelibs, true),
             .Err(r) => .Err(move r),
         })
     }
@@ -2345,11 +2348,11 @@ pub fn vb_run_office_with_host(
                 .Ok(b) => move b,
                 .Err(r) => return publish(r),
             }
-            let (sources, constants, references) = match extract_office_modules(raw.view_of()) {
-                .Ok(triple) => move triple,
+            let (sources, constants, references, project_name) = match extract_office_modules(raw.view_of()) {
+                .Ok(quad) => move quad,
                 .Err(r) => return publish(r),
             }
-            let live = match open_hosted_live_with_constants(sources.view_of(), move constants, references.view_of(), bounds, host_state, roots.view_of(), typelibs, false) {
+            let live = match open_hosted_live_with_constants(sources.view_of(), move constants, references.view_of(), project_name, bounds, host_state, roots.view_of(), typelibs, false) {
                 .Ok(l) => move l,
                 .Err(r) => return publish(r),
             }
