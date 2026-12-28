@@ -34,13 +34,20 @@ pub struct ExcelCell {
     pub interior_color_index: i32 = -4142i32,
     pub number_format: str = "General",
     pub wrap_text: bool = false,
+    pub shrink_to_fit: bool = false,
+    pub orientation: i32 = -4128i32,
     pub horiz_align: i32 = 1i32,
     pub vert_align: i32 = -4107i32,
     pub indent_level: i32 = 0i32,
     pub locked: bool = true,
     pub formula_hidden: bool = false,
+    pub is_array_formula: bool = false,
     pub comment: Option<str> = .None,
     pub border_line_style: i32 = -4142i32,
+    pub border_left_style: i32 = -4142i32,
+    pub border_top_style: i32 = -4142i32,
+    pub border_bottom_style: i32 = -4142i32,
+    pub border_right_style: i32 = -4142i32,
     pub border_weight: i32 = 2i32,
     pub border_color: i32 = 0i32,
     pub validation_type: i32 = 0i32,
@@ -112,7 +119,7 @@ priv enum ExcelObjKind {
     RangeCols { sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32 },
     Font { sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32 },
     Interior { sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32 },
-    Borders { sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32 },
+    Borders { sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32, edge: i32 },
     Comment { sheet_idx: u64, r: i32, c: i32 },
     Hyperlinks { sheet_idx: u64 },
     Hyperlink { sheet_idx: u64, link_id: u32 },
@@ -2139,7 +2146,7 @@ priv fn MockExcelHost.insert_sheet_at(mut h: MockExcelHost, at: u64, move sheet:
             .RangeCols { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .RangeCols { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
             .Font { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .Font { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
             .Interior { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .Interior { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
-            .Borders { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .Borders { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
+            .Borders { sheet_idx, r1, c1, r2, c2, edge } if sheet_idx >= at => s.kind = .Borders { sheet_idx: sheet_idx + 1, r1, c1, r2, c2, edge },
             .Comment { sheet_idx, r, c } if sheet_idx >= at => s.kind = .Comment { sheet_idx: sheet_idx + 1, r, c },
             .Hyperlinks { sheet_idx } if sheet_idx >= at => s.kind = .Hyperlinks { sheet_idx: sheet_idx + 1 },
             .Hyperlink { sheet_idx, link_id } if sheet_idx >= at => s.kind = .Hyperlink { sheet_idx: sheet_idx + 1, link_id },
@@ -2212,7 +2219,7 @@ priv fn MockExcelHost.move_sheet_at(mut h: MockExcelHost, src_idx: u64, before_a
             .RangeCols { sheet_idx, r1, c1, r2, c2 } => s.kind = .RangeCols { sheet_idx: old_to_new[sheet_idx], r1, c1, r2, c2 },
             .Font { sheet_idx, r1, c1, r2, c2 } => s.kind = .Font { sheet_idx: old_to_new[sheet_idx], r1, c1, r2, c2 },
             .Interior { sheet_idx, r1, c1, r2, c2 } => s.kind = .Interior { sheet_idx: old_to_new[sheet_idx], r1, c1, r2, c2 },
-            .Borders { sheet_idx, r1, c1, r2, c2 } => s.kind = .Borders { sheet_idx: old_to_new[sheet_idx], r1, c1, r2, c2 },
+            .Borders { sheet_idx, r1, c1, r2, c2, edge } => s.kind = .Borders { sheet_idx: old_to_new[sheet_idx], r1, c1, r2, c2, edge },
             .Comment { sheet_idx, r, c } => s.kind = .Comment { sheet_idx: old_to_new[sheet_idx], r, c },
             .Hyperlinks { sheet_idx } => s.kind = .Hyperlinks { sheet_idx: old_to_new[sheet_idx] },
             .Hyperlink { sheet_idx, link_id } => s.kind = .Hyperlink { sheet_idx: old_to_new[sheet_idx], link_id },
@@ -2889,6 +2896,20 @@ priv fn MockExcelHost.invoke_worksheet(mut h: MockExcelHost, sheet_idx: u64, mem
     if ascii_eq_ci(member, "Name") {
         if call_kind == .PropertyLet && args.len == 1 {
             if args[0] is .Str(new_name) {
+                if new_name.is_empty() || new_name.len() > 31 {
+                    return .Err(xl_vba_err(XL_ERR_APP, "You typed an invalid name for a sheet or chart."))
+                }
+                for bi in 0..new_name.len() {
+                    let ch = new_name.byte(bi)
+                    if ch == 0x3Au8 || ch == 0x5Cu8 || ch == 0x2Fu8 || ch == 0x3Fu8 || ch == 0x2Au8 || ch == 0x5Bu8 || ch == 0x5Du8 {
+                        return .Err(xl_vba_err(XL_ERR_APP, "You typed an invalid name for a sheet or chart."))
+                    }
+                }
+                for si in 0..h.sheets.len() {
+                    if si != sheet_idx && ascii_eq_ci(h.sheets[si].name, new_name) {
+                        return .Err(xl_vba_err(XL_ERR_APP, "That name is already taken. Try a different one."))
+                    }
+                }
                 let old_name = h.sheets[sheet_idx].name.clone()
                 h.sheets[sheet_idx].name = new_name.clone()
                 let old_prefix = "=$old_name!"
@@ -3088,7 +3109,7 @@ priv fn MockExcelHost.invoke_worksheet(mut h: MockExcelHost, sheet_idx: u64, mem
                 .Interior { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
                 .Interior { sheet_idx: si, r1, c1, r2, c2 } if si > sheet_idx => s.kind = .Interior { sheet_idx: si - 1, r1, c1, r2, c2 },
                 .Borders { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
-                .Borders { sheet_idx: si, r1, c1, r2, c2 } if si > sheet_idx => s.kind = .Borders { sheet_idx: si - 1, r1, c1, r2, c2 },
+                .Borders { sheet_idx: si, r1, c1, r2, c2, edge } if si > sheet_idx => s.kind = .Borders { sheet_idx: si - 1, r1, c1, r2, c2, edge },
                 .Comment { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
                 .Comment { sheet_idx: si, r, c } if si > sheet_idx => s.kind = .Comment { sheet_idx: si - 1, r, c },
                 .Hyperlinks { sheet_idx: si } if si == sheet_idx => s.live = false,
@@ -5267,6 +5288,222 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         }
         return .Ok(move a0)
     }
+    if ascii_eq_ci(member, "IsNumber") && args.len == 1 {
+        let v = h.unwrap_scalar_arg(args[0])
+        let ok = match v {
+            .Double(_) | .Single(_) | .Long(_) | .Integer(_) | .Byte(_) | .Currency(_) | .Date(_) => true,
+            _ => false,
+        }
+        return .Ok(.Bool(ok))
+    }
+    if ascii_eq_ci(member, "IsText") && args.len == 1 {
+        let v = h.unwrap_scalar_arg(args[0])
+        return .Ok(.Bool(v is .Str(_)))
+    }
+    if ascii_eq_ci(member, "IsLogical") && args.len == 1 {
+        let v = h.unwrap_scalar_arg(args[0])
+        return .Ok(.Bool(v is .Bool(_)))
+    }
+    if ascii_eq_ci(member, "IsNonText") && args.len == 1 {
+        let v = h.unwrap_scalar_arg(args[0])
+        return .Ok(.Bool(!(v is .Str(_))))
+    }
+    if (ascii_eq_ci(member, "IsEven") || ascii_eq_ci(member, "IsOdd")) && args.len == 1 {
+        let v = h.unwrap_scalar_arg(args[0])
+        if v is .Bool(_) {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the IsEven/IsOdd property of the WorksheetFunction class"))
+        }
+        let .Some(x) = wsf_try_number(v) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the IsEven/IsOdd property of the WorksheetFunction class"))
+        }
+        let n = std.f64.trunc(x).to_i64()
+        let is_even = (n % 2) == 0
+        return .Ok(.Bool(if ascii_eq_ci(member, "IsEven") { is_even } else { !is_even }))
+    }
+    if ascii_eq_ci(member, "Quotient") && args.len == 2 {
+        let .Some(num) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Quotient property of the WorksheetFunction class"))
+        }
+        let .Some(den) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Quotient property of the WorksheetFunction class"))
+        }
+        if den == 0.0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Quotient property of the WorksheetFunction class"))
+        }
+        return .Ok(.Double(std.f64.trunc(num / den)))
+    }
+    if ascii_eq_ci(member, "Permut") && args.len == 2 {
+        let .Some(rn) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Permut property of the WorksheetFunction class"))
+        }
+        let .Some(rk) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Permut property of the WorksheetFunction class"))
+        }
+        let n = std.f64.trunc(rn).to_i64()
+        let k = std.f64.trunc(rk).to_i64()
+        if n < 0 || k < 0 || k > n {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Permut property of the WorksheetFunction class"))
+        }
+        let res = 1.0
+        for i in 0..k {
+            res = res * (n - i).to_f64()
+            if !res.is_finite() {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Permut property of the WorksheetFunction class"))
+            }
+        }
+        return .Ok(.Double(res))
+    }
+    if ascii_eq_ci(member, "FactDouble") && args.len == 1 {
+        let .Some(rn) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the FactDouble property of the WorksheetFunction class"))
+        }
+        let n = std.f64.trunc(rn).to_i64()
+        if n < -1 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the FactDouble property of the WorksheetFunction class"))
+        }
+        let res = 1.0
+        let cur = n
+        while cur > 1 {
+            res = res * cur.to_f64()
+            if !res.is_finite() {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the FactDouble property of the WorksheetFunction class"))
+            }
+            cur = cur - 2
+        }
+        return .Ok(.Double(res))
+    }
+    if (ascii_eq_ci(member, "Floor_Math") || ascii_eq_ci(member, "Ceiling_Math")) && args.len >= 1 && args.len <= 3 {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Floor_Math/Ceiling_Math property of the WorksheetFunction class"))
+        }
+        let sig_raw = if args.len >= 2 && !(args[1] is .Missing) {
+            let .Some(s) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Floor_Math/Ceiling_Math property of the WorksheetFunction class"))
+            }
+            s
+        } else {
+            1.0
+        }
+        let mode = if args.len >= 3 && !(args[2] is .Missing) {
+            let .Some(m) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Floor_Math/Ceiling_Math property of the WorksheetFunction class"))
+            }
+            m
+        } else {
+            0.0
+        }
+        let sig = std.f64.abs(sig_raw)
+        if sig == 0.0 { return .Ok(.Double(0.0)) }
+        let is_floor = ascii_eq_ci(member, "Floor_Math")
+        let q = x / sig
+        let mult = if x < 0.0 && mode != 0.0 {
+            if is_floor { std.f64.ceil(q) } else { std.f64.floor(q) }
+        } else {
+            if is_floor { std.f64.floor(q) } else { std.f64.ceil(q) }
+        }
+        let res = mult * sig
+        return .Ok(.Double(if res == 0.0 { 0.0 } else { res }))
+    }
+    if (ascii_eq_ci(member, "Asin") || ascii_eq_ci(member, "Acos")) && args.len == 1 {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Asin/Acos property of the WorksheetFunction class"))
+        }
+        if x < -1.0 || x > 1.0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Asin/Acos property of the WorksheetFunction class"))
+        }
+        let half_pi = 1.57079632679489661923
+        let a = if x == 1.0 { half_pi } else if x == -1.0 { 0.0 - half_pi } else { std.f64.atan(x / std.f64.sqrt(1.0 - x * x)) }
+        return .Ok(.Double(if ascii_eq_ci(member, "Asin") { a } else { half_pi - a }))
+    }
+    if ascii_eq_ci(member, "Atan2") && args.len == 2 {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Atan2 property of the WorksheetFunction class"))
+        }
+        let .Some(y) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Atan2 property of the WorksheetFunction class"))
+        }
+        if x == 0.0 && y == 0.0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Atan2 property of the WorksheetFunction class"))
+        }
+        let pi = 3.14159265358979323846
+        let half_pi = 1.57079632679489661923
+        let out = if x > 0.0 {
+            std.f64.atan(y / x)
+        } else if x < 0.0 && y >= 0.0 {
+            std.f64.atan(y / x) + pi
+        } else if x < 0.0 {
+            std.f64.atan(y / x) - pi
+        } else if y > 0.0 {
+            half_pi
+        } else {
+            0.0 - half_pi
+        }
+        return .Ok(.Double(out))
+    }
+    if (ascii_eq_ci(member, "Sinh") || ascii_eq_ci(member, "Cosh") || ascii_eq_ci(member, "Tanh")) && args.len == 1 {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the hyperbolic property of the WorksheetFunction class"))
+        }
+        if ascii_eq_ci(member, "Tanh") {
+            if x > 20.0 { return .Ok(.Double(1.0)) }
+            if x < -20.0 { return .Ok(.Double(-1.0)) }
+            let e2 = std.f64.exp(2.0 * x)
+            return .Ok(.Double((e2 - 1.0) / (e2 + 1.0)))
+        }
+        let ep = std.f64.exp(x)
+        let em = std.f64.exp(0.0 - x)
+        let out = if ascii_eq_ci(member, "Sinh") { (ep - em) / 2.0 } else { (ep + em) / 2.0 }
+        if !out.is_finite() {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the hyperbolic property of the WorksheetFunction class"))
+        }
+        return .Ok(.Double(out))
+    }
+    if ascii_eq_ci(member, "TrimMean") && args.len == 2 {
+        let vals: Vec<f64> = []
+        let ne: u64 = 0
+        let bs = false
+        h.collect_wsf_value(args[0], false, mut vals, mut ne, mut bs)?
+        let .Some(pct) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the TrimMean property of the WorksheetFunction class"))
+        }
+        if vals.is_empty() || pct < 0.0 || pct >= 1.0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the TrimMean property of the WorksheetFunction class"))
+        }
+        sort_f64_asc(mut vals)
+        let drop_each = std.f64.floor((vals.len().to_f64() * pct) / 2.0).to_u64()
+        let lo = drop_each
+        let hi = vals.len() - drop_each
+        if lo >= hi {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the TrimMean property of the WorksheetFunction class"))
+        }
+        let total = 0.0
+        for i in lo..hi { total = total + vals[i] }
+        return .Ok(.Double(total / (hi - lo).to_f64()))
+    }
+    if (ascii_eq_ci(member, "SumX2MY2") || ascii_eq_ci(member, "SumX2PY2") || ascii_eq_ci(member, "SumXMY2")) && args.len == 2 {
+        let xs: Vec<f64> = []
+        let ys: Vec<f64> = []
+        let ne1: u64 = 0; let bs1 = false
+        let ne2: u64 = 0; let bs2 = false
+        h.collect_wsf_value(args[0], false, mut xs, mut ne1, mut bs1)?
+        h.collect_wsf_value(args[1], false, mut ys, mut ne2, mut bs2)?
+        if xs.len() != ys.len() || xs.is_empty() {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the SumX* property of the WorksheetFunction class"))
+        }
+        let acc = 0.0
+        for i in 0..xs.len() {
+            let x = xs[i]; let y = ys[i]
+            if ascii_eq_ci(member, "SumX2MY2") {
+                acc = acc + (x * x - y * y)
+            } else if ascii_eq_ci(member, "SumX2PY2") {
+                acc = acc + (x * x + y * y)
+            } else {
+                let d = x - y
+                acc = acc + d * d
+            }
+        }
+        return .Ok(.Double(acc))
+    }
     let nums: Vec<f64> = []
     let non_empty: u64 = 0
     let bad_scalar_str = false
@@ -5455,6 +5692,30 @@ priv fn MockExcelHost.invoke_range(
         let cell = h.get_cell_or_default(sheet_idx, r1, c1)
         return .Ok(.Str(if !cell.formula.is_empty() { a1_to_r1c1(cell.formula, r1, c1) } else { "" }))
     }
+    if ascii_eq_ci(member, "FormulaArray") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            let text = match args[0] {
+                .Str(s) => s.clone(),
+                _ => return .Err(xl_vba_err(13i32, "Type mismatch")),
+            }
+            let _ = check_dense_range(r1, c1, r2, c2)?
+            for r in r1..r2 + 1i32 {
+                for c in c1..c2 + 1i32 {
+                    h.set_cell_formula(sheet_idx, r, c, text)
+                    let cell = h.get_cell_or_default(sheet_idx, r, c)
+                    cell.is_array_formula = text.starts_with("=")
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                }
+            }
+            return .Ok(.Empty)
+        }
+        let cell = h.get_cell_or_default(sheet_idx, r1, c1)
+        return .Ok(.Str(if !cell.formula.is_empty() { cell.formula.clone() } else { "" }))
+    }
+    if ascii_eq_ci(member, "HasArray") {
+        let cell = h.get_cell_or_default(sheet_idx, r1, c1)
+        return .Ok(.Bool(cell.is_array_formula))
+    }
     if ascii_eq_ci(member, "Row") {
         return .Ok(.Long(r1))
     }
@@ -5622,6 +5883,7 @@ priv fn MockExcelHost.invoke_range(
             if h.sheets[sheet_idx].cells.lookup(k) is .Some(cell) {
                 cell.value = .Empty
                 cell.formula = ""
+                cell.is_array_formula = false
                 h.sheets[sheet_idx].cells.insert(k, move cell)
             }
         }
@@ -5650,17 +5912,34 @@ priv fn MockExcelHost.invoke_range(
                 cell.interior_color_index = -4142i32
                 cell.number_format = "General"
                 cell.wrap_text = false
+                cell.shrink_to_fit = false
+                cell.orientation = -4128i32
                 cell.horiz_align = 1i32
                 cell.vert_align = -4107i32
                 cell.indent_level = 0i32
                 cell.locked = true
                 cell.formula_hidden = false
                 cell.border_line_style = -4142i32
+                cell.border_left_style = -4142i32
+                cell.border_top_style = -4142i32
+                cell.border_bottom_style = -4142i32
+                cell.border_right_style = -4142i32
                 cell.border_weight = 2i32
                 cell.border_color = 0i32
                 h.sheets[sheet_idx].cells.insert(k, move cell)
             }
         }
+        return .Ok(.Empty)
+    }
+    if ascii_eq_ci(member, "ClearHyperlinks") {
+        let kept: Vec<ExcelHyperlink> = []
+        for hl in h.sheets[sheet_idx].hyperlinks {
+            let overlaps = !(hl.r2 < r1 || hl.r1 > r2 || hl.c2 < c1 || hl.c1 > c2)
+            if !overlaps {
+                kept.push(hl.clone())
+            }
+        }
+        h.sheets[sheet_idx].hyperlinks = move kept
         return .Ok(.Empty)
     }
     if ascii_eq_ci(member, "ClearComments") {
@@ -5899,7 +6178,8 @@ priv fn MockExcelHost.invoke_range(
         return .Ok(.Obj(h.alloc(.Interior { sheet_idx, r1, c1, r2, c2 })))
     }
     if ascii_eq_ci(member, "Borders") {
-        return .Ok(.Obj(h.alloc(.Borders { sheet_idx, r1, c1, r2, c2 })))
+        let edge = if args.len >= 1 && !(args[0] is .Missing) { arg_i32(args[0])? } else { 0i32 }
+        return .Ok(.Obj(h.alloc(.Borders { sheet_idx, r1, c1, r2, c2, edge })))
     }
     if ascii_eq_ci(member, "Validation") {
         return .Ok(.Obj(h.alloc(.Validation { sheet_idx, r1, c1, r2, c2 })))
@@ -6044,7 +6324,7 @@ priv fn MockExcelHost.invoke_range(
         if hidden_n >= total { return .Ok(.Bool(true)) }
         return .Ok(.Null)
     }
-    if ascii_eq_ci(member, "NumberFormat") {
+    if ascii_eq_ci(member, "NumberFormat") || ascii_eq_ci(member, "NumberFormatLocal") {
         if call_kind == .PropertyLet && args.len == 1 {
             if args[0] is .Str(fmt) {
                 let _ = check_dense_range(r1, c1, r2, c2)?
@@ -6144,6 +6424,57 @@ priv fn MockExcelHost.invoke_range(
             return .Ok(.Bool(true))
         }
         return .Err(xl_vba_err(XL_ERR_APP, "AutoFit method of Range class failed"))
+    }
+    if ascii_eq_ci(member, "ShrinkToFit") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            let stf = arg_bool(args[0])?
+            let _ = check_dense_range(r1, c1, r2, c2)?
+            for r in r1..r2 + 1i32 {
+                for c in c1..c2 + 1i32 {
+                    let cell = h.get_cell_or_default(sheet_idx, r, c)
+                    cell.shrink_to_fit = stf
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                }
+            }
+            return .Ok(.Empty)
+        }
+        let _ = check_dense_range(r1, c1, r2, c2)?
+        let first = h.get_cell_or_default(sheet_idx, r1, c1).shrink_to_fit
+        for r in r1..r2 + 1i32 {
+            for c in c1..c2 + 1i32 {
+                if h.get_cell_or_default(sheet_idx, r, c).shrink_to_fit != first {
+                    return .Ok(.Null)
+                }
+            }
+        }
+        return .Ok(.Bool(first))
+    }
+    if ascii_eq_ci(member, "Orientation") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            let ori = arg_i32(args[0])?
+            if (ori < -90i32 || ori > 90i32) && ori != -4128i32 && ori != -4166i32 && ori != -4170i32 && ori != -4171i32 {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to set the Orientation property of the Range class"))
+            }
+            let _ = check_dense_range(r1, c1, r2, c2)?
+            for r in r1..r2 + 1i32 {
+                for c in c1..c2 + 1i32 {
+                    let cell = h.get_cell_or_default(sheet_idx, r, c)
+                    cell.orientation = ori
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                }
+            }
+            return .Ok(.Empty)
+        }
+        let _ = check_dense_range(r1, c1, r2, c2)?
+        let first = h.get_cell_or_default(sheet_idx, r1, c1).orientation
+        for r in r1..r2 + 1i32 {
+            for c in c1..c2 + 1i32 {
+                if h.get_cell_or_default(sheet_idx, r, c).orientation != first {
+                    return .Ok(.Null)
+                }
+            }
+        }
+        return .Ok(.Long(first))
     }
     if ascii_eq_ci(member, "WrapText") {
         if call_kind == .PropertyLet && args.len == 1 {
@@ -6464,6 +6795,27 @@ impl engine.Host for MockExcelHost {
                     }
                     return h.cells_call(h.active_sheet, 1i32, 1i32, args)
                 }
+                if ascii_eq_ci(member, "ConvertFormula") && args.len >= 2 {
+                    let formula = cell_text_for_find(args[0])
+                    let from_st = arg_i32(args[1])?
+                    let to_st = if args.len >= 3 && !(args[2] is .Missing) { arg_i32(args[2])? } else { from_st }
+                    let rel_r = 1i32
+                    let rel_c = 1i32
+                    if args.len >= 5 && args[4] is .Obj(rh) {
+                        if h.slot_index(rh) is .Ok(sidx) {
+                            if h.slots[sidx].kind is .Range { r1: rr, c1: rc, .. } {
+                                rel_r = rr; rel_c = rc
+                            }
+                        }
+                    }
+                    if from_st == 1i32 && to_st == -4150i32 {
+                        return .Ok(.Str(a1_to_r1c1(formula, rel_r, rel_c)))
+                    }
+                    if from_st == -4150i32 && to_st == 1i32 {
+                        return .Ok(.Str(r1c1_to_a1(formula, rel_r, rel_c)))
+                    }
+                    return .Ok(.Str(move formula))
+                }
                 if ascii_eq_ci(member, "Evaluate") && args.len == 1 {
                     if args[0] is .Str(expr) {
                         return h.evaluate_on(h.active_sheet, expr)
@@ -6551,6 +6903,17 @@ impl engine.Host for MockExcelHost {
                     || ascii_eq_ci(member, "Choose") || ascii_eq_ci(member, "IfError")
                     || ascii_eq_ci(member, "SumSq") || ascii_eq_ci(member, "AveDev")
                     || ascii_eq_ci(member, "DevSq")
+                    || ascii_eq_ci(member, "IsNumber") || ascii_eq_ci(member, "IsText")
+                    || ascii_eq_ci(member, "IsLogical") || ascii_eq_ci(member, "IsNonText")
+                    || ascii_eq_ci(member, "IsEven") || ascii_eq_ci(member, "IsOdd")
+                    || ascii_eq_ci(member, "Quotient") || ascii_eq_ci(member, "Permut")
+                    || ascii_eq_ci(member, "FactDouble") || ascii_eq_ci(member, "Floor_Math")
+                    || ascii_eq_ci(member, "Ceiling_Math") || ascii_eq_ci(member, "Asin")
+                    || ascii_eq_ci(member, "Acos") || ascii_eq_ci(member, "Atan2")
+                    || ascii_eq_ci(member, "Sinh") || ascii_eq_ci(member, "Cosh")
+                    || ascii_eq_ci(member, "Tanh") || ascii_eq_ci(member, "TrimMean")
+                    || ascii_eq_ci(member, "SumX2MY2") || ascii_eq_ci(member, "SumX2PY2")
+                    || ascii_eq_ci(member, "SumXMY2")
                 {
                     let res = h.invoke_worksheet_function(member, args)
                     if res is .Err(.VbaError { number, .. }) && number == XL_ERR_APP {
@@ -6924,7 +7287,11 @@ impl engine.Host for MockExcelHost {
                 }
                 .Err(.UnknownMember { name: member.clone() })
             },
-            .Borders { sheet_idx, r1, c1, r2, c2 } => {
+            .Borders { sheet_idx, r1, c1, r2, c2, edge } => {
+                if (member.is_empty() || ascii_eq_ci(member, "Item")) && args.len == 1 {
+                    let e = arg_i32(args[0])?
+                    return .Ok(.Obj(h.alloc(.Borders { sheet_idx, r1, c1, r2, c2, edge: e })))
+                }
                 if ascii_eq_ci(member, "LineStyle") {
                     if call_kind == .PropertyLet && args.len == 1 {
                         let ls = arg_i32(args[0])?
@@ -6932,14 +7299,39 @@ impl engine.Host for MockExcelHost {
                         for r in r1..r2 + 1i32 {
                             for c in c1..c2 + 1i32 {
                                 let cell = h.get_cell_or_default(sheet_idx, r, c)
-                                cell.border_line_style = ls
+                                match edge {
+                                    7i32 => cell.border_left_style = ls,
+                                    8i32 => cell.border_top_style = ls,
+                                    9i32 => cell.border_bottom_style = ls,
+                                    10i32 => cell.border_right_style = ls,
+                                    _ => {
+                                        cell.border_line_style = ls
+                                        cell.border_left_style = ls
+                                        cell.border_top_style = ls
+                                        cell.border_bottom_style = ls
+                                        cell.border_right_style = ls
+                                    },
+                                }
                                 h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
                             }
                         }
                         return .Ok(.Empty)
                     }
                     let cell = h.get_cell_or_default(sheet_idx, r1, c1)
-                    return .Ok(.Long(cell.border_line_style))
+                    return match edge {
+                        7i32 => .Ok(.Long(cell.border_left_style)),
+                        8i32 => .Ok(.Long(cell.border_top_style)),
+                        9i32 => .Ok(.Long(cell.border_bottom_style)),
+                        10i32 => .Ok(.Long(cell.border_right_style)),
+                        _ => {
+                            let s0 = cell.border_left_style
+                            if cell.border_top_style == s0 && cell.border_bottom_style == s0 && cell.border_right_style == s0 {
+                                .Ok(.Long(s0))
+                            } else {
+                                .Ok(.Null)
+                            }
+                        },
+                    }
                 }
                 if ascii_eq_ci(member, "Weight") {
                     if call_kind == .PropertyLet && args.len == 1 {
@@ -7193,6 +7585,21 @@ impl engine.Host for MockExcelHost {
 
     fn invoke_named(mut h: MockExcelHost, receiver: engine.HostHandle, member: str, call_kind: engine.InvokeKind, positional: [engine.HostValue], named: [engine.HostNamedArg]) -> Result<engine.HostValue, engine.HostError> {
         let idx = h.slot_index(receiver)?
+        if h.slots[idx].kind is .Application && ascii_eq_ci(member, "ConvertFormula") {
+            let f_arg: engine.HostValue = if positional.len >= 1 { positional[0].clone() } else { .Str("") }
+            let from_arg: engine.HostValue = if positional.len >= 2 { positional[1].clone() } else { .Long(1i32) }
+            let to_arg: engine.HostValue = if positional.len >= 3 { positional[2].clone() } else { .Missing }
+            let abs_arg: engine.HostValue = if positional.len >= 4 { positional[3].clone() } else { .Missing }
+            let rel_arg: engine.HostValue = if positional.len >= 5 { positional[4].clone() } else { .Missing }
+            for na in named {
+                if ascii_eq_ci(na.name, "Formula") { f_arg = na.value.clone() }
+                else if ascii_eq_ci(na.name, "FromReferenceStyle") { from_arg = na.value.clone() }
+                else if ascii_eq_ci(na.name, "ToReferenceStyle") { to_arg = na.value.clone() }
+                else if ascii_eq_ci(na.name, "ToAbsolute") { abs_arg = na.value.clone() }
+                else if ascii_eq_ci(na.name, "RelativeTo") { rel_arg = na.value.clone() }
+            }
+            return engine.Host.invoke(mut h, receiver, "ConvertFormula", call_kind, [move f_arg, move from_arg, move to_arg, move abs_arg, move rel_arg])
+        }
         if h.slots[idx].kind is .Worksheet { sheet_idx } && ascii_eq_ci(member, "Move") {
             let before_arg: Option<engine.HostValue> = if positional.len >= 1 { .Some(positional[0].clone()) } else { .None }
             let after_arg: Option<engine.HostValue> = if positional.len >= 2 { .Some(positional[1].clone()) } else { .None }

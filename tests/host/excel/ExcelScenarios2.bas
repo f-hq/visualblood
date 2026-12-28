@@ -248,3 +248,108 @@ Public Function RangeColumnsAndRowsAutoFit() As String
     Note2 "w=" & CStr(ActiveSheet.Columns("A").ColumnWidth > 10) & "|h=" & CStr(ActiveSheet.Rows(1).RowHeight >= 14)
     RangeColumnsAndRowsAutoFit = Finish2()
 End Function
+
+Public Function ApplicationConvertFormulaA1AndR1C1() As String
+    Dim r1c1 As String
+    r1c1 = Application.ConvertFormula("=A1+$B$2", 1, -4150, , ActiveSheet.Range("C3"))
+    Dim back As String
+    back = Application.ConvertFormula(r1c1, -4150, 1, , ActiveSheet.Range("C3"))
+    Note2 "to=" & r1c1 & "|back=" & back
+    ApplicationConvertFormulaA1AndR1C1 = Finish2()
+End Function
+
+Public Function RangeBordersPerEdgeLineStyleAndMixedNull() As String
+    Dim r As Range: Set r = ActiveSheet.Range("A1")
+    Note2 "def=" & CStr(r.Borders.LineStyle)
+    r.Borders(9).LineStyle = 1
+    Note2 "e=" & CStr(r.Borders(9).LineStyle) & "," & CStr(r.Borders(8).LineStyle) & "|mix=" & CStr(IsNull(r.Borders.LineStyle))
+    r.Borders.LineStyle = 1
+    Note2 "all=" & CStr(r.Borders.LineStyle) & "," & CStr(r.Borders(7).LineStyle)
+    r.ClearFormats
+    Note2 "clr=" & CStr(r.Borders.LineStyle) & "," & CStr(r.Borders(9).LineStyle)
+    RangeBordersPerEdgeLineStyleAndMixedNull = Finish2()
+End Function
+
+Public Function RangeNumberFormatLocalShrinkToFitAndOrientation() As String
+    Dim r As Range: Set r = ActiveSheet.Range("A1:A2")
+    ActiveSheet.Range("A1").NumberFormatLocal = "0.00"
+    ActiveSheet.Range("A1").ShrinkToFit = True
+    ActiveSheet.Range("A1").Orientation = 45
+    Note2 "a1=" & ActiveSheet.Range("A1").NumberFormat & "|" & CStr(ActiveSheet.Range("A1").ShrinkToFit) & "|" & CStr(ActiveSheet.Range("A1").Orientation)
+    Note2 "mix=" & CStr(IsNull(r.ShrinkToFit)) & "," & CStr(IsNull(r.Orientation))
+    r.ClearFormats
+    Note2 "clr=" & ActiveSheet.Range("A1").NumberFormatLocal & "|" & CStr(ActiveSheet.Range("A1").ShrinkToFit) & "|" & CStr(ActiveSheet.Range("A1").Orientation)
+    RangeNumberFormatLocalShrinkToFitAndOrientation = Finish2()
+End Function
+
+Public Function RangeClearHyperlinksPreservesValue() As String
+    ActiveSheet.Range("A1").Value = "Link1"
+    ActiveSheet.Range("B1").Value = "Link2"
+    ActiveSheet.Hyperlinks.Add Anchor:=ActiveSheet.Range("A1"), Address:="https://example.com/1", TextToDisplay:="Link1"
+    ActiveSheet.Hyperlinks.Add Anchor:=ActiveSheet.Range("B1"), Address:="https://example.com/2", TextToDisplay:="Link2"
+    Note2 "b=" & CStr(ActiveSheet.Hyperlinks.Count)
+    ActiveSheet.Range("A1").ClearHyperlinks
+    Note2 "a=" & CStr(ActiveSheet.Hyperlinks.Count) & "|" & ActiveSheet.Range("A1").Value & "|" & ActiveSheet.Hyperlinks(1).Address
+    RangeClearHyperlinksPreservesValue = Finish2()
+End Function
+
+Public Function WorksheetNameValidationErrors() As String
+    Dim s2 As Worksheet: Set s2 = Worksheets.Add(After:=ActiveSheet)
+    s2.Name = "Report"
+    Dim eDup As Long, eBad As Long, eEmpty As Long
+    On Error Resume Next
+    Err.Clear: s2.Name = "Sheet1": eDup = Err.Number
+    Err.Clear: s2.Name = "Bad:Name": eBad = Err.Number
+    Err.Clear: s2.Name = "": eEmpty = Err.Number
+    On Error GoTo 0
+    Note2 "e=" & CStr(eDup) & "," & CStr(eBad) & "," & CStr(eEmpty) & "|nm=" & s2.Name
+    WorksheetNameValidationErrors = Finish2()
+End Function
+
+Public Function WorksheetFunctionIsTypePredicatesAndParity() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "n=" & CStr(wf.IsNumber(42)) & "," & CStr(wf.IsNumber("42")) & "," & CStr(wf.IsNumber(True))
+    Note2 "t=" & CStr(wf.IsText("hi")) & "," & CStr(wf.IsText(5)) & "," & CStr(wf.IsNonText(5)) & "," & CStr(wf.IsNonText("hi"))
+    Note2 "l=" & CStr(wf.IsLogical(False)) & "," & CStr(wf.IsLogical(0))
+    Note2 "p=" & CStr(wf.IsEven(4.9)) & "," & CStr(wf.IsEven(3)) & "," & CStr(wf.IsOdd(-5.8)) & "," & CStr(wf.IsOdd(2))
+    WorksheetFunctionIsTypePredicatesAndParity = Finish2()
+End Function
+
+Public Function WorksheetFunctionQuotientPermutFactDoubleFloorCeilingMath() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "q=" & CStr(wf.Quotient(17, 5)) & "," & CStr(wf.Quotient(-17, 5))
+    Note2 "pf=" & CStr(wf.Permut(5, 3)) & "," & CStr(wf.FactDouble(6)) & "," & CStr(wf.FactDouble(7))
+    Note2 "fc=" & CStr(wf.Floor_Math(-5.5, 2, 0)) & "," & CStr(wf.Floor_Math(-5.5, 2, 1)) & "," & CStr(wf.Ceiling_Math(-5.5, 2, 0)) & "," & CStr(wf.Ceiling_Math(-5.5, 2, 1))
+    WorksheetFunctionQuotientPermutFactDoubleFloorCeilingMath = Finish2()
+End Function
+
+Public Function WorksheetFunctionInverseTrigAndHyperbolic() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "tr=" & CStr(wf.Round(wf.Asin(0.5), 6)) & "," & CStr(wf.Round(wf.Acos(0.5), 6)) & "," & CStr(wf.Round(wf.Atan2(1, 1), 6)) & "," & CStr(wf.Round(wf.Atan2(-1, 1), 6))
+    Note2 "hy=" & CStr(wf.Round(wf.Sinh(1), 6)) & "," & CStr(wf.Round(wf.Cosh(1), 6)) & "," & CStr(wf.Round(wf.Tanh(1), 6))
+    WorksheetFunctionInverseTrigAndHyperbolic = Finish2()
+End Function
+
+Public Function WorksheetFunctionTrimMeanAndSumX2Squares() As String
+    ActiveSheet.Range("A1").Value = 1: ActiveSheet.Range("B1").Value = 2
+    ActiveSheet.Range("A2").Value = 10: ActiveSheet.Range("B2").Value = 3
+    ActiveSheet.Range("A3").Value = 20: ActiveSheet.Range("B3").Value = 4
+    ActiveSheet.Range("A4").Value = 100: ActiveSheet.Range("B4").Value = 5
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim rx As Range: Set rx = ActiveSheet.Range("A1:A4")
+    Dim ry As Range: Set ry = ActiveSheet.Range("B1:B4")
+    Note2 "tm=" & CStr(wf.TrimMean(rx, 0.5))
+    Note2 "sx=" & CStr(wf.SumX2MY2(rx, ry)) & "," & CStr(wf.SumX2PY2(rx, ry)) & "," & CStr(wf.SumXMY2(rx, ry))
+    WorksheetFunctionTrimMeanAndSumX2Squares = Finish2()
+End Function
+
+Public Function RangeFormulaArrayAndHasArray() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("A2").Value = 20
+    ActiveSheet.Range("A3").Value = 30
+    ActiveSheet.Range("B1").FormulaArray = "=SUM(A1:A3)"
+    Note2 "on=" & CStr(ActiveSheet.Range("B1").HasArray) & "|" & ActiveSheet.Range("B1").FormulaArray & "|" & CStr(ActiveSheet.Range("B1").Value)
+    ActiveSheet.Range("B1").ClearContents
+    Note2 "off=" & CStr(ActiveSheet.Range("B1").HasArray) & "|" & CStr(IsEmpty(ActiveSheet.Range("B1").Value))
+    RangeFormulaArrayAndHasArray = Finish2()
+End Function
