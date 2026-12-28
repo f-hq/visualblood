@@ -288,6 +288,11 @@ EXPECTED_CASES = {
     "strings.format-custom-and-currency",
     "types.decimal-carry-and-mixed-add",
     "strings.mid-lset-rset-index-once",
+    "classes.predeclared-vs-global-scope",
+    "compare.option-compare-text-select-like",
+    "types.vartype-typename-subtypes",
+    "controlflow.for-step-and-bound-once",
+    "strings.strconv-and-byte-edges",
 }
 
 
