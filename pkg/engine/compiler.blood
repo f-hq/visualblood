@@ -2528,6 +2528,23 @@ fn Compiler.bind_address_of(mut c: Compiler, name: str, want: Option<Value>, spa
     .Some(Value { ty: .Variant, reg: dst })
 }
 
+/// True when a `Put #` or `Get #` target expression is a scalar `Variant` variable (not a
+/// typed scalar such as `Byte`/`Integer`/`Date`, UDT, or whole array), so Binary/Random
+/// serialization uses VBA's 2-byte VarType-tagged Variant format.
+priv fn Compiler.is_file_variant_target(mut c: Compiler, m: Module, expr_id: u32) -> bool {
+    match m.exprs[expr_id.to_u64()].kind {
+        .Name { name } => match c.find_or_declare(name) {
+            .Some(v) => !v.is_array() && v.ty == .Variant,
+            .None => false,
+        },
+        .Call { name, args } if !args.is_empty() => match c.indexed_variable(name) {
+            .Some(v) => v.ty == .Variant,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
 /// Binds a file statement, writing read results back into target variables for `Line Input #`,
 /// `Input #`, and `Get #`.
 priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u32], span: Span) {
@@ -2551,6 +2568,36 @@ priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u
             c.emit(.FileCall { op: .Input, dst, arg_start, arg_count: 1u8 })
             c.store_file_target(m, args[i], Value { ty: .Variant, reg: dst }, span)
         }
+        return
+    }
+    if op == .Put && args.len >= 3 {
+        let .Some(f_raw) = c.bind_expr(m, args[0], .None) else { return }
+        let f_reg = c.convert(c.plain(m, args[0], f_raw, .Operand), .Variant, .None).reg
+        let rec_reg: u16 = if m.exprs[args[1].to_u64()].kind is .Missing {
+            let r = c.temp(.Var)
+            c.emit(.ConstMissing { dst: r })
+            r
+        } else {
+            let .Some(r_raw) = c.bind_expr(m, args[1], .None) else { return }
+            c.convert(c.plain(m, args[1], r_raw, .Operand), .Variant, .None).reg
+        }
+        let is_variant = c.is_file_variant_target(m, args[2])
+        let .Some(val_raw) = c.bind_file_target_proto(m, args[2], span) else { return }
+        let val_reg = c.convert(val_raw, .Variant, .None).reg
+        let arg_start = c.call_arg_regs.len().to_u32()
+        c.call_arg_regs.push(f_reg)
+        c.call_arg_regs.push(rec_reg)
+        c.call_arg_regs.push(val_reg)
+        let arg_count: u8 = 3u8
+        if is_variant {
+            let flag = c.temp(.Bool)
+            c.emit(.ConstBool { dst: flag, val: true })
+            let flag_v = c.convert(Value { ty: .Bool, reg: flag }, .Variant, .None).reg
+            c.call_arg_regs.push(flag_v)
+            arg_count = 4u8
+        }
+        let dst = c.temp(.Var)
+        c.emit(.FileCall { op: .Put, dst, arg_start, arg_count })
         return
     }
     if op == .Get && args.len >= 3 {
@@ -2577,27 +2624,44 @@ priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u
                 c.call_arg_regs.push(f_reg)
                 c.call_arg_regs.push(rec_reg)
                 c.call_arg_regs.push(proto_reg)
+                let arg_count: u8 = 3u8
+                if v.ty == .Variant {
+                    let flag = c.temp(.Bool)
+                    c.emit(.ConstBool { dst: flag, val: true })
+                    let flag_v = c.convert(Value { ty: .Bool, reg: flag }, .Variant, .None).reg
+                    c.call_arg_regs.push(flag_v)
+                    arg_count = 4u8
+                }
                 let dst = c.temp(.Var)
-                c.emit(.FileCall { op: .Get, dst, arg_start, arg_count: 3u8 })
+                c.emit(.FileCall { op: .Get, dst, arg_start, arg_count })
                 let elem = c.convert(Value { ty: .Variant, reg: dst }, v.ty, .None)
                 c.emit_on(arr_var, .StoreElem { array: SOME_ARRAY, index: idx_first, rank: idx_args.len().to_u8(), src: elem.reg, ty: v.ty })
                 return
             }
         }
+        let is_variant = c.is_file_variant_target(m, args[2])
         let .Some(proto_val) = c.bind_file_target_proto(m, args[2], span) else { return }
         let proto_reg = c.convert(proto_val, .Variant, .None).reg
         let arg_start = c.call_arg_regs.len().to_u32()
         c.call_arg_regs.push(f_reg)
         c.call_arg_regs.push(rec_reg)
         c.call_arg_regs.push(proto_reg)
+        let arg_count: u8 = 3u8
+        if is_variant {
+            let flag = c.temp(.Bool)
+            c.emit(.ConstBool { dst: flag, val: true })
+            let flag_v = c.convert(Value { ty: .Bool, reg: flag }, .Variant, .None).reg
+            c.call_arg_regs.push(flag_v)
+            arg_count = 4u8
+        }
         if m.exprs[args[2].to_u64()].kind is .Name { name } {
             if c.find_or_declare(name) is .Some(v) && v.array is .Fixed { .. } && v.place is .Reg { reg } {
-                c.emit(.FileCall { op: .Get, dst: reg, arg_start, arg_count: 3u8 })
+                c.emit(.FileCall { op: .Get, dst: reg, arg_start, arg_count })
                 return
             }
         }
         let dst = c.temp(.Var)
-        c.emit(.FileCall { op: .Get, dst, arg_start, arg_count: 3u8 })
+        c.emit(.FileCall { op: .Get, dst, arg_start, arg_count })
         c.store_file_target(m, args[2], Value { ty: .Variant, reg: dst }, span)
         return
     }

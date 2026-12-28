@@ -39,6 +39,17 @@ Private Type ShortCheckRec
     y As Integer
 End Type
 
+Private Type InnerRec
+    code As Integer
+    label As String * 4
+End Type
+
+Private Type OuterRec
+    hdr As InnerRec
+    note As String
+    tail As Byte
+End Type
+
 Private Function ReadAllHex(ByVal path As String) As String
     Dim f As Integer
     f = FreeFile
@@ -686,8 +697,130 @@ Public Function AccessWriteAndOutputErrors(ByVal root As String) As String
     AccessWriteAndOutputErrors = "get=" & CStr(eGet) & ",b=" & CStr(b) & "|out=" & CStr(eOut)
 End Function
 
+Public Function BinaryPutGetVariantTypes(ByVal root As String) As String
+    Dim p As String
+    p = root & "\vars.bin"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Binary As #f
+    Dim v0 As Variant, v1 As Variant, v2 As Variant, v3 As Variant, v4 As Variant
+    Dim v5 As Variant, v6 As Variant, v7 As Variant, v8 As Variant, v9 As Variant, v10 As Variant
+    v1 = Null
+    v2 = CInt(-123)
+    v3 = CLng(123456)
+    v4 = CSng(1.5)
+    v5 = CDbl(2.75)
+    v6 = CCur(9.25)
+    v7 = DateSerial(2024, 5, 6)
+    v8 = "hello"
+    v9 = True
+    v10 = CByte(200)
+    Put #f, , v0: Put #f, , v1: Put #f, , v2: Put #f, , v3: Put #f, , v4
+    Put #f, , v5: Put #f, , v6: Put #f, , v7: Put #f, , v8: Put #f, , v9: Put #f, , v10
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+
+    Dim r0 As Variant, r1 As Variant, r2 As Variant, r3 As Variant, r4 As Variant
+    Dim r5 As Variant, r6 As Variant, r7 As Variant, r8 As Variant, r9 As Variant, r10 As Variant
+    f = FreeFile
+    Open p For Binary Access Read As #f
+    Get #f, 1, r0: Get #f, , r1: Get #f, , r2: Get #f, , r3: Get #f, , r4
+    Get #f, , r5: Get #f, , r6: Get #f, , r7: Get #f, , r8: Get #f, , r9: Get #f, , r10
+    Close #f
+    BinaryPutGetVariantTypes = CStr(sz) & "|" & VarType(r0) & "," & VarType(r1) & "," & _
+        VarType(r2) & ":" & r2 & "," & VarType(r3) & ":" & r3 & "," & _
+        VarType(r4) & ":" & r4 & "," & VarType(r5) & ":" & r5 & "," & _
+        VarType(r6) & ":" & r6 & "," & VarType(r7) & ":" & Year(r7) & "-" & Month(r7) & "-" & Day(r7) & "," & _
+        VarType(r8) & ":" & r8 & "," & VarType(r9) & ":" & CStr(r9) & "," & VarType(r10) & ":" & r10
+End Function
+
+Public Function BinaryPutGetNestedUdt(ByVal root As String) As String
+    Dim p As String
+    p = root & "\nested.bin"
+    Dim w As OuterRec, r As OuterRec
+    w.hdr.code = 42
+    w.hdr.label = "AB"
+    w.note = "long-note"
+    w.tail = 250
+    Dim f As Integer
+    f = FreeFile
+    Open p For Binary As #f
+    Put #f, 1, w
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+    f = FreeFile
+    Open p For Binary Access Read As #f
+    Get #f, 1, r
+    Close #f
+    BinaryPutGetNestedUdt = CStr(sz) & "|" & CStr(r.hdr.code) & "|[" & r.hdr.label & "]|" & r.note & "|" & CStr(r.tail)
+End Function
+
+Public Function SeekLocLofAcrossModes(ByVal root As String) As String
+    Dim p As String
+    p = root & "\seek.bin"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Binary As #f
+    Dim s As String: s = "ABCDEFGH"
+    Put #f, 1, s
+    Dim sAfterPut As Long: sAfterPut = Seek(f)
+    Dim lAfterPut As Long: lAfterPut = Loc(f)
+    Seek #f, 3
+    Dim sAfterSeek As Long: sAfterSeek = Seek(f)
+    Dim lAfterSeek As Long: lAfterSeek = Loc(f)
+    Dim chunk As String: chunk = Space$(2)
+    Get #f, , chunk
+    Dim e1 As Boolean: e1 = EOF(f)
+    Seek #f, 9
+    Dim b As Byte
+    Get #f, , b
+    Dim e2 As Boolean: e2 = EOF(f)
+    Close #f
+    SeekLocLofAcrossModes = sAfterPut & "," & lAfterPut & "|" & sAfterSeek & "," & lAfterSeek & "|" & chunk & "|" & CStr(e1) & "," & CStr(e2) & "," & b
+End Function
+
+Public Function InputCsvQuotesAndSpecials(ByVal root As String) As String
+    Dim p As String
+    p = root & "\csv.txt"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Output As #f
+    Write #f, "a,b", "say ""hi""", -42, 3.5, True, False, Null, DateSerial(2024, 5, 6)
+    Close #f
+    Dim v1 As Variant, v2 As Variant, v3 As Variant, v4 As Variant
+    Dim v5 As Variant, v6 As Variant, v7 As Variant, v8 As Variant
+    f = FreeFile
+    Open p For Input As #f
+    Input #f, v1, v2, v3, v4, v5, v6, v7, v8
+    Dim atEof As Boolean: atEof = EOF(f)
+    Close #f
+    InputCsvQuotesAndSpecials = v1 & "|" & v2 & "|" & v3 & "|" & v4 & "|" & CStr(v5) & "," & CStr(v6) & "," & CStr(IsNull(v7)) & "|" & Year(v8) & "-" & Month(v8) & "-" & Day(v8) & "|eof=" & CStr(atEof)
+End Function
+
+Public Function FileCopyResetAndFreeFileRanges(ByVal root As String) As String
+    Dim p1 As String, p2 As String
+    p1 = root & "\src.bin"
+    p2 = root & "\dst.bin"
+    WriteRawBytes p1, "HelloWorld"
+    FileCopy p1, p2
+    Dim fl As Long: fl = FileLen(p2)
+    Dim aDir As Long: aDir = (GetAttr(root) And vbDirectory)
+    Dim aFile As Long: aFile = (GetAttr(p2) And vbDirectory)
+    Dim fLow1 As Integer, fLow2 As Integer, fHi1 As Integer, fHi2 As Integer
+    fLow1 = FreeFile(0)
+    Open p1 For Binary Access Read As #fLow1
+    fLow2 = FreeFile(0)
+    fHi1 = FreeFile(1)
+    Open p2 For Binary Access Read As #fHi1
+    fHi2 = FreeFile(1)
+    Reset
+    Dim afterResetLow As Integer: afterResetLow = FreeFile(0)
+    Dim afterResetHi As Integer: afterResetHi = FreeFile(1)
+    FileCopyResetAndFreeFileRanges = fl & "|" & ReadAllHex(p2) & "|dir=" & aDir & ",file=" & aFile & "|ff=" & fLow1 & "," & fLow2 & "," & fHi1 & "," & fHi2 & "|reset=" & afterResetLow & "," & afterResetHi
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 23) As String
+    Dim names(1 To 28) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -711,11 +844,16 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(21) = "UdtFixedStringArrayPutGet"
     names(22) = "RandomGetShortLenError"
     names(23) = "AccessWriteAndOutputErrors"
+    names(24) = "BinaryPutGetVariantTypes"
+    names(25) = "BinaryPutGetNestedUdt"
+    names(26) = "SeekLocLofAcrossModes"
+    names(27) = "InputCsvQuotesAndSpecials"
+    names(28) = "FileCopyResetAndFreeFileRanges"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 23
+    For i = 1 To 28
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -744,6 +882,11 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 21: val = UdtFixedStringArrayPutGet(subDir)
             Case 22: val = RandomGetShortLenError(subDir)
             Case 23: val = AccessWriteAndOutputErrors(subDir)
+            Case 24: val = BinaryPutGetVariantTypes(subDir)
+            Case 25: val = BinaryPutGetNestedUdt(subDir)
+            Case 26: val = SeekLocLofAcrossModes(subDir)
+            Case 27: val = InputCsvQuotesAndSpecials(subDir)
+            Case 28: val = FileCopyResetAndFreeFileRanges(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf

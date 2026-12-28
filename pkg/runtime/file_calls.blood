@@ -446,6 +446,43 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             vm.files.pending = .Some(.GetUdtRead { file_num, start_pos, udt_id, max_bytes, buf: move buf, asked: ask_len })
             vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: ask_len })
         },
+        .GetVariantRead { file_num, start_pos, max_bytes, buf, asked } => {
+            let chunk = match reply {
+                .Bytes(b) => move b,
+                .Err(e) => return .Err(fs_error_fault(e)),
+                _ => return .Err(bad_file_reply("FileSystem.read_at returned an unexpected reply kind")),
+            }
+            if chunk.len() > asked {
+                return .Err(bad_file_reply("FileSystem.read_at returned more bytes than requested"))
+            }
+            vm.charge_bytes(chunk.len())
+            let got = chunk.len()
+            for byte in chunk {
+                if max_bytes == 0 || buf.len() < max_bytes {
+                    buf.push(byte)
+                }
+            }
+            let hit_record_cap = max_bytes > 0 && buf.len() >= max_bytes
+            let at_eof = got == 0 || hit_record_cap
+            let cursor: u64 = 0
+            if deserialize_variant_packed(buf.view_of(), mut cursor, at_eof)? is .Some(val) {
+                if max_bytes > 0 && cursor > max_bytes {
+                    return .Err(vba_fault(VbaRuntimeErr.new(59i32, "Bad record length")))
+                }
+                if vm.files.open_files.lookup(file_num) is .Some(slot) {
+                    let advance = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { std.num.min(cursor, buf.len()) }
+                    vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + advance, ..slot })
+                }
+                return vm.store_file_dst(dst, move val)
+            }
+            vm.reserve(buf.len())?
+            let slot = vm.require_open_file(file_num)?
+            let next_off = start_pos + buf.len()
+            let want_more = if max_bytes > 0 { max_bytes - buf.len() } else { 4096 }
+            let ask_len = vm.read_chunk_size(want_more)
+            vm.files.pending = .Some(.GetVariantRead { file_num, start_pos, max_bytes, buf: move buf, asked: ask_len })
+            vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: ask_len })
+        },
         .PutWrite { file_num, new_pos, written_end } => {
             match reply {
                 .Unit => {},
@@ -1026,7 +1063,12 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                 write_pos = if slot.mode == VBA_OPEN_RANDOM { (rec - 1) * slot.rec_len } else { rec - 1 }
             }
             let data: Vec<u8> = []
-            serialize_put_value(prog, vm.file_arg(args, 2), false, 0u32, mut data)?
+            let is_variant = args.len >= 4 && vm.file_arg(args, 3) is .Bool(true)
+            if is_variant {
+                serialize_put_variant(prog, vm.file_arg(args, 2), mut data)?
+            } else {
+                serialize_put_value(prog, vm.file_arg(args, 2), false, 0u32, mut data)?
+            }
             if slot.mode == VBA_OPEN_RANDOM && data.len() > slot.rec_len {
                 return .Err(vba_fault(VbaRuntimeErr.new(59i32, "Bad record length")))
             }
@@ -1061,6 +1103,14 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                 read_pos = if slot.mode == VBA_OPEN_RANDOM { (rec - 1) * slot.rec_len } else { rec - 1 }
             }
             let proto = vm.file_arg(args, 2)
+            let is_variant = args.len >= 4 && vm.file_arg(args, 3) is .Bool(true)
+            if is_variant {
+                let max_bytes: u64 = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { 0 }
+                let want_bytes: u64 = if max_bytes > 0 { max_bytes } else { 256 }
+                let ask_len = vm.read_chunk_size(want_bytes)
+                vm.files.pending = .Some(.GetVariantRead { file_num, start_pos: read_pos, max_bytes, buf: [], asked: ask_len })
+                return vm.ask_file(.ReadAt { handle: slot.handle, offset: read_pos, len: ask_len })
+            }
             if proto is .Udt(u) {
                 let udt_id = u.view().type_id
                 let exact_sz = exact_udt_packed_size(prog, udt_id, 0u32)

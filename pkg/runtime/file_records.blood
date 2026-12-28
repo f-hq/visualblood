@@ -102,6 +102,196 @@ fn serialize_put_value(prog: Program, v: VbaValue, in_udt: bool, fixed_len: u32,
     .Ok(())
 }
 
+/// Serializes a `Variant` variable for `Put #` (2-byte LE VarType tag + payload, matching Excel 7.1).
+fn serialize_put_variant(prog: Program, v: VbaValue, mut out: Vec<u8>) -> Result<(), Fault> {
+    match v {
+        .Empty => push_u16_le(mut out, 0u16),
+        .Null => push_u16_le(mut out, 1u16),
+        .Integer(n) => {
+            push_u16_le(mut out, 2u16)
+            push_u16_le(mut out, n.to_u16())
+        },
+        .Long(n) => {
+            push_u16_le(mut out, 3u16)
+            push_u32_le(mut out, n.to_u32())
+        },
+        .Single(x) => {
+            push_u16_le(mut out, 4u16)
+            push_u32_le(mut out, std.f32.to_bits(x))
+        },
+        .Double(x) => {
+            push_u16_le(mut out, 5u16)
+            push_u64_le(mut out, std.f64.to_bits(x))
+        },
+        .Currency(raw) => {
+            push_u16_le(mut out, 6u16)
+            push_u64_le(mut out, raw.to_u64())
+        },
+        .Date(d) => {
+            push_u16_le(mut out, 7u16)
+            push_u64_le(mut out, std.f64.to_bits(d))
+        },
+        .Str(s) => {
+            let ansi = str_to_cp1252_bytes(s)
+            if ansi.len() > 65535 {
+                return .Err(vba_fault(VbaRuntimeErr.new(6i32, "Overflow")))
+            }
+            push_u16_le(mut out, 8u16)
+            push_u16_le(mut out, ansi.len().to_u16())
+            for b in ansi {
+                out.push(b)
+            }
+        },
+        .Bool(b) => {
+            push_u16_le(mut out, 11u16)
+            push_u16_le(mut out, if b { 0xFFFFu16 } else { 0u16 })
+        },
+        .Byte(b) => {
+            push_u16_le(mut out, 17u16)
+            out.push(b)
+        },
+        .LongLong(n) => {
+            push_u16_le(mut out, 20u16)
+            push_u64_le(mut out, n.to_u64())
+        },
+        _ => {
+            let _ = prog
+            return .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic")))
+        },
+    }
+    .Ok(())
+}
+
+/// Deserializes a `Variant` written by `Put #` (2-byte LE VarType tag + payload).
+/// Returns `.Ok(.None)` when more bytes are needed before EOF.
+fn deserialize_variant_packed(buf: [u8], mut cursor: u64, at_eof: bool) -> Result<Option<VbaValue>, Fault> {
+    if cursor + 2 > buf.len {
+        if !at_eof {
+            return .Ok(.None)
+        }
+        cursor = buf.len
+        return .Ok(.Some(.Empty))
+    }
+    let vt = read_u16_le(buf, cursor)
+    cursor = cursor + 2
+    match vt {
+        0u16 => .Ok(.Some(.Empty)),
+        1u16 => .Ok(.Some(.Null)),
+        2u16 => {
+            if cursor + 2 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 2
+                return .Ok(.Some(.Integer(0i16)))
+            }
+            let v = read_u16_le(buf, cursor).to_i16()
+            cursor = cursor + 2
+            .Ok(.Some(.Integer(v)))
+        },
+        3u16 => {
+            if cursor + 4 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 4
+                return .Ok(.Some(.Long(0i32)))
+            }
+            let v = read_u32_le(buf, cursor).to_i32()
+            cursor = cursor + 4
+            .Ok(.Some(.Long(v)))
+        },
+        4u16 => {
+            if cursor + 4 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 4
+                return .Ok(.Some(.Single(0.0f32)))
+            }
+            let v = std.f32.from_bits(read_u32_le(buf, cursor))
+            cursor = cursor + 4
+            .Ok(.Some(.Single(v)))
+        },
+        5u16 => {
+            if cursor + 8 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 8
+                return .Ok(.Some(.Double(0.0)))
+            }
+            let v = std.f64.from_bits(read_u64_le(buf, cursor))
+            cursor = cursor + 8
+            .Ok(.Some(.Double(v)))
+        },
+        6u16 => {
+            if cursor + 8 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 8
+                return .Ok(.Some(.Currency(0)))
+            }
+            let v = read_u64_le(buf, cursor).to_i64()
+            cursor = cursor + 8
+            .Ok(.Some(.Currency(v)))
+        },
+        7u16 => {
+            if cursor + 8 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 8
+                return .Ok(.Some(.Date(0.0)))
+            }
+            let raw = std.f64.from_bits(read_u64_le(buf, cursor))
+            let v = match checked_date_serial(raw) {
+                .Ok(valid) => valid,
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+            cursor = cursor + 8
+            .Ok(.Some(.Date(v)))
+        },
+        8u16 => {
+            if cursor + 2 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 2
+                return .Ok(.Some(.Str("")))
+            }
+            let slen = read_u16_le(buf, cursor).to_u64()
+            if cursor + 2 + slen > buf.len {
+                if !at_eof { return .Ok(.None) }
+                let s = cp1252_bytes_to_str(buf[cursor + 2..buf.len])
+                cursor = cursor + 2 + slen
+                return .Ok(.Some(.Str(move s)))
+            }
+            let s = cp1252_bytes_to_str(buf[cursor + 2..cursor + 2 + slen])
+            cursor = cursor + 2 + slen
+            .Ok(.Some(.Str(move s)))
+        },
+        11u16 => {
+            if cursor + 2 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 2
+                return .Ok(.Some(.Bool(false)))
+            }
+            let v = read_u16_le(buf, cursor) != 0u16
+            cursor = cursor + 2
+            .Ok(.Some(.Bool(v)))
+        },
+        17u16 => {
+            if cursor + 1 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 1
+                return .Ok(.Some(.Byte(0u8)))
+            }
+            let b = buf[cursor]
+            cursor = cursor + 1
+            .Ok(.Some(.Byte(b)))
+        },
+        20u16 => {
+            if cursor + 8 > buf.len {
+                if !at_eof { return .Ok(.None) }
+                cursor = cursor + 8
+                return .Ok(.Some(.LongLong(0)))
+            }
+            let v = read_u64_le(buf, cursor).to_i64()
+            cursor = cursor + 8
+            .Ok(.Some(.LongLong(v)))
+        },
+        _ => .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic"))),
+    }
+}
+
 /// Exact packed byte size of a UDT when it contains no variable-length strings or dynamic arrays,
 /// or `.None` when the on-disk width depends on string length prefixes.
 fn exact_udt_packed_size(prog: Program, udt_id: u16, depth: u32) -> Option<u64> {
