@@ -1194,7 +1194,7 @@ fn Compiler.late_temp(mut c: Compiler, v: Value) -> u16 {
 /// Binds an assignment to a member, or to any other target that is no plain name.
 fn Compiler.bind_assign_to(mut c: Compiler, m: Module, target: u32, value: u32, is_set: bool, span: Span) {
     match m.exprs[target.to_u64()].kind {
-        .Name { name } => c.bind_set_name(m, name, value, span),
+        .Name { name } => c.bind_name_assign(m, name, value, is_set, span),
         .ErrField { field } => {
             let member = match field {
                 .Number => "Number",
@@ -1208,16 +1208,7 @@ fn Compiler.bind_assign_to(mut c: Compiler, m: Module, target: u32, value: u32, 
             c.emit(.ErrObject { dst: err_reg })
             let _ = c.bind_late(m, .Value { v: Value { ty: .Object, reg: err_reg } }, member, [], .Let, .Some(NewValue { id: value }))
         },
-        .Call { name, args } => {
-            let key = ascii_lower(name)
-            if c.indexed_variable(name) is .Some(v) {
-                c.bind_put_variable(m, v, name, args.view_of(), value, is_set, span)
-            } else if c.find_symbol(key).is_none() && c.is_host_root(key) {
-                c.bind_default_put(m, .Value { v: c.bind_host_root(name) }, args.view_of(), NewValue { id: value }, is_set, span)
-            } else if !c.bind_result_put(m, target, args.view_of(), value, is_set, span) {
-                c.bind_property_put(m, c.find_symbol(key), name, .Own, args.view_of(), NewValue { id: value }, is_set, span)
-            }
-        },
+        .Call { name, args } => c.bind_indexed_assign(m, .Some(target), name, args.view_of(), value, is_set, span),
         .Member { object, name, args, .. } => {
             if c.udt_chain(m, target) is .Some(uchain) {
                 if !uchain.trailing.is_empty() && !uchain.leaf_is_array && (uchain.leaf_ty == .Object || uchain.leaf_ty == .Variant) {
@@ -1325,7 +1316,7 @@ priv fn Compiler.bind_member_put(mut c: Compiler, m: Module, target: u32, class:
 }
 
 /// Assignment to `name(args)` or `module.name(args)` where the name is a variable.
-priv fn Compiler.bind_put_variable(mut c: Compiler, m: Module, v: Variable, name: str, args: [u32], value: u32, is_set: bool, span: Span) {
+fn Compiler.bind_put_variable(mut c: Compiler, m: Module, v: Variable, name: str, args: [u32], value: u32, is_set: bool, span: Span) {
     if args.len > 0 && v.ty == .Object && !v.is_array() {
         c.bind_default_put(m, .Variable { v }, args, NewValue { id: value }, is_set, span)
     } else if args.len > 0 && is_set {
@@ -1341,7 +1332,7 @@ priv fn Compiler.bind_put_variable(mut c: Compiler, m: Module, v: Variable, name
 
 /// An assignment to a call that returns an object goes to the default member of that
 /// object, as `cells(1) = 5` does. `false` means that the target is no such call.
-priv fn Compiler.bind_result_put(mut c: Compiler, m: Module, target: u32, args: [u32], value: u32, is_set: bool, span: Span) -> bool {
+fn Compiler.bind_result_put(mut c: Compiler, m: Module, target: u32, args: [u32], value: u32, is_set: bool, span: Span) -> bool {
     let proc_id = match c.symbol_of(m, target) {
         .Some(Symbol { kind: .Proc { proc_id }, .. }) => proc_id,
         .Some(Symbol { kind: .Property { get_proc: .Some(proc_id), let_proc, set_proc }, .. }) => {
@@ -1400,39 +1391,7 @@ fn Compiler.bind_default_put(mut c: Compiler, m: Module, owner: Receiver, args: 
     let _ = c.bind_late(m, owner, "", args, if is_set { .Set } else { .Let }, .Some(new))
 }
 
-priv fn Compiler.bind_set_name(mut c: Compiler, m: Module, name: str, value: u32, span: Span) {
-    if c.named_const(ascii_lower(name)).is_some() {
-        if c.is_script {
-            c.raise(501i32)
-        } else {
-            c.invalid("VB2122", "cannot assign to constant '$name'", span)
-        }
-        return
-    }
-    let key = ascii_lower(name)
-    c.check_ambiguous(name, span)
-    if c.find_variable(name).is_none() && c.is_procedure(key) {
-        c.bind_property_put(m, c.find_symbol(key), name, .Own, [], NewValue { id: value }, true, span)
-        return
-    }
-    if c.find_variable(name).is_none() && c.is_form_control(name) {
-        let form_name = c.scopes[c.module.to_u64()].name
-        let _ = c.bind_late(m, .Value { v: c.bind_host_root(form_name) }, name, [], .Set, .Some(NewValue { id: value }))
-        return
-    }
-    if c.find_variable(name).is_none() && c.is_host_root(key) {
-        c.bind_default_put(m, .Value { v: c.bind_host_root(name) }, [], NewValue { id: value }, true, span)
-        return
-    }
-    let .Some(v) = c.find_or_declare(name) else {
-        c.report_unknown(name, false, span)
-        let _ = c.bind_expr(m, value, .None)
-        return
-    }
-    c.bind_set_variable(m, v, value, span)
-}
-
-priv fn Compiler.bind_set_variable(mut c: Compiler, m: Module, v: Variable, value: u32, span: Span) {
+fn Compiler.bind_set_variable(mut c: Compiler, m: Module, v: Variable, value: u32, span: Span) {
     if v.is_array() || (v.ty != .Object && v.ty != .Variant) {
         c.invalid("VB2126", "'Set' needs an object variable", span)
         return
