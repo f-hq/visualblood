@@ -364,6 +364,20 @@ EXPECTED_CASES = {
     "classes.implements-typeof-and-callbyname-props",
     "errors.resume-retry-label-and-goto-neg1",
     "types.decimal-arithmetic-and-coercion",
+    "arithmetic.null-and-empty-operators",
+    "arrays.erase-fixed-vs-dynamic-matrix",
+    "arrays.redim-preserve-multidim-and-bounds",
+    "bitwise.imp-eqv-xor-null-and-integers",
+    "calls.optional-missing-default-and-named",
+    "calls.paramarray-empty-nested-and-byref",
+    "collection.keys-positioning-and-errors",
+    "compare.option-compare-text-matrix",
+    "controlflow.for-loop-mutation-and-step",
+    "controlflow.select-case-ranges-and-side-effects",
+    "errors.nested-handlers-and-bubbling",
+    "math.trig-log-exp-sgn-abs-edges",
+    "strings.format-sections-and-date-tokens",
+    "strings.mid-statement-edges",
 }
 
 
