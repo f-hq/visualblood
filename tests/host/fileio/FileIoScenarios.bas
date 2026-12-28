@@ -1385,8 +1385,129 @@ Public Function FileAttrModeAndOpenErrors(ByVal root As String) As String
         "|e=" & CStr(e55) & "," & CStr(e54) & "," & CStr(e53) & "," & CStr(e75mk) & "," & CStr(e75rm)
 End Function
 
+Public Function BinaryPutGetNegativeAndSpecialFloats(ByVal root As String) As String
+    Dim p As String: p = root & "\floats.bin"
+    Dim sngNeg As Single: sngNeg = -0.125!
+    Dim dblSmall As Double: dblSmall = 1E-30
+    Dim dblBig As Double: dblBig = -1E+30
+    Dim curNeg As Currency: curNeg = CCur(-123456.7891)
+    Dim dtEarly As Date: dtEarly = DateSerial(1890, 6, 15) + TimeSerial(18, 30, 0)
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f
+    Put #f, 1, sngNeg
+    Put #f, , dblSmall
+    Put #f, , dblBig
+    Put #f, , curNeg
+    Put #f, , dtEarly
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+
+    Dim rs As Single, rd1 As Double, rd2 As Double, rc As Currency, rdt As Date
+    f = FreeFile: Open p For Binary Access Read As #f
+    Get #f, 1, rs
+    Get #f, , rd1
+    Get #f, , rd2
+    Get #f, , rc
+    Get #f, , rdt
+    Close #f
+    BinaryPutGetNegativeAndSpecialFloats = CStr(sz) & "|" & ReadAllHex(p) & "|" & _
+        CStr(rs) & "|" & CStr(rd1) & "|" & CStr(rd2) & "|" & CStr(rc) & "|" & _
+        Year(rdt) & "-" & Month(rdt) & "-" & Day(rdt) & " " & Hour(rdt) & ":" & Minute(rdt)
+End Function
+
+Public Function RandomModeDefaultLenAndImplicitRecordAdvance(ByVal root As String) As String
+    Dim p As String: p = root & "\rnd128.dat"
+    Dim a As ShortCheckRec, b As ShortCheckRec, c As ShortCheckRec
+    a.x = 11: a.y = 111
+    b.x = 22: b.y = 222
+    c.x = 44: c.y = 444
+    Dim f As Integer
+    f = FreeFile: Open p For Random As #f
+    Put #f, , a
+    Dim p1 As Long: p1 = Seek(f): Dim l1 As Long: l1 = Loc(f)
+    Put #f, , b
+    Dim p2 As Long: p2 = Seek(f): Dim l2 As Long: l2 = Loc(f)
+    Put #f, 4, c
+    Dim sz As Long: sz = LOF(f)
+    Dim p4 As Long: p4 = Seek(f): Dim l4 As Long: l4 = Loc(f)
+    Seek #f, 1
+    Dim r1 As ShortCheckRec, r2 As ShortCheckRec, r3 As ShortCheckRec, r4 As ShortCheckRec
+    Get #f, , r1
+    Get #f, , r2
+    Get #f, , r3
+    Get #f, , r4
+    Dim atEof As Boolean: atEof = EOF(f)
+    Close #f
+    RandomModeDefaultLenAndImplicitRecordAdvance = CStr(sz) & "|p=" & p1 & "/" & l1 & "," & p2 & "/" & l2 & "," & p4 & "/" & l4 & _
+        "|r=" & r1.x & ":" & r1.y & "," & r2.x & ":" & r2.y & "," & r3.x & ":" & r3.y & "," & r4.x & ":" & r4.y & "|eof=" & CStr(atEof)
+End Function
+
+Public Function BinaryDynamicArrayEmptyAndNegativeBounds(ByVal root As String) As String
+    Dim p As String: p = root & "\dynarr.bin"
+    Dim b() As Integer
+    ReDim b(-3 To -1)
+    b(-3) = -30: b(-2) = -20: b(-1) = -10
+    Dim vEmpty As Variant, vNeg As Variant
+    Dim emptyArr() As Long
+    vEmpty = emptyArr
+    vNeg = b
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f
+    Put #f, 1, vEmpty
+    Put #f, , vNeg
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+
+    Dim rEmpty As Variant, rNeg As Variant
+    f = FreeFile: Open p For Binary Access Read As #f
+    Get #f, 1, rEmpty
+    Get #f, , rNeg
+    Close #f
+    BinaryDynamicArrayEmptyAndNegativeBounds = CStr(sz) & "|" & ReadAllHex(p) & "|vt=" & VarType(rEmpty) & "," & VarType(rNeg) & _
+        "|b=" & LBound(rNeg) & ".." & UBound(rNeg) & ":" & rNeg(-3) & "," & rNeg(-2) & "," & rNeg(-1)
+End Function
+
+Public Function PrintAndWriteSpecialTypesAndWidth(ByVal root As String) As String
+    Dim p1 As String: p1 = root & "\pw.txt"
+    Dim p2 As String: p2 = root & "\w10.txt"
+    Dim f As Integer
+    f = FreeFile: Open p1 For Output As #f
+    Print #f, True; False; Empty; Null; CVErr(2042)
+    Write #f, CByte(5), CInt(-7), CLng(9), CSng(1.25), CDbl(-2.5), CCur(3.5)
+    Close #f
+
+    f = FreeFile: Open p2 For Output As #f
+    Width #f, 10
+    Print #f, "12345678"; "ABCD"
+    Close #f
+    PrintAndWriteSpecialTypesAndWidth = ReadAllHex(p1) & "|" & ReadAllHex(p2)
+End Function
+
+Public Function LineInputLongLineAndTrailingBlankLines(ByVal root As String) As String
+    Dim p As String: p = root & "\longln.txt"
+    Dim f As Integer
+    f = FreeFile: Open p For Output As #f
+    Print #f, "first" & String$(300, "x")
+    Print #f, ""
+    Print #f, "last";
+    Close #f
+
+    Dim out As String: out = ""
+    Dim n As Long: n = 0
+    f = FreeFile: Open p For Input As #f
+    Do While Not EOF(f)
+        Dim ln As String
+        Line Input #f, ln
+        n = n + 1
+        If n > 1 Then out = out & "|"
+        out = out & CStr(n) & ":" & CStr(Len(ln)) & ":" & Left$(ln, 8) & ":" & CStr(EOF(f))
+    Loop
+    Close #f
+    LineInputLongLineAndTrailingBlankLines = CStr(n) & "|" & out
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 50) As String
+    Dim names(1 To 55) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -1437,11 +1558,16 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(48) = "PrintTabSpcAndTrailingSemicolon"
     names(49) = "InputTypedVarsAndCoercions"
     names(50) = "FileAttrModeAndOpenErrors"
+    names(51) = "BinaryPutGetNegativeAndSpecialFloats"
+    names(52) = "RandomModeDefaultLenAndImplicitRecordAdvance"
+    names(53) = "BinaryDynamicArrayEmptyAndNegativeBounds"
+    names(54) = "PrintAndWriteSpecialTypesAndWidth"
+    names(55) = "LineInputLongLineAndTrailingBlankLines"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 50
+    For i = 1 To 55
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -1497,6 +1623,11 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 48: val = PrintTabSpcAndTrailingSemicolon(subDir)
             Case 49: val = InputTypedVarsAndCoercions(subDir)
             Case 50: val = FileAttrModeAndOpenErrors(subDir)
+            Case 51: val = BinaryPutGetNegativeAndSpecialFloats(subDir)
+            Case 52: val = RandomModeDefaultLenAndImplicitRecordAdvance(subDir)
+            Case 53: val = BinaryDynamicArrayEmptyAndNegativeBounds(subDir)
+            Case 54: val = PrintAndWriteSpecialTypesAndWidth(subDir)
+            Case 55: val = LineInputLongLineAndTrailingBlankLines(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf
