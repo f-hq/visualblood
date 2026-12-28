@@ -318,6 +318,16 @@ EXPECTED_CASES = {
     "errors.resume-retry-and-erl-clear",
     "controlflow.nested-loops-and-exit-scope",
     "math.bankers-rounding-and-ccur-edges",
+    "strings.like-wildcards-and-ranges",
+    "strings.format-string-at-and-case",
+    "arithmetic.currency-overflow-and-div",
+    "arrays.option-base-1-and-zero-length",
+    "classes.default-member-chain-and-set",
+    "calls.named-args-optional-and-byref",
+    "types.enum-bitflags-and-negative",
+    "errors.err-propagation-and-terminate",
+    "controlflow.choose-switch-iif-eval",
+    "values.hex-oct-val-and-str-edges",
 }
 
 
