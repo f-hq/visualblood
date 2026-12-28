@@ -46,12 +46,26 @@ pub struct ExcelSheet {
     pub col_widths: Map<i32, f64> = Map.new(),
 }
 
+pub struct ExcelClipboard {
+    pub rows: i32,
+    pub cols: i32,
+    pub cells: Vec<ExcelCell>,
+}
+
+pub struct ExcelDefinedName {
+    pub id: u32,
+    pub name: str,
+    pub refers_to: str,
+}
+
 @derive(Copy)
 priv enum ExcelObjKind {
     Application,
     Workbook,
     Worksheets,
     Worksheet { sheet_idx: u64 },
+    Names,
+    DefinedName { name_id: u32 },
     Range { sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32 },
     RangeRows { sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32 },
     RangeCols { sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32 },
@@ -75,6 +89,13 @@ pub struct MockExcelHost {
     pub display_alerts: bool = true,
     pub enable_events: bool = true,
     pub calculation: i32 = -4105i32,
+    pub names: Vec<ExcelDefinedName> = [],
+    next_name_id: u32 = 1u32,
+    clipboard: Option<ExcelClipboard> = .None,
+    has_last_find: bool = false,
+    last_find_what: str = "",
+    last_find_whole: bool = false,
+    last_find_case: bool = false,
     next_sheet_num: u32,
     next_obj_id: u32,
     slots: Vec<ExcelHandleSlot>,
@@ -632,13 +653,77 @@ priv fn MockExcelHost.find_end(h: MockExcelHost, sheet_idx: u64, r: i32, c: i32,
     .Ok((edge_r, edge_c))
 }
 
+priv fn MockExcelHost.resolve_defined_name_ref(h: MockExcelHost, refers_to: str, fallback_sheet: u64) -> Option<(u64, i32, i32, i32, i32)> {
+    let s = refers_to.trim().clone()
+    if s.starts_with("=") {
+        s = s[1..s.len()].trim().clone()
+    }
+    let target_sheet = fallback_sheet
+    let bang: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == 0x21u8 {
+            bang = .Some(i)
+            break
+        }
+    }
+    let range_part = s.clone()
+    if bang is .Some(bi) {
+        let sh_part = s[0..bi].trim().clone()
+        if sh_part.len() >= 2 && sh_part.byte(0) == 0x27u8 && sh_part.byte(sh_part.len() - 1) == 0x27u8 {
+            sh_part = sh_part[1..sh_part.len() - 1].clone()
+        }
+        let found: Option<u64> = .None
+        for i in 0..h.sheets.len() {
+            if ascii_eq_ci(h.sheets[i].name, sh_part) {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(si) = found else { return .None }
+        target_sheet = si
+        range_part = s[bi + 1..s.len()].trim().clone()
+    }
+    let .Some((r1, c1, r2, c2)) = parse_a1_range(range_part) else { return .None }
+    .Some((target_sheet, r1, c1, r2, c2))
+}
+
+priv fn MockExcelHost.find_defined_name_range(h: MockExcelHost, name: str, fallback_sheet: u64) -> Option<(u64, i32, i32, i32, i32)> {
+    let target = name.trim()
+    for nm in h.names {
+        if ascii_eq_ci(nm.name, target) {
+            return h.resolve_defined_name_ref(nm.refers_to, fallback_sheet)
+        }
+    }
+    .None
+}
+
+priv fn MockExcelHost.add_defined_name(mut h: MockExcelHost, name: str, refers_to: str) -> Result<engine.HostValue, engine.HostError> {
+    let clean = name.trim()
+    if clean.is_empty() {
+        return .Err(xl_vba_err(XL_ERR_APP, "That name is not valid"))
+    }
+    for nm in mut h.names {
+        if ascii_eq_ci(nm.name, clean) {
+            nm.refers_to = refers_to.clone()
+            return .Ok(.Obj(h.alloc(.DefinedName { name_id: nm.id })))
+        }
+    }
+    let nid = h.next_name_id
+    h.next_name_id = h.next_name_id + 1u32
+    h.names.push(ExcelDefinedName { id: nid, name: clean.clone(), refers_to: refers_to.clone() })
+    .Ok(.Obj(h.alloc(.DefinedName { name_id: nid })))
+}
+
 priv fn MockExcelHost.sheet_range_call(mut h: MockExcelHost, sheet_idx: u64, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
     if args.len == 1 {
         if args[0] is .Str(spec) {
-            let .Some((r1, c1, r2, c2)) = parse_a1_range(spec) else {
-                return .Err(xl_vba_err(XL_ERR_APP, "Application-defined or object-defined error"))
+            if parse_a1_range(spec) is .Some((r1, c1, r2, c2)) {
+                return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1, c1, r2, c2 })))
             }
-            return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1, c1, r2, c2 })))
+            if h.find_defined_name_range(spec, sheet_idx) is .Some((ns, r1, c1, r2, c2)) {
+                return .Ok(.Obj(h.alloc(.Range { sheet_idx: ns, r1, c1, r2, c2 })))
+            }
+            return .Err(xl_vba_err(XL_ERR_APP, "Application-defined or object-defined error"))
         }
     }
     if args.len == 2 {
@@ -700,7 +785,77 @@ priv fn MockExcelHost.evaluate_on(mut h: MockExcelHost, sheet_idx: u64, expr: st
     if parse_a1_range(trimmed) is .Some((r1, c1, r2, c2)) {
         return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1, c1, r2, c2 })))
     }
+    if h.find_defined_name_range(trimmed, sheet_idx) is .Some((ns, r1, c1, r2, c2)) {
+        return .Ok(.Obj(h.alloc(.Range { sheet_idx: ns, r1, c1, r2, c2 })))
+    }
     .Ok(.Double(h.eval_formula_expr(sheet_idx, trimmed)))
+}
+
+priv fn MockExcelHost.copy_to_clipboard(mut h: MockExcelHost, src_sheet: u64, r1: i32, c1: i32, r2: i32, c2: i32) -> Result<engine.HostValue, engine.HostError> {
+    let area = check_dense_range(r1, c1, r2, c2)?
+    let rows = r2 - r1 + 1i32
+    let cols = c2 - c1 + 1i32
+    let snap: Vec<ExcelCell> = Vec.with_capacity(area)
+    for dr in 0i32..rows {
+        for dc in 0i32..cols {
+            snap.push(h.get_cell_or_default(src_sheet, r1 + dr, c1 + dc))
+        }
+    }
+    h.clipboard = .Some(ExcelClipboard { rows, cols, cells: move snap })
+    .Ok(.Bool(true))
+}
+
+priv fn MockExcelHost.paste_special(mut h: MockExcelHost, dst_sheet: u64, dr1: i32, dc1: i32, paste_type: i32) -> Result<engine.HostValue, engine.HostError> {
+    let .Some(clip) = h.clipboard else {
+        return .Err(xl_vba_err(XL_ERR_APP, "PasteSpecial method of Range class failed"))
+    }
+    let rows = clip.rows
+    let cols = clip.cols
+    if dr1 + rows - 1i32 > XL_MAX_ROW || dc1 + cols - 1i32 > XL_MAX_COL {
+        return .Err(xl_vba_err(XL_ERR_APP, "PasteSpecial method of Range class failed"))
+    }
+    let snap = clip.cells.clone()
+    let idx: u64 = 0
+    for dr in 0i32..rows {
+        for dc in 0i32..cols {
+            let src_cell = snap[idx].clone()
+            let r = dr1 + dr
+            let c = dc1 + dc
+            if paste_type == -4163i32 {
+                // xlPasteValues
+                let cur = h.get_cell_or_default(dst_sheet, r, c)
+                cur.value = src_cell.value
+                cur.formula = ""
+                h.sheets[dst_sheet].cells.insert(cell_key(r, c), move cur)
+            } else if paste_type == -4122i32 {
+                // xlPasteFormats
+                let cur = h.get_cell_or_default(dst_sheet, r, c)
+                cur.bold = src_cell.bold
+                cur.italic = src_cell.italic
+                cur.font_size = src_cell.font_size
+                cur.font_color = src_cell.font_color
+                cur.font_name = src_cell.font_name
+                cur.font_underline = src_cell.font_underline
+                cur.interior_color = src_cell.interior_color
+                cur.number_format = src_cell.number_format
+                cur.wrap_text = src_cell.wrap_text
+                cur.horiz_align = src_cell.horiz_align
+                cur.vert_align = src_cell.vert_align
+                h.sheets[dst_sheet].cells.insert(cell_key(r, c), move cur)
+            } else if paste_type == -4123i32 {
+                // xlPasteFormulas
+                let cur = h.get_cell_or_default(dst_sheet, r, c)
+                cur.value = src_cell.value
+                cur.formula = src_cell.formula
+                h.sheets[dst_sheet].cells.insert(cell_key(r, c), move cur)
+            } else {
+                // xlPasteAll (-4104) or default
+                h.sheets[dst_sheet].cells.insert(cell_key(r, c), move src_cell)
+            }
+            idx = idx + 1
+        }
+    }
+    .Ok(.Bool(true))
 }
 
 priv fn MockExcelHost.copy_range(mut h: MockExcelHost, src_sheet: u64, r1: i32, c1: i32, r2: i32, c2: i32, dest_val: engine.HostValue) -> Result<engine.HostValue, engine.HostError> {
@@ -827,6 +982,87 @@ priv fn MockExcelHost.add_worksheet_at(mut h: MockExcelHost, before_arg: Option<
     h.next_sheet_num = h.next_sheet_num + 1u32
     let idx = h.insert_sheet_at(at, ExcelSheet { name: move name, cells: Map.new() })
     .Ok(.Obj(h.alloc(.Worksheet { sheet_idx: idx })))
+}
+
+priv fn MockExcelHost.invoke_names(mut h: MockExcelHost, member: str, call_kind: engine.InvokeKind, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
+    let _ = call_kind
+    if ascii_eq_ci(member, "Count") {
+        return .Ok(.Long(h.names.len().to_i32()))
+    }
+    if ascii_eq_ci(member, "Add") {
+        let name_s = if args.len >= 1 { cell_text_for_find(args[0]) } else { "" }
+        let refers_s = if args.len >= 2 { cell_text_for_find(args[1]) } else { "" }
+        return h.add_defined_name(name_s, refers_s)
+    }
+    if ascii_eq_ci(member, "_NewEnum") {
+        let items: Vec<engine.HostValue> = Vec.with_capacity(h.names.len())
+        for nm in h.names {
+            items.push(.Obj(h.alloc(.DefinedName { name_id: nm.id })))
+        }
+        return .Ok(.Array(move items))
+    }
+    if (member.is_empty() || ascii_eq_ci(member, "Item")) && args.len == 1 {
+        if args[0] is .Str(target) {
+            for nm in h.names {
+                if ascii_eq_ci(nm.name, target) {
+                    return .Ok(.Obj(h.alloc(.DefinedName { name_id: nm.id })))
+                }
+            }
+            return .Err(xl_vba_err(XL_ERR_APP, "Application-defined or object-defined error"))
+        }
+        let i = arg_i32(args[0])?
+        if i < 1i32 || i.to_u64() > h.names.len() {
+            return .Err(xl_vba_err(XL_ERR_SUBSCRIPT, "Subscript out of range"))
+        }
+        let nid = h.names[(i - 1i32).to_u64()].id
+        return .Ok(.Obj(h.alloc(.DefinedName { name_id: nid })))
+    }
+    .Err(.UnknownMember { name: member.clone() })
+}
+
+priv fn MockExcelHost.invoke_defined_name(mut h: MockExcelHost, name_id: u32, member: str, call_kind: engine.InvokeKind, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
+    let pos: Option<u64> = .None
+    for i in 0..h.names.len() {
+        if h.names[i].id == name_id {
+            pos = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = pos else {
+        return .Err(xl_vba_err(XL_ERR_APP, "Application-defined or object-defined error"))
+    }
+    if ascii_eq_ci(member, "Name") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            h.names[idx].name = cell_text_for_find(args[0])
+            return .Ok(.Empty)
+        }
+        return .Ok(.Str(h.names[idx].name.clone()))
+    }
+    if ascii_eq_ci(member, "RefersTo") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            h.names[idx].refers_to = cell_text_for_find(args[0])
+            return .Ok(.Empty)
+        }
+        return .Ok(.Str(h.names[idx].refers_to.clone()))
+    }
+    if ascii_eq_ci(member, "RefersToRange") {
+        let rt = h.names[idx].refers_to.clone()
+        let .Some((sh, r1, c1, r2, c2)) = h.resolve_defined_name_ref(rt, h.active_sheet) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Application-defined or object-defined error"))
+        }
+        return .Ok(.Obj(h.alloc(.Range { sheet_idx: sh, r1, c1, r2, c2 })))
+    }
+    if ascii_eq_ci(member, "Delete") {
+        let next_names: Vec<ExcelDefinedName> = []
+        for i in 0..h.names.len() {
+            if i != idx {
+                next_names.push(ExcelDefinedName { id: h.names[i].id, name: h.names[i].name.clone(), refers_to: h.names[i].refers_to.clone() })
+            }
+        }
+        h.names = move next_names
+        return .Ok(.Empty)
+    }
+    .Err(.UnknownMember { name: member.clone() })
 }
 
 priv fn MockExcelHost.invoke_worksheets(mut h: MockExcelHost, member: str, call_kind: engine.InvokeKind, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
@@ -1110,7 +1346,12 @@ priv fn MockExcelHost.find_in_range(
     after_key: u64,
     whole: bool,
     match_case: bool,
+    backwards: bool,
 ) -> engine.HostValue {
+    h.has_last_find = true
+    h.last_find_what = what.clone()
+    h.last_find_whole = whole
+    h.last_find_case = match_case
     let keys: Vec<u64> = []
     for k in h.sheets[sheet_idx].cells.keys_view() {
         let cr = (k >> 20).to_i32()
@@ -1120,6 +1361,28 @@ priv fn MockExcelHost.find_in_range(
         }
     }
     sort_u64_asc(mut keys)
+    if backwards {
+        for pass: u32 in 0u32..2u32 {
+            let i = keys.len()
+            while i > 0 {
+                i = i - 1
+                let k = keys[i]
+                if (pass == 0u32 && k >= after_key) || (pass == 1u32 && k < after_key) {
+                    continue
+                }
+                let r = (k >> 20).to_i32()
+                let c = (k & 0xFFFFFu64).to_i32()
+                let v = h.cell_value(sheet_idx, r, c)
+                if v is .Empty {
+                    continue
+                }
+                if str_matches(cell_text_for_find(v), what, whole, match_case) {
+                    return .Obj(h.alloc(.Range { sheet_idx, r1: r, c1: c, r2: r, c2: c }))
+                }
+            }
+        }
+        return .Nothing
+    }
     // Excel searches strictly after `After` (defaulting to the top-left cell), then wraps around.
     for pass: u32 in 0u32..2u32 {
         for k in keys {
@@ -1915,6 +2178,68 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
             i = i + 1i64
         }
         return .Ok(.Double(res.round()))
+    }
+    if ascii_eq_ci(member, "StDev") || ascii_eq_ci(member, "StDev_S")
+        || ascii_eq_ci(member, "StDevP") || ascii_eq_ci(member, "StDev_P")
+        || ascii_eq_ci(member, "Var") || ascii_eq_ci(member, "Var_S")
+        || ascii_eq_ci(member, "VarP") || ascii_eq_ci(member, "Var_P")
+    {
+        let nums = h.wsf_collect_numbers(args)?
+        let is_pop = ascii_eq_ci(member, "StDevP") || ascii_eq_ci(member, "StDev_P")
+            || ascii_eq_ci(member, "VarP") || ascii_eq_ci(member, "Var_P")
+        let is_std = ascii_eq_ci(member, "StDev") || ascii_eq_ci(member, "StDev_S")
+            || ascii_eq_ci(member, "StDevP") || ascii_eq_ci(member, "StDev_P")
+        let min_n: u64 = if is_pop { 1 } else { 2 }
+        if nums.len() < min_n {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the StDev/Var property of the WorksheetFunction class"))
+        }
+        let sum = 0.0
+        for x in nums { sum = sum + x }
+        let mean = sum / nums.len().to_f64()
+        let ss = 0.0
+        for x in nums {
+            let d = x - mean
+            ss = ss + d * d
+        }
+        let denom = if is_pop { nums.len().to_f64() } else { (nums.len() - 1).to_f64() }
+        let variance = ss / denom
+        return .Ok(.Double(if is_std { std.f64.sqrt(variance) } else { variance }))
+    }
+    if ascii_eq_ci(member, "Floor") || ascii_eq_ci(member, "Ceiling") || ascii_eq_ci(member, "MRound") {
+        if args.len != 2 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Floor/Ceiling/MRound property of the WorksheetFunction class"))
+        }
+        let a0 = h.unwrap_scalar_arg(args[0])
+        let a1 = h.unwrap_scalar_arg(args[1])
+        let .Some(x) = wsf_try_number(a0) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Floor/Ceiling/MRound property of the WorksheetFunction class"))
+        }
+        let .Some(sig) = wsf_try_number(a1) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Floor/Ceiling/MRound property of the WorksheetFunction class"))
+        }
+        if x == 0.0 {
+            return .Ok(.Double(0.0))
+        }
+        if sig == 0.0 {
+            if ascii_eq_ci(member, "Floor") {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Floor property of the WorksheetFunction class"))
+            }
+            return .Ok(.Double(0.0))
+        }
+        if (x > 0.0 && sig < 0.0) || (x < 0.0 && sig > 0.0) {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Floor/Ceiling/MRound property of the WorksheetFunction class"))
+        }
+        let q = x / sig
+        let mult = if ascii_eq_ci(member, "Floor") {
+            std.f64.floor(q + 1e-12)
+        } else if ascii_eq_ci(member, "Ceiling") {
+            let fl = std.f64.floor(q)
+            if q - fl > 1e-12 { fl + 1.0 } else { fl }
+        } else {
+            std.f64.floor(q + 0.5 + 1e-12)
+        }
+        let res = mult * sig
+        return .Ok(.Double(if res == 0.0 { 0.0 } else { res }))
     }
     if ascii_eq_ci(member, "Round") || ascii_eq_ci(member, "RoundUp") || ascii_eq_ci(member, "RoundDown") {
         if args.len != 2 {
@@ -2750,8 +3075,35 @@ priv fn MockExcelHost.invoke_range(
         let (er, ec) = h.find_end(sheet_idx, r1, c1, dir)?
         return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: er, c1: ec, r2: er, c2: ec })))
     }
-    if ascii_eq_ci(member, "Copy") && args.len == 1 {
-        return h.copy_range(sheet_idx, r1, c1, r2, c2, args[0])
+    if ascii_eq_ci(member, "Copy") {
+        if args.len == 0 || (args.len == 1 && args[0] is .Missing) {
+            return h.copy_to_clipboard(sheet_idx, r1, c1, r2, c2)
+        }
+        if args.len == 1 {
+            return h.copy_range(sheet_idx, r1, c1, r2, c2, args[0])
+        }
+    }
+    if ascii_eq_ci(member, "PasteSpecial") {
+        let paste_type = if args.len >= 1 && !(args[0] is .Missing) { arg_i32(args[0])? } else { -4104i32 }
+        return h.paste_special(sheet_idx, r1, c1, paste_type)
+    }
+    if ascii_eq_ci(member, "SpecialCells") && args.len >= 1 {
+        let cell_type = arg_i32(args[0])?
+        if cell_type == 11i32 {
+            // xlCellTypeLastCell
+            let max_r: i32 = 1i32
+            let max_c: i32 = 1i32
+            for k in h.sheets[sheet_idx].cells.keys_view() {
+                let cr = (k >> 20).to_i32()
+                let cc = (k & 0xFFFFFu64).to_i32()
+                if h.cell_is_nonempty(sheet_idx, cr, cc) {
+                    if cr > max_r { max_r = cr }
+                    if cc > max_c { max_c = cc }
+                }
+            }
+            return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: max_r, c1: max_c, r2: max_r, c2: max_c })))
+        }
+        return .Err(xl_vba_err(XL_ERR_APP, "No cells were found."))
     }
     if ascii_eq_ci(member, "Font") {
         return .Ok(.Obj(h.alloc(.Font { sheet_idx, r1, c1, r2, c2 })))
@@ -2800,7 +3152,17 @@ priv fn MockExcelHost.invoke_range(
         let after_key = h.resolve_after_key(sheet_idx, r1, c1, r2, c2, after_arg)?
         let whole = if args.len >= 4 && !(args[3] is .Missing) { arg_i32(args[3])? == 1i32 } else { false }
         let match_case = if args.len >= 7 && !(args[6] is .Missing) { arg_bool(args[6])? } else { false }
-        return .Ok(h.find_in_range(sheet_idx, r1, c1, r2, c2, what, after_key, whole, match_case))
+        return .Ok(h.find_in_range(sheet_idx, r1, c1, r2, c2, what, after_key, whole, match_case, false))
+    }
+    if ascii_eq_ci(member, "FindNext") || ascii_eq_ci(member, "FindPrevious") {
+        if !h.has_last_find {
+            return .Ok(.Nothing)
+        }
+        let after_arg: Option<engine.HostValue> = if args.len >= 1 { .Some(args[0].clone()) } else { .None }
+        let after_key = h.resolve_after_key(sheet_idx, r1, c1, r2, c2, after_arg)?
+        let backwards = ascii_eq_ci(member, "FindPrevious")
+        let what = h.last_find_what.clone()
+        return .Ok(h.find_in_range(sheet_idx, r1, c1, r2, c2, what, after_key, h.last_find_whole, h.last_find_case, backwards))
     }
     if ascii_eq_ci(member, "Hidden") {
         let is_full_row = c1 == 1i32 && c2 == XL_MAX_COL
@@ -3195,6 +3557,25 @@ impl engine.Host for MockExcelHost {
                     }
                     return .Ok(.Long(h.calculation))
                 }
+                if ascii_eq_ci(member, "CutCopyMode") {
+                    if call_kind == .PropertyLet && args.len == 1 {
+                        let clear = match args[0] {
+                            .Bool(b) => !b,
+                            _ => arg_i32(args[0])? == 0i32,
+                        }
+                        if clear {
+                            h.clipboard = .None
+                        }
+                        return .Ok(.Empty)
+                    }
+                    return .Ok(.Long(if h.clipboard is .Some(_) { 1i32 } else { 0i32 }))
+                }
+                if ascii_eq_ci(member, "Names") {
+                    if args.len > 0 {
+                        return h.invoke_names("", call_kind, args)
+                    }
+                    return .Ok(.Obj(h.alloc(.Names)))
+                }
                 if ascii_eq_ci(member, "WorksheetFunction") {
                     return .Ok(.Obj(h.alloc(.WorksheetFunction)))
                 }
@@ -3210,7 +3591,10 @@ impl engine.Host for MockExcelHost {
                     || ascii_eq_ci(member, "Clean") || ascii_eq_ci(member, "Trim") || ascii_eq_ci(member, "Rept")
                     || ascii_eq_ci(member, "Substitute") || ascii_eq_ci(member, "Product") || ascii_eq_ci(member, "Power")
                     || ascii_eq_ci(member, "Fact") || ascii_eq_ci(member, "Gcd") || ascii_eq_ci(member, "Lcm")
-                    || ascii_eq_ci(member, "Combin")
+                    || ascii_eq_ci(member, "Combin") || ascii_eq_ci(member, "StDev") || ascii_eq_ci(member, "StDev_S")
+                    || ascii_eq_ci(member, "StDevP") || ascii_eq_ci(member, "StDev_P") || ascii_eq_ci(member, "Var")
+                    || ascii_eq_ci(member, "Var_S") || ascii_eq_ci(member, "VarP") || ascii_eq_ci(member, "Var_P")
+                    || ascii_eq_ci(member, "Floor") || ascii_eq_ci(member, "Ceiling") || ascii_eq_ci(member, "MRound")
                 {
                     let res = h.invoke_worksheet_function(member, args)
                     if res is .Err(.VbaError { number, .. }) && number == XL_ERR_APP {
@@ -3262,11 +3646,19 @@ impl engine.Host for MockExcelHost {
                     }
                     return .Ok(.Obj(h.alloc(.Worksheets)))
                 }
+                if ascii_eq_ci(member, "Names") {
+                    if args.len > 0 {
+                        return h.invoke_names("", call_kind, args)
+                    }
+                    return .Ok(.Obj(h.alloc(.Names)))
+                }
                 if ascii_eq_ci(member, "ActiveSheet") {
                     return .Ok(.Obj(h.alloc(.Worksheet { sheet_idx: h.active_sheet })))
                 }
                 .Err(.UnknownMember { name: member.clone() })
             },
+            .Names => h.invoke_names(member, call_kind, args),
+            .DefinedName { name_id } => h.invoke_defined_name(name_id, member, call_kind, args),
             .Worksheets => h.invoke_worksheets(member, call_kind, args),
             .Worksheet { sheet_idx } => {
                 if member.is_empty() && args.len >= 1 {
@@ -3494,16 +3886,37 @@ impl engine.Host for MockExcelHost {
             }
             return .Ok(h.replace_in_range(sheet_idx, r1, c1, r2, c2, what, replacement, whole, match_case))
         }
+        if h.slots[idx].kind is .Names && ascii_eq_ci(member, "Add") {
+            let name_s = if positional.len >= 1 { cell_text_for_find(positional[0]) } else { "" }
+            let refers_s = if positional.len >= 2 { cell_text_for_find(positional[1]) } else { "" }
+            for na in named {
+                if ascii_eq_ci(na.name, "Name") {
+                    name_s = cell_text_for_find(na.value)
+                } else if ascii_eq_ci(na.name, "RefersTo") {
+                    refers_s = cell_text_for_find(na.value)
+                }
+            }
+            return h.add_defined_name(name_s, refers_s)
+        }
+        if h.slots[idx].kind is .Range { sheet_idx, r1, c1, r2, c2 } && ascii_eq_ci(member, "PasteSpecial") {
+            let paste_type = if positional.len >= 1 && !(positional[0] is .Missing) { arg_i32(positional[0])? } else { -4104i32 }
+            for na in named {
+                if ascii_eq_ci(na.name, "Paste") && !(na.value is .Missing) {
+                    paste_type = arg_i32(na.value)?
+                }
+            }
+            return h.paste_special(sheet_idx, r1, c1, paste_type)
+        }
         if h.slots[idx].kind is .Range { sheet_idx, r1, c1, r2, c2 } && ascii_eq_ci(member, "Copy") {
             for na in named {
                 if ascii_eq_ci(na.name, "Destination") {
                     return h.copy_range(sheet_idx, r1, c1, r2, c2, na.value)
                 }
             }
-            if positional.len == 1 {
+            if positional.len == 1 && !(positional[0] is .Missing) {
                 return h.copy_range(sheet_idx, r1, c1, r2, c2, positional[0])
             }
-            return .Err(.InvalidArgs { message: "Copy expects Destination" })
+            return h.copy_to_clipboard(sheet_idx, r1, c1, r2, c2)
         }
         if h.slots[idx].kind is .Range { sheet_idx, r1, c1, r2, c2 } && ascii_eq_ci(member, "Find") {
             let what = if positional.len >= 1 { cell_text_for_find(positional[0]) } else { "" }
@@ -3522,7 +3935,22 @@ impl engine.Host for MockExcelHost {
                 }
             }
             let after_key = h.resolve_after_key(sheet_idx, r1, c1, r2, c2, after_arg)?
-            return .Ok(h.find_in_range(sheet_idx, r1, c1, r2, c2, what, after_key, whole, match_case))
+            return .Ok(h.find_in_range(sheet_idx, r1, c1, r2, c2, what, after_key, whole, match_case, false))
+        }
+        if h.slots[idx].kind is .Range { sheet_idx, r1, c1, r2, c2 } && (ascii_eq_ci(member, "FindNext") || ascii_eq_ci(member, "FindPrevious")) {
+            if !h.has_last_find {
+                return .Ok(.Nothing)
+            }
+            let after_arg: Option<engine.HostValue> = if positional.len >= 1 { .Some(positional[0].clone()) } else { .None }
+            for na in named {
+                if ascii_eq_ci(na.name, "After") {
+                    after_arg = .Some(na.value.clone())
+                }
+            }
+            let after_key = h.resolve_after_key(sheet_idx, r1, c1, r2, c2, after_arg)?
+            let backwards = ascii_eq_ci(member, "FindPrevious")
+            let what = h.last_find_what.clone()
+            return .Ok(h.find_in_range(sheet_idx, r1, c1, r2, c2, what, after_key, h.last_find_whole, h.last_find_case, backwards))
         }
         engine.Host.invoke(mut h, receiver, member, call_kind, positional)
     }

@@ -817,3 +817,69 @@ Public Function WorksheetFunctionOverflowAndBounds() As String
     Note "errs=" & CStr(eLcm) & "," & CStr(eComb) & "," & CStr(eOff) & "," & CStr(eRes)
     WorksheetFunctionOverflowAndBounds = Finish()
 End Function
+
+Public Function RangeSpecialCellsLastCell() As String
+    Note "empty=" & ActiveSheet.Cells.SpecialCells(11).Address(False, False)
+    ActiveSheet.Range("C4").Value = 10
+    ActiveSheet.Range("B2").Value = 20
+    Note "filled=" & ActiveSheet.Cells.SpecialCells(11).Address(False, False)
+    RangeSpecialCellsLastCell = Finish()
+End Function
+
+Public Function RangeCopyClipboardAndPasteSpecial() As String
+    ActiveSheet.Range("A1").Value = "hi"
+    ActiveSheet.Range("A1").Font.Bold = True
+    ActiveSheet.Range("A1").Copy
+    Note "ccm1=" & CStr(Application.CutCopyMode)
+    ActiveSheet.Range("D1").PasteSpecial Paste:=-4163
+    ActiveSheet.Range("D2").PasteSpecial Paste:=-4122
+    ActiveSheet.Range("D3").PasteSpecial Paste:=-4104
+    Application.CutCopyMode = False
+    Note "ccm0=" & CStr(Application.CutCopyMode)
+    Note "pv=" & ActiveSheet.Range("D1").Value & "," & CStr(ActiveSheet.Range("D1").Font.Bold)
+    Note "pf=" & CStr(IsEmpty(ActiveSheet.Range("D2").Value)) & "," & CStr(ActiveSheet.Range("D2").Font.Bold)
+    Note "pa=" & ActiveSheet.Range("D3").Value & "," & CStr(ActiveSheet.Range("D3").Font.Bold)
+    RangeCopyClipboardAndPasteSpecial = Finish()
+End Function
+
+Public Function WorkbookNamesAddRangeDelete() As String
+    ActiveSheet.Range("B2").Value = 11: ActiveSheet.Range("C3").Value = 22
+    ActiveWorkbook.Names.Add Name:="MyBlock", RefersTo:="=Sheet1!$B$2:$C$3"
+    Note "cnt=" & CStr(ActiveWorkbook.Names.Count) & "," & ActiveWorkbook.Names("MyBlock").Name
+    Note "addr=" & ActiveWorkbook.Names("MyBlock").RefersToRange.Address(False, False) & "," & ActiveSheet.Range("MyBlock").Address(False, False)
+    Note "sum=" & CStr(Application.WorksheetFunction.Sum(ActiveSheet.Range("MyBlock")))
+    ActiveWorkbook.Names("MyBlock").Delete
+    Note "after=" & CStr(ActiveWorkbook.Names.Count)
+    WorkbookNamesAddRangeDelete = Finish()
+End Function
+
+Public Function RangeFindNextAndPrevious() As String
+    ActiveSheet.Range("A1").Value = "hit"
+    ActiveSheet.Range("A2").Value = "skip"
+    ActiveSheet.Range("A3").Value = "hit"
+    ActiveSheet.Range("A4").Value = "hit"
+    Dim f1 As Object, f2 As Object, f3 As Object, fp As Object
+    Set f1 = ActiveSheet.Range("A1:A4").Find(What:="hit", LookAt:=1)
+    Set f2 = ActiveSheet.Range("A1:A4").FindNext(f1)
+    Set f3 = ActiveSheet.Range("A1:A4").FindNext(f2)
+    Set fp = ActiveSheet.Range("A1:A4").FindPrevious(f3)
+    Note "hits=" & f1.Address(False, False) & "," & f2.Address(False, False) & "," & f3.Address(False, False) & "," & fp.Address(False, False)
+    RangeFindNextAndPrevious = Finish()
+End Function
+
+Public Function WorksheetFunctionStDevAndVar() As String
+    ActiveSheet.Range("A1").Value = 2: ActiveSheet.Range("A2").Value = 4: ActiveSheet.Range("A3").Value = 4: ActiveSheet.Range("A4").Value = 4
+    ActiveSheet.Range("A5").Value = 5: ActiveSheet.Range("A6").Value = 5: ActiveSheet.Range("A7").Value = 7: ActiveSheet.Range("A8").Value = 9
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note "sd=" & CStr(wf.Round(wf.StDev(ActiveSheet.Range("A1:A8")), 4)) & "," & CStr(wf.Round(wf.StDevP(ActiveSheet.Range("A1:A8")), 4))
+    Note "vr=" & CStr(wf.Round(wf.Var(ActiveSheet.Range("A1:A8")), 4)) & "," & CStr(wf.Round(wf.VarP(ActiveSheet.Range("A1:A8")), 4))
+    WorksheetFunctionStDevAndVar = Finish()
+End Function
+
+Public Function WorksheetFunctionFloorCeilingMRound() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note "fl=" & CStr(wf.Floor(3.7, 2)) & "," & CStr(wf.Floor(-3.7, -2))
+    Note "cl=" & CStr(wf.Ceiling(3.2, 2)) & "," & CStr(wf.Ceiling(-3.2, -2))
+    Note "mr=" & CStr(wf.MRound(10, 3)) & "," & CStr(wf.MRound(-10, -3)) & "," & CStr(wf.MRound(1.3, 0.2))
+    WorksheetFunctionFloorCeilingMRound = Finish()
+End Function
