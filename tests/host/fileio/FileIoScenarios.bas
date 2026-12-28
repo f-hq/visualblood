@@ -481,8 +481,43 @@ Public Function WriteInputCvErr(ByVal root As String) As String
     WriteInputCvErr = raw & "|" & CStr(IsError(a)) & ":" & CStr(a) & "," & CStr(IsError(b)) & ":" & CStr(b) & "," & CStr(c) & "," & CStr(IsNull(d))
 End Function
 
+Public Function WriteInputEmpty(ByVal root As String) As String
+    Dim p As String
+    p = root & "\empty.txt"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Output As #f
+    Write #f, Null, Empty
+    Write #f, Empty, Null
+    Write #f, "a", Empty, "b"
+    Write #f, Empty
+    Close #f
+
+    Dim hexOut As String
+    hexOut = ReadAllBytesHexLoop(p)
+
+    Dim v1 As Variant, v2 As Variant, v3 As Variant
+    Dim out As String
+    f = FreeFile
+    Open p For Input As #f
+    Input #f, v1, v2
+    out = hexOut & "|r1=" & TypeName(v1) & "," & TypeName(v2)
+    Input #f, v1, v2
+    out = out & "|r2=" & TypeName(v1) & "," & TypeName(v2)
+    Input #f, v1, v2, v3
+    out = out & "|r3=" & TypeName(v1) & "," & TypeName(v2) & "," & TypeName(v3)
+    Input #f, v1
+    out = out & "|r4=" & TypeName(v1) & "|eof=" & CStr(EOF(f))
+    On Error Resume Next
+    Input #f, v1
+    out = out & "|e5=" & CStr(Err.Number)
+    Err.Clear
+    Close #f
+    WriteInputEmpty = out
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 17) As String
+    Dim names(1 To 18) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -500,11 +535,12 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(15) = "NameRenameAndKill"
     names(16) = "ErrorCodesMatrix"
     names(17) = "WriteInputCvErr"
+    names(18) = "WriteInputEmpty"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 17
+    For i = 1 To 18
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -527,6 +563,7 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 15: val = NameRenameAndKill(subDir)
             Case 16: val = ErrorCodesMatrix(subDir)
             Case 17: val = WriteInputCvErr(subDir)
+            Case 18: val = WriteInputEmpty(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf
