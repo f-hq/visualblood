@@ -266,6 +266,8 @@ EXPECTED_CASES = {
     "math.mirr-partition-cvdate",
     "strings.instr-empty-and-like-edges",
     "errors.resume-and-goto-neg1",
+    "types.decimal-arithmetic-and-compare",
+    "classes.property-returning-array",
 }
 
 

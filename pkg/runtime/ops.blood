@@ -185,7 +185,7 @@ priv fn single_result(x: f64) -> VbaValue {
 
 priv fn eval_numeric_variant(op: ArithOp, a: VbaValue, b: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
     // Exact Decimal arithmetic when either operand is Decimal (unless paired with Date/Double/Single).
-    if (a is .Decimal(_) || b is .Decimal(_)) && op != .Mul && !(a is .Date(_) || b is .Date(_) || a is .Double(_) || b is .Double(_) || a is .Single(_) || b is .Single(_)) {
+    if (a is .Decimal(_) || b is .Decimal(_)) && !(a is .Date(_) || b is .Date(_) || a is .Double(_) || b is .Double(_) || a is .Single(_) || b is .Single(_)) {
         let da: VbaDecimal = match vba_cdec(a) {
             .Ok(.Decimal(x)) => {
                 let xv = x.view()
@@ -205,7 +205,7 @@ priv fn eval_numeric_variant(op: ArithOp, a: VbaValue, b: VbaValue) -> Result<Vb
         let res = match op {
             .Add => VbaDecimal.add(da, db)?,
             .Sub => VbaDecimal.sub(da, db)?,
-            .Mul => return .Err(VbaRuntimeErr.type_mismatch()),
+            .Mul => VbaDecimal.mul(da, db)?,
         }
         return .Ok(.Decimal(Box.new(move res)))
     }
@@ -532,6 +532,25 @@ pub fn vba_variant_binary(op: BinaryOp, a: VbaValue, b: VbaValue) -> Result<VbaV
     }
     if op != .Div && op != .Pow {
         return eval_whole(op, a, b)
+    }
+    if op == .Div && (a is .Decimal(_) || b is .Decimal(_)) && !(a is .Date(_) || b is .Date(_) || a is .Double(_) || b is .Double(_) || a is .Single(_) || b is .Single(_)) {
+        let da: VbaDecimal = match vba_cdec(a) {
+            .Ok(.Decimal(x)) => {
+                let xv = x.view()
+                VbaDecimal { neg: xv.neg, scale: xv.scale, lo: xv.lo, hi: xv.hi }
+            },
+            .Ok(_) => return .Err(VbaRuntimeErr.type_mismatch()),
+            .Err(e) => return .Err(e),
+        }
+        let db: VbaDecimal = match vba_cdec(b) {
+            .Ok(.Decimal(x)) => {
+                let xv = x.view()
+                VbaDecimal { neg: xv.neg, scale: xv.scale, lo: xv.lo, hi: xv.hi }
+            },
+            .Ok(_) => return .Err(VbaRuntimeErr.type_mismatch()),
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Decimal(Box.new(VbaDecimal.div(da, db)?)))
     }
     let x = match vba_cdbl(a) {
         .Ok(n) => n,

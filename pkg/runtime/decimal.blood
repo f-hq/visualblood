@@ -453,6 +453,219 @@ pub fn VbaDecimal.sub(a: VbaDecimal, b: VbaDecimal) -> Result<VbaDecimal, VbaRun
     VbaDecimal.add(a, VbaDecimal { neg: !b.neg, scale: b.scale, lo: b.lo, hi: b.hi })
 }
 
+/// Divides a 6-limb 32-bit unsigned integer `w[0..6]` by 10 in place, returning remainder `0..9`.
+priv fn u192_div10(mut w: [u64; 6]) -> u32 {
+    let rem: u64 = 0
+    let idx: u64 = 6
+    while idx > 0 {
+        idx = idx - 1
+        let cur = (rem << 32) | w[idx]
+        w[idx] = cur / 10u64
+        rem = cur % 10u64
+    }
+    rem.to_u32()
+}
+
+/// Adds `1` to a 6-limb 32-bit unsigned integer in place.
+priv fn u192_inc(mut w: [u64; 6]) {
+    let carry: u64 = 1
+    for i in 0..6 {
+        let sum = w[i] + carry
+        w[i] = sum & 0xFFFFFFFFu64
+        carry = sum >> 32
+        if carry == 0 {
+            break
+        }
+    }
+}
+
+/// Exact 96-bit decimal multiplication (`VarType = 14`), rounding excess scale/bits half-to-even.
+pub fn VbaDecimal.mul(a: VbaDecimal, b: VbaDecimal) -> Result<VbaDecimal, VbaRuntimeErr> {
+    if a.is_zero() || b.is_zero() {
+        return .Ok(VbaDecimal.zero())
+    }
+    let neg = a.neg != b.neg
+    let al: [u64; 3] = [a.lo & 0xFFFFFFFFu64, a.lo >> 32, a.hi.to_u64()]
+    let bl: [u64; 3] = [b.lo & 0xFFFFFFFFu64, b.lo >> 32, b.hi.to_u64()]
+    let w: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    for i in 0..3 {
+        let carry: u64 = 0
+        for j in 0..3 {
+            let cur = w[i + j] + al[i] * bl[j] + carry
+            w[i + j] = cur & 0xFFFFFFFFu64
+            carry = cur >> 32
+        }
+        w[i + 3] = w[i + 3] + carry
+    }
+    let scale: i32 = a.scale.to_i32() + b.scale.to_i32()
+    let last_rem: u32 = 0u32
+    let sticky = false
+    while w[3] != 0u64 || w[4] != 0u64 || w[5] != 0u64 || scale > 28i32 {
+        if scale == 0i32 {
+            return .Err(VbaRuntimeErr.overflow())
+        }
+        if last_rem != 0u32 {
+            sticky = true
+        }
+        last_rem = u192_div10(mut w)
+        scale = scale - 1i32
+    }
+    if last_rem > 5u32 || (last_rem == 5u32 && (sticky || (w[0] & 1u64) == 1u64)) {
+        u192_inc(mut w)
+        if w[3] != 0u64 {
+            if scale == 0i32 {
+                return .Err(VbaRuntimeErr.overflow())
+            }
+            let _ = u192_div10(mut w)
+            scale = scale - 1i32
+        }
+    }
+    let lo = (w[0] & 0xFFFFFFFFu64) | ((w[1] & 0xFFFFFFFFu64) << 32)
+    let hi = w[2].to_u32()
+    .Ok(dec_strip_zeros(VbaDecimal { neg, scale: scale.to_u8(), lo, hi }))
+}
+
+/// 96-bit unsigned integer division returning `(q_lo, q_hi, r_lo, r_hi)`.
+priv fn u96_divmod(num_lo: u64, num_hi: u32, den_lo: u64, den_hi: u32) -> (u64, u32, u64, u32) {
+    let q_lo: u64 = 0u64
+    let q_hi: u32 = 0u32
+    let r_lo: u64 = 0u64
+    let r_hi: u32 = 0u32
+    let bit: i32 = 95i32
+    while bit >= 0i32 {
+        let in_bit: u64 = if bit >= 64i32 {
+            ((num_hi >> (bit - 64i32).to_u32()) & 1u32).to_u64()
+        } else {
+            (num_lo >> bit.to_u64()) & 1u64
+        }
+        let carry_r = (r_lo >> 63) & 1u64
+        r_hi = ((r_hi.to_u64() << 1) | carry_r).to_u32()
+        r_lo = (r_lo << 1) | in_bit
+        if u96_cmp(r_lo, r_hi, den_lo, den_hi) >= 0i32 {
+            let (nr_lo, nr_hi) = u96_sub(r_lo, r_hi, den_lo, den_hi)
+            r_lo = nr_lo
+            r_hi = nr_hi
+            if bit >= 64i32 {
+                q_hi = q_hi | (1u32 << (bit - 64i32).to_u32())
+            } else {
+                q_lo = q_lo | (1u64 << bit.to_u64())
+            }
+        }
+        bit = bit - 1i32
+    }
+    (q_lo, q_hi, r_lo, r_hi)
+}
+
+/// Computes `(digit, next_r_lo, next_r_hi)` where `r * 10 = digit * den + next_r` for `r < den`.
+priv fn u96_mul10_div_step(r_lo: u64, r_hi: u32, den_lo: u64, den_hi: u32) -> (u64, u64, u32) {
+    // 128-bit `r * 10` stored as 4 x 32-bit limbs `a[0..4]`.
+    let w0 = (r_lo & 0xFFFFFFFFu64) * 10u64
+    let w1 = (r_lo >> 32) * 10u64 + (w0 >> 32)
+    let w2 = r_hi.to_u64() * 10u64 + (w1 >> 32)
+    let w3 = w2 >> 32
+    let a: [u64; 4] = [w0 & 0xFFFFFFFFu64, w1 & 0xFFFFFFFFu64, w2 & 0xFFFFFFFFu64, w3]
+    let d: [u64; 4] = [den_lo & 0xFFFFFFFFu64, den_lo >> 32, den_hi.to_u64(), 0u64]
+    let digit: u64 = 0u64
+    loop {
+        let ge = true
+        let k: u64 = 4
+        while k > 0 {
+            k = k - 1
+            if a[k] != d[k] {
+                ge = a[k] > d[k]
+                break
+            }
+        }
+        if !ge {
+            break
+        }
+        let borrow: i64 = 0
+        for i in 0..4 {
+            let diff = a[i].to_i64() - d[i].to_i64() - borrow
+            if diff < 0 {
+                a[i] = (diff + 4_294_967_296).to_u64()
+                borrow = 1
+            } else {
+                a[i] = diff.to_u64()
+                borrow = 0
+            }
+        }
+        digit = digit + 1u64
+    }
+    let nr_lo = (a[0] & 0xFFFFFFFFu64) | ((a[1] & 0xFFFFFFFFu64) << 32)
+    let nr_hi = a[2].to_u32()
+    (digit, nr_lo, nr_hi)
+}
+
+/// Compares `2 * r` against `den` (for exact half-to-even rounding of `r / den`).
+priv fn u96_cmp_double_rem(r_lo: u64, r_hi: u32, den_lo: u64, den_hi: u32) -> i32 {
+    if (r_hi & 0x8000_0000u32) != 0u32 {
+        return 1i32
+    }
+    let c = (r_lo >> 63) & 1u64
+    let d_hi = ((r_hi.to_u64() << 1) | c).to_u32()
+    let d_lo = r_lo << 1
+    u96_cmp(d_lo, d_hi, den_lo, den_hi)
+}
+
+/// Exact 96-bit decimal division (`VarType = 14`), matching Excel VBA 7.1.
+pub fn VbaDecimal.div(a: VbaDecimal, b: VbaDecimal) -> Result<VbaDecimal, VbaRuntimeErr> {
+    if b.is_zero() {
+        return .Err(if a.is_zero() { VbaRuntimeErr.overflow() } else { VbaRuntimeErr.division_by_zero() })
+    }
+    if a.is_zero() {
+        return .Ok(VbaDecimal.zero())
+    }
+    let neg = a.neg != b.neg
+    let (q_lo, q_hi, r_lo, r_hi) = u96_divmod(a.lo, a.hi, b.lo, b.hi)
+    let scale: i32 = a.scale.to_i32() - b.scale.to_i32()
+    while scale < 0i32 {
+        let .Some((mq_lo, mq_hi)) = u96_mul10(q_lo, q_hi) else {
+            return .Err(VbaRuntimeErr.overflow())
+        }
+        let (digit, nr_lo, nr_hi) = u96_mul10_div_step(r_lo, r_hi, b.lo, b.hi)
+        let .Some((nq_lo, nq_hi)) = u96_add_digit(mq_lo, mq_hi, digit) else {
+            return .Err(VbaRuntimeErr.overflow())
+        }
+        q_lo = nq_lo
+        q_hi = nq_hi
+        r_lo = nr_lo
+        r_hi = nr_hi
+        scale = scale + 1i32
+    }
+    while (r_lo != 0u64 || r_hi != 0u32) && scale < 28i32 {
+        let .Some((mq_lo, mq_hi)) = u96_mul10(q_lo, q_hi) else {
+            break
+        }
+        let (digit, nr_lo, nr_hi) = u96_mul10_div_step(r_lo, r_hi, b.lo, b.hi)
+        let .Some((nq_lo, nq_hi)) = u96_add_digit(mq_lo, mq_hi, digit) else {
+            break
+        }
+        q_lo = nq_lo
+        q_hi = nq_hi
+        r_lo = nr_lo
+        r_hi = nr_hi
+        scale = scale + 1i32
+    }
+    if r_lo != 0u64 || r_hi != 0u32 {
+        let cmp = u96_cmp_double_rem(r_lo, r_hi, b.lo, b.hi)
+        if cmp > 0i32 || (cmp == 0i32 && (q_lo & 1u64) == 1u64) {
+            if u96_add_digit(q_lo, q_hi, 1u64) is .Some((nq_lo, nq_hi)) {
+                q_lo = nq_lo
+                q_hi = nq_hi
+            } else if scale > 0i32 {
+                let (dq_lo, dq_hi) = u96_round_div10(q_lo, q_hi)
+                q_lo = dq_lo
+                q_hi = dq_hi
+                scale = scale - 1i32
+            } else {
+                return .Err(VbaRuntimeErr.overflow())
+            }
+        }
+    }
+    .Ok(dec_strip_zeros(VbaDecimal { neg, scale: scale.to_u8(), lo: q_lo, hi: q_hi }))
+}
+
 pub fn VbaDecimal.neg_val(d: VbaDecimal) -> VbaDecimal {
     if d.is_zero() {
         VbaDecimal.zero()
