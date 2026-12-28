@@ -353,3 +353,100 @@ Public Function RangeFormulaArrayAndHasArray() As String
     Note2 "off=" & CStr(ActiveSheet.Range("B1").HasArray) & "|" & CStr(IsEmpty(ActiveSheet.Range("B1").Value))
     RangeFormulaArrayAndHasArray = Finish2()
 End Function
+
+Public Function RangeFillUpAndFillLeftFormulaShift() As String
+    ActiveSheet.Range("A1").Value = 1: ActiveSheet.Range("A2").Value = 2: ActiveSheet.Range("A3").Value = 3
+    ActiveSheet.Range("B3").Formula = "=A3*10"
+    ActiveSheet.Range("B1:B3").FillUp
+    ActiveSheet.Range("E1").Value = 7
+    ActiveSheet.Range("C1:E1").FillLeft
+    Note2 "up=" & ActiveSheet.Range("B1").Formula & "=" & CStr(ActiveSheet.Range("B1").Value) & "," & CStr(ActiveSheet.Range("B2").Value)
+    Note2 "left=" & CStr(ActiveSheet.Range("C1").Value) & "," & CStr(ActiveSheet.Range("D1").Value)
+    RangeFillUpAndFillLeftFormulaShift = Finish2()
+End Function
+
+Public Function RangeInteriorPatternAndPatternColor() As String
+    Dim r As Range: Set r = ActiveSheet.Range("A1")
+    Note2 "def=" & CStr(r.Interior.Pattern)
+    r.Interior.Color = 65535
+    Note2 "col=" & CStr(r.Interior.Pattern) & "," & CStr(r.Interior.ColorIndex)
+    r.Interior.Pattern = 12
+    r.Interior.PatternColor = 255
+    Note2 "pat=" & CStr(r.Interior.Pattern) & "," & CStr(r.Interior.PatternColor)
+    r.Interior.Pattern = -4142
+    Note2 "clr=" & CStr(r.Interior.Pattern) & "," & CStr(r.Interior.ColorIndex)
+    RangeInteriorPatternAndPatternColor = Finish2()
+End Function
+
+Public Function RangeFontSubscriptAndSuperscriptExclusive() As String
+    Dim r As Range: Set r = ActiveSheet.Range("A1")
+    r.Font.Superscript = True
+    Note2 "sup=" & CStr(r.Font.Superscript) & "," & CStr(r.Font.Subscript)
+    r.Font.Subscript = True
+    Note2 "sub=" & CStr(r.Font.Superscript) & "," & CStr(r.Font.Subscript)
+    r.ClearFormats
+    Note2 "clr=" & CStr(r.Font.Superscript) & "," & CStr(r.Font.Subscript)
+    RangeFontSubscriptAndSuperscriptExclusive = Finish2()
+End Function
+
+Public Function WorksheetTabColorAndColorIndex() As String
+    Dim ws As Worksheet: Set ws = ActiveSheet
+    Note2 "def=" & CStr(ws.Tab.ColorIndex) & "," & CStr(ws.Tab.Color)
+    ws.Tab.Color = 255
+    Note2 "red=" & CStr(ws.Tab.Color) & "," & CStr(ws.Tab.ColorIndex)
+    ws.Tab.ColorIndex = -4142
+    Note2 "clr=" & CStr(ws.Tab.ColorIndex) & "," & CStr(ws.Tab.Color)
+    WorksheetTabColorAndColorIndex = Finish2()
+End Function
+
+Public Function WorksheetTypeEnableCalculationAndPageBreaks() As String
+    Dim ws As Worksheet: Set ws = ActiveSheet
+    Note2 "def=" & CStr(ws.Type) & "," & CStr(ws.EnableCalculation) & "," & CStr(ws.DisplayPageBreaks)
+    ws.EnableCalculation = False
+    ws.DisplayPageBreaks = True
+    Note2 "set=" & CStr(ws.EnableCalculation) & "," & CStr(ws.DisplayPageBreaks)
+    WorksheetTypeEnableCalculationAndPageBreaks = Finish2()
+End Function
+
+Public Function WorkbookSavedReadOnlyAndHasPassword() As String
+    Dim wb As Workbook: Set wb = ActiveWorkbook
+    wb.Saved = True
+    Note2 "s1=" & CStr(wb.Saved) & "," & CStr(wb.ReadOnly) & "," & CStr(wb.HasPassword)
+    wb.Saved = False
+    Note2 "s2=" & CStr(wb.Saved)
+    WorkbookSavedReadOnlyAndHasPassword = Finish2()
+End Function
+
+Public Function WorksheetFunctionRomanAndArabic() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "r=" & wf.Roman(2024) & "," & wf.Roman(1999) & "," & wf.Roman(42)
+    Note2 "a=" & CStr(wf.Arabic("MCMXCIX")) & "," & CStr(wf.Arabic("  mmxxiv ")) & "," & CStr(wf.Arabic("-XLII"))
+    WorksheetFunctionRomanAndArabic = Finish2()
+End Function
+
+Public Function WorksheetFunctionBaseAndDecimal() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "b=" & wf.Base(255, 16) & "," & wf.Base(15, 2, 8) & "," & wf.Base(35, 36)
+    Note2 "d=" & CStr(wf.Decimal("FF", 16)) & "," & CStr(wf.Decimal("10110", 2)) & "," & CStr(wf.Decimal("z", 36))
+    WorksheetFunctionBaseAndDecimal = Finish2()
+End Function
+
+Public Function WorksheetFunctionBitwiseOpsAndShifts() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "b=" & CStr(wf.BitAnd(13, 25)) & "," & CStr(wf.BitOr(23, 10)) & "," & CStr(wf.BitXor(5, 3))
+    Note2 "s=" & CStr(wf.BitLShift(4, 2)) & "," & CStr(wf.BitRShift(13, 2)) & "," & CStr(wf.BitLShift(16, -2))
+    WorksheetFunctionBitwiseOpsAndShifts = Finish2()
+End Function
+
+Public Function WorksheetFunctionCovarianceForecastAndFisher() As String
+    ActiveSheet.Range("A1").Value = 1: ActiveSheet.Range("B1").Value = 3
+    ActiveSheet.Range("A2").Value = 2: ActiveSheet.Range("B2").Value = 5
+    ActiveSheet.Range("A3").Value = 3: ActiveSheet.Range("B3").Value = 7
+    ActiveSheet.Range("A4").Value = 4: ActiveSheet.Range("B4").Value = 9
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim rx As Range: Set rx = ActiveSheet.Range("A1:A4")
+    Dim ry As Range: Set ry = ActiveSheet.Range("B1:B4")
+    Note2 "c=" & CStr(wf.Covariance_P(rx, ry)) & "," & CStr(wf.Round(wf.Covariance_S(rx, ry), 6)) & "," & CStr(wf.Forecast(10, ry, rx))
+    Note2 "f=" & CStr(wf.Round(wf.Fisher(0.5), 6)) & "," & CStr(wf.Round(wf.FisherInv(wf.Fisher(0.5)), 6))
+    WorksheetFunctionCovarianceForecastAndFisher = Finish2()
+End Function

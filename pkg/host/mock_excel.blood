@@ -30,8 +30,12 @@ pub struct ExcelCell {
     pub font_name: str = "Calibri",
     pub font_underline: i32 = -4142i32,
     pub font_strikethrough: bool = false,
+    pub font_subscript: bool = false,
+    pub font_superscript: bool = false,
     pub interior_color: i32 = 16_777_215i32,
     pub interior_color_index: i32 = -4142i32,
+    pub interior_pattern: i32 = -4142i32,
+    pub interior_pattern_color: i32 = 0i32,
     pub number_format: str = "General",
     pub wrap_text: bool = false,
     pub shrink_to_fit: bool = false,
@@ -90,6 +94,10 @@ pub struct ExcelSheet {
     pub autofilter_hidden: Map<i32, bool> = Map.new(),
     pub protected: bool = false,
     pub protect_password: str = "",
+    pub enable_calculation: bool = true,
+    pub display_page_breaks: bool = false,
+    pub tab_color: i32 = 0i32,
+    pub tab_color_index: i32 = -4142i32,
     pub hyperlinks: Vec<ExcelHyperlink> = [],
     pub list_objects: Vec<ExcelListObject> = [],
 }
@@ -120,6 +128,7 @@ priv enum ExcelObjKind {
     Font { sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32 },
     Interior { sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32 },
     Borders { sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32, edge: i32 },
+    Tab { sheet_idx: u64 },
     Comment { sheet_idx: u64, r: i32, c: i32 },
     Hyperlinks { sheet_idx: u64 },
     Hyperlink { sheet_idx: u64, link_id: u32 },
@@ -150,6 +159,7 @@ pub struct MockExcelHost {
     pub display_alerts: bool = true,
     pub enable_events: bool = true,
     pub calculation: i32 = -4105i32,
+    pub workbook_saved: bool = false,
     pub names: Vec<ExcelDefinedName> = [],
     next_name_id: u32 = 1u32,
     next_hyperlink_id: u32 = 1u32,
@@ -1741,6 +1751,10 @@ priv fn ExcelSheet.clone_sheet(s: ExcelSheet, new_name: str) -> ExcelSheet {
         autofilter_hidden: s.autofilter_hidden.clone(),
         protected: s.protected,
         protect_password: s.protect_password.clone(),
+        enable_calculation: s.enable_calculation,
+        display_page_breaks: s.display_page_breaks,
+        tab_color: s.tab_color,
+        tab_color_index: s.tab_color_index,
         hyperlinks: s.hyperlinks.clone(),
         list_objects: s.list_objects.clone(),
     }
@@ -1853,6 +1867,56 @@ priv fn MockExcelHost.fill_axis(mut h: MockExcelHost, sheet_idx: u64, r1: i32, c
             let cell = src_col[ri].clone()
             if !cell.formula.is_empty() {
                 let shifted = shift_formula_refs(cell.formula, 0i32, c - c1)
+                let next = ExcelCell { formula: shifted.clone(), ..cell }
+                h.sheets[sheet_idx].cells.insert(cell_key(r, c), move next)
+                h.set_cell_formula(sheet_idx, r, c, shifted)
+            } else if !(cell.value is .Empty) || cell.bold || cell.italic || cell.number_format != "General" {
+                h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+            } else {
+                let _ = h.sheets[sheet_idx].cells.remove(cell_key(r, c))
+            }
+        }
+    }
+    .Ok(.Empty)
+}
+
+priv fn MockExcelHost.fill_axis_rev(mut h: MockExcelHost, sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32, up: bool) -> Result<engine.HostValue, engine.HostError> {
+    let _ = check_dense_range(r1, c1, r2, c2)?
+    if up {
+        if r2 <= r1 { return .Ok(.Empty) }
+        let src_row: Vec<ExcelCell> = []
+        for c in c1..c2 + 1i32 {
+            src_row.push(h.get_cell_or_default(sheet_idx, r2, c))
+        }
+        for r in r1..r2 {
+            for ci in 0..src_row.len() {
+                let c = c1 + ci.to_i32()
+                let cell = src_row[ci].clone()
+                if !cell.formula.is_empty() {
+                    let shifted = shift_formula_refs(cell.formula, r - r2, 0i32)
+                    let next = ExcelCell { formula: shifted.clone(), ..cell }
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move next)
+                    h.set_cell_formula(sheet_idx, r, c, shifted)
+                } else if !(cell.value is .Empty) || cell.bold || cell.italic || cell.number_format != "General" {
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                } else {
+                    let _ = h.sheets[sheet_idx].cells.remove(cell_key(r, c))
+                }
+            }
+        }
+        return .Ok(.Empty)
+    }
+    if c2 <= c1 { return .Ok(.Empty) }
+    let src_col: Vec<ExcelCell> = []
+    for r in r1..r2 + 1i32 {
+        src_col.push(h.get_cell_or_default(sheet_idx, r, c2))
+    }
+    for c in c1..c2 {
+        for ri in 0..src_col.len() {
+            let r = r1 + ri.to_i32()
+            let cell = src_col[ri].clone()
+            if !cell.formula.is_empty() {
+                let shifted = shift_formula_refs(cell.formula, 0i32, c - c2)
                 let next = ExcelCell { formula: shifted.clone(), ..cell }
                 h.sheets[sheet_idx].cells.insert(cell_key(r, c), move next)
                 h.set_cell_formula(sheet_idx, r, c, shifted)
@@ -2147,6 +2211,7 @@ priv fn MockExcelHost.insert_sheet_at(mut h: MockExcelHost, at: u64, move sheet:
             .Font { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .Font { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
             .Interior { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .Interior { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
             .Borders { sheet_idx, r1, c1, r2, c2, edge } if sheet_idx >= at => s.kind = .Borders { sheet_idx: sheet_idx + 1, r1, c1, r2, c2, edge },
+            .Tab { sheet_idx } if sheet_idx >= at => s.kind = .Tab { sheet_idx: sheet_idx + 1 },
             .Comment { sheet_idx, r, c } if sheet_idx >= at => s.kind = .Comment { sheet_idx: sheet_idx + 1, r, c },
             .Hyperlinks { sheet_idx } if sheet_idx >= at => s.kind = .Hyperlinks { sheet_idx: sheet_idx + 1 },
             .Hyperlink { sheet_idx, link_id } if sheet_idx >= at => s.kind = .Hyperlink { sheet_idx: sheet_idx + 1, link_id },
@@ -2220,6 +2285,7 @@ priv fn MockExcelHost.move_sheet_at(mut h: MockExcelHost, src_idx: u64, before_a
             .Font { sheet_idx, r1, c1, r2, c2 } => s.kind = .Font { sheet_idx: old_to_new[sheet_idx], r1, c1, r2, c2 },
             .Interior { sheet_idx, r1, c1, r2, c2 } => s.kind = .Interior { sheet_idx: old_to_new[sheet_idx], r1, c1, r2, c2 },
             .Borders { sheet_idx, r1, c1, r2, c2, edge } => s.kind = .Borders { sheet_idx: old_to_new[sheet_idx], r1, c1, r2, c2, edge },
+            .Tab { sheet_idx } => s.kind = .Tab { sheet_idx: old_to_new[sheet_idx] },
             .Comment { sheet_idx, r, c } => s.kind = .Comment { sheet_idx: old_to_new[sheet_idx], r, c },
             .Hyperlinks { sheet_idx } => s.kind = .Hyperlinks { sheet_idx: old_to_new[sheet_idx] },
             .Hyperlink { sheet_idx, link_id } => s.kind = .Hyperlink { sheet_idx: old_to_new[sheet_idx], link_id },
@@ -2893,6 +2959,26 @@ priv fn MockExcelHost.invoke_worksheet(mut h: MockExcelHost, sheet_idx: u64, mem
         }
         return .Ok(.Nothing)
     }
+    if ascii_eq_ci(member, "Tab") {
+        return .Ok(.Obj(h.alloc(.Tab { sheet_idx })))
+    }
+    if ascii_eq_ci(member, "Type") {
+        return .Ok(.Long(-4167i32))
+    }
+    if ascii_eq_ci(member, "EnableCalculation") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            h.sheets[sheet_idx].enable_calculation = arg_bool(args[0])?
+            return .Ok(.Empty)
+        }
+        return .Ok(.Bool(h.sheets[sheet_idx].enable_calculation))
+    }
+    if ascii_eq_ci(member, "DisplayPageBreaks") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            h.sheets[sheet_idx].display_page_breaks = arg_bool(args[0])?
+            return .Ok(.Empty)
+        }
+        return .Ok(.Bool(h.sheets[sheet_idx].display_page_breaks))
+    }
     if ascii_eq_ci(member, "Name") {
         if call_kind == .PropertyLet && args.len == 1 {
             if args[0] is .Str(new_name) {
@@ -3110,6 +3196,8 @@ priv fn MockExcelHost.invoke_worksheet(mut h: MockExcelHost, sheet_idx: u64, mem
                 .Interior { sheet_idx: si, r1, c1, r2, c2 } if si > sheet_idx => s.kind = .Interior { sheet_idx: si - 1, r1, c1, r2, c2 },
                 .Borders { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
                 .Borders { sheet_idx: si, r1, c1, r2, c2, edge } if si > sheet_idx => s.kind = .Borders { sheet_idx: si - 1, r1, c1, r2, c2, edge },
+                .Tab { sheet_idx: si } if si == sheet_idx => s.live = false,
+                .Tab { sheet_idx: si } if si > sheet_idx => s.kind = .Tab { sheet_idx: si - 1 },
                 .Comment { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
                 .Comment { sheet_idx: si, r, c } if si > sheet_idx => s.kind = .Comment { sheet_idx: si - 1, r, c },
                 .Hyperlinks { sheet_idx: si } if si == sheet_idx => s.live = false,
@@ -5504,6 +5592,238 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         }
         return .Ok(.Double(acc))
     }
+    if ascii_eq_ci(member, "Roman") && (args.len == 1 || args.len == 2) {
+        let .Some(rn) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Roman property of the WorksheetFunction class"))
+        }
+        let n = std.f64.trunc(rn).to_i32()
+        if n < 0i32 || n > 3999i32 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Roman property of the WorksheetFunction class"))
+        }
+        let vals: [i32; 13] = [1000i32, 900i32, 500i32, 400i32, 100i32, 90i32, 50i32, 40i32, 10i32, 9i32, 5i32, 4i32, 1i32]
+        let syms: [str; 13] = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
+        let rem = n
+        let out = ""
+        for i in 0..13 {
+            while rem >= vals[i] {
+                out.push(syms[i])
+                rem = rem - vals[i]
+            }
+        }
+        return .Ok(.Str(move out))
+    }
+    if ascii_eq_ci(member, "Arabic") && args.len == 1 {
+        let raw = cell_text_for_find(h.unwrap_scalar_arg(args[0])).trim().clone()
+        if raw.is_empty() { return .Ok(.Double(0.0)) }
+        let neg = false
+        let start: u64 = 0
+        if raw.byte(0) == 0x2Du8 {
+            neg = true
+            start = 1
+        }
+        let total: i32 = 0i32
+        let prev: i32 = 0i32
+        let i = raw.len()
+        while i > start {
+            i = i - 1
+            let b = raw.byte(i)
+            let up = if b >= 0x61u8 && b <= 0x7Au8 { b - 0x20u8 } else { b }
+            let v = match up {
+                0x49u8 => 1i32,
+                0x56u8 => 5i32,
+                0x58u8 => 10i32,
+                0x4Cu8 => 50i32,
+                0x43u8 => 100i32,
+                0x44u8 => 500i32,
+                0x4Du8 => 1000i32,
+                _ => return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Arabic property of the WorksheetFunction class")),
+            }
+            if v < prev { total = total - v } else { total = total + v }
+            prev = v
+        }
+        let res = if neg { 0i32 - total } else { total }
+        return .Ok(.Double(res.to_f64()))
+    }
+    if ascii_eq_ci(member, "Base") && (args.len == 2 || args.len == 3) {
+        let .Some(rn) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Base property of the WorksheetFunction class"))
+        }
+        let .Some(rr) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Base property of the WorksheetFunction class"))
+        }
+        let n = std.f64.trunc(rn).to_i64()
+        let radix = std.f64.trunc(rr).to_i64()
+        let min_len: u64 = if args.len == 3 && !(args[2] is .Missing) {
+            let .Some(ml) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Base property of the WorksheetFunction class"))
+            }
+            let mli = std.f64.trunc(ml).to_i64()
+            if mli < 0 || mli > 255 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Base property of the WorksheetFunction class")) }
+            mli.to_u64()
+        } else { 0 }
+        if n < 0 || radix < 2 || radix > 36 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Base property of the WorksheetFunction class"))
+        }
+        let alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        let rev: Vec<u8> = []
+        if n == 0 {
+            rev.push(0x30u8)
+        } else {
+            let cur = n
+            while cur > 0 {
+                let d = (cur % radix).to_u64()
+                rev.push(alphabet.byte(d))
+                cur = cur / radix
+            }
+        }
+        let out = ""
+        if min_len > rev.len() {
+            for _ in 0..(min_len - rev.len()) { out.push("0") }
+        }
+        let ri = rev.len()
+        while ri > 0 {
+            ri = ri - 1
+            let ch = rev[ri]
+            if ch < 0x80u8 {
+                out.push_byte(ch)
+            }
+        }
+        return .Ok(.Str(move out))
+    }
+    if ascii_eq_ci(member, "Decimal") && args.len == 2 {
+        let raw = cell_text_for_find(h.unwrap_scalar_arg(args[0])).trim().clone()
+        let .Some(rr) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Decimal property of the WorksheetFunction class"))
+        }
+        let radix = std.f64.trunc(rr).to_i64()
+        if raw.is_empty() || radix < 2 || radix > 36 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Decimal property of the WorksheetFunction class"))
+        }
+        let acc = 0.0
+        for i in 0..raw.len() {
+            let b = raw.byte(i)
+            let d: i64 = if b >= 0x30u8 && b <= 0x39u8 {
+                (b - 0x30u8).to_i64()
+            } else if b >= 0x41u8 && b <= 0x5Au8 {
+                (b - 0x41u8 + 10u8).to_i64()
+            } else if b >= 0x61u8 && b <= 0x7Au8 {
+                (b - 0x61u8 + 10u8).to_i64()
+            } else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Decimal property of the WorksheetFunction class"))
+            }
+            if d >= radix {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Decimal property of the WorksheetFunction class"))
+            }
+            acc = acc * radix.to_f64() + d.to_f64()
+        }
+        return .Ok(.Double(acc))
+    }
+    if (ascii_eq_ci(member, "BitAnd") || ascii_eq_ci(member, "BitOr") || ascii_eq_ci(member, "BitXor")) && args.len == 2 {
+        let .Some(ra) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Bit* property of the WorksheetFunction class"))
+        }
+        let .Some(rb) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Bit* property of the WorksheetFunction class"))
+        }
+        if ra < 0.0 || rb < 0.0 || ra != std.f64.trunc(ra) || rb != std.f64.trunc(rb) || ra > 281_474_976_710_655.0 || rb > 281_474_976_710_655.0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Bit* property of the WorksheetFunction class"))
+        }
+        let a = ra.to_u64()
+        let b = rb.to_u64()
+        let res = if ascii_eq_ci(member, "BitAnd") { a & b } else if ascii_eq_ci(member, "BitOr") { a | b } else { a ^ b }
+        return .Ok(.Double(res.to_f64()))
+    }
+    if (ascii_eq_ci(member, "BitLShift") || ascii_eq_ci(member, "BitRShift")) && args.len == 2 {
+        let .Some(ra) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the BitShift property of the WorksheetFunction class"))
+        }
+        let .Some(rs) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the BitShift property of the WorksheetFunction class"))
+        }
+        let sh = std.f64.trunc(rs).to_i32()
+        if ra < 0.0 || ra != std.f64.trunc(ra) || ra > 281_474_976_710_655.0 || sh < -53i32 || sh > 53i32 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the BitShift property of the WorksheetFunction class"))
+        }
+        let eff = if ascii_eq_ci(member, "BitLShift") { sh } else { 0i32 - sh }
+        let res = if eff >= 0i32 {
+            let v = ra * std.f64.pow(2.0, eff.to_f64())
+            if v > 281_474_976_710_655.0 {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the BitShift property of the WorksheetFunction class"))
+            }
+            v
+        } else {
+            std.f64.floor(ra / std.f64.pow(2.0, (0i32 - eff).to_f64()))
+        }
+        return .Ok(.Double(res))
+    }
+    if (ascii_eq_ci(member, "Covar") || ascii_eq_ci(member, "Covariance_P") || ascii_eq_ci(member, "Covariance_S")) && args.len == 2 {
+        let xs: Vec<f64> = []
+        let ys: Vec<f64> = []
+        let ne1: u64 = 0; let bs1 = false
+        let ne2: u64 = 0; let bs2 = false
+        h.collect_wsf_value(args[0], false, mut xs, mut ne1, mut bs1)?
+        h.collect_wsf_value(args[1], false, mut ys, mut ne2, mut bs2)?
+        let is_sample = ascii_eq_ci(member, "Covariance_S")
+        if xs.len() != ys.len() || xs.is_empty() || (is_sample && xs.len() < 2) {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Covariance property of the WorksheetFunction class"))
+        }
+        let sx = 0.0; let sy = 0.0
+        for i in 0..xs.len() { sx = sx + xs[i]; sy = sy + ys[i] }
+        let mx = sx / xs.len().to_f64()
+        let my = sy / ys.len().to_f64()
+        let sxy = 0.0
+        for i in 0..xs.len() { sxy = sxy + (xs[i] - mx) * (ys[i] - my) }
+        let denom = if is_sample { (xs.len() - 1).to_f64() } else { xs.len().to_f64() }
+        return .Ok(.Double(sxy / denom))
+    }
+    if (ascii_eq_ci(member, "Forecast") || ascii_eq_ci(member, "Forecast_Linear")) && args.len == 3 {
+        let .Some(xq) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Forecast property of the WorksheetFunction class"))
+        }
+        let ys: Vec<f64> = []
+        let xs: Vec<f64> = []
+        let ne1: u64 = 0; let bs1 = false
+        let ne2: u64 = 0; let bs2 = false
+        h.collect_wsf_value(args[1], false, mut ys, mut ne1, mut bs1)?
+        h.collect_wsf_value(args[2], false, mut xs, mut ne2, mut bs2)?
+        if xs.len() != ys.len() || xs.is_empty() {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Forecast property of the WorksheetFunction class"))
+        }
+        let sx = 0.0; let sy = 0.0
+        for i in 0..xs.len() { sx = sx + xs[i]; sy = sy + ys[i] }
+        let mx = sx / xs.len().to_f64()
+        let my = sy / ys.len().to_f64()
+        let sxx = 0.0; let sxy = 0.0
+        for i in 0..xs.len() {
+            let dx = xs[i] - mx
+            sxx = sxx + dx * dx
+            sxy = sxy + dx * (ys[i] - my)
+        }
+        if sxx == 0.0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Forecast property of the WorksheetFunction class"))
+        }
+        let slope = sxy / sxx
+        let intercept = my - slope * mx
+        return .Ok(.Double(intercept + slope * xq))
+    }
+    if ascii_eq_ci(member, "Fisher") && args.len == 1 {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Fisher property of the WorksheetFunction class"))
+        }
+        if x <= -1.0 || x >= 1.0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Fisher property of the WorksheetFunction class"))
+        }
+        return .Ok(.Double(0.5 * std.f64.ln((1.0 + x) / (1.0 - x))))
+    }
+    if ascii_eq_ci(member, "FisherInv") && args.len == 1 {
+        let .Some(y) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the FisherInv property of the WorksheetFunction class"))
+        }
+        if y > 20.0 { return .Ok(.Double(1.0)) }
+        if y < -20.0 { return .Ok(.Double(-1.0)) }
+        let e2 = std.f64.exp(2.0 * y)
+        return .Ok(.Double((e2 - 1.0) / (e2 + 1.0)))
+    }
     let nums: Vec<f64> = []
     let non_empty: u64 = 0
     let bad_scalar_str = false
@@ -5908,8 +6228,12 @@ priv fn MockExcelHost.invoke_range(
                 cell.font_name = "Calibri"
                 cell.font_underline = -4142i32
                 cell.font_strikethrough = false
+                cell.font_subscript = false
+                cell.font_superscript = false
                 cell.interior_color = 16_777_215i32
                 cell.interior_color_index = -4142i32
+                cell.interior_pattern = -4142i32
+                cell.interior_pattern_color = 0i32
                 cell.number_format = "General"
                 cell.wrap_text = false
                 cell.shrink_to_fit = false
@@ -6023,6 +6347,12 @@ priv fn MockExcelHost.invoke_range(
     }
     if ascii_eq_ci(member, "FillRight") {
         return h.fill_axis(sheet_idx, r1, c1, r2, c2, false)
+    }
+    if ascii_eq_ci(member, "FillUp") {
+        return h.fill_axis_rev(sheet_idx, r1, c1, r2, c2, true)
+    }
+    if ascii_eq_ci(member, "FillLeft") {
+        return h.fill_axis_rev(sheet_idx, r1, c1, r2, c2, false)
     }
     if ascii_eq_ci(member, "AutoFill") && args.len >= 1 {
         return h.auto_fill_range(sheet_idx, r1, c1, r2, c2, args[0])
@@ -6913,7 +7243,15 @@ impl engine.Host for MockExcelHost {
                     || ascii_eq_ci(member, "Sinh") || ascii_eq_ci(member, "Cosh")
                     || ascii_eq_ci(member, "Tanh") || ascii_eq_ci(member, "TrimMean")
                     || ascii_eq_ci(member, "SumX2MY2") || ascii_eq_ci(member, "SumX2PY2")
-                    || ascii_eq_ci(member, "SumXMY2")
+                    || ascii_eq_ci(member, "SumXMY2") || ascii_eq_ci(member, "Roman")
+                    || ascii_eq_ci(member, "Arabic") || ascii_eq_ci(member, "Base")
+                    || ascii_eq_ci(member, "Decimal") || ascii_eq_ci(member, "BitAnd")
+                    || ascii_eq_ci(member, "BitOr") || ascii_eq_ci(member, "BitXor")
+                    || ascii_eq_ci(member, "BitLShift") || ascii_eq_ci(member, "BitRShift")
+                    || ascii_eq_ci(member, "Covar") || ascii_eq_ci(member, "Covariance_P")
+                    || ascii_eq_ci(member, "Covariance_S") || ascii_eq_ci(member, "Forecast")
+                    || ascii_eq_ci(member, "Forecast_Linear") || ascii_eq_ci(member, "Fisher")
+                    || ascii_eq_ci(member, "FisherInv")
                 {
                     let res = h.invoke_worksheet_function(member, args)
                     if res is .Err(.VbaError { number, .. }) && number == XL_ERR_APP {
@@ -7016,6 +7354,16 @@ impl engine.Host for MockExcelHost {
                 }
                 if ascii_eq_ci(member, "ActiveSheet") {
                     return .Ok(.Obj(h.alloc(.Worksheet { sheet_idx: h.active_sheet })))
+                }
+                if ascii_eq_ci(member, "Saved") {
+                    if call_kind == .PropertyLet && args.len == 1 {
+                        h.workbook_saved = arg_bool(args[0])?
+                        return .Ok(.Empty)
+                    }
+                    return .Ok(.Bool(h.workbook_saved))
+                }
+                if ascii_eq_ci(member, "ReadOnly") || ascii_eq_ci(member, "HasPassword") {
+                    return .Ok(.Bool(false))
                 }
                 .Err(.UnknownMember { name: member.clone() })
             },
@@ -7239,6 +7587,40 @@ impl engine.Host for MockExcelHost {
                     let cell = h.get_cell_or_default(sheet_idx, r1, c1)
                     return .Ok(.Bool(cell.font_strikethrough))
                 }
+                if ascii_eq_ci(member, "Subscript") {
+                    if call_kind == .PropertyLet && args.len == 1 {
+                        let sub = arg_bool(args[0])?
+                        let _ = check_dense_range(r1, c1, r2, c2)?
+                        for r in r1..r2 + 1i32 {
+                            for c in c1..c2 + 1i32 {
+                                let cell = h.get_cell_or_default(sheet_idx, r, c)
+                                cell.font_subscript = sub
+                                if sub { cell.font_superscript = false }
+                                h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                            }
+                        }
+                        return .Ok(.Empty)
+                    }
+                    let cell = h.get_cell_or_default(sheet_idx, r1, c1)
+                    return .Ok(.Bool(cell.font_subscript))
+                }
+                if ascii_eq_ci(member, "Superscript") {
+                    if call_kind == .PropertyLet && args.len == 1 {
+                        let sup = arg_bool(args[0])?
+                        let _ = check_dense_range(r1, c1, r2, c2)?
+                        for r in r1..r2 + 1i32 {
+                            for c in c1..c2 + 1i32 {
+                                let cell = h.get_cell_or_default(sheet_idx, r, c)
+                                cell.font_superscript = sup
+                                if sup { cell.font_subscript = false }
+                                h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                            }
+                        }
+                        return .Ok(.Empty)
+                    }
+                    let cell = h.get_cell_or_default(sheet_idx, r1, c1)
+                    return .Ok(.Bool(cell.font_superscript))
+                }
                 .Err(.UnknownMember { name: member.clone() })
             },
             .Interior { sheet_idx, r1, c1, r2, c2 } => {
@@ -7252,6 +7634,7 @@ impl engine.Host for MockExcelHost {
                                 let cell = h.get_cell_or_default(sheet_idx, r, c)
                                 cell.interior_color = col
                                 cell.interior_color_index = ci
+                                cell.interior_pattern = 1i32
                                 h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
                             }
                         }
@@ -7271,12 +7654,14 @@ impl engine.Host for MockExcelHost {
                             return .Err(xl_vba_err(XL_ERR_SUBSCRIPT, "Subscript out of range"))
                         }
                         let stored_ci = if ci == -4105i32 { -4142i32 } else { ci }
+                        let pat = if stored_ci == -4142i32 { -4142i32 } else { 1i32 }
                         let _ = check_dense_range(r1, c1, r2, c2)?
                         for r in r1..r2 + 1i32 {
                             for c in c1..c2 + 1i32 {
                                 let cell = h.get_cell_or_default(sheet_idx, r, c)
                                 cell.interior_color_index = stored_ci
                                 cell.interior_color = rgb
+                                cell.interior_pattern = pat
                                 h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
                             }
                         }
@@ -7284,6 +7669,42 @@ impl engine.Host for MockExcelHost {
                     }
                     let cell = h.get_cell_or_default(sheet_idx, r1, c1)
                     return .Ok(.Long(cell.interior_color_index))
+                }
+                if ascii_eq_ci(member, "Pattern") {
+                    if call_kind == .PropertyLet && args.len == 1 {
+                        let pat = arg_i32(args[0])?
+                        let _ = check_dense_range(r1, c1, r2, c2)?
+                        for r in r1..r2 + 1i32 {
+                            for c in c1..c2 + 1i32 {
+                                let cell = h.get_cell_or_default(sheet_idx, r, c)
+                                cell.interior_pattern = pat
+                                if pat == -4142i32 {
+                                    cell.interior_color = 16_777_215i32
+                                    cell.interior_color_index = -4142i32
+                                }
+                                h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                            }
+                        }
+                        return .Ok(.Empty)
+                    }
+                    let cell = h.get_cell_or_default(sheet_idx, r1, c1)
+                    return .Ok(.Long(cell.interior_pattern))
+                }
+                if ascii_eq_ci(member, "PatternColor") {
+                    if call_kind == .PropertyLet && args.len == 1 {
+                        let pc = arg_i32(args[0])?
+                        let _ = check_dense_range(r1, c1, r2, c2)?
+                        for r in r1..r2 + 1i32 {
+                            for c in c1..c2 + 1i32 {
+                                let cell = h.get_cell_or_default(sheet_idx, r, c)
+                                cell.interior_pattern_color = pc
+                                h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                            }
+                        }
+                        return .Ok(.Empty)
+                    }
+                    let cell = h.get_cell_or_default(sheet_idx, r1, c1)
+                    return .Ok(.Long(cell.interior_pattern_color))
                 }
                 .Err(.UnknownMember { name: member.clone() })
             },
@@ -7364,6 +7785,37 @@ impl engine.Host for MockExcelHost {
                     }
                     let cell = h.get_cell_or_default(sheet_idx, r1, c1)
                     return .Ok(.Long(cell.border_color))
+                }
+                .Err(.UnknownMember { name: member.clone() })
+            },
+            .Tab { sheet_idx } => {
+                if ascii_eq_ci(member, "Color") {
+                    if call_kind == .PropertyLet && args.len == 1 {
+                        let col = arg_i32(args[0])?
+                        h.sheets[sheet_idx].tab_color = col
+                        h.sheets[sheet_idx].tab_color_index = xl_rgb_to_color_index(col, 1i32)
+                        return .Ok(.Empty)
+                    }
+                    if h.sheets[sheet_idx].tab_color_index == -4142i32 {
+                        return .Ok(.Bool(false))
+                    }
+                    return .Ok(.Long(h.sheets[sheet_idx].tab_color))
+                }
+                if ascii_eq_ci(member, "ColorIndex") {
+                    if call_kind == .PropertyLet && args.len == 1 {
+                        let ci = arg_i32(args[0])?
+                        if ci == -4142i32 || ci == -4105i32 {
+                            h.sheets[sheet_idx].tab_color_index = -4142i32
+                            h.sheets[sheet_idx].tab_color = 0i32
+                        } else if xl_palette_rgb(ci) is .Some(rgb) {
+                            h.sheets[sheet_idx].tab_color_index = ci
+                            h.sheets[sheet_idx].tab_color = rgb
+                        } else {
+                            return .Err(xl_vba_err(XL_ERR_SUBSCRIPT, "Subscript out of range"))
+                        }
+                        return .Ok(.Empty)
+                    }
+                    return .Ok(.Long(h.sheets[sheet_idx].tab_color_index))
                 }
                 .Err(.UnknownMember { name: member.clone() })
             },
