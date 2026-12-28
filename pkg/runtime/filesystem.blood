@@ -234,8 +234,8 @@ enum FilePending {
     WriteWait { file_num: i32, new_pos: u64, written_end: u64, new_col: u64 },
     LineInputRead { file_num: i32, start_pos: u64, buf: Vec<u8>, scan_from: u64, asked: u64 },
     InputTokenRead { file_num: i32, start_pos: u64, buf: Vec<u8>, asked: u64 },
-    InputCharsRead { file_num: i32, want: u64, is_bytes: bool },
-    GetRead { file_num: i32, start_pos: u64, want_bytes: u64, proto: VbaValue },
+    InputCharsRead { file_num: i32, want: u64, is_bytes: bool, buf: Vec<u8>, asked: u64 },
+    GetRead { file_num: i32, start_pos: u64, want_bytes: u64, proto: VbaValue, buf: Vec<u8>, asked: u64 },
     GetUdtRead { file_num: i32, start_pos: u64, udt_id: u16, max_bytes: u64, buf: Vec<u8>, asked: u64 },
     PutWrite { file_num: i32, new_pos: u64, written_end: u64 },
     DirList { pattern: str, attr_mask: i32 },
@@ -266,6 +266,7 @@ struct VmFileState {
     pending: Option<FilePending>,
     request: Option<FileRequest>,
     reply: Option<FileReply>,
+    active_close: Option<FsHandle>,
     freed_handles: Vec<FsHandle>,
 }
 
@@ -284,6 +285,7 @@ fn VmFileState.new() -> VmFileState {
         pending: .None,
         request: .None,
         reply: .None,
+        active_close: .None,
         freed_handles: [],
     }
 }
@@ -291,6 +293,9 @@ fn VmFileState.new() -> VmFileState {
 /// Drains every live `FsHandle` held by open files, pending operations, or an unconsumed reply.
 fn VmFileState.drain_handles(mut st: VmFileState) -> Vec<FsHandle> {
     let out = std.mem.take(mut st.freed_handles)
+    if std.mem.take(mut st.active_close) is .Some(h) {
+        out.push(h)
+    }
     for n in 1i32..512i32 {
         if st.open_files.lookup(n) is .Some(slot) {
             out.push(slot.handle)

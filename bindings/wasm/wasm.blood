@@ -683,6 +683,15 @@ pub fn vb_wasm_session_attach_host(
         }
         let report = if !(live.active is .None) {
             refuse(STATUS_INVALID, "session is in use by an active stepped call")
+        } else if live.session.is_ended() {
+            failed([engine.Diagnostic {
+                kind: .PolicyStop,
+                stage: .Run,
+                code: "VB5005",
+                message: "the session has ended after an earlier stop",
+                module_name: "",
+                span: engine.Span {},
+            }])
         } else if live.is_hosted && session_id != live.session_id {
             refuse(STATUS_INVALID, "host handle belongs to another session")
         } else {
@@ -1101,6 +1110,24 @@ pub fn vb_wasm_session_begin_event(
                 return publish_bytes(st, tlv.view_of(), dt)
             },
         }
+        if live.is_hosted && session_id != live.session_id {
+            let raw_seen: Vec<engine.HostHandle> = []
+            for a in decoded {
+                collect_host_handles(a, mut raw_seen)
+            }
+            let safe_seen = live.session.reconcile_rollback_handles(raw_seen.view_of())
+            let diag = engine.Diagnostic {
+                kind: .PolicyStop,
+                stage: .Run,
+                code: "VB4002",
+                message: "event source handle belongs to another session",
+                module_name: "",
+                span: engine.Span {},
+            }
+            let (st, tlv, dt) = encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, safe_seen.view_of(), [], false, [])
+            std.hot.box_put<WasmSession>(session, move live)
+            return publish_bytes(st, tlv.view_of(), dt)
+        }
         let source = engine.HostHandle { session_id, object_id, generation }
         let (status, out_tlv, diag_text) = begin_pending_or_attach(mut live, .Event { source, event_name: move ev_name, args: move decoded })
         std.hot.box_put<WasmSession>(session, move live)
@@ -1167,6 +1194,19 @@ pub fn vb_wasm_session_step(
                         })
                     },
                     .Ok(.HostReply(.Err(_))) => {},
+                    .Ok(.RaiseEvent { args, .. }) => {
+                        for a in args {
+                            collect_host_handles(a, mut extra_freed)
+                        }
+                        attach_fatal = .Some(engine.Diagnostic {
+                            kind: .UnsupportedFeature,
+                            stage: .Run,
+                            code: "VB4003",
+                            message: "unexpected RaiseEvent (0x02) while attaching document host root",
+                            module_name: "",
+                            span: engine.Span {},
+                        })
+                    },
                     .Ok(_) => {
                         attach_fatal = .Some(engine.Diagnostic {
                             kind: .UnsupportedFeature,
@@ -1195,20 +1235,35 @@ pub fn vb_wasm_session_step(
                     let (term_freed, term_fs) = live.session.terminate()
                     append_unique_handles(mut safe_freed, term_freed.view_of())
                     encode_step_finished(.Failed { diagnostics: [move diag], output: "" }, safe_freed.view_of(), term_fs.view_of(), true, [])
-                } else if !remaining.is_empty() {
-                    let safe_extra = live.session.reconcile_rollback_handles(extra_freed.view_of())
-                    let next = remaining[0].clone()
-                    let rest: Vec<str> = []
-                    for i: u64 in 1u64..remaining.len() {
-                        rest.push(remaining[i].clone())
-                    }
-                    live.active = .AttachDocs { remaining: move rest, current: next.clone(), after: move after }
-                    encode_request_or_fail(mut live, .Root { name: move next }, move safe_extra, [], .AttachDocs)
                 } else {
-                    let safe_extra = live.session.reconcile_rollback_handles(extra_freed.view_of())
-                    live.doc_hosts_attached = true
-                    live.doc_roots = []
-                    start_pending(mut live, move after, move safe_extra)
+                    let pending_after: Vec<engine.HostHandle> = []
+                    collect_pending_start_handles(after, mut pending_after)
+                    let filtered: Vec<engine.HostHandle> = []
+                    for h in live.session.reconcile_rollback_handles(extra_freed.view_of()) {
+                        let held_by_after = for ph in pending_after {
+                            if engine.handles_same_object(ph, h) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !held_by_after {
+                            filtered.push(h)
+                        }
+                    }
+                    if !remaining.is_empty() {
+                        let next = remaining[0].clone()
+                        let rest: Vec<str> = []
+                        for i: u64 in 1u64..remaining.len() {
+                            rest.push(remaining[i].clone())
+                        }
+                        live.active = .AttachDocs { remaining: move rest, current: next.clone(), after: move after }
+                        encode_request_or_fail(mut live, .Root { name: move next }, move filtered, [], .AttachDocs)
+                    } else {
+                        live.doc_hosts_attached = true
+                        live.doc_roots = []
+                        start_pending(mut live, move after, move filtered)
+                    }
                 }
             },
             .Call => {

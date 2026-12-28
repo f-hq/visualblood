@@ -106,13 +106,14 @@ pub fn Session.take_freed_fs_handles(mut s: Session) -> Vec<FsHandle> {
     std.mem.take(mut s.vm.files.freed_handles)
 }
 
-/// Returns deduplicated handles from `handles` that are NOT currently live in this session.
+/// Returns deduplicated handles from `handles` that are neither currently live in this
+/// session nor already queued for release in `vm.freed_handles`.
 /// Used by bindings when rejecting malformed or mismatched inbound TLV frames so live
-/// handles owned by the VM are never emitted in `freed`.
+/// or already-queued handles are never emitted twice.
 pub fn Session.reconcile_rollback_handles(s: Session, handles: [HostHandle]) -> Vec<HostHandle> {
     let out: Vec<HostHandle> = []
     for h in handles {
-        if s.vm.is_handle_live(h) {
+        if s.vm.is_handle_live(h) || s.vm.is_handle_queued_freed(h) {
             continue
         }
         let dup = for cur in out {
@@ -167,14 +168,37 @@ pub struct EventResult {
 /// for release; an unknown `host_root` returns an error.
 pub fn Session.attach_host_object(mut s: Session, host_root: str, handle: HostHandle, owns: bool) -> Result<(), Diagnostic> {
     let prog = s.program.program
-    let matched: u64 = 0
+    if s.has_ended {
+        return .Err(run_diag(prog.module_name, 1u32, .PolicyStop, "VB5005", "the session has ended after an earlier stop"))
+    }
+    let matched_ci: Option<u64> = .None
     for ci in 0..prog.classes.len() {
         let info = prog.classes[ci]
-        if info.host_slot == NO_FIELD || !ascii_eq_ignore_case(info.host_root, host_root) {
-            continue
+        if info.host_slot != NO_FIELD && ascii_eq_ignore_case(info.host_root, host_root) {
+            matched_ci = .Some(ci)
+            break
         }
-        matched = matched + 1
+    }
+    if matched_ci is .Some(ci) {
+        let info = prog.classes[ci]
         let slot = info.host_slot.to_u64()
+        let existing_target: Option<u32> = match s.vm.vars[slot] {
+            .Obj(r) if !r.is_nothing() => .Some(r.index),
+            _ => .None,
+        }
+        // Reject atomically before mutating anything if another live VM object already owns `handle`.
+        if s.vm.host_ids.lookup(handle_key(handle)) is .Some(owner_idx) {
+            let oi = owner_idx.to_u64()
+            if oi < s.vm.objects.len() && s.vm.objects[oi].is_alive && handles_same_object(s.vm.objects[oi].handle, handle) {
+                let same_target = match existing_target {
+                    .Some(ti) => ti == owner_idx,
+                    .None => false,
+                }
+                if !same_target {
+                    return .Err(run_diag(prog.module_name, 1u32, .InvalidSource, "VB2135", "host handle for '$host_root' is already attached to another live object"))
+                }
+            }
+        }
         let obj_ref: ObjRef = match s.vm.vars[slot] {
             .Obj(r) if !r.is_nothing() => r,
             _ => match s.vm.new_object(prog, ci.to_u16()) {
@@ -193,11 +217,14 @@ pub fn Session.attach_host_object(mut s: Session, host_root: str, handle: HostHa
             s.vm.objects[idx].owns_handle = s.vm.objects[idx].owns_handle || owns
             s.vm.unqueue_freed_handle(handle)
             s.vm.host_ids.insert(handle_key(handle), obj_ref.index)
-            continue
+            return .Ok(())
         }
         if s.vm.objects[idx].has_host {
             let old_h = s.vm.objects[idx].handle
-            let _ = s.vm.host_ids.remove(handle_key(old_h))
+            let old_k = handle_key(old_h)
+            if s.vm.host_ids.lookup(old_k) == .Some(obj_ref.index) {
+                let _ = s.vm.host_ids.remove(old_k)
+            }
             if s.vm.objects[idx].owns_handle {
                 s.vm.push_freed_handle(old_h)
             }
@@ -207,46 +234,52 @@ pub fn Session.attach_host_object(mut s: Session, host_root: str, handle: HostHa
         s.vm.objects[idx].has_host = true
         s.vm.objects[idx].owns_handle = owns
         s.vm.host_ids.insert(handle_key(handle), obj_ref.index)
+        return .Ok(())
     }
-    if matched == 0 {
-        let has_empty_doc = for mi in prog.modules {
-            if mi.is_empty_document && ascii_eq_ignore_case(mi.name, host_root) {
-                break true
-            }
-        } else {
-            false
+    let has_empty_doc = for mi in prog.modules {
+        if mi.is_empty_document && ascii_eq_ignore_case(mi.name, host_root) {
+            break true
         }
-        if !has_empty_doc {
-            return .Err(run_diag(prog.module_name, 1u32, .InvalidSource, "VB2134", "the program has no document/form module for host root '$host_root'"))
-        }
-        let key = ascii_lower(host_root)
-        if s.vm.empty_doc_objs.lookup(key) is .Some(old_ref) {
-            let old_idx = old_ref.index.to_u64()
-            if old_idx < s.vm.objects.len() && s.vm.objects[old_idx].is_alive && handles_same_object(s.vm.objects[old_idx].handle, handle) {
-                s.vm.objects[old_idx].owns_handle = s.vm.objects[old_idx].owns_handle || owns
-                s.vm.unqueue_freed_handle(handle)
-                return .Ok(())
-            }
-            let _ = s.vm.empty_doc_objs.remove(key)
-            s.vm.release(.Obj(old_ref))
-            while !s.vm.dying.is_empty() {
-                let _ = s.vm.settle_next(prog, s.program.linked, false)
-            }
-        }
-        let already_live = s.vm.is_handle_live(handle)
-        let obj_ref = match s.vm.host_object(handle) {
-            .Ok(r) => r,
-            .Err(fault) => return .Err(s.vm.stop_diag(prog, prog.procs.len().to_u32(), 1u32, fault)),
-        }
-        let obj_idx = obj_ref.index.to_u64()
-        if already_live {
-            s.vm.objects[obj_idx].owns_handle = s.vm.objects[obj_idx].owns_handle || owns
-        } else {
-            s.vm.objects[obj_idx].owns_handle = owns
-        }
-        s.vm.retain(.Obj(obj_ref))
-        s.vm.empty_doc_objs.insert(key, obj_ref)
+    } else {
+        false
     }
+    if !has_empty_doc {
+        return .Err(run_diag(prog.module_name, 1u32, .InvalidSource, "VB2134", "the program has no document/form module for host root '$host_root'"))
+    }
+    let key = ascii_lower(host_root)
+    let existing_empty: Option<ObjRef> = s.vm.empty_doc_objs.lookup(key)
+    if s.vm.host_ids.lookup(handle_key(handle)) is .Some(owner_idx) {
+        let oi = owner_idx.to_u64()
+        if oi < s.vm.objects.len() && s.vm.objects[oi].is_alive && handles_same_object(s.vm.objects[oi].handle, handle) {
+            let same_empty = match existing_empty {
+                .Some(er) => er.index == owner_idx,
+                .None => false,
+            }
+            if !same_empty {
+                return .Err(run_diag(prog.module_name, 1u32, .InvalidSource, "VB2135", "host handle for '$host_root' is already attached to another live object"))
+            }
+        }
+    }
+    if existing_empty is .Some(old_ref) {
+        let old_idx = old_ref.index.to_u64()
+        if old_idx < s.vm.objects.len() && s.vm.objects[old_idx].is_alive && handles_same_object(s.vm.objects[old_idx].handle, handle) {
+            s.vm.objects[old_idx].owns_handle = s.vm.objects[old_idx].owns_handle || owns
+            s.vm.unqueue_freed_handle(handle)
+            return .Ok(())
+        }
+        let _ = s.vm.empty_doc_objs.remove(key)
+        s.vm.release(.Obj(old_ref))
+        while !s.vm.dying.is_empty() {
+            let _ = s.vm.settle_next(prog, s.program.linked, false)
+        }
+    }
+    let obj_ref = match s.vm.host_object(handle) {
+        .Ok(r) => r,
+        .Err(fault) => return .Err(s.vm.stop_diag(prog, prog.procs.len().to_u32(), 1u32, fault)),
+    }
+    s.vm.objects[obj_ref.index.to_u64()].owns_handle = owns
+    s.vm.retain(.Obj(obj_ref))
+    s.vm.empty_doc_objs.insert(key, obj_ref)
     .Ok(())
 }
 

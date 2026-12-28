@@ -973,7 +973,6 @@ function normalizeStepReply(res) {
 }
 
 function dispatchHostSync(host, msg) {
-  releaseAll(host, msg.freed, msg.fsFreed);
   try {
     if (msg.kind === "file_request") {
       if (!host.filesystem || typeof host.filesystem.handle !== "function") {
@@ -1012,7 +1011,6 @@ function dispatchHostSync(host, msg) {
 }
 
 async function dispatchHostAsync(host, msg) {
-  releaseAll(host, msg.freed, msg.fsFreed);
   try {
     if (msg.kind === "file_request") {
       if (!host.filesystem || typeof host.filesystem.handle !== "function") {
@@ -1022,7 +1020,7 @@ async function dispatchHostAsync(host, msg) {
     }
     if (msg.kind === "event_done") {
       if (typeof host.onEventDone !== "function") {
-        return { ok: { kind: "empty" } };
+        return { err: { kind: "invalid_args", message: "host raised an event without implementing onEventDone" } };
       }
       return normalizeStepReply(await host.onEventDone(msg));
     }
@@ -1371,6 +1369,56 @@ export class VisualBlood {
         );
       },
       step: (reply) => this.#callRaw([safeEncodeReply(reply)], (ptr, len) => this.#exports.vb_wasm_session_step(handle, ptr, len)),
+      abortStepAfterReleaseThrow: (msg, releaseErr) => {
+        // Complete any mandatory in-flight Close first, then cancel/unwind the active WASM
+        // step so the session never remains wedged in "session is in use" and leaks no handles.
+        const errText = releaseErr instanceof Error ? releaseErr.message : String(releaseErr);
+        let firstReply;
+        if (msg.kind === "file_request" && msg.op === "close") {
+          try {
+            if (host?.filesystem?.close) host.filesystem.close(msg.handle);
+            else if (host?.filesystem?.handle) host.filesystem.handle(msg);
+            else if (host?.releaseFsHandle) host.releaseFsHandle(msg.handle);
+          } catch {}
+          firstReply = { file: { kind: "unit" } };
+        } else if (msg.kind === "file_request") {
+          firstReply = { file: { kind: "err", error: "io_error", message: errText } };
+        } else {
+          firstReply = { err: { kind: "denied", message: errText } };
+        }
+        try {
+          this.#exports.vb_wasm_session_cancel(handle);
+        } catch {}
+        let raw = driver.step(firstReply);
+        let guard = 0;
+        while (raw.status === STEP_NEED_HOST && guard < 1024) {
+          guard++;
+          const next = decodeStepMessage(raw.outBytes);
+          try {
+            releaseAll(host, next.freed, next.fsFreed);
+          } catch {}
+          let nextReply;
+          if (next.kind === "file_request" && next.op === "close") {
+            try {
+              if (host?.filesystem?.close) host.filesystem.close(next.handle);
+              else if (host?.filesystem?.handle) host.filesystem.handle(next);
+              else if (host?.releaseFsHandle) host.releaseFsHandle(next.handle);
+            } catch {}
+            nextReply = { file: { kind: "unit" } };
+          } else if (next.kind === "file_request") {
+            nextReply = { file: { kind: "err", error: "io_error", message: errText } };
+          } else {
+            nextReply = { err: { kind: "denied", message: errText } };
+          }
+          raw = driver.step(nextReply);
+        }
+        if (raw.outBytes.length > 0) {
+          try {
+            const fin = decodeStepMessage(raw.outBytes);
+            releaseAll(host, fin.freed, fin.fsFreed);
+          } catch {}
+        }
+      },
       runSync: (startFn) => {
         if (inFlight) throw new Error("HostedSession already has a call or event in flight");
         inFlight = true;
@@ -1378,6 +1426,12 @@ export class VisualBlood {
           let raw = startFn();
           while (raw.status === STEP_NEED_HOST) {
             const msg = decodeStepMessage(raw.outBytes);
+            try {
+              releaseAll(host, msg.freed, msg.fsFreed);
+            } catch (relErr) {
+              driver.abortStepAfterReleaseThrow(msg, relErr);
+              throw relErr;
+            }
             const reply = dispatchHostSync(host, msg);
             raw = driver.step(reply);
           }
@@ -1397,6 +1451,12 @@ export class VisualBlood {
           let raw = startFn();
           while (raw.status === STEP_NEED_HOST) {
             const msg = decodeStepMessage(raw.outBytes);
+            try {
+              releaseAll(host, msg.freed, msg.fsFreed);
+            } catch (relErr) {
+              driver.abortStepAfterReleaseThrow(msg, relErr);
+              throw relErr;
+            }
             const reply = await dispatchHostAsync(host, msg);
             raw = driver.step(reply);
           }

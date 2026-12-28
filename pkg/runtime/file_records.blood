@@ -84,7 +84,7 @@ fn serialize_put_value(prog: Program, v: VbaValue, in_udt: bool, fixed_len: u32,
                 }
             } else {
                 for i in 0..a.item_len() {
-                    serialize_put_value(prog, a.get_item(i), in_udt, 0u32, mut out)?
+                    serialize_put_value(prog, a.get_item(i), in_udt, fixed_len, mut out)?
                 }
             }
         },
@@ -100,6 +100,52 @@ fn serialize_put_value(prog: Program, v: VbaValue, in_udt: bool, fixed_len: u32,
         _ => return .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic"))),
     }
     .Ok(())
+}
+
+/// Exact packed byte size of a UDT when it contains no variable-length strings or dynamic arrays,
+/// or `.None` when the on-disk width depends on string length prefixes.
+fn exact_udt_packed_size(prog: Program, udt_id: u16, depth: u32) -> Option<u64> {
+    if depth > 64u32 || udt_id.to_u64() >= prog.udts.len() {
+        return .None
+    }
+    let uinfo = prog.udts[udt_id.to_u64()]
+    let total: u64 = 0
+    for fi in uinfo.fields {
+        if fi.is_dynamic_array {
+            return .None
+        }
+        let elem_sz: u64 = match fi.ty {
+            .Byte => 1,
+            .Integer | .Bool => 2,
+            .Long | .Single => 4,
+            .LongLong | .Double | .Date | .Currency => 8,
+            .Str => {
+                if fi.fixed_len == 0u32 {
+                    return .None
+                }
+                fi.fixed_len.to_u64()
+            },
+            .Udt => exact_udt_packed_size(prog, fi.udt_id, depth + 1u32)?,
+            _ => return .None,
+        }
+        let count: u64 = 1
+        for d in fi.dims {
+            let n = d.count()
+            if n > 0 && count > 16_777_216 / n {
+                return .None
+            }
+            count = count * n
+        }
+        if elem_sz > 0 && count > 16_777_216 / elem_sz {
+            return .None
+        }
+        let field_bytes = count * elem_sz
+        if total > 16_777_216 - field_bytes {
+            return .None
+        }
+        total = total + field_bytes
+    }
+    .Some(total)
 }
 
 /// Computes exact byte size for non-UDT `Get #` targets (scalar, pre-sized String, Byte array).

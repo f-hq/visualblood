@@ -217,13 +217,55 @@ def _pull_split(cli_path: Path, dataset: str, split: str, dest: Path) -> Path:
     return split_dir
 
 
+def _is_crash(rc: int, err: str) -> bool:
+    """True when a subprocess died by signal, trap, or internal engine error (exit 70)."""
+    return rc < 0 or rc >= 128 or rc == 70 or "blood trap:" in err.lower()
+
+
+def _is_damaged_inspect(rc: int, err: str) -> bool:
+    """True only for clean container-damage rejections (never crashes, signals, or timeouts)."""
+    if _is_crash(rc, err) or rc == 124 or rc == 0:
+        return False
+    low = err.lower()
+    if "protected with a password" in low or "locked for viewing" in low or "protectedproject" in low:
+        return False
+    return rc in (3, 6) and any(
+        m in low
+        for m in (
+            "damaged",
+            "ovbaerror",
+            "cfberror",
+            "ziperror",
+            "not a zip",
+            "not a compound file",
+            "corrupt",
+            "truncated",
+            "vba project",
+            "vbaproject.bin",
+            "invalid",
+        )
+    )
+
+
+def _json_loads_no_dups(text: str) -> object:
+    def _check(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key in exclusion manifest: {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(text, object_pairs_hook=_check)
+
+
 def load_exclusions(path: Path | None) -> dict[str, dict[str, dict[str, str]]]:
     """Load strictly-visible exclusion manifest keyed by dataset -> filename -> {reason, note}."""
     if path is None or not path.is_file():
         return {}
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict) or payload.get("split") not in (None, "visible"):
-        raise ValueError(f"Exclusion manifest must only apply to split 'visible': {path}")
+    payload = _json_loads_no_dups(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or payload.get("split") != "visible":
+        raise ValueError(f"Exclusion manifest must declare split == 'visible': {path}")
     raw_datasets = payload.get("datasets", {})
     if not isinstance(raw_datasets, dict):
         raise ValueError(f"Invalid datasets map in exclusion manifest: {path}")
@@ -271,6 +313,7 @@ def measure_office_split(
     protected = 0
     damaged = 0
     inspect_timeouts = 0
+    inspect_crashes = 0
     ins_ok = 0
     damaged_indices: set[int] = set()
     timeout_indices: set[int] = set()
@@ -280,22 +323,27 @@ def measure_office_split(
         elif rc == 124:
             inspect_timeouts += 1
             timeout_indices.add(idx)
+        elif _is_crash(rc, err):
+            inspect_crashes += 1
         else:
             low = err.lower()
             if "protected with a password" in low or "locked for viewing" in low or "protectedproject" in low:
                 protected += 1
-            else:
+            elif _is_damaged_inspect(rc, err):
                 damaged += 1
                 damaged_indices.add(idx)
+            else:
+                inspect_crashes += 1
 
     unlocked = len(files) - protected
     check_pass = sum(1 for rc, _ in chk_res if rc == 0)
     check_standalone_timeouts = sum(1 for rc, _ in chk_res if rc == 124)
 
     # Single disjoint per-file disposition for `vb check --host` so denominators never
-    # double-subtract and timeouts/crashes always remain in the denominator as failures.
+    # double-subtract and timeouts/crashes/internal errors ALWAYS stay in the denominator as failures.
     check_host_pass = 0
     check_host_timeouts = 0
+    check_host_crashes = 0
     no_std_module = 0
     damaged_host_fail = 0
     excluded_broken = 0
@@ -303,19 +351,31 @@ def measure_office_split(
     excluded_by_reason: Counter[str] = Counter()
     excluded_indices: set[int] = set()
     no_std_indices: set[int] = set()
+    readable_indices: set[int] = set()
+    raw_readable_indices: set[int] = set()
     for idx, path in enumerate(files):
         rc, err = host_res[idx]
         if rc == 0:
             check_host_pass += 1
+            readable_indices.add(idx)
+            raw_readable_indices.add(idx)
         elif rc == 124:
-            # Timeouts count as failures in the denominator (never silently excluded).
+            # Timeouts always stay in both denominators as failures.
             check_host_timeouts += 1
+            readable_indices.add(idx)
+            raw_readable_indices.add(idx)
+        elif _is_crash(rc, err):
+            # Signals, Blood traps, and internal defects (rc 70) NEVER leave the denominator.
+            check_host_crashes += 1
+            readable_indices.add(idx)
+            raw_readable_indices.add(idx)
         elif "file has no standard module" in err.lower():
             no_std_module += 1
             no_std_indices.add(idx)
         elif idx in damaged_indices:
             damaged_host_fail += 1
         else:
+            raw_readable_indices.add(idx)
             entry = active_exclusions.get(path.name)
             if entry is not None:
                 excluded_indices.add(idx)
@@ -323,18 +383,19 @@ def measure_office_split(
                 excluded_by_reason[entry["reason"]] += 1
             else:
                 other_failures += 1
+                readable_indices.add(idx)
 
     for reason in EXCLUSION_REASONS:
         excluded_by_reason.setdefault(reason, 0)
 
     unlocked_non_empty = max(0, unlocked - no_std_module)
-    # Honest denominators derived from the exact disjoint partition above:
-    # - raw_check_readable excludes only empty containers and damaged containers that fail check.
-    # - check_readable additionally excludes verified broken/external visible entries.
-    # Timeouts and crashes remain inside both denominators as failures.
     raw_check_readable = len(files) - no_std_module - damaged_host_fail
     check_readable = raw_check_readable - excluded_broken
-    assert check_readable == check_host_pass + check_host_timeouts + other_failures
+    check_standalone_pass_readable = sum(1 for idx in readable_indices if chk_res[idx][0] == 0)
+    check_standalone_pass_raw = sum(1 for idx in raw_readable_indices if chk_res[idx][0] == 0)
+    assert check_readable == check_host_pass + check_host_timeouts + check_host_crashes + other_failures
+    assert check_standalone_pass_readable <= check_readable
+    assert check_standalone_pass_raw <= raw_check_readable
 
     base = {
         "total": len(files),
@@ -343,14 +404,18 @@ def measure_office_split(
         "view_locked": protected,
         "damaged": damaged,
         "damaged_host_fail": damaged_host_fail,
+        "inspect_crashes": inspect_crashes,
         "no_std_module": no_std_module,
         "timed_out": inspect_timeouts,
         "inspect_timeouts": inspect_timeouts,
         "check_standalone_timeouts": check_standalone_timeouts,
         "check_host_timeouts": check_host_timeouts,
+        "check_host_crashes": check_host_crashes,
         "unlocked": unlocked,
         "pass_count": check_host_pass,
         "check_standalone_pass": check_pass,
+        "check_standalone_pass_readable": check_standalone_pass_readable,
+        "check_standalone_pass_raw": check_standalone_pass_raw,
         "check_host_pass": check_host_pass,
         "unlocked_non_empty": unlocked_non_empty,
         "raw_check_readable": raw_check_readable,

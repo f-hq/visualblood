@@ -605,6 +605,8 @@ HTML_TEMPLATE = r"""<!doctype html>
         excluded_by_reason,
         pass_count: (dv.pass_count || 0) + (xv.pass_count || 0) + (sv.pass_count || 0),
         check_standalone_pass: (dv.check_standalone_pass || 0) + (xv.check_standalone_pass || 0) + (sv.pass_count || 0),
+        check_standalone_pass_readable: (dv.check_standalone_pass_readable ?? dv.check_standalone_pass ?? 0) + (xv.check_standalone_pass_readable ?? xv.check_standalone_pass ?? 0) + (sv.pass_count || 0),
+        check_standalone_pass_raw: (dv.check_standalone_pass_raw ?? dv.check_standalone_pass ?? 0) + (xv.check_standalone_pass_raw ?? xv.check_standalone_pass ?? 0) + (sv.pass_count || 0),
         check_host_pass: (dv.pass_count || 0) + (xv.pass_count || 0) + (sv.pass_count || 0),
         buckets: {
           protected_or_empty_or_damaged: sumBucket("protected_or_empty_or_damaged"),
@@ -730,8 +732,8 @@ HTML_TEMPLATE = r"""<!doctype html>
     }
 
     function seriesFor(target) {
-      const docmDenom = (h) => h.docm_check_readable || h.docm_readable || h.docm_unlocked || h.docm_total;
-      const xlsmDenom = (h) => h.xlsm_check_readable || h.xlsm_readable || h.xlsm_unlocked || h.xlsm_total;
+      const docmDenom = (h) => h.docm_check_readable ?? h.docm_readable ?? h.docm_unlocked ?? h.docm_total;
+      const xlsmDenom = (h) => h.xlsm_check_readable ?? h.xlsm_readable ?? h.xlsm_unlocked ?? h.xlsm_total;
       if (target === "word") {
         return [
           { key: "word", label: "Word compiles", color: SERIES_COLORS.primary, strong: true, fn: (h) => pctNum(h.docm_pass, docmDenom(h)) },
@@ -964,7 +966,7 @@ HTML_TEMPLATE = r"""<!doctype html>
         {
           name: "Visible files with readable code",
           hint: target === "all" ? " (Word + Excel + VBA files)" : ` (${dsInfo.name})`,
-          standalone: [v.check_standalone_pass ?? v.pass_count ?? 0, readable],
+          standalone: [v.check_standalone_pass_readable ?? v.check_standalone_pass ?? v.pass_count ?? 0, readable],
           host: [v.pass_count || 0, readable],
           count: readable
         }
@@ -973,7 +975,7 @@ HTML_TEMPLATE = r"""<!doctype html>
         docRows.push({
           name: "Visible raw (before exclusions)",
           hint: ` (includes ${fmtInt(v.excluded_broken)} excluded broken/external files)`,
-          standalone: [v.check_standalone_pass ?? v.pass_count ?? 0, rawReadable],
+          standalone: [v.check_standalone_pass_raw ?? v.check_standalone_pass ?? v.pass_count ?? 0, rawReadable],
           host: [v.pass_count || 0, rawReadable],
           count: rawReadable
         });

@@ -594,6 +594,71 @@ class CoverageTests(unittest.TestCase):
             finally:
                 js_path.unlink(missing_ok=True)
 
+    def test_crashes_stay_in_denominator_and_standalone_never_exceeds_readable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            split_dir = Path(tmp) / "visible"
+            split_dir.mkdir()
+            names = ("ok.docm", "crash_inspect.docm", "crash_check.docm", "excl_standalone.docm")
+            for name in names:
+                (split_dir / name).write_bytes(b"x")
+
+            exclusions = {
+                "crash_check.docm": {"reason": "broken_syntax", "note": "must not mask crash"},
+                "excl_standalone.docm": {"reason": "broken_syntax", "note": "passes standalone, fails host"},
+            }
+
+            def fake_run(vb: Path, args: list[str], path: Path, timeout: int) -> tuple[int, str]:
+                if args == ["inspect"]:
+                    if path.name == "crash_inspect.docm":
+                        return 134, "blood trap: bounds_check"
+                    return 0, ""
+                if args == ["check", "--host", "word"]:
+                    if path.name == "ok.docm":
+                        return 0, ""
+                    if path.name == "crash_inspect.docm":
+                        return -11, "signal 11"
+                    if path.name == "crash_check.docm":
+                        return 70, "blood trap: panic"
+                    return 1, "[parse/VB2003] broken"
+                # Standalone `vb check`: both ok.docm AND excl_standalone.docm pass!
+                if path.name in ("ok.docm", "excl_standalone.docm"):
+                    return 0, ""
+                return 1, "[bind/VB2103] fail"
+
+            with mock.patch.object(collect, "_run_vb", side_effect=fake_run):
+                vis = collect.measure_office_split(
+                    Path("vb"), split_dir, "word", 2, 30, record_blockers=True, exclusions=exclusions
+                )
+
+            # Neither crash leaves the denominator or becomes damaged or excluded!
+            self.assertEqual(vis["damaged"], 0)
+            self.assertEqual(vis["inspect_crashes"], 1)
+            self.assertEqual(vis["check_host_crashes"], 2)
+            self.assertEqual(vis["excluded_broken"], 1)  # only excl_standalone.docm
+            # 4 total - 1 excluded = 3 readable (both crashes remain failures in denominator)
+            self.assertEqual(vis["check_readable"], 3)
+            self.assertEqual(vis["raw_check_readable"], 4)
+            # Standalone readable numerator excludes excl_standalone.docm so it is 1/3, NEVER 2/1!
+            self.assertEqual(vis["check_standalone_pass"], 2)
+            self.assertEqual(vis["check_standalone_pass_readable"], 1)
+            self.assertEqual(vis["check_standalone_pass_raw"], 2)
+            self.assertLessEqual(vis["check_standalone_pass_readable"], vis["check_readable"])
+
+    def test_load_exclusions_rejects_duplicate_keys_and_missing_split(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dup = Path(tmp) / "dup.json"
+            dup.write_text(
+                '{"split": "visible", "datasets": {"f-office-docm": {"a.docm": {"reason": "broken_syntax", "note": "1"}, "a.docm": {"reason": "broken_syntax", "note": "2"}}}}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                collect.load_exclusions(dup)
+
+            no_split = Path(tmp) / "no_split.json"
+            no_split.write_text('{"datasets": {}}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                collect.load_exclusions(no_split)
+
 
 if __name__ == "__main__":
     unittest.main()

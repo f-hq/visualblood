@@ -388,3 +388,342 @@ test "audit Opus P2: duplicate Output open and Kill open file raise Error 55" {
     let _ = s.terminate()
     let _ = s.close()
 }
+
+test "audit 0986391 Astra P0-1 & #3b: attach_host_object rejects live collision (VB2135) and ended session (VB5005)" {
+    let doc_src = "Attribute VB_Name = \"ThisDocument\"\nAttribute VB_PredeclaredId = True\nOption Explicit\nPublic Sub Ping()\nEnd Sub\n"
+    let mod_src = "Option Explicit\nPublic Held As Object\nSub Keep()\n  Set Held = Root\nEnd Sub\nSub DropIt()\n  Set Held = Nothing\nEnd Sub\n"
+    let profile = Profile {
+        type_libraries: [mini_lib("Word", "Document", "ActiveDocument")],
+        ..Profile.default()
+    }
+    let .Ok(vp) = compile_project_for_host(
+        [
+            ModuleSource { label: "ThisDocument", kind: .Class, is_document: true, host_type: "Word.Document", bytes: std.bytes.of_str(doc_src) },
+            ModuleSource { label: "Mod1.bas", kind: .Standard, bytes: std.bytes.of_str(mod_src) },
+        ],
+        ["ThisDocument", "Root"],
+        profile,
+        Limits.default(),
+    ) else { assert false; return }
+    let .Ok(s) = Session.open_hosted(move vp, Limits.default(), ["ThisDocument", "Root"]) else { assert false; return }
+    let h1 = HostHandle { session_id: 1u64, object_id: 1u32, generation: 1u32 }
+    let h2 = HostHandle { session_id: 1u64, object_id: 2u32, generation: 1u32 }
+    assert s.attach_host_object("ThisDocument", h1, true) is .Ok(_)
+    // Store h2 in a live module variable Held via Root.
+    assert s.begin_host_call("Keep", []) is .Ok(_)
+    assert s.step_host_call() is .Request { request: .Root { .. }, .. }
+    s.supply_host_reply(.Ok(.Obj(h2)))
+    assert s.step_host_call() is .Finished { outcome: .Completed { .. }, .. }
+    // Attempting to attach h2 to ThisDocument while Held already owns h2 must fail atomically with VB2135.
+    match s.attach_host_object("ThisDocument", h2, true) {
+        .Err(diag) => assert diag.code == "VB2135",
+        .Ok(_) => assert false,
+    }
+    // Dropping Held frees h2 cleanly exactly once; terminate frees h1 cleanly exactly once.
+    assert s.begin_host_call("DropIt", []) is .Ok(_)
+    match s.step_host_call() {
+        .Finished { outcome: .Completed { .. }, freed, .. } => {
+            assert freed.len() == 1 && handles_same_object(freed[0], h2)
+        },
+        _ => assert false,
+    }
+    let (term_h, _) = s.terminate()
+    assert term_h.len() == 1 && handles_same_object(term_h[0], h1)
+    // Attaching after terminate() must fail with VB5005.
+    match s.attach_host_object("ThisDocument", h1, true) {
+        .Err(diag) => assert diag.code == "VB5005",
+        .Ok(_) => assert false,
+    }
+    let _ = s.close()
+}
+
+test "audit 0986391 Astra P0-2: Binary and Random Put/Get of fixed String array inside UDT preserves following fields" {
+    let src = "Option Explicit\nType T\n  x(1 To 2) As String * 2\n  y As Integer\nEnd Type\nSub Main()\n  Dim a As T, b As T\n  a.x(1) = \"AB\": a.x(2) = \"CD\": a.y = 123\n  Open \"C:\\udt.bin\" For Binary As #1\n  Put #1, 1, a\n  Get #1, 1, b\n  Close #1\n  Debug.Print b.x(1); \"|\"; b.x(2); \"|\"; b.y\n  Dim c As T\n  Open \"C:\\udt.rnd\" For Random As #2 Len = 6\n  Put #2, 1, a\n  Get #2, 1, c\n  Close #2\n  Debug.Print c.x(1); \"|\"; c.x(2); \"|\"; c.y\nEnd Sub\n"
+    let .Ok(vp) = audit_compile(src) else { assert false; return }
+    let .Ok(s) = Session.open(move vp, Limits.default()) else { assert false; return }
+    s.enable_filesystem()
+    assert s.begin_host_call("Main", []) is .Ok(_)
+    let bin_disk: Vec<u8> = []
+    let rnd_disk: Vec<u8> = []
+    loop {
+        match s.step_io_call() {
+            .FileRequest { request: .Open { path, .. }, .. } => {
+                let id = if path.ends_with("udt.bin") { 1u32 } else { 2u32 }
+                s.supply_file_reply(.Handle(FsHandle { id, generation: 1u32 }))
+            },
+            .FileRequest { request: .Metadata { path }, .. } => {
+                let sz = if path.ends_with("udt.bin") { bin_disk.len() } else { rnd_disk.len() }
+                s.supply_file_reply(.Meta(FsMetadata { size: sz }))
+            },
+            .FileRequest { request: .WriteAt { handle, offset, data }, .. } => {
+                let end = offset + data.len()
+                if handle.id == 1u32 {
+                    if end > bin_disk.len() { bin_disk.resize_u8(end, 0u8) }
+                    for i in 0..data.len() { bin_disk[offset + i] = data[i] }
+                } else {
+                    if end > rnd_disk.len() { rnd_disk.resize_u8(end, 0u8) }
+                    for i in 0..data.len() { rnd_disk[offset + i] = data[i] }
+                }
+                s.supply_file_reply(.Unit)
+            },
+            .FileRequest { request: .ReadAt { handle, offset, len }, .. } => {
+                let out: Vec<u8> = []
+                if handle.id == 1u32 {
+                    if offset < bin_disk.len() {
+                        let end = std.num.min(bin_disk.len(), offset + len)
+                        for i in offset..end { out.push(bin_disk[i]) }
+                    }
+                } else if offset < rnd_disk.len() {
+                    let end = std.num.min(rnd_disk.len(), offset + len)
+                    for i in offset..end { out.push(rnd_disk[i]) }
+                }
+                s.supply_file_reply(.Bytes(move out))
+            },
+            .FileRequest { request: .Close { .. }, .. } => s.supply_file_reply(.Unit),
+            .Finished { outcome: .Completed { output, .. }, .. } => {
+                // Exact 6 bytes: "ABCD" + i16 LE 123 (0x7B 0x00)
+                assert bin_disk.len() == 6
+                assert bin_disk[0] == 65u8 && bin_disk[3] == 68u8 && bin_disk[4] == 123u8 && bin_disk[5] == 0u8
+                assert rnd_disk.len() == 6
+                assert output == "AB|CD|123\nAB|CD|123\n"
+                break
+            },
+            _ => {
+                assert false
+                break
+            },
+        }
+    }
+    let _ = s.terminate()
+    let _ = s.close()
+}
+
+test "audit 0986391 Opus N1+N2: unified lossless 256-byte CP1252 across Print, Line Input, Put, and Get" {
+    let src = "Option Explicit\nSub Main()\n  Open \"C:\\t.txt\" For Output As #1\n  Print #1, \"caf\" & ChrW(233);\n  Close #1\n  Open \"C:\\t.txt\" For Binary As #1\n  Dim s As String\n  s = Space$(LOF(1))\n  Get #1, 1, s\n  Close #1\n  Debug.Print LOF_OK(Len(s), s)\n  Open \"C:\\all.bin\" For Binary As #2\n  Dim raw As String\n  raw = Space$(256)\n  Get #2, 1, raw\n  Close #2\n  Open \"C:\\out.bin\" For Binary As #3\n  Put #3, 1, raw\n  Close #3\nEnd Sub\nFunction LOF_OK(n As Long, s As String) As String\n  LOF_OK = CStr(n) & \"|\" & s\nEnd Function\n"
+    let .Ok(vp) = audit_compile(src) else { assert false; return }
+    let .Ok(s) = Session.open(move vp, Limits.default()) else { assert false; return }
+    s.enable_filesystem()
+    assert s.begin_host_call("Main", []) is .Ok(_)
+    let t_disk: Vec<u8> = []
+    let all_disk: Vec<u8> = []
+    for b in 0..256 { all_disk.push(b.to_u8()) }
+    let out_disk: Vec<u8> = []
+    loop {
+        match s.step_io_call() {
+            .FileRequest { request: .Open { path, .. }, .. } => {
+                let id = if path.ends_with("t.txt") { 1u32 } else if path.ends_with("all.bin") { 2u32 } else { 3u32 }
+                s.supply_file_reply(.Handle(FsHandle { id, generation: 1u32 }))
+            },
+            .FileRequest { request: .Metadata { path }, .. } => {
+                let sz = if path.ends_with("t.txt") { t_disk.len() } else if path.ends_with("all.bin") { all_disk.len() } else { out_disk.len() }
+                s.supply_file_reply(.Meta(FsMetadata { size: sz }))
+            },
+            .FileRequest { request: .WriteAt { handle, offset, data }, .. } => {
+                if handle.id == 1u32 {
+                    let end = offset + data.len()
+                    if end > t_disk.len() { t_disk.resize_u8(end, 0u8) }
+                    for i in 0..data.len() { t_disk[offset + i] = data[i] }
+                } else {
+                    let end = offset + data.len()
+                    if end > out_disk.len() { out_disk.resize_u8(end, 0u8) }
+                    for i in 0..data.len() { out_disk[offset + i] = data[i] }
+                }
+                s.supply_file_reply(.Unit)
+            },
+            .FileRequest { request: .ReadAt { handle, offset, len }, .. } => {
+                let out: Vec<u8> = []
+                if handle.id == 1u32 {
+                    if offset < t_disk.len() {
+                        let end = std.num.min(t_disk.len(), offset + len)
+                        for i in offset..end { out.push(t_disk[i]) }
+                    }
+                } else if handle.id == 2u32 {
+                    if offset < all_disk.len() {
+                        let end = std.num.min(all_disk.len(), offset + len)
+                        for i in offset..end { out.push(all_disk[i]) }
+                    }
+                } else if offset < out_disk.len() {
+                    let end = std.num.min(out_disk.len(), offset + len)
+                    for i in offset..end { out.push(out_disk[i]) }
+                }
+                s.supply_file_reply(.Bytes(move out))
+            },
+            .FileRequest { request: .Close { .. }, .. } => s.supply_file_reply(.Unit),
+            .Finished { outcome: .Completed { output, .. }, .. } => {
+                assert t_disk.len() == 4 && t_disk[3] == 0xE9u8
+                assert output == "4|café\n"
+                assert out_disk.len() == 256
+                for b in 0..256 {
+                    assert out_disk[b] == b.to_u8()
+                }
+                break
+            },
+            _ => {
+                assert false
+                break
+            },
+        }
+    }
+    let _ = s.terminate()
+    let _ = s.close()
+}
+
+test "audit 0986391 Opus N3: Binary Get on fixed-size UDT requests exact byte count instead of 64 KiB" {
+    let src = "Option Explicit\nType SmallRec\n  a As Long\n  b As Double\n  c As String * 4\nEnd Type\nSub Main()\n  Dim r As SmallRec\n  Open \"C:\\s.bin\" For Binary As #1\n  Get #1, 1, r\n  Close #1\n  Debug.Print r.a; \"|\"; r.c\nEnd Sub\n"
+    let .Ok(vp) = audit_compile(src) else { assert false; return }
+    let .Ok(s) = Session.open(move vp, Limits.default()) else { assert false; return }
+    s.enable_filesystem()
+    assert s.begin_host_call("Main", []) is .Ok(_)
+    let fh = FsHandle { id: 1u32, generation: 1u32 }
+    let seen_read_len = 0u64
+    loop {
+        match s.step_io_call() {
+            .FileRequest { request: .Open { .. }, .. } => s.supply_file_reply(.Handle(fh)),
+            .FileRequest { request: .Metadata { .. }, .. } => s.supply_file_reply(.Meta(FsMetadata { size: 16 })),
+            .FileRequest { request: .ReadAt { len, .. }, .. } => {
+                seen_read_len = len
+                // 4-byte i32(7) + 8-byte f64(0.0) + "ABCD"
+                s.supply_file_reply(.Bytes([7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 65u8, 66u8, 67u8, 68u8]))
+            },
+            .FileRequest { request: .Close { .. }, .. } => s.supply_file_reply(.Unit),
+            .Finished { outcome: .Completed { output, .. }, .. } => {
+                assert seen_read_len == 16
+                assert output == "7|ABCD\n"
+                break
+            },
+            _ => {
+                assert false
+                break
+            },
+        }
+    }
+    let _ = s.terminate()
+    let _ = s.close()
+}
+
+test "audit 0986391 Astra #6: short ReadAt chunks do not truncate FileCopy, Line Input, Input$, or Binary Get" {
+    let src = "Option Explicit\nSub Main()\n  FileCopy \"C:\\src.txt\", \"C:\\dst.txt\"\n  Open \"C:\\dst.txt\" For Input As #1\n  Dim l1 As String, l2 As String\n  Line Input #1, l1\n  Line Input #1, l2\n  Close #1\n  Open \"C:\\dst.txt\" For Binary As #2\n  Dim all As String\n  all = Input$(11, #2)\n  Close #2\n  Debug.Print l1; \"|\"; l2; \"|\"; Len(all)\nEnd Sub\n"
+    let .Ok(vp) = audit_compile(src) else { assert false; return }
+    let lim = Limits { max_storage_bytes: 4096, ..Limits.default() }
+    let .Ok(s) = Session.open(move vp, lim) else { assert false; return }
+    s.enable_filesystem()
+    assert s.begin_host_call("Main", []) is .Ok(_)
+    let src_bytes = std.bytes.of_str("hello\r\nworld")
+    let dst_bytes: Vec<u8> = []
+    loop {
+        match s.step_io_call() {
+            .FileRequest { request: .Open { path, .. }, .. } => {
+                let id = if path.ends_with("src.txt") { 1u32 } else { 2u32 }
+                s.supply_file_reply(.Handle(FsHandle { id, generation: 1u32 }))
+            },
+            .FileRequest { request: .Metadata { path }, .. } => {
+                let sz = if path.ends_with("src.txt") { src_bytes.len() } else { dst_bytes.len() }
+                s.supply_file_reply(.Meta(FsMetadata { size: sz }))
+            },
+            .FileRequest { request: .WriteAt { offset, data, .. }, .. } => {
+                let end = offset + data.len()
+                if end > dst_bytes.len() { dst_bytes.resize_u8(end, 0u8) }
+                for i in 0..data.len() { dst_bytes[offset + i] = data[i] }
+                s.supply_file_reply(.Unit)
+            },
+            .FileRequest { request: .ReadAt { handle, offset, len }, .. } => {
+                // Intentionally cap every read at 2 bytes to exercise short-read accumulation!
+                let cap = std.num.min(len, 2u64)
+                let out: Vec<u8> = []
+                if handle.id == 1u32 {
+                    if offset < src_bytes.len() {
+                        let end = std.num.min(src_bytes.len(), offset + cap)
+                        for i in offset..end { out.push(src_bytes[i]) }
+                    }
+                } else if offset < dst_bytes.len() {
+                    let end = std.num.min(dst_bytes.len(), offset + cap)
+                    for i in offset..end { out.push(dst_bytes[i]) }
+                }
+                s.supply_file_reply(.Bytes(move out))
+            },
+            .FileRequest { request: .Close { .. }, .. } => s.supply_file_reply(.Unit),
+            .Finished { outcome: .Completed { output, .. }, .. } => {
+                assert dst_bytes.len() == 12
+                assert output == "hello|world|11\n"
+                break
+            },
+            _ => {
+                assert false
+                break
+            },
+        }
+    }
+    let _ = s.terminate()
+    let _ = s.close()
+}
+
+test "audit 0986391 Astra P2-1 & P2-3: duplicate FsHandle fails VB4003 and protocol error on 2nd Close overrides Error 75" {
+    let dup_src = "Option Explicit\nSub Main()\n  Open \"C:\\a.txt\" For Output As #1\n  Open \"C:\\b.txt\" For Output As #2\nEnd Sub\n"
+    let .Ok(vp1) = audit_compile(dup_src) else { assert false; return }
+    let .Ok(s1) = Session.open(move vp1, Limits.default()) else { assert false; return }
+    s1.enable_filesystem()
+    assert s1.begin_host_call("Main", []) is .Ok(_)
+    let dup_fh = FsHandle { id: 9u32, generation: 1u32 }
+    assert s1.step_io_call() is .FileRequest { request: .Open { .. }, .. }
+    s1.supply_file_reply(.Handle(dup_fh))
+    assert s1.step_io_call() is .FileRequest { request: .Open { .. }, .. }
+    s1.supply_file_reply(.Handle(dup_fh))
+    match s1.step_io_call() {
+        .Finished { outcome: .Failed { diagnostics, .. }, ended, .. } => {
+            assert ended
+            assert diagnostics[0].code == "VB4003"
+        },
+        _ => assert false,
+    }
+    let _ = s1.close()
+
+    let close_src = "Option Explicit\nSub Main()\n  On Error Resume Next\n  Open \"C:\\a.txt\" For Output As #1\n  Open \"C:\\b.txt\" For Output As #2\n  Close #1, #2\n  Debug.Print \"SHOULD_NOT_CONTINUE\"\nEnd Sub\n"
+    let .Ok(vp2) = audit_compile(close_src) else { assert false; return }
+    let .Ok(s2) = Session.open(move vp2, Limits.default()) else { assert false; return }
+    s2.enable_filesystem()
+    assert s2.begin_host_call("Main", []) is .Ok(_)
+    let fh1 = FsHandle { id: 1u32, generation: 1u32 }
+    let fh2 = FsHandle { id: 2u32, generation: 1u32 }
+    let open_n: i32 = 0
+    let close_n: i32 = 0
+    loop {
+        match s2.step_io_call() {
+            .FileRequest { request: .Open { .. }, .. } => {
+                open_n += 1
+                s2.supply_file_reply(.Handle(if open_n == 1 { fh1 } else { fh2 }))
+            },
+            .FileRequest { request: .Close { .. }, .. } => {
+                close_n += 1
+                if close_n == 1 {
+                    // Catchable IO error on first Close
+                    s2.supply_file_reply(.Err(.PermissionDenied))
+                } else {
+                    // Protocol violation (wrong reply kind) on second Close must override Error 75!
+                    s2.supply_file_reply(.Bytes([]))
+                }
+            },
+            .Finished { outcome: .Failed { diagnostics, .. }, ended, .. } => {
+                assert ended
+                assert diagnostics[0].code == "VB4003"
+                break
+            },
+            _ => {
+                assert false
+                break
+            },
+        }
+    }
+    let _ = s2.close()
+}
+
+test "audit 0986391 Astra #8: Unicode Cf format chars and noncharacters are rejected in identifiers" {
+    let bad_cp: [u32; 8] = [0x180Bu32, 0x180Fu32, 0x0600u32, 0x1BCA0u32, 0x1D173u32, 0xFDD0u32, 0x1FFFEu32, 0x10FFFFu32]
+    for cp in bad_cp {
+        let buf = std.bytes.Bytes.with_capacity(32)
+        buf.push_str("Sub Main()\nDim a")
+        let _ = buf.push_scalar(cp)
+        buf.push_str(" As Long\nEnd Sub\n")
+        let src = buf.into_str_lossy()
+        assert audit_compile(src) is .Err(_)
+    }
+}

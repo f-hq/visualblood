@@ -2275,3 +2275,233 @@ End Sub
   assert.deepEqual(closedFs, [55], "fsFreed handle must still be closed even if releaseHandle throws");
   assert.equal(throwOpened.session.close(), true);
 });
+
+test("audit 0986391 regressions: throwing releaseHandle unwinds step & delivers Close, async missing onEventDone, attachHost after end, foreign beginEvent, and deterministic handle fuzz", async () => {
+  // 1. Astra #4 + Opus N5: releaseHandle throwing on a mid-call FileRequest.Close STILL closes the FsHandle
+  //    AND unwinds the WASM step so the session is NOT wedged in "session is in use".
+  for (const mode of ["sync", "async"]) {
+    const src = [
+      "Sub Main()",
+      '  Open "C:\\a.txt" For Output As #1',
+      "  Dim o As Object",
+      "  Set o = Root",
+      "  Set o = Nothing",
+      "  Close #1",
+      "End Sub",
+      "Sub Ping()",
+      '  Debug.Print "ok"',
+      "End Sub",
+    ].join("\n");
+    const closedFs = [];
+    const released = [];
+    const host = {
+      sessionId: 910n,
+      roots: ["Root"],
+      getRoot() {
+        const h = { sessionId: 910n, objectId: 7, generation: 1 };
+        return mode === "async" ? Promise.resolve(h) : h;
+      },
+      invoke() {
+        return { err: { kind: "denied", message: "no" } };
+      },
+      releaseHandle(h) {
+        released.push(h.objectId);
+        throw new Error("mid-step release boom");
+      },
+      filesystem: {
+        handle(msg) {
+          if (msg.op === "open") {
+            const r = { kind: "handle", handle: { id: 88, generation: 1 } };
+            return mode === "async" ? Promise.resolve(r) : r;
+          }
+          if (msg.op === "close") {
+            closedFs.push(msg.handle.id);
+            return mode === "async" ? Promise.resolve({ kind: "unit" }) : { kind: "unit" };
+          }
+          return { kind: "unit" };
+        },
+        close(fh) {
+          closedFs.push(fh.id);
+        },
+      },
+    };
+    const opened = vb.openProjectHosted([{ name: "M.bas", kind: "standard", source: src }], host, {
+      sessionId: 910n,
+      capabilities: { filesystem: true },
+    });
+    assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+    if (mode === "async") {
+      await assert.rejects(() => opened.session.callAsync("Main"), /mid-step release boom/);
+    } else {
+      assert.throws(() => opened.session.call("Main"), /mid-step release boom/);
+    }
+    assert.deepEqual(released, [7]);
+    assert.ok(closedFs.includes(88), `in-flight FsHandle 88 must be closed even when releaseHandle throws (${mode})`);
+    // Session must NOT be stuck with "session is in use" — subsequent call returns cleanly (VB5005 ended).
+    const next = mode === "async" ? await opened.session.callAsync("Ping") : opened.session.call("Ping");
+    assert.equal(next.status, STATUS.LIMIT);
+    assert.match(next.diagnostics, /VB5005/);
+    // Astra #3b: attachHost on an ended session returns VB5005.
+    const att = opened.session.attachHost("ThisDocument", { sessionId: 910n, objectId: 1, generation: 1 });
+    assert.equal(att.status, STATUS.LIMIT);
+    assert.match(att.diagnostics, /VB5005/);
+    assert.equal(opened.session.close(), true);
+  }
+
+  // 2. Astra #5: callAsync without onEventDone refuses { raise } with VB4003 (identical to sync call).
+  {
+    const docSrc = "Sub Document_Open()\n  Debug.Print \"open\"\nEnd Sub\n";
+    const mainSrc = "Sub Main()\n  Dim x\n  x = ThisDocument.Trigger()\nEnd Sub\n";
+    const docH = { sessionId: 911n, objectId: 1, generation: 1 };
+    const asyncHost = {
+      sessionId: 911n,
+      roots: ["ThisDocument"],
+      getRoot() { return Promise.resolve(docH); },
+      invoke() { return Promise.resolve({ raise: { source: docH, eventName: "Open", args: [] } }); },
+    };
+    const opened = vb.openProjectHosted(
+      [
+        { name: "ThisDocument", kind: "document", source: docSrc },
+        { name: "Mod1.bas", kind: "standard", source: mainSrc },
+      ],
+      asyncHost,
+      { sessionId: 911n, typelibs: TYPELIB.WORD, docHandles: { ThisDocument: docH } },
+    );
+    assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+    const res = await opened.session.callAsync("Mod1.Main");
+    assert.equal(res.status, STATUS.UNSUPPORTED);
+    assert.equal(res.errorCode, "VB4003");
+    assert.equal(opened.session.close(), true);
+  }
+
+  // 3. Astra P2-2: foreign idle beginEvent source (wrong sessionId) fails VB4002 and releases arg handles.
+  {
+    const docSrc = "Sub Document_Open(ByVal arg As Object)\nEnd Sub\n";
+    const docH = { sessionId: 912n, objectId: 1, generation: 1 };
+    const argH = { sessionId: 912n, objectId: 9, generation: 1 };
+    const foreignH = { sessionId: 999999n, objectId: 1, generation: 1 };
+    const freed = [];
+    const host = {
+      sessionId: 912n,
+      roots: ["ThisDocument"],
+      getRoot() { return docH; },
+      invoke() { return { err: { kind: "denied", message: "no" } }; },
+      releaseHandle(h) { freed.push(`${h.sessionId}:${h.objectId}`); },
+    };
+    const opened = vb.openProjectHosted(
+      [{ name: "ThisDocument", kind: "document", source: docSrc }],
+      host,
+      { sessionId: 912n, typelibs: TYPELIB.WORD, docHandles: { ThisDocument: docH } },
+    );
+    assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+    const badEv = opened.session.raiseEvent(foreignH, "Open", [{ kind: "object", handle: argH }]);
+    assert.equal(badEv.status, STATUS.LIMIT);
+    assert.equal(badEv.errorCode, "VB4002");
+    assert.ok(freed.includes("912:9"), "arg handle from rejected foreign raiseEvent must be released");
+    assert.equal(opened.session.close(), true);
+    assert.ok(freed.includes("912:1"), "document handle released on close");
+  }
+
+  // 4. Deterministic handle-ownership fuzzer (250 sessions, strict live/double-release/use-after-release assertions).
+  {
+    const docSrc = [
+      "Sub Document_Ev(ByRef x As Variant)",
+      "  Dim o As Object",
+      "  Set o = ThisDocument.Child()",
+      "  x = 42",
+      "End Sub",
+    ].join("\n");
+    const modSrc = [
+      "Public Kept As Object",
+      "Sub StepRun(ByVal mode As Long)",
+      "  Dim a As Object, b As Object",
+      "  Set a = ThisDocument.Child()",
+      "  If mode = 1 Then Set Kept = a",
+      "  If mode = 2 Then Set Kept = Nothing",
+      "  Set b = ThisDocument.Child()",
+      "End Sub",
+    ].join("\n");
+    let seed = 0x51a7c0de >>> 0;
+    const rng = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    for (let s = 0; s < 250; s++) {
+      const sid = BigInt(10_000 + s);
+      let nextOid = 2;
+      const docH = { sessionId: sid, objectId: 1, generation: 1 };
+      const live = new Set(["1"]);
+      const seenEver = new Set(["1"]);
+      const host = {
+        sessionId: sid,
+        roots: ["ThisDocument"],
+        getRoot() {
+          live.add("1");
+          return docH;
+        },
+        invoke(recv, member) {
+          assert.ok(live.has(String(recv.objectId)), `use-after-release of objectId=${recv.objectId} in fuzz session ${s}`);
+          const pick = rng() % 6;
+          if (pick === 0) {
+            const oid = nextOid++;
+            live.add(String(oid));
+            seenEver.add(String(oid));
+            return { kind: "object", handle: { sessionId: sid, objectId: oid, generation: 1 } };
+          }
+          if (pick === 1) {
+            return { err: { kind: "vba", number: 5, message: "boom" } };
+          }
+          if (pick === 2) {
+            return { err: { kind: "denied", message: "stop" } };
+          }
+          if (pick === 3 && member.toLowerCase() === "child") {
+            const oid = nextOid++;
+            live.add(String(oid));
+            seenEver.add(String(oid));
+            return {
+              raise: {
+                source: docH,
+                eventName: "Ev",
+                args: [{ kind: "object", handle: { sessionId: sid, objectId: oid, generation: 1 } }],
+              },
+            };
+          }
+          return { kind: "object", handle: docH };
+        },
+        onEventDone() {
+          return { ok: { kind: "object", handle: docH } };
+        },
+        releaseHandle(h) {
+          const k = String(h.objectId);
+          assert.ok(live.has(k), `double or unknown release of objectId=${k} in fuzz session ${s}`);
+          live.delete(k);
+        },
+      };
+      const opened = vb.openProjectHosted(
+        [
+          { name: "ThisDocument", kind: "document", source: docSrc },
+          { name: "Mod1.bas", kind: "standard", source: modSrc },
+        ],
+        host,
+        { sessionId: sid, typelibs: TYPELIB.WORD, docHandles: { ThisDocument: docH } },
+      );
+      assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+      for (let step = 0; step < 4; step++) {
+        const op = rng() % 3;
+        if (op === 0) {
+          opened.session.call("Mod1.StepRun", rng() % 3);
+        } else if (op === 1) {
+          const oid = nextOid++;
+          live.add(String(oid));
+          seenEver.add(String(oid));
+          opened.session.raiseEvent(docH, "Ev", [{ kind: "object", handle: { sessionId: sid, objectId: oid, generation: 1 } }]);
+        } else {
+          opened.session.cancel();
+          opened.session.call("Mod1.StepRun", 0);
+        }
+      }
+      assert.equal(opened.session.close(), true);
+      assert.equal(live.size, 0, `leaked handles [${[...live]}] in fuzz session ${s}`);
+    }
+  }
+});
