@@ -293,6 +293,11 @@ EXPECTED_CASES = {
     "types.vartype-typename-subtypes",
     "controlflow.for-step-and-bound-once",
     "strings.strconv-and-byte-edges",
+    "arrays.lbound-ubound-multidim-and-preserve",
+    "calls.recursive-byref-and-optional-missing",
+    "errors.nested-on-error-and-exit-sub",
+    "math.conversions-overflow-and-bankers",
+    "classes.friend-default-and-with-nesting",
 }
 
 
