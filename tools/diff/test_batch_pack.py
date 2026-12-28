@@ -354,6 +354,16 @@ EXPECTED_CASES = {
     "controlflow.inline-rem-after-then-and-else",
     "strings.mid-lset-rset-eval-and-fixed-len",
     "types.with-locks-parent-array",
+    "strings.replace-start-count-compare",
+    "strings.filter-and-split-edges",
+    "strings.like-operator-edges",
+    "types.dateadd-datediff-datepart-edges",
+    "strings.strconv-and-format-numbers",
+    "controlflow.gosub-nested-and-on-error",
+    "static.static-array-and-static-proc",
+    "classes.implements-typeof-and-callbyname-props",
+    "errors.resume-retry-label-and-goto-neg1",
+    "types.decimal-arithmetic-and-coercion",
 }
 
 
