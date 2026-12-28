@@ -261,6 +261,8 @@ EXPECTED_CASES = {
     "arrays.erase-fixed-and-dynamic",
     "strings.format-string-patterns",
     "types.date-part-add-diff-weeks",
+    "strings.val-and-instrrev-edges",
+    "strings.format-helpers-rounding",
 }
 
 
