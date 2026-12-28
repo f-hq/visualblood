@@ -50,6 +50,31 @@ Private Type OuterRec
     tail As Byte
 End Type
 
+Private Type VarFieldRec
+    v As Variant
+    n As Long
+End Type
+
+Private Type TickItem
+    n As Long
+End Type
+
+Private Type TickHolder
+    items(1 To 3) As TickItem
+End Type
+
+Private modVar As Variant
+Private tickCount As Long
+
+Private Function MakeVarValue() As Variant
+    MakeVarValue = CInt(7)
+End Function
+
+Private Function BumpTick() As Long
+    tickCount = tickCount + 1
+    BumpTick = 2
+End Function
+
 Private Function ReadAllHex(ByVal path As String) As String
     Dim f As Integer
     f = FreeFile
@@ -918,8 +943,90 @@ Public Function SetAttrAndFileDateTime(ByVal root As String) As String
     SetAttrAndFileDateTime = "ro=" & CStr(aRo) & "|norm=" & CStr(aNorm) & "|isDate=" & CStr(IsDate(dt)) & "|vt=" & CStr(VarType(dt))
 End Function
 
+Public Function BinaryPutGetVariantModuleAndUdt(ByVal root As String) As String
+    Dim p1 As String, p2 As String, p3 As String, p4 As String, p5 As String
+    p1 = root & "\mv.bin"
+    p2 = root & "\rv.bin"
+    p3 = root & "\rec.bin"
+    p4 = root & "\arr.bin"
+    p5 = root & "\fn.bin"
+
+    modVar = CLng(65544)
+    Dim f As Integer
+    f = FreeFile: Open p1 For Binary As #f: Put #f, 1, FileIoScenarios.modVar: Close #f
+    Dim g1 As Variant
+    f = FreeFile: Open p1 For Binary Access Read As #f: Get #f, 1, g1: Close #f
+
+    Dim r As VarFieldRec, r2 As VarFieldRec
+    r.v = "hi": r.n = 42
+    f = FreeFile: Open p2 For Binary As #f: Put #f, 1, r.v: Close #f
+    Dim g2 As Variant
+    f = FreeFile: Open p2 For Binary Access Read As #f: Get #f, 1, g2: Close #f
+
+    f = FreeFile: Open p3 For Binary As #f: Put #f, 1, r: Close #f
+    f = FreeFile: Open p3 For Binary Access Read As #f: Get #f, 1, r2: Close #f
+
+    Dim va(1 To 2) As Variant, vb2(1 To 2) As Variant
+    va(1) = CInt(7): va(2) = "ok"
+    f = FreeFile: Open p4 For Binary As #f: Put #f, 1, va: Close #f
+    f = FreeFile: Open p4 For Binary Access Read As #f: Get #f, 1, vb2: Close #f
+
+    f = FreeFile: Open p5 For Binary As #f: Put #f, 1, MakeVarValue(): Close #f
+    Dim g5 As Variant
+    f = FreeFile: Open p5 For Binary Access Read As #f: Get #f, 1, g5: Close #f
+
+    BinaryPutGetVariantModuleAndUdt = ReadAllHex(p1) & ":" & VarType(g1) & ":" & CStr(g1) & "|" & _
+        ReadAllHex(p2) & ":" & VarType(g2) & ":" & CStr(g2) & "|" & _
+        ReadAllHex(p3) & ":" & VarType(r2.v) & ":" & CStr(r2.v) & ":" & CStr(r2.n) & "|" & _
+        ReadAllHex(p4) & ":" & VarType(vb2(1)) & ":" & CStr(vb2(1)) & "," & VarType(vb2(2)) & ":" & CStr(vb2(2)) & "|" & _
+        ReadAllHex(p5) & ":" & VarType(g5) & ":" & CStr(g5)
+End Function
+
+Public Function BinaryGetIndexSideEffectOnce(ByVal root As String) As String
+    Dim p As String: p = root & "\tick.bin"
+    Dim w As Long: w = 98765
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f: Put #f, 1, w: Close #f
+
+    Dim holder As TickHolder
+    tickCount = 0
+    f = FreeFile: Open p For Binary Access Read As #f
+    Get #f, 1, holder.items(BumpTick()).n
+    Close #f
+    BinaryGetIndexSideEffectOnce = "ticks=" & CStr(tickCount) & "|v=" & CStr(holder.items(1).n) & "," & CStr(holder.items(2).n) & "," & CStr(holder.items(3).n)
+End Function
+
+Public Function BinaryPutGetNestedUdtArrays(ByVal root As String) As String
+    Dim p As String: p = root & "\narr.bin"
+    Dim src(1 To 2) As OuterRec, dst(1 To 2) As OuterRec
+    src(1).hdr.code = 11: src(1).hdr.label = "ONE ": src(1).note = "alpha": src(1).tail = 5
+    src(2).hdr.code = 22: src(2).hdr.label = "TWO ": src(2).note = "beta-long": src(2).tail = 9
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f: Put #f, 1, src: Dim sz As Long: sz = LOF(f): Close #f
+    f = FreeFile: Open p For Binary Access Read As #f: Get #f, 1, dst: Close #f
+    BinaryPutGetNestedUdtArrays = CStr(sz) & "|" & CStr(dst(1).hdr.code) & ":" & Trim$(dst(1).hdr.label) & ":" & dst(1).note & ":" & CStr(dst(1).tail) & "|" & _
+        CStr(dst(2).hdr.code) & ":" & Trim$(dst(2).hdr.label) & ":" & dst(2).note & ":" & CStr(dst(2).tail)
+End Function
+
+Public Function FileCopyLargeMultiChunk(ByVal root As String) As String
+    Dim p1 As String, p2 As String
+    p1 = root & "\big1.bin"
+    p2 = root & "\big2.bin"
+    Dim payload As String
+    payload = String$(65536, "A") & String$(65536, "B") & String$(32768, "C")
+    Dim f As Integer
+    f = FreeFile: Open p1 For Binary As #f: Put #f, 1, payload: Close #f
+    FileCopy p1, p2
+    Dim dst As String
+    dst = Space$(163840)
+    f = FreeFile: Open p2 For Binary Access Read As #f: Get #f, 1, dst: Close #f
+    Dim same As Boolean: same = (dst = payload)
+    FileCopyLargeMultiChunk = "len=" & CStr(FileLen(p2)) & "|same=" & CStr(same) & "|edges=" & _
+        Mid$(dst, 1, 1) & Mid$(dst, 65536, 1) & Mid$(dst, 65537, 1) & Mid$(dst, 131072, 1) & Mid$(dst, 131073, 1) & Mid$(dst, 163840, 1)
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 32) As String
+    Dim names(1 To 36) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -952,11 +1059,15 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(30) = "BinaryPutGetSingleLongLongAndNull"
     names(31) = "InputLineRewindSeekAndEof"
     names(32) = "SetAttrAndFileDateTime"
+    names(33) = "BinaryPutGetVariantModuleAndUdt"
+    names(34) = "BinaryGetIndexSideEffectOnce"
+    names(35) = "BinaryPutGetNestedUdtArrays"
+    names(36) = "FileCopyLargeMultiChunk"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 32
+    For i = 1 To 36
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -994,6 +1105,10 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 30: val = BinaryPutGetSingleLongLongAndNull(subDir)
             Case 31: val = InputLineRewindSeekAndEof(subDir)
             Case 32: val = SetAttrAndFileDateTime(subDir)
+            Case 33: val = BinaryPutGetVariantModuleAndUdt(subDir)
+            Case 34: val = BinaryGetIndexSideEffectOnce(subDir)
+            Case 35: val = BinaryPutGetNestedUdtArrays(subDir)
+            Case 36: val = FileCopyLargeMultiChunk(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf

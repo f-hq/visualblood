@@ -701,3 +701,119 @@ Public Function WorksheetFunctionMathExact() As String
     Note "comb=" & CStr(Application.WorksheetFunction.Combin(8, 3))
     WorksheetFunctionMathExact = Finish()
 End Function
+
+Public Function WorksheetFunctionRangeLookupArgs() As String
+    ActiveSheet.Range("A1").Value = "alpha": ActiveSheet.Range("C1").Value = 10
+    ActiveSheet.Range("A2").Value = "beta": ActiveSheet.Range("C2").Value = 20
+    ActiveSheet.Range("A3").Value = "gamma": ActiveSheet.Range("C3").Value = 30
+    ActiveSheet.Range("B1").Value = "beta"
+    ActiveSheet.Range("D1").Value = 20
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note "m=" & CStr(Application.Match(ActiveSheet.Range("B1"), ActiveSheet.Range("A1:A3"), 0))
+    Note "vl=" & CStr(Application.VLookup(ActiveSheet.Range("B1"), ActiveSheet.Range("A1:C3"), 3, False))
+    Note "ci=" & CStr(wf.CountIf(ActiveSheet.Range("A1:A3"), ActiveSheet.Range("B1")))
+    Note "si=" & CStr(wf.SumIf(ActiveSheet.Range("A1:A3"), ActiveSheet.Range("B1"), ActiveSheet.Range("C1:C3")))
+    Note "rk=" & CStr(wf.Rank(ActiveSheet.Range("D1"), ActiveSheet.Range("C1:C3"), 0))
+    WorksheetFunctionRangeLookupArgs = Finish()
+End Function
+
+Public Function WorksheetFunctionCountIfBlanks() As String
+    ActiveSheet.Range("A1").Value = 5: ActiveSheet.Range("B1").Value = 100
+    ActiveSheet.Range("A2").Value = 10: ActiveSheet.Range("B2").Value = 200
+    ' A3 and A4 remain blank; B3=300, B4=400
+    ActiveSheet.Range("B3").Value = 300: ActiveSheet.Range("B4").Value = 400
+    ActiveSheet.Range("A5").Value = "": ActiveSheet.Range("B5").Value = 500
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note "ne5=" & CStr(wf.CountIf(ActiveSheet.Range("A1:A5"), "<>5"))
+    Note "emp=" & CStr(wf.CountIf(ActiveSheet.Range("A1:A5"), ""))
+    Note "eq=" & CStr(wf.CountIf(ActiveSheet.Range("A1:A5"), "="))
+    Note "ne=" & CStr(wf.CountIf(ActiveSheet.Range("A1:A5"), "<>"))
+    Note "si_emp=" & CStr(wf.SumIf(ActiveSheet.Range("A1:A5"), "", ActiveSheet.Range("B1:B5")))
+    Note "ai_emp=" & CStr(wf.AverageIf(ActiveSheet.Range("A1:A5"), "", ActiveSheet.Range("B1:B5")))
+    Note "cis=" & CStr(wf.CountIfs(ActiveSheet.Range("A1:A5"), "", ActiveSheet.Range("B1:B5"), ">=400"))
+    WorksheetFunctionCountIfBlanks = Finish()
+End Function
+
+Public Function WorksheetFunctionLookupWildcards() As String
+    ActiveSheet.Range("A1").Value = "alpha": ActiveSheet.Range("B1").Value = 10
+    ActiveSheet.Range("A2").Value = "beta": ActiveSheet.Range("B2").Value = 20
+    ActiveSheet.Range("A3").Value = "hello world": ActiveSheet.Range("B3").Value = 30
+    ActiveSheet.Range("A4").Value = "a*b": ActiveSheet.Range("B4").Value = 40
+    ActiveSheet.Range("D1").Value = "x-mid-y": ActiveSheet.Range("D2").Value = 99
+    Note "m_star=" & CStr(Application.Match("he*", ActiveSheet.Range("A1:A4"), 0))
+    Note "m_q=" & CStr(Application.Match("b?ta", ActiveSheet.Range("A1:A4"), 0))
+    Note "m_esc=" & CStr(Application.Match("a~*b", ActiveSheet.Range("A1:A4"), 0))
+    Note "vl_star=" & CStr(Application.VLookup("he*", ActiveSheet.Range("A1:B4"), 2, False))
+    Note "hl_star=" & CStr(Application.WorksheetFunction.HLookup("*mid*", ActiveSheet.Range("D1:D2"), 2, False))
+    WorksheetFunctionLookupWildcards = Finish()
+End Function
+
+Public Function WorksheetFunctionRoundDecimalExact() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note "r1=" & CStr(wf.Round(1.005, 2)) & "," & CStr(wf.Round(2.675, 2)) & "," & CStr(wf.Round(-1.005, 2)) & "," & CStr(wf.Round(0.145, 2))
+    Note "r2=" & CStr(wf.RoundUp(1.005, 2)) & "," & CStr(wf.RoundDown(1.005, 2)) & "," & CStr(wf.Round(1234.5, -2))
+    Note "r3=" & CStr(wf.RoundUp(0.1 + 0.2, 1)) & "," & CStr(wf.Round(9.995, 2))
+    WorksheetFunctionRoundDecimalExact = Finish()
+End Function
+
+Public Function RangeReplaceTypedAndUnicode() As String
+    ActiveSheet.Range("A1").Value = 12.5
+    ActiveSheet.Range("A1").Replace What:="5", Replacement:="6", LookAt:=2
+    ActiveSheet.Range("A2").Value = "12.5"
+    ActiveSheet.Range("A2").Replace What:="5", Replacement:="6", LookAt:=2
+    ActiveSheet.Range("A3").Value = "foo"
+    ActiveSheet.Range("A3").Replace What:="foo", Replacement:="true", LookAt:=2
+    ActiveSheet.Range("A4").Value = "caf" & ChrW(233) & " x"
+    ActiveSheet.Range("A4").Replace What:="x", Replacement:="y", LookAt:=2
+    Dim subRes As String
+    subRes = Application.WorksheetFunction.Substitute("caf" & ChrW(233) & " x", "x", "y")
+    Note "num=" & TypeName(ActiveSheet.Range("A1").Value) & ":" & CStr(ActiveSheet.Range("A1").Value)
+    Note "str=" & TypeName(ActiveSheet.Range("A2").Value) & ":" & CStr(ActiveSheet.Range("A2").Value)
+    Note "boo=" & TypeName(ActiveSheet.Range("A3").Value) & ":" & CStr(ActiveSheet.Range("A3").Value)
+    Note "uni=" & CStr(Len(ActiveSheet.Range("A4").Value)) & ":" & CStr(AscW(Mid$(ActiveSheet.Range("A4").Value, 4, 1))) & ":" & Right$(ActiveSheet.Range("A4").Value, 1)
+    Note "sub=" & CStr(Len(subRes)) & ":" & CStr(AscW(Mid$(subRes, 4, 1))) & ":" & Right$(subRes, 1)
+    RangeReplaceTypedAndUnicode = Finish()
+End Function
+
+Public Function WorksheetCopyAndInsertDimensions() As String
+    ActiveSheet.Rows(2).RowHeight = 33
+    ActiveSheet.Columns("B").ColumnWidth = 22
+    ActiveSheet.Copy After:=ActiveSheet
+    Dim ws2 As Object: Set ws2 = Worksheets(2)
+    Note "copy=" & CStr(ws2.Rows(2).RowHeight) & "," & CStr(ws2.Columns("B").ColumnWidth)
+    ActiveSheet.Rows(2).Insert
+    ActiveSheet.Columns("B").Insert
+    Note "shift=" & CStr(ActiveSheet.Rows(3).RowHeight) & "," & CStr(ActiveSheet.Columns("C").ColumnWidth)
+    WorksheetCopyAndInsertDimensions = Finish()
+End Function
+
+Public Function WorksheetFunctionTransposeShapes() As String
+    ActiveSheet.Range("A1").Value = 7: ActiveSheet.Range("B1").Value = 8
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim tr As Variant: tr = wf.Transpose(ActiveSheet.Range("A1:B1"))
+    Note "row=" & CStr(LBound(tr, 1)) & ":" & CStr(UBound(tr, 1)) & "x" & CStr(LBound(tr, 2)) & ":" & CStr(UBound(tr, 2)) & "=" & CStr(tr(1, 1)) & "," & CStr(tr(2, 1))
+    Dim ta As Variant: ta = wf.Transpose(Array(10, 20, 30))
+    Note "arr=" & CStr(LBound(ta, 1)) & ":" & CStr(UBound(ta, 1)) & "x" & CStr(LBound(ta, 2)) & ":" & CStr(UBound(ta, 2)) & "=" & CStr(ta(1, 1)) & "," & CStr(ta(3, 1))
+    Note "one=" & CStr(wf.Transpose(ActiveSheet.Range("A1")))
+    WorksheetFunctionTransposeShapes = Finish()
+End Function
+
+Public Function WorksheetFunctionOverflowAndBounds() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim eLcm As Long, eComb As Long, eOff As Long, eRes As Long
+    On Error Resume Next
+    Dim z As Variant
+    z = wf.Lcm(9007199254740881#, 9007199254740847#)
+    eLcm = Err.Number: Err.Clear
+    z = wf.Combin(1E+15, 5E+14)
+    eComb = Err.Number: Err.Clear
+    Dim r As Object
+    Set r = ActiveSheet.Range("A1").Offset(2147483647, 0)
+    eOff = Err.Number: Err.Clear
+    Set r = ActiveSheet.Range("B2").Resize(2147483647, 1)
+    eRes = Err.Number: Err.Clear
+    On Error GoTo 0
+    Note "rnd=" & CStr(wf.Round(1.5, -2147483648#))
+    Note "errs=" & CStr(eLcm) & "," & CStr(eComb) & "," & CStr(eOff) & "," & CStr(eRes)
+    WorksheetFunctionOverflowAndBounds = Finish()
+End Function

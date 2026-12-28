@@ -740,6 +740,8 @@ priv fn ExcelSheet.clone_sheet(s: ExcelSheet, new_name: str) -> ExcelSheet {
         visible: s.visible,
         hidden_rows: s.hidden_rows.clone(),
         hidden_cols: s.hidden_cols.clone(),
+        row_heights: s.row_heights.clone(),
+        col_widths: s.col_widths.clone(),
     }
 }
 
@@ -1270,14 +1272,23 @@ priv fn wildcard_match_ci(text: str, pat: str) -> bool {
     let star_pi: Option<u64> = .None
     let star_ti: u64 = 0
     while ti < text.len() {
-        if pi < pat.len() && (pat.byte(pi) == 0x3Fu8 || lower_byte(pat.byte(pi)) == lower_byte(text.byte(ti))) {
+        if pi < pat.len() && pat.byte(pi) == 0x7Eu8 && pi + 1 < pat.len() {
+            if lower_byte(pat.byte(pi + 1)) == lower_byte(text.byte(ti)) {
+                ti = ti + 1
+                pi = pi + 2
+                continue
+            }
+        } else if pi < pat.len() && (pat.byte(pi) == 0x3Fu8 || lower_byte(pat.byte(pi)) == lower_byte(text.byte(ti))) {
             ti = ti + 1
             pi = pi + 1
+            continue
         } else if pi < pat.len() && pat.byte(pi) == 0x2Au8 {
             star_pi = .Some(pi)
             star_ti = ti
             pi = pi + 1
-        } else if star_pi is .Some(sp) {
+            continue
+        }
+        if star_pi is .Some(sp) {
             pi = sp + 1
             star_ti = star_ti + 1
             ti = star_ti
@@ -1289,6 +1300,29 @@ priv fn wildcard_match_ci(text: str, pat: str) -> bool {
         pi = pi + 1
     }
     pi == pat.len()
+}
+
+priv fn wsf_values_equal_wildcard(cell_val: engine.HostValue, lookup: engine.HostValue) -> bool {
+    if lookup is .Str(pat) {
+        if cell_val is .Str(s) {
+            return wildcard_match_ci(s, pat)
+        }
+        return false
+    }
+    wsf_values_equal(cell_val, lookup)
+}
+
+priv fn MockExcelHost.unwrap_scalar_arg(h: MockExcelHost, v: engine.HostValue) -> engine.HostValue {
+    if v is .Obj(handle) {
+        if h.slot_index(handle) is .Ok(idx) {
+            if h.slots[idx].kind is .Range { sheet_idx, r1, c1, r2, c2 } {
+                if r1 == r2 && c1 == c2 {
+                    return h.cell_value(sheet_idx, r1, c1)
+                }
+            }
+        }
+    }
+    v.clone()
 }
 
 priv fn wsf_matches_criteria(val: engine.HostValue, crit: engine.HostValue) -> bool {
@@ -1323,6 +1357,13 @@ priv fn wsf_matches_criteria(val: engine.HostValue, crit: engine.HostValue) -> b
                 _ => false,
             }
         }
+        if raw.is_empty() {
+            return match val {
+                .Empty => true,
+                .Str(vs) => vs.is_empty(),
+                _ => false,
+            }
+        }
         if val is .Str(vs) {
             return wildcard_match_ci(vs, raw)
         }
@@ -1351,13 +1392,22 @@ priv fn sort_f64_asc(mut items: Vec<f64>) {
     }
 }
 
-priv fn excel_pow10(digits: i64) -> f64 {
-    let p: f64 = 1.0
-    let n = if digits < 0i64 { -digits } else { digits }
-    for _ in 0i64..n {
-        p = p * 10.0
+priv fn dec_add_one(mut digits: Vec<u8>) {
+    let i = digits.len()
+    while i > 0 {
+        i = i - 1
+        if digits[i] < 9u8 {
+            digits[i] = digits[i] + 1u8
+            return
+        }
+        digits[i] = 0u8
     }
-    p
+    let out: Vec<u8> = Vec.with_capacity(digits.len() + 1)
+    out.push(1u8)
+    for d in digits {
+        out.push(d)
+    }
+    digits = move out
 }
 
 priv fn excel_round_away(x: f64, digits: i32, mode: i32) -> f64 {
@@ -1373,24 +1423,108 @@ priv fn excel_round_away(x: f64, digits: i32, mode: i32) -> f64 {
     }
     let sign: f64 = if x < 0.0 { -1.0 } else { 1.0 }
     let mag = std.f64.abs(x)
-    let scale = excel_pow10(d)
-    if !scale.is_finite() || scale == 0.0 {
-        return if d >= 0i64 { x } else { 0.0 }
+    let raw = "$mag"
+    let exp_pos = raw.len()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 0x65u8 || b == 0x45u8 {
+            exp_pos = i
+            break
+        }
     }
-    let scaled = if d >= 0i64 { mag * scale } else { mag / scale }
-    if !scaled.is_finite() {
+    let exp10: i64 = if exp_pos < raw.len() {
+        let parsed_exp: Option<i64> = try std.num.parse_i64(raw[exp_pos + 1..raw.len()])
+        parsed_exp ?? 0i64
+    } else {
+        0i64
+    }
+    let all_digits: Vec<u8> = []
+    let seen_dot = false
+    for i in 0..exp_pos {
+        let b = raw.byte(i)
+        if b == 0x2Eu8 {
+            seen_dot = true
+        } else if b >= 0x30u8 && b <= 0x39u8 {
+            all_digits.push(b - 0x30u8)
+            if seen_dot {
+                exp10 = exp10 - 1i64
+            }
+        }
+    }
+    let first_nz: u64 = 0
+    while first_nz < all_digits.len() && all_digits[first_nz] == 0u8 {
+        first_nz = first_nz + 1
+    }
+    if first_nz == all_digits.len() {
+        return 0.0
+    }
+    let mant: Vec<u8> = []
+    for i in first_nz..all_digits.len() {
+        mant.push(all_digits[i])
+    }
+    // Match Excel's 15-significant-digit decimal precision before applying Round/RoundUp/RoundDown.
+    if mant.len() > 15 {
+        let round_15 = mant[15] >= 5u8
+        let drop15 = (mant.len() - 15).to_i64()
+        mant.truncate(15)
+        exp10 = exp10 + drop15
+        if round_15 {
+            dec_add_one(mut mant)
+        }
+    }
+    let drop = -d - exp10
+    if drop <= 0i64 {
         return x
     }
-    let res = if mode == 0i32 {
-        std.f64.floor(scaled + 0.5)
-    } else if mode > 0i32 {
-        let fl = std.f64.floor(scaled)
-        if scaled - fl > 1e-12 { fl + 1.0 } else { fl }
+    let kept: Vec<u8> = []
+    let round_up = false
+    let drop_u = drop.to_u64()
+    if drop_u < mant.len() {
+        let keep_len = mant.len() - drop_u
+        for i in 0..keep_len {
+            kept.push(mant[i])
+        }
+        let first_drop = mant[keep_len]
+        let any_nz = for i in keep_len..mant.len() {
+            if mant[i] != 0u8 {
+                break true
+            }
+        } else {
+            false
+        }
+        round_up = if mode == 0i32 { first_drop >= 5u8 } else if mode > 0i32 { any_nz } else { false }
+    } else if drop_u == mant.len() {
+        round_up = if mode == 0i32 { mant[0] >= 5u8 } else { mode > 0i32 }
     } else {
-        std.f64.floor(scaled + 1e-12)
+        round_up = mode > 0i32
     }
-    let unscaled = if d >= 0i64 { res / scale } else { res * scale }
-    sign * unscaled
+    if round_up {
+        dec_add_one(mut kept)
+    }
+    let nonzero = for dg in kept {
+        if dg != 0u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !nonzero {
+        return 0.0
+    }
+    let out_s = ""
+    for dg in kept {
+        let ch = 0x30u8 + dg
+        if ch < 0x80u8 {
+            out_s.push_byte(ch)
+        }
+    }
+    let out_exp = -d
+    if out_exp != 0i64 {
+        out_s.push("e$out_exp")
+    }
+    let parsed_res: Option<f64> = try std.num.parse_f64(out_s)
+    let res = parsed_res ?? 0.0
+    if res == 0.0 { 0.0 } else { sign * res }
 }
 
 priv fn str_replace_all(hay: str, needle: str, repl: str, match_case: bool) -> str {
@@ -1428,6 +1562,24 @@ priv fn str_replace_all(hay: str, needle: str, repl: str, match_case: bool) -> s
     std.text.from_utf8_lossy(out.view_of())
 }
 
+priv fn parse_replaced_cell_value(s: str) -> engine.HostValue {
+    if s.is_empty() {
+        return .Empty
+    }
+    let trimmed = s.trim()
+    if ascii_eq_ci(trimmed, "true") {
+        return .Bool(true)
+    }
+    if ascii_eq_ci(trimmed, "false") {
+        return .Bool(false)
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(trimmed)
+    if parsed is .Some(n) && n.is_finite() {
+        return .Double(n)
+    }
+    .Str(s.clone())
+}
+
 priv fn MockExcelHost.replace_in_range(
     mut h: MockExcelHost,
     sheet_idx: u64,
@@ -1458,11 +1610,11 @@ priv fn MockExcelHost.replace_in_range(
         let raw = cell_text_for_find(v)
         if whole {
             if str_matches(raw, what, true, match_case) {
-                h.set_cell_value(sheet_idx, r, c, if replacement.is_empty() { .Empty } else { .Str(replacement.clone()) })
+                h.set_cell_value(sheet_idx, r, c, parse_replaced_cell_value(replacement))
             }
         } else if str_matches(raw, what, false, match_case) {
             let next_s = str_replace_all(raw, what, replacement, match_case)
-            h.set_cell_value(sheet_idx, r, c, if next_s.is_empty() { .Empty } else { .Str(move next_s) })
+            h.set_cell_value(sheet_idx, r, c, parse_replaced_cell_value(next_s))
         }
     }
     .Bool(true)
@@ -1486,16 +1638,17 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         }
         let approx = if args.len == 4 && !(args[3] is .Missing) { arg_bool(args[3])? } else { true }
         let _ = check_dense_range(r1, c1, r1, c2)?
+        let lookup = h.unwrap_scalar_arg(args[0])
         let out_r = r1 + row_idx - 1i32
         if !approx {
             for c in c1..c2 + 1i32 {
-                if wsf_values_equal(h.cell_value(sheet_idx, r1, c), args[0]) {
+                if wsf_values_equal_wildcard(h.cell_value(sheet_idx, r1, c), lookup) {
                     return .Ok(h.cell_value(sheet_idx, out_r, c))
                 }
             }
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the HLookup property of the WorksheetFunction class"))
         }
-        let .Some(target) = wsf_try_number(args[0]) else {
+        let .Some(target) = wsf_try_number(lookup) else {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the HLookup property of the WorksheetFunction class"))
         }
         let best_c: Option<i32> = .None
@@ -1513,7 +1666,8 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         if args.len < 2 || args.len > 3 {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Rank property of the WorksheetFunction class"))
         }
-        let .Some(target) = wsf_try_number(args[0]) else {
+        let target_arg = h.unwrap_scalar_arg(args[0])
+        let .Some(target) = wsf_try_number(target_arg) else {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Rank property of the WorksheetFunction class"))
         }
         let asc = if args.len == 3 && !(args[2] is .Missing) { arg_i32(args[2])? != 0i32 } else { false }
@@ -1535,7 +1689,7 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         return .Ok(.Double((better + 1i32).to_f64()))
     }
     if ascii_eq_ci(member, "Proper") && args.len == 1 {
-        let s = cell_text_for_find(args[0])
+        let s = cell_text_for_find(h.unwrap_scalar_arg(args[0]))
         let out: Vec<u8> = Vec.with_capacity(s.len())
         let cap_next = true
         for i in 0..s.len() {
@@ -1558,7 +1712,7 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         return .Ok(.Str(std.text.from_utf8_lossy(out.view_of())))
     }
     if ascii_eq_ci(member, "Clean") && args.len == 1 {
-        let s = cell_text_for_find(args[0])
+        let s = cell_text_for_find(h.unwrap_scalar_arg(args[0]))
         let out: Vec<u8> = Vec.with_capacity(s.len())
         for i in 0..s.len() {
             let b = s.byte(i)
@@ -1569,7 +1723,7 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         return .Ok(.Str(std.text.from_utf8_lossy(out.view_of())))
     }
     if ascii_eq_ci(member, "Trim") && args.len == 1 {
-        let s = cell_text_for_find(args[0])
+        let s = cell_text_for_find(h.unwrap_scalar_arg(args[0]))
         let out: Vec<u8> = Vec.with_capacity(s.len())
         let in_space = true
         for i in 0..s.len() {
@@ -1590,8 +1744,8 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         return .Ok(.Str(std.text.from_utf8_lossy(out.view_of())))
     }
     if ascii_eq_ci(member, "Rept") && args.len == 2 {
-        let s = cell_text_for_find(args[0])
-        let n = arg_i32(args[1])?
+        let s = cell_text_for_find(h.unwrap_scalar_arg(args[0]))
+        let n = arg_i32(h.unwrap_scalar_arg(args[1]))?
         if n < 0i32 || (n.to_u64() * s.len()) > 32_767 {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Rept property of the WorksheetFunction class"))
         }
@@ -1602,9 +1756,9 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         return .Ok(.Str(move out))
     }
     if ascii_eq_ci(member, "Substitute") && (args.len == 3 || args.len == 4) {
-        let text = cell_text_for_find(args[0])
-        let old_s = cell_text_for_find(args[1])
-        let new_s = cell_text_for_find(args[2])
+        let text = cell_text_for_find(h.unwrap_scalar_arg(args[0]))
+        let old_s = cell_text_for_find(h.unwrap_scalar_arg(args[1]))
+        let new_s = cell_text_for_find(h.unwrap_scalar_arg(args[2]))
         if old_s.is_empty() {
             return .Ok(.Str(move text))
         }
@@ -1766,10 +1920,12 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         if args.len != 2 {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Round property of the WorksheetFunction class"))
         }
-        let .Some(x) = wsf_try_number(args[0]) else {
+        let a0 = h.unwrap_scalar_arg(args[0])
+        let a1 = h.unwrap_scalar_arg(args[1])
+        let .Some(x) = wsf_try_number(a0) else {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Round property of the WorksheetFunction class"))
         }
-        let digits = arg_i32(args[1])?
+        let digits = arg_i32(a1)?
         let mode = if ascii_eq_ci(member, "RoundUp") { 1i32 } else if ascii_eq_ci(member, "RoundDown") { -1i32 } else { 0i32 }
         return .Ok(.Double(excel_round_away(x, digits, mode)))
     }
@@ -1889,12 +2045,16 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
             ranges.push((sheet_idx, r1, c1, r2, c2))
             pair_i = pair_i + 2
         }
+        let crits: Vec<engine.HostValue> = []
+        for p in 0..ranges.len() {
+            crits.push(h.unwrap_scalar_arg(args[p * 2 + 1]))
+        }
         let count: u64 = 0
         for dr in 0i32..rows0 {
             for dc in 0i32..cols0 {
                 let ok = for p in 0..ranges.len() {
                     let rg = ranges[p]
-                    if !wsf_matches_criteria(h.cell_value(rg.0, rg.1 + dr, rg.2 + dc), args[p * 2 + 1]) {
+                    if !wsf_matches_criteria(h.cell_value(rg.0, rg.1 + dr, rg.2 + dc), crits[p]) {
                         break false
                     }
                 } else {
@@ -1938,13 +2098,17 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
             ranges.push((sheet_idx, r1, c1, r2, c2))
             pair_i = pair_i + 2
         }
+        let crits: Vec<engine.HostValue> = []
+        for p in 0..ranges.len() {
+            crits.push(h.unwrap_scalar_arg(args[p * 2 + 2]))
+        }
         let total = 0.0
         let count: u64 = 0
         for dr in 0i32..rows0 {
             for dc in 0i32..cols0 {
                 let ok = for p in 0..ranges.len() {
                     let rg = ranges[p]
-                    if !wsf_matches_criteria(h.cell_value(rg.0, rg.1 + dr, rg.2 + dc), args[p * 2 + 2]) {
+                    if !wsf_matches_criteria(h.cell_value(rg.0, rg.1 + dr, rg.2 + dc), crits[p]) {
                         break false
                     }
                 } else {
@@ -1992,16 +2156,19 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
             sr1 = r0
             sc1 = c0
         }
+        let crit = h.unwrap_scalar_arg(args[1])
+        let sr2 = sr1 + (r2 - r1)
+        let sc2 = sc1 + (c2 - c1)
         let total = 0.0
         let count: u64 = 0
-        for k in h.sheets[sheet_idx].cells.keys_view() {
-            let cr = (k >> 20).to_i32()
-            let cc = (k & 0xFFFFFu64).to_i32()
-            if cr < r1 || cr > r2 || cc < c1 || cc > c2 {
+        for k in h.sheets[sum_sh].cells.keys_view() {
+            let sr = (k >> 20).to_i32()
+            let sc = (k & 0xFFFFFu64).to_i32()
+            if sr < sr1 || sr > sr2 || sc < sc1 || sc > sc2 {
                 continue
             }
-            if wsf_matches_criteria(h.cell_value(sheet_idx, cr, cc), args[1]) {
-                if wsf_try_number(h.cell_value(sum_sh, sr1 + (cr - r1), sc1 + (cc - c1))) is .Some(x) {
+            if wsf_try_number(h.cell_value(sum_sh, sr, sc)) is .Some(x) {
+                if wsf_matches_criteria(h.cell_value(sheet_idx, r1 + (sr - sr1), c1 + (sc - sc1)), crit) {
                     total = total + x
                     count = count + 1
                 }
@@ -2047,6 +2214,17 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
             }
             return .Ok(.Array2D { rows: cols, cols: rows, lower_row: 1i32, lower_col: 1i32, items: move out })
         }
+        if args[0] is .Array(items) {
+            let rows = items.len().to_u32()
+            if rows == 0u32 {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Transpose property of the WorksheetFunction class"))
+            }
+            let out: Vec<engine.HostValue> = Vec.with_capacity(items.len())
+            for x in items {
+                out.push(x.clone())
+            }
+            return .Ok(.Array2D { rows, cols: 1u32, lower_row: 1i32, lower_col: 1i32, items: move out })
+        }
         return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Transpose property of the WorksheetFunction class"))
     }
     if ascii_eq_ci(member, "Match") {
@@ -2074,15 +2252,16 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         } else {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Match property of the WorksheetFunction class"))
         }
+        let lookup = h.unwrap_scalar_arg(args[0])
         if mtype == 0i32 {
             for i in 0..items.len() {
-                if wsf_values_equal(items[i], args[0]) {
+                if wsf_values_equal_wildcard(items[i], lookup) {
                     return .Ok(.Double((i + 1).to_f64()))
                 }
             }
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Match property of the WorksheetFunction class"))
         }
-        let .Some(target) = wsf_try_number(args[0]) else {
+        let .Some(target) = wsf_try_number(lookup) else {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Match property of the WorksheetFunction class"))
         }
         let best: Option<u64> = .None
@@ -2139,16 +2318,17 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         }
         let approx = if args.len == 4 && !(args[3] is .Missing) { arg_bool(args[3])? } else { true }
         let _ = check_dense_range(r1, c1, r2, c1)?
+        let lookup = h.unwrap_scalar_arg(args[0])
         let out_c = c1 + col_idx - 1i32
         if !approx {
             for r in r1..r2 + 1i32 {
-                if wsf_values_equal(h.cell_value(sheet_idx, r, c1), args[0]) {
+                if wsf_values_equal_wildcard(h.cell_value(sheet_idx, r, c1), lookup) {
                     return .Ok(h.cell_value(sheet_idx, r, out_c))
                 }
             }
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the VLookup property of the WorksheetFunction class"))
         }
-        let .Some(target) = wsf_try_number(args[0]) else {
+        let .Some(target) = wsf_try_number(lookup) else {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the VLookup property of the WorksheetFunction class"))
         }
         let best_r: Option<i32> = .None
@@ -2173,6 +2353,9 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[idx].kind else {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the CountIf property of the WorksheetFunction class"))
         }
+        let crit = h.unwrap_scalar_arg(args[1])
+        let total_cells: u64 = (r2 - r1 + 1i32).to_u64() * (c2 - c1 + 1i32).to_u64()
+        let stored_in_range: u64 = 0
         let count: u64 = 0
         for k in h.sheets[sheet_idx].cells.keys_view() {
             let cr = (k >> 20).to_i32()
@@ -2180,9 +2363,13 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
             if cr < r1 || cr > r2 || cc < c1 || cc > c2 {
                 continue
             }
-            if wsf_matches_criteria(h.cell_value(sheet_idx, cr, cc), args[1]) {
+            stored_in_range = stored_in_range + 1
+            if wsf_matches_criteria(h.cell_value(sheet_idx, cr, cc), crit) {
                 count = count + 1
             }
+        }
+        if wsf_matches_criteria(.Empty, crit) {
+            count = count + (total_cells - stored_in_range)
         }
         return .Ok(.Double(count.to_f64()))
     }
@@ -2212,16 +2399,18 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
             sr1 = r0
             sc1 = c0
         }
+        let crit = h.unwrap_scalar_arg(args[1])
+        let sr2 = sr1 + (r2 - r1)
+        let sc2 = sc1 + (c2 - c1)
         let total = 0.0
-        for k in h.sheets[sheet_idx].cells.keys_view() {
-            let cr = (k >> 20).to_i32()
-            let cc = (k & 0xFFFFFu64).to_i32()
-            if cr < r1 || cr > r2 || cc < c1 || cc > c2 {
+        for k in h.sheets[sum_sh].cells.keys_view() {
+            let sr = (k >> 20).to_i32()
+            let sc = (k & 0xFFFFFu64).to_i32()
+            if sr < sr1 || sr > sr2 || sc < sc1 || sc > sc2 {
                 continue
             }
-            if wsf_matches_criteria(h.cell_value(sheet_idx, cr, cc), args[1]) {
-                let sv = h.cell_value(sum_sh, sr1 + (cr - r1), sc1 + (cc - c1))
-                if wsf_try_number(sv) is .Some(x) {
+            if wsf_try_number(h.cell_value(sum_sh, sr, sc)) is .Some(x) {
+                if wsf_matches_criteria(h.cell_value(sheet_idx, r1 + (sr - sr1), c1 + (sc - sc1)), crit) {
                     total = total + x
                 }
             }

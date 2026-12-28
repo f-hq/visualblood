@@ -328,6 +328,16 @@ EXPECTED_CASES = {
     "errors.err-propagation-and-terminate",
     "controlflow.choose-switch-iif-eval",
     "values.hex-oct-val-and-str-edges",
+    "types.udt-nested-byref-and-side-effects",
+    "types.udt-array-objects-and-erase",
+    "calls.line-number-rem-and-suffix-shadow",
+    "arrays.option-base-1-and-split-paramarray",
+    "strings.format-edge-patterns",
+    "errors.cverr-and-iserror-matrix",
+    "classes.property-byref-and-default-chain",
+    "types.decimal-mul-div-and-rounding",
+    "controlflow.for-each-collection-and-array",
+    "calls.byref-array-element-and-paramarray-alias",
 }
 
 
