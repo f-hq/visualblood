@@ -1722,3 +1722,242 @@ test("openOfficeHosted accepts docHandles for empty ThisDocument, frees handle o
   assert.equal(releaseCount, 1, "empty ThisDocument handle freed exactly once on close");
   assert.equal(live.size, 0, "zero handles leaked after close");
 });
+
+test("Stage 2 WASM TLV: all 18 Excel 7.1 FileIoScenarios.bas match Microsoft Excel byte-for-byte with 0 leaked FsHandles", () => {
+  const bas = repo("tests/host/fileio/FileIoScenarios.bas").toString("utf8");
+  const obs = JSON.parse(repo("tests/host/observations/fileio-win64-excel-en-SG.json").toString("utf8"));
+
+  const dirs = new Set(["c:"]);
+  const dirNames = new Map([["c:", "C:"]]);
+  const files = new Map();
+  const openHandles = new Map();
+  let nextFd = 1;
+
+  const normParts = (raw) => {
+    const clean = raw.replace(/\//g, "\\").replace(/\\+$/, "");
+    const idx = clean.lastIndexOf("\\");
+    if (idx < 0) return { parent: "", name: clean, key: clean.toLowerCase() };
+    return {
+      parent: clean.slice(0, idx).toLowerCase(),
+      name: clean.slice(idx + 1),
+      key: clean.toLowerCase(),
+    };
+  };
+  const isOpen = (key) => {
+    for (const h of openHandles.values()) if (h.key === key) return true;
+    return false;
+  };
+
+  const memFs = {
+    close(h) {
+      openHandles.delete(h.id);
+    },
+    handle(req) {
+      switch (req.op) {
+        case "open": {
+          const { parent, name, key } = normParts(req.path);
+          if (dirs.has(key)) return { kind: "err", error: "is_directory" };
+          if (parent && !dirs.has(parent)) return { kind: "err", error: "path_not_found" };
+          const existing = files.get(key);
+          if (req.mode === "read") {
+            if (!existing) return { kind: "err", error: "not_found" };
+          } else {
+            if (existing && existing.readOnly) return { kind: "err", error: "permission_denied" };
+            if (req.mode === "write_truncate" || !existing) {
+              files.set(key, {
+                name,
+                data: new Uint8Array(0),
+                readOnly: false,
+                hidden: false,
+                system: false,
+                archive: true,
+                mtimeSerial: 45293.0,
+              });
+            }
+          }
+          const id = nextFd++;
+          openHandles.set(id, { key });
+          return { kind: "handle", handle: { id, generation: 1 } };
+        }
+        case "close":
+          openHandles.delete(req.handle.id);
+          return { kind: "unit" };
+        case "read_at": {
+          const slot = openHandles.get(req.handle.id);
+          if (!slot) return { kind: "err", error: "invalid_path" };
+          const entry = files.get(slot.key);
+          if (!entry) return { kind: "err", error: "not_found" };
+          const off = Number(req.offset);
+          const len = Number(req.len);
+          return {
+            kind: "bytes",
+            data: off >= entry.data.length ? new Uint8Array(0) : entry.data.slice(off, off + len),
+          };
+        }
+        case "write_at": {
+          const slot = openHandles.get(req.handle.id);
+          if (!slot) return { kind: "err", error: "invalid_path" };
+          const entry = files.get(slot.key);
+          if (!entry) return { kind: "err", error: "not_found" };
+          const off = Number(req.offset);
+          const end = Math.max(entry.data.length, off + req.data.length);
+          const next = new Uint8Array(end);
+          next.set(entry.data);
+          next.set(req.data, off);
+          entry.data = next;
+          return { kind: "unit" };
+        }
+        case "set_length": {
+          const slot = openHandles.get(req.handle.id);
+          if (!slot) return { kind: "err", error: "invalid_path" };
+          const entry = files.get(slot.key);
+          if (!entry) return { kind: "err", error: "not_found" };
+          const next = new Uint8Array(Number(req.len));
+          next.set(entry.data.subarray(0, Math.min(entry.data.length, next.length)));
+          entry.data = next;
+          return { kind: "unit" };
+        }
+        case "metadata": {
+          const { key } = normParts(req.path);
+          if (dirs.has(key)) {
+            return { kind: "meta", size: 0n, isDir: true, readOnly: false, hidden: false, system: false, archive: false, mtimeSerial: 45293.0 };
+          }
+          const entry = files.get(key);
+          if (!entry) return { kind: "err", error: "not_found" };
+          return {
+            kind: "meta",
+            size: BigInt(entry.data.length),
+            isDir: false,
+            readOnly: entry.readOnly,
+            hidden: entry.hidden,
+            system: entry.system,
+            archive: entry.archive,
+            mtimeSerial: entry.mtimeSerial,
+          };
+        }
+        case "list": {
+          const { key } = normParts(req.dirPath);
+          if (!dirs.has(key)) return { kind: "err", error: "path_not_found" };
+          const prefix = key + "\\";
+          const entries = [];
+          for (const d of dirs) {
+            if (d.startsWith(prefix)) {
+              const rest = d.slice(prefix.length);
+              if (rest && !rest.includes("\\")) entries.push({ name: dirNames.get(d) || rest, isDir: true });
+            }
+          }
+          for (const [fk, entry] of files.entries()) {
+            if (fk.startsWith(prefix)) {
+              const rest = fk.slice(prefix.length);
+              if (rest && !rest.includes("\\")) {
+                entries.push({
+                  name: entry.name,
+                  isDir: false,
+                  readOnly: entry.readOnly,
+                  hidden: entry.hidden,
+                  system: entry.system,
+                  archive: entry.archive,
+                });
+              }
+            }
+          }
+          entries.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+          return { kind: "entries", entries };
+        }
+        case "create_folder": {
+          const { parent, name, key } = normParts(req.path);
+          if (dirs.has(key) || files.has(key)) return { kind: "err", error: "already_exists" };
+          if (parent && !dirs.has(parent)) return { kind: "err", error: "path_not_found" };
+          dirs.add(key);
+          dirNames.set(key, name);
+          return { kind: "unit" };
+        }
+        case "remove_folder": {
+          const { key } = normParts(req.path);
+          if (!dirs.has(key)) return { kind: "err", error: "path_not_found" };
+          const prefix = key + "\\";
+          for (const d of dirs) if (d.startsWith(prefix)) return { kind: "err", error: "not_empty" };
+          for (const fk of files.keys()) if (fk.startsWith(prefix)) return { kind: "err", error: "not_empty" };
+          dirs.delete(key);
+          dirNames.delete(key);
+          return { kind: "unit" };
+        }
+        case "remove_file": {
+          const { key } = normParts(req.path);
+          if (dirs.has(key)) return { kind: "err", error: "is_directory" };
+          if (!files.has(key)) return { kind: "err", error: "not_found" };
+          if (isOpen(key)) return { kind: "err", error: "permission_denied" };
+          files.delete(key);
+          return { kind: "unit" };
+        }
+        case "rename": {
+          const oldP = normParts(req.oldPath);
+          const newP = normParts(req.newPath);
+          if (files.has(newP.key) || dirs.has(newP.key)) return { kind: "err", error: "already_exists" };
+          if (newP.parent && !dirs.has(newP.parent)) return { kind: "err", error: "path_not_found" };
+          const entry = files.get(oldP.key);
+          if (!entry) return { kind: "err", error: "not_found" };
+          if (isOpen(oldP.key)) return { kind: "err", error: "permission_denied" };
+          files.delete(oldP.key);
+          entry.name = newP.name;
+          files.set(newP.key, entry);
+          return { kind: "unit" };
+        }
+        case "set_attributes": {
+          const { key } = normParts(req.path);
+          const entry = files.get(key);
+          if (!entry) return { kind: "err", error: "not_found" };
+          entry.readOnly = (req.attrs & 1) !== 0;
+          entry.hidden = (req.attrs & 2) !== 0;
+          entry.system = (req.attrs & 4) !== 0;
+          entry.archive = (req.attrs & 32) !== 0;
+          return { kind: "unit" };
+        }
+        default:
+          return { kind: "err", error: "denied", message: `unknown op ${req.op}` };
+      }
+    },
+  };
+
+  const host = {
+    sessionId: 7777n,
+    roots: [],
+    getRoot: (name) => ({ err: { kind: "unknown_root", name } }),
+    invoke: (_r, m) => ({ err: { kind: "unknown_member", name: m } }),
+    filesystem: memFs,
+  };
+  const runner = [
+    'Attribute VB_Name = "Runner"',
+    "Option Explicit",
+    "Public Sub Main()",
+    '  MkDir "C:\\root"',
+    '  Debug.Print FileIoScenarios.RunAll("C:\\root")',
+    "End Sub",
+  ].join("\n");
+
+  const opened = vb.openProjectHosted(
+    [
+      { name: "FileIoScenarios.bas", kind: "standard", source: bas },
+      { name: "Runner.bas", kind: "standard", source: runner },
+    ],
+    host,
+    { sessionId: 7777n, capabilities: { filesystem: true }, limits: { maxInstructions: 5_000_000, maxHostRequests: 20_000 } }
+  );
+  assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+  const res = opened.session.call("Runner.Main");
+  assert.equal(res.status, STATUS.OK, res.diagnostics);
+  assert.equal(opened.session.close(), true);
+  assert.equal(openHandles.size, 0, "zero leaked FsHandles after all 18 Excel File I/O scenarios");
+
+  const got = {};
+  for (const line of res.output.replace(/\r\n/g, "\n").split("\n")) {
+    if (!line) continue;
+    const idx = line.indexOf("=");
+    if (idx >= 0) got[line.slice(0, idx)] = line.slice(idx + 1);
+  }
+  const expected = obs.scenarios;
+  assert.equal(Object.keys(got).length, Object.keys(expected).length);
+  for (const [name, want] of Object.entries(expected)) {
+    assert.equal(got[name], want, `WASM File I/O mismatch on ${name}`);
+  }
+});
