@@ -945,3 +945,58 @@ Public Function PasteSpecialTransposeOperationSkipBlanksAndTile() As String
     Note "sb=" & CStr(ActiveSheet.Range("F1").Value) & "," & CStr(ActiveSheet.Range("F2").Value)
     PasteSpecialTransposeOperationSkipBlanksAndTile = Finish()
 End Function
+
+Public Function RangeCopyFormulaRelativeShift() As String
+    ActiveSheet.Range("A1").Value = 2
+    ActiveSheet.Range("B5").Value = 7
+    ActiveSheet.Range("A5").Value = 11
+    ActiveSheet.Range("B1").Value = 13
+    ActiveSheet.Range("E1").Formula = "=A1*2+$A$1+$A1+A$1"
+    ActiveSheet.Range("E1").Copy Destination:=ActiveSheet.Range("F5")
+    Note "f=" & ActiveSheet.Range("F5").Formula
+    RangeCopyFormulaRelativeShift = Finish()
+End Function
+
+Public Function WorkbookNamesShiftOnRowAndColInsertDelete() As String
+    ActiveSheet.Range("A2").Value = 55
+    ActiveWorkbook.Names.Add Name:="MyCell", RefersTo:="=Sheet1!$A$2"
+    ActiveSheet.Rows(1).Insert
+    Note "rins=" & ActiveWorkbook.Names("MyCell").RefersTo & "," & CStr(ActiveSheet.Range("MyCell").Value)
+    ActiveSheet.Columns(1).Insert
+    Note "cins=" & ActiveWorkbook.Names("MyCell").RefersTo & "," & CStr(ActiveSheet.Range("MyCell").Value)
+    ActiveSheet.Rows(1).Delete
+    Note "rdel=" & ActiveWorkbook.Names("MyCell").RefersTo & "," & CStr(ActiveSheet.Range("MyCell").Value)
+    WorkbookNamesShiftOnRowAndColInsertDelete = Finish()
+End Function
+
+Public Function WorksheetFunctionUnicodeCountIfAndNames() As String
+    ActiveSheet.Range("A1").Value = "caf" & ChrW(233)
+    ActiveSheet.Range("A2").Value = "tea"
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note "w=" & CStr(wf.CountIf(ActiveSheet.Range("A1:A2"), "caf?")) & "," & CStr(wf.CountIf(ActiveSheet.Range("A1:A2"), "CAF" & ChrW(201)))
+    ActiveWorkbook.Names.Add Name:="caf" & ChrW(233), RefersTo:="=Sheet1!$A$1"
+    Note "nm=" & ActiveSheet.Range("CAF" & ChrW(201)).Value
+    WorksheetFunctionUnicodeCountIfAndNames = Finish()
+End Function
+
+Public Function ColumnsAndRowsSparseCopyDestination() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("A3").Value = 30
+    ActiveSheet.Columns(1).Copy Destination:=ActiveSheet.Columns(5)
+    Note "col=" & CStr(ActiveSheet.Range("E1").Value) & "," & CStr(ActiveSheet.Range("E3").Value)
+    ActiveSheet.Range("B1").Value = 77
+    ActiveSheet.Rows(1).Copy Destination:=ActiveSheet.Rows(4)
+    Note "row=" & CStr(ActiveSheet.Range("A4").Value) & "," & CStr(ActiveSheet.Range("B4").Value) & "," & CStr(ActiveSheet.Range("E4").Value)
+    ColumnsAndRowsSparseCopyDestination = Finish()
+End Function
+
+Public Function WorksheetFunctionIfsBlankRangeCriteria() As String
+    ActiveSheet.Range("A1").Value = 0: ActiveSheet.Range("B1").Value = 10
+    ActiveSheet.Range("A2").Value = "": ActiveSheet.Range("B2").Value = 20
+    ActiveSheet.Range("A3").Value = 0: ActiveSheet.Range("B3").Value = 30
+    ActiveSheet.Range("C1").ClearContents
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note "c=" & CStr(wf.CountIfs(ActiveSheet.Range("A1:A3"), ActiveSheet.Range("C1")))
+    Note "s=" & CStr(wf.SumIfs(ActiveSheet.Range("B1:B3"), ActiveSheet.Range("A1:A3"), ActiveSheet.Range("C1")))
+    WorksheetFunctionIfsBlankRangeCriteria = Finish()
+End Function

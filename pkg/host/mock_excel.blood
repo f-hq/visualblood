@@ -687,14 +687,142 @@ priv fn MockExcelHost.resolve_defined_name_ref(h: MockExcelHost, refers_to: str,
     .Some((target_sheet, r1, c1, r2, c2))
 }
 
+priv fn unicode_eq_ci(a: str, b: str) -> bool {
+    engine.vba_lcase(a) == engine.vba_lcase(b)
+}
+
+priv fn shift_formula_refs(formula: str, dr: i32, dc: i32) -> str {
+    if formula.is_empty() || (dr == 0i32 && dc == 0i32) {
+        return formula.clone()
+    }
+    let out = ""
+    let n = formula.len()
+    let i: u64 = 0
+    let in_str = false
+    while i < n {
+        let b = formula.byte(i)
+        if in_str {
+            out.push(formula[i..i + 1])
+            if b == 0x22u8 {
+                if i + 1 < n && formula.byte(i + 1) == 0x22u8 {
+                    out.push("\"")
+                    i = i + 2
+                    continue
+                }
+                in_str = false
+            }
+            i = i + 1
+            continue
+        }
+        if b == 0x22u8 {
+            in_str = true
+            out.push("\"")
+            i = i + 1
+            continue
+        }
+        // Try to parse an A1 cell reference: optional `$`, 1..3 ASCII letters, optional `$`, 1..7 digits,
+        // not preceded by ident/digit/underscore/dot and not followed by ident/digit/`(`.
+        let prev_ok = i == 0 || {
+            let pb = formula.byte(i - 1)
+            !((pb >= 0x41u8 && pb <= 0x5Au8) || (pb >= 0x61u8 && pb <= 0x7Au8) || (pb >= 0x30u8 && pb <= 0x39u8) || pb == 0x5Fu8 || pb == 0x2Eu8)
+        }
+        if prev_ok && (b == 0x24u8 || (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)) {
+            let p = i
+            let col_abs = false
+            if p < n && formula.byte(p) == 0x24u8 {
+                col_abs = true
+                p = p + 1
+            }
+            let c_start = p
+            while p < n && ((formula.byte(p) >= 0x41u8 && formula.byte(p) <= 0x5Au8) || (formula.byte(p) >= 0x61u8 && formula.byte(p) <= 0x7Au8)) {
+                p = p + 1
+            }
+            let c_len = p - c_start
+            let row_abs = false
+            if c_len >= 1 && c_len <= 3 && p < n {
+                if formula.byte(p) == 0x24u8 {
+                    row_abs = true
+                    p = p + 1
+                }
+                let r_start = p
+                while p < n && formula.byte(p) >= 0x30u8 && formula.byte(p) <= 0x39u8 {
+                    p = p + 1
+                }
+                let r_len = p - r_start
+                let next_ok = p == n || {
+                    let nb = formula.byte(p)
+                    !((nb >= 0x41u8 && nb <= 0x5Au8) || (nb >= 0x61u8 && nb <= 0x7Au8) || (nb >= 0x30u8 && nb <= 0x39u8) || nb == 0x5Fu8 || nb == 0x28u8 || nb == 0x21u8)
+                }
+                if r_len >= 1 && r_len <= 7 && next_ok {
+                    if parse_col_letters(formula[c_start..c_start + c_len]) is .Some(col_num) {
+                        let parsed_r: Option<i32> = try std.num.parse_i32(formula[r_start..r_start + r_len])
+                        if parsed_r is .Some(row_num) && row_num >= 1i32 && row_num <= XL_MAX_ROW {
+                            let new_c = if col_abs { col_num } else { col_num + dc }
+                            let new_r = if row_abs { row_num } else { row_num + dr }
+                            if new_c < 1i32 || new_c > XL_MAX_COL || new_r < 1i32 || new_r > XL_MAX_ROW {
+                                out.push("#REF!")
+                            } else {
+                                if col_abs { out.push("$") }
+                                out.push(excel_col_name(new_c))
+                                if row_abs { out.push("$") }
+                                out.push("$new_r")
+                            }
+                            i = p
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        out.push(formula[i..i + 1])
+        i = i + 1
+    }
+    out
+}
+
 priv fn MockExcelHost.find_defined_name_range(h: MockExcelHost, name: str, fallback_sheet: u64) -> Option<(u64, i32, i32, i32, i32)> {
     let target = name.trim()
     for nm in h.names {
-        if ascii_eq_ci(nm.name, target) {
+        if unicode_eq_ci(nm.name, target) {
             return h.resolve_defined_name_ref(nm.refers_to, fallback_sheet)
         }
     }
     .None
+}
+
+priv fn MockExcelHost.shift_defined_names_axis(mut h: MockExcelHost, sheet_idx: u64, first: i32, last: i32, is_insert: bool, is_row: bool) {
+    let delta = last - first + 1i32
+    let sname = h.sheets[sheet_idx].name.clone()
+    for i in 0..h.names.len() {
+        let cur_ref = h.names[i].refers_to.clone()
+        if h.resolve_defined_name_ref(cur_ref, sheet_idx) is .Some((ns, r1, c1, r2, c2)) && ns == sheet_idx {
+            let nr1 = r1
+            let nc1 = c1
+            let nr2 = r2
+            let nc2 = c2
+            if is_row {
+                if is_insert {
+                    if nr1 >= first { nr1 = nr1 + delta }
+                    if nr2 >= first { nr2 = nr2 + delta }
+                } else {
+                    if nr1 > last { nr1 = nr1 - delta }
+                    if nr2 > last { nr2 = nr2 - delta }
+                }
+            } else {
+                if is_insert {
+                    if nc1 >= first { nc1 = nc1 + delta }
+                    if nc2 >= first { nc2 = nc2 + delta }
+                } else {
+                    if nc1 > last { nc1 = nc1 - delta }
+                    if nc2 > last { nc2 = nc2 - delta }
+                }
+            }
+            if nr1 >= 1i32 && nr2 <= XL_MAX_ROW && nc1 >= 1i32 && nc2 <= XL_MAX_COL {
+                let addr = format_excel_address(nr1, nc1, nr2, nc2, true, true)
+                h.names[i].refers_to = "=$sname!$addr"
+            }
+        }
+    }
 }
 
 priv fn is_valid_defined_name(name: str) -> bool {
@@ -735,7 +863,7 @@ priv fn MockExcelHost.add_defined_name(mut h: MockExcelHost, name: str, refers_t
         return .Err(xl_vba_err(XL_ERR_APP, "That name is not valid"))
     }
     for nm in mut h.names {
-        if ascii_eq_ci(nm.name, clean) {
+        if unicode_eq_ci(nm.name, clean) {
             nm.refers_to = refers_to.clone()
             return .Ok(.Obj(h.alloc(.DefinedName { name_id: nm.id })))
         }
@@ -959,6 +1087,51 @@ priv fn MockExcelHost.copy_range(mut h: MockExcelHost, src_sheet: u64, r1: i32, 
     let .Range { sheet_idx: dst_sheet, r1: dr1, c1: dc1, .. } = h.slots[d_idx].kind else {
         return .Err(xl_vba_err(XL_ERR_APP, "Application-defined or object-defined error"))
     }
+    let off_r = dr1 - r1
+    let off_c = dc1 - c1
+    let is_full_col = r1 == 1i32 && r2 == XL_MAX_ROW
+    let is_full_row = c1 == 1i32 && c2 == XL_MAX_COL
+    if (is_full_col && !is_full_row) || (is_full_row && !is_full_col) {
+        let rows = r2 - r1 + 1i32
+        let cols = c2 - c1 + 1i32
+        let dst_r2 = dr1 + rows - 1i32
+        let dst_c2 = dc1 + cols - 1i32
+        if dst_r2 > XL_MAX_ROW || dst_c2 > XL_MAX_COL {
+            return .Err(xl_vba_err(XL_ERR_APP, "Application-defined or object-defined error"))
+        }
+        let entries: Vec<(i32, i32, ExcelCell)> = []
+        for k in h.sheets[src_sheet].cells.keys_view() {
+            let sr = (k >> 20).to_i32()
+            let sc = (k & 0xFFFFFu64).to_i32()
+            if sr >= r1 && sr <= r2 && sc >= c1 && sc <= c2 {
+                if h.sheets[src_sheet].cells.lookup(k) is .Some(cell) {
+                    entries.push((sr + off_r, sc + off_c, move cell))
+                }
+            }
+        }
+        let clear_keys: Vec<u64> = []
+        for k in h.sheets[dst_sheet].cells.keys_view() {
+            let tr = (k >> 20).to_i32()
+            let tc = (k & 0xFFFFFu64).to_i32()
+            if tr >= dr1 && tr <= dst_r2 && tc >= dc1 && tc <= dst_c2 {
+                clear_keys.push(k)
+            }
+        }
+        for k in clear_keys {
+            let _ = h.sheets[dst_sheet].cells.remove(k)
+        }
+        for e in entries {
+            let cell = move e.2
+            if !cell.formula.is_empty() {
+                let shifted = shift_formula_refs(cell.formula, off_r, off_c)
+                h.sheets[dst_sheet].cells.insert(cell_key(e.0, e.1), move cell)
+                h.set_cell_formula(dst_sheet, e.0, e.1, shifted)
+            } else {
+                h.sheets[dst_sheet].cells.insert(cell_key(e.0, e.1), move cell)
+            }
+        }
+        return .Ok(.Bool(true))
+    }
     let area = check_dense_range(r1, c1, r2, c2)?
     let rows = r2 - r1 + 1i32
     let cols = c2 - c1 + 1i32
@@ -971,7 +1144,16 @@ priv fn MockExcelHost.copy_range(mut h: MockExcelHost, src_sheet: u64, r1: i32, 
     let k: u64 = 0
     for dr in 0i32..rows {
         for dc in 0i32..cols {
-            h.sheets[dst_sheet].cells.insert(cell_key(dr1 + dr, dc1 + dc), snap[k].clone())
+            let cell = snap[k].clone()
+            let tr = dr1 + dr
+            let tc = dc1 + dc
+            if !cell.formula.is_empty() {
+                let shifted = shift_formula_refs(cell.formula, off_r, off_c)
+                h.sheets[dst_sheet].cells.insert(cell_key(tr, tc), move cell)
+                h.set_cell_formula(dst_sheet, tr, tc, shifted)
+            } else {
+                h.sheets[dst_sheet].cells.insert(cell_key(tr, tc), move cell)
+            }
             k = k + 1
         }
     }
@@ -1097,7 +1279,7 @@ priv fn MockExcelHost.invoke_names(mut h: MockExcelHost, member: str, call_kind:
     if (member.is_empty() || ascii_eq_ci(member, "Item")) && args.len == 1 {
         if args[0] is .Str(target) {
             for nm in h.names {
-                if ascii_eq_ci(nm.name, target) {
+                if unicode_eq_ci(nm.name, target) {
                     return .Ok(.Obj(h.alloc(.DefinedName { name_id: nm.id })))
                 }
             }
@@ -1651,23 +1833,54 @@ priv fn wsf_try_number(v: engine.HostValue) -> Option<f64> {
     }
 }
 
+priv fn utf8_codepoints(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 < 0x80u8 {
+            out.push(b0.to_u32())
+            i = i + 1
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1 < n {
+            let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (s.byte(i + 1) & 0x3Fu8).to_u32()
+            out.push(cp)
+            i = i + 2
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2 < n {
+            let cp = ((b0 & 0x0Fu8).to_u32() << 12) | ((s.byte(i + 1) & 0x3Fu8).to_u32() << 6) | (s.byte(i + 2) & 0x3Fu8).to_u32()
+            out.push(cp)
+            i = i + 3
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3 < n {
+            let cp = ((b0 & 0x07u8).to_u32() << 18) | ((s.byte(i + 1) & 0x3Fu8).to_u32() << 12) | ((s.byte(i + 2) & 0x3Fu8).to_u32() << 6) | (s.byte(i + 3) & 0x3Fu8).to_u32()
+            out.push(cp)
+            i = i + 4
+        } else {
+            out.push(0xFFFDu32)
+            i = i + 1
+        }
+    }
+    out
+}
+
 priv fn wildcard_match_ci(text: str, pat: str) -> bool {
+    let tc = utf8_codepoints(engine.vba_lcase(text))
+    let pc = utf8_codepoints(engine.vba_lcase(pat))
     let ti: u64 = 0
     let pi: u64 = 0
     let star_pi: Option<u64> = .None
     let star_ti: u64 = 0
-    while ti < text.len() {
-        if pi < pat.len() && pat.byte(pi) == 0x7Eu8 && pi + 1 < pat.len() {
-            if lower_byte(pat.byte(pi + 1)) == lower_byte(text.byte(ti)) {
+    while ti < tc.len() {
+        if pi < pc.len() && pc[pi] == 0x7Eu32 && pi + 1 < pc.len() {
+            if pc[pi + 1] == tc[ti] {
                 ti = ti + 1
                 pi = pi + 2
                 continue
             }
-        } else if pi < pat.len() && (pat.byte(pi) == 0x3Fu8 || lower_byte(pat.byte(pi)) == lower_byte(text.byte(ti))) {
+        } else if pi < pc.len() && (pc[pi] == 0x3Fu32 || pc[pi] == tc[ti]) {
             ti = ti + 1
             pi = pi + 1
             continue
-        } else if pi < pat.len() && pat.byte(pi) == 0x2Au8 {
+        } else if pi < pc.len() && pc[pi] == 0x2Au32 {
             star_pi = .Some(pi)
             star_ti = ti
             pi = pi + 1
@@ -1681,10 +1894,10 @@ priv fn wildcard_match_ci(text: str, pat: str) -> bool {
             return false
         }
     }
-    while pi < pat.len() && pat.byte(pi) == 0x2Au8 {
+    while pi < pc.len() && pc[pi] == 0x2Au32 {
         pi = pi + 1
     }
-    pi == pat.len()
+    pi == pc.len()
 }
 
 priv fn wsf_values_equal_wildcard(cell_val: engine.HostValue, lookup: engine.HostValue) -> bool {
@@ -2520,7 +2733,9 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         }
         let crits: Vec<engine.HostValue> = []
         for p in 0..ranges.len() {
-            crits.push(h.unwrap_scalar_arg(args[p * 2 + 1]))
+            let raw_c = h.unwrap_scalar_arg(args[p * 2 + 1])
+            let cval: engine.HostValue = if args[p * 2 + 1] is .Obj(_) && raw_c is .Empty { .Double(0.0) } else { move raw_c }
+            crits.push(move cval)
         }
         let count: u64 = 0
         for dr in 0i32..rows0 {
@@ -2573,7 +2788,9 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         }
         let crits: Vec<engine.HostValue> = []
         for p in 0..ranges.len() {
-            crits.push(h.unwrap_scalar_arg(args[p * 2 + 2]))
+            let raw_c = h.unwrap_scalar_arg(args[p * 2 + 2])
+            let cval: engine.HostValue = if args[p * 2 + 2] is .Obj(_) && raw_c is .Empty { .Double(0.0) } else { move raw_c }
+            crits.push(move cval)
         }
         let total = 0.0
         let count: u64 = 0
@@ -3561,6 +3778,7 @@ priv fn MockExcelHost.invoke_range(
             h.sheets[sheet_idx].cells = move next_cells
             h.sheets[sheet_idx].hidden_rows = move next_hidden
             h.sheets[sheet_idx].row_heights = move next_heights
+            h.shift_defined_names_axis(sheet_idx, r1, r2, is_insert, true)
             return .Ok(.Bool(true))
         }
         if is_full_col && !is_full_row {
@@ -3615,6 +3833,7 @@ priv fn MockExcelHost.invoke_range(
             h.sheets[sheet_idx].cells = move next_cells
             h.sheets[sheet_idx].hidden_cols = move next_hidden
             h.sheets[sheet_idx].col_widths = move next_widths
+            h.shift_defined_names_axis(sheet_idx, c1, c2, is_insert, false)
             return .Ok(.Bool(true))
         }
         return .Err(xl_vba_err(XL_ERR_APP, "Insert/Delete currently supports whole rows or whole columns"))
