@@ -209,6 +209,18 @@ fn Compiler.find_symbol(c: Compiler, key: str) -> Option<Symbol> {
     if c.publics.lookup(key) is .Some(id) {
         return .Some(c.symbols[id.to_u64()])
     }
+    if key.len() > 1 && is_ident_type_suffix_end(key) {
+        let stripped = key[0..key.len() - 1].clone()
+        if c.find_own_symbol(stripped) is .Some(sym) && sym.kind is .Proc { .. } | .Property { .. } {
+            return .Some(sym)
+        }
+        if c.publics.lookup(stripped) is .Some(id) {
+            let sym = c.symbols[id.to_u64()]
+            if sym.kind is .Proc { .. } | .Property { .. } {
+                return .Some(sym)
+            }
+        }
+    }
     .None
 }
 
@@ -671,7 +683,16 @@ priv fn Compiler.collect_consts(c: Compiler, m: Module, id: u32, mut used: Vec<u
 
 /// Member of a module as another one sees it with the module name in front.
 fn Compiler.module_symbol(c: Compiler, module: u32, name: str) -> Option<Symbol> {
-    let .Some(id) = c.scopes[module.to_u64()].names.lookup(ascii_lower(name)) else { return .None }
+    let key = ascii_lower(name)
+    let id_opt = c.scopes[module.to_u64()].names.lookup(key)
+    if id_opt.is_none() && key.len() > 1 && is_ident_type_suffix_end(key) {
+        if c.scopes[module.to_u64()].names.lookup(key[0..key.len() - 1].clone()) is .Some(sid) {
+            if c.symbols[sid.to_u64()].kind is .Proc { .. } | .Property { .. } {
+                id_opt = .Some(sid)
+            }
+        }
+    }
+    let .Some(id) = id_opt else { return .None }
     let symbol = c.symbols[id.to_u64()]
     if symbol.is_public || module == c.module { .Some(symbol) } else { .None }
 }
