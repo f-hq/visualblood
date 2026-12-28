@@ -70,6 +70,11 @@ Private Type DynMixedRec
     vals() As Variant
 End Type
 
+Private Type MatrixRec
+    g(1 To 2, 1 To 3) As Integer
+    d() As Long
+End Type
+
 Private gFixedVarArr(1 To 2) As Variant
 
 Private Type InnerRec
@@ -1272,8 +1277,116 @@ Public Function RandomModeVariantErrorDecimalArray(ByVal root As String) As Stri
         TypeName(g3) & ":" & g3(1) & "," & g3(2) & "," & g3(3)
 End Function
 
+Public Function BinaryUdt2DFixedAndDynamicArrays(ByVal root As String) As String
+    Dim p As String: p = root & "\mat.bin"
+    Dim w As MatrixRec, r As MatrixRec
+    Dim i As Long, j As Long
+    For i = 1 To 2
+        For j = 1 To 3
+            w.g(i, j) = i * 10 + j
+        Next j
+    Next i
+    ReDim w.d(0 To 1, 2 To 3)
+    w.d(0, 2) = 101: w.d(0, 3) = 102
+    w.d(1, 2) = 201: w.d(1, 3) = 202
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f
+    Put #f, 1, w
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+
+    f = FreeFile: Open p For Binary Access Read As #f
+    Get #f, 1, r
+    Close #f
+    BinaryUdt2DFixedAndDynamicArrays = CStr(sz) & "|" & ReadAllHex(p) & "|" & _
+        r.g(1, 1) & "," & r.g(1, 2) & "," & r.g(1, 3) & "," & r.g(2, 1) & "," & r.g(2, 2) & "," & r.g(2, 3) & "|" & _
+        LBound(r.d, 1) & ".." & UBound(r.d, 1) & "," & LBound(r.d, 2) & ".." & UBound(r.d, 2) & ":" & _
+        r.d(0, 2) & "," & r.d(0, 3) & "," & r.d(1, 2) & "," & r.d(1, 3)
+End Function
+
+Public Function BinaryStringGetShorterLongerAndEmpty(ByVal root As String) As String
+    Dim p As String: p = root & "\strget.bin"
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f
+    Dim src As String: src = "ABCDE"
+    Put #f, 1, src
+    Dim emptyS As String: emptyS = ""
+    Put #f, , emptyS
+    Dim lofAfterEmpty As Long: lofAfterEmpty = LOF(f)
+    Close #f
+
+    f = FreeFile: Open p For Binary Access Read As #f
+    Dim z As String: z = ""
+    Get #f, 1, z
+    Dim p0 As Long: p0 = Seek(f)
+    Dim s2 As String: s2 = Space$(2)
+    Get #f, , s2
+    Dim p1 As Long: p1 = Seek(f)
+    Dim s5 As String: s5 = "xxxxx"
+    Get #f, , s5
+    Dim p2 As Long: p2 = Seek(f)
+    Dim e2 As Boolean: e2 = EOF(f)
+    Close #f
+    BinaryStringGetShorterLongerAndEmpty = CStr(lofAfterEmpty) & "|" & CStr(p0) & "|" & s2 & ":" & CStr(p1) & "|[" & s5 & "]:" & CStr(p2) & ":" & CStr(e2)
+End Function
+
+Public Function PrintTabSpcAndTrailingSemicolon(ByVal root As String) As String
+    Dim p As String: p = root & "\tabspc.txt"
+    Dim f As Integer
+    f = FreeFile: Open p For Output As #f
+    Print #f, "A"; Tab(8); "B"; Spc(3); "C";
+    Print #f, "D"
+    Print #f, "X", "Y"
+    Close #f
+    PrintTabSpcAndTrailingSemicolon = ReadAllHex(p)
+End Function
+
+Public Function InputTypedVarsAndCoercions(ByVal root As String) As String
+    Dim p As String: p = root & "\typed.txt"
+    Dim f As Integer
+    f = FreeFile: Open p For Output As #f
+    Write #f, 123, 4.5, True, "hi", DateSerial(2024, 2, 29), CCur(19.95)
+    Close #f
+
+    Dim iv As Integer, dv As Double, bv As Boolean, sv As String, dtv As Date, cv As Currency
+    f = FreeFile: Open p For Input As #f
+    Input #f, iv, dv, bv, sv, dtv, cv
+    Dim atEof As Boolean: atEof = EOF(f)
+    Close #f
+    InputTypedVarsAndCoercions = CStr(iv) & "|" & CStr(dv) & "|" & CStr(bv) & "|" & sv & "|" & _
+        Year(dtv) & "-" & Month(dtv) & "-" & Day(dtv) & "|" & CStr(cv) & "|eof=" & CStr(atEof)
+End Function
+
+Public Function FileAttrModeAndOpenErrors(ByVal root As String) As String
+    Dim p As String: p = root & "\modes.txt"
+    Dim f As Integer
+    Dim mOut As Long, mApp As Long, mIn As Long, mBin As Long, mRnd As Long
+    f = FreeFile: Open p For Output As #f: mOut = FileAttr(f, 1): Close #f
+    f = FreeFile: Open p For Append As #f: mApp = FileAttr(f, 1): Close #f
+    f = FreeFile: Open p For Input As #f: mIn = FileAttr(f, 1): Close #f
+    f = FreeFile: Open p For Binary As #f: mBin = FileAttr(f, 1): Close #f
+    f = FreeFile: Open p For Random As #f Len = 16: mRnd = FileAttr(f, 1): Close #f
+
+    Dim e55 As Long, e54 As Long, e53 As Long, e75mk As Long, e75rm As Long
+    Dim dSub As String: dSub = root & "\nonempty"
+    MkDir dSub
+    WriteRawBytes dSub & "\f.txt", "x"
+    On Error Resume Next
+    f = FreeFile: Open p For Output As #f
+    Err.Clear: Open p For Input As #f: e55 = Err.Number
+    Dim b As Byte
+    Err.Clear: Get #f, 1, b: e54 = Err.Number
+    Close #f
+    Err.Clear: Kill root & "\no_such_file.xyz": e53 = Err.Number
+    Err.Clear: MkDir dSub: e75mk = Err.Number
+    Err.Clear: RmDir dSub: e75rm = Err.Number
+    On Error GoTo 0
+    FileAttrModeAndOpenErrors = CStr(mIn) & "," & CStr(mOut) & "," & CStr(mRnd) & "," & CStr(mApp) & "," & CStr(mBin) & _
+        "|e=" & CStr(e55) & "," & CStr(e54) & "," & CStr(e53) & "," & CStr(e75mk) & "," & CStr(e75rm)
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 45) As String
+    Dim names(1 To 50) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -1319,11 +1432,16 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(43) = "BinaryVariantNestedArrays"
     names(44) = "BinaryUdtDynamicStringAndVariantArray"
     names(45) = "RandomModeVariantErrorDecimalArray"
+    names(46) = "BinaryUdt2DFixedAndDynamicArrays"
+    names(47) = "BinaryStringGetShorterLongerAndEmpty"
+    names(48) = "PrintTabSpcAndTrailingSemicolon"
+    names(49) = "InputTypedVarsAndCoercions"
+    names(50) = "FileAttrModeAndOpenErrors"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 45
+    For i = 1 To 50
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -1374,6 +1492,11 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 43: val = BinaryVariantNestedArrays(subDir)
             Case 44: val = BinaryUdtDynamicStringAndVariantArray(subDir)
             Case 45: val = RandomModeVariantErrorDecimalArray(subDir)
+            Case 46: val = BinaryUdt2DFixedAndDynamicArrays(subDir)
+            Case 47: val = BinaryStringGetShorterLongerAndEmpty(subDir)
+            Case 48: val = PrintTabSpcAndTrailingSemicolon(subDir)
+            Case 49: val = InputTypedVarsAndCoercions(subDir)
+            Case 50: val = FileAttrModeAndOpenErrors(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf

@@ -78,7 +78,11 @@ priv fn serialize_dynamic_array(prog: Program, a: VbaArray, fixed_len: u32, mut 
     let info = a.info.view()
     let dims = info.dims
     push_u16_le(mut out, dims.len().to_u16())
-    for d in dims {
+    // Excel writes COM SAFEARRAY rgsabound order: rightmost dimension first.
+    let di = dims.len()
+    while di > 0 {
+        di = di - 1
+        let d = dims[di]
         let cnt = d.count()
         if cnt > 0xFFFF_FFFFu64 {
             return .Err(vba_fault(VbaRuntimeErr.new(6i32, "Overflow")))
@@ -520,7 +524,24 @@ fn deserialize_get_fixed(proto: VbaValue, bytes: [u8]) -> Result<VbaValue, Fault
             .Err(e) => .Err(vba_fault(e)),
         },
         .Currency(_) => .Ok(.Currency(read_u64_le(pad8.view_of(), 0).to_i64())),
-        .Str(_) => .Ok(.Str(cp1252_bytes_to_str(bytes))),
+        .Str(s) => {
+            let want: u64 = 0
+            for _ in s.chars() {
+                want = want + 1
+            }
+            if bytes.len >= want {
+                .Ok(.Str(cp1252_bytes_to_str(bytes[0..want])))
+            } else {
+                let padded: Vec<u8> = Vec.with_capacity(want)
+                for b in bytes {
+                    padded.push(b)
+                }
+                for _ in bytes.len..want {
+                    padded.push(0u8)
+                }
+                .Ok(.Str(cp1252_bytes_to_str(padded.view_of())))
+            }
+        },
         .Arr(a) => {
             let info = a.info.view()
             let count = a.item_len()
@@ -636,7 +657,7 @@ priv fn deserialize_dynamic_array(
         if !at_eof { return .Ok(.None) }
         return .Err(vba_fault(VbaRuntimeErr.new(59i32, "Bad record length")))
     }
-    let dims: Vec<Bounds> = Vec.with_capacity(ndims)
+    let raw_dims: Vec<Bounds> = Vec.with_capacity(ndims)
     let count: u64 = 1
     for _ in 0..ndims {
         let dim_len = read_u32_le(buf, cursor).to_u64()
@@ -649,8 +670,15 @@ priv fn deserialize_dynamic_array(
         if upper64 > 2_147_483_647 || upper64 < -2_147_483_648 {
             return .Err(vba_fault(VbaRuntimeErr.new(9i32, "Subscript out of range")))
         }
-        dims.push(Bounds { lower, upper: upper64.to_i32() })
+        raw_dims.push(Bounds { lower, upper: upper64.to_i32() })
         count = count * dim_len
+    }
+    // Reverse COM SAFEARRAY rgsabound order back into leftmost-first VBA dimension order.
+    let dims: Vec<Bounds> = Vec.with_capacity(ndims)
+    let di = raw_dims.len()
+    while di > 0 {
+        di = di - 1
+        dims.push(raw_dims[di])
     }
     let elems: Vec<VbaValue> = Vec.with_capacity(count)
     let scalar_fi = UdtFieldInfo { name: "", ty: elem_ty, udt_id, dims: [], is_dynamic_array: false, fixed_len }
