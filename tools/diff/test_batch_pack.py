@@ -253,6 +253,9 @@ EXPECTED_CASES = {
     "errors.err-property-assign",
     "strings.vba-submodule-qualifiers",
     "arrays.func-return-array-byref",
+    "strings.replace-edge-cases",
+    "controlflow.for-bounds-eval-once",
+    "types.udt-with-block",
 }
 
 
