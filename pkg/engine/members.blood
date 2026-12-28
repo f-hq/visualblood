@@ -556,7 +556,7 @@ fn Compiler.udt_chain_root(mut c: Compiler, m: Module, chain: UdtChain, span: Sp
     .Some(ArrayId { scope: .Reference, index: elem_ref })
 }
 
-/// Deferred copy-out writeback after a call returns (UDT array fields and `ParamArray` ByRef elements).
+/// Deferred copy-out writeback after a call returns (UDT array fields passed ByRef).
 @derive(Copy)
 enum CallWriteback {
     UdtField {
@@ -564,13 +564,6 @@ enum CallWriteback {
         arg_start: u32,
         depth: u8,
         tmp: u16,
-    },
-    ParamElem {
-        arr_reg: u16,
-        index: i32,
-        dst_ref: u16,
-        class: u16,
-        fixed_len: u32,
     },
 }
 
@@ -580,29 +573,6 @@ fn Compiler.flush_udt_writebacks(mut c: Compiler, start: u64) {
         match c.udt_writebacks[i] {
             .UdtField { root, arg_start, depth, tmp } => {
                 c.emit(.StoreUdtPath { root, arg_start, depth, src: tmp, ty: .Variant })
-            },
-            .ParamElem { arr_reg, index, dst_ref, class, fixed_len } => {
-                let idx_reg = c.temp(.Long)
-                c.emit(.ConstLong { dst: idx_reg, val: index })
-                let elem_reg = c.temp(.Var)
-                c.emit(.LoadElem {
-                    dst: elem_reg,
-                    array: ArrayId { scope: .Local, index: arr_reg },
-                    index: idx_reg,
-                    rank: 1u8,
-                    ty: .Variant,
-                })
-                if class != NO_CLASS {
-                    c.emit(.CheckObject { src: elem_reg, class })
-                }
-                if fixed_len > 0u32 {
-                    let s = c.convert(Value { ty: .Variant, reg: elem_reg }, .Str, .None)
-                    let fixed = c.temp(.Str)
-                    c.emit(.FixStr { dst: fixed, src: s.reg, len: fixed_len })
-                    c.emit(.StoreRef { dst: dst_ref, src: fixed, ty: .Str })
-                } else {
-                    c.emit(.StoreRef { dst: dst_ref, src: elem_reg, ty: .Variant })
-                }
             },
         }
     }
@@ -1197,7 +1167,11 @@ priv fn Compiler.bind_late_arg(mut c: Compiler, m: Module, id: u32) -> Option<u1
     match expr.kind {
         .Name { name } => {
             if c.use_variable(name) is .Some(v) {
-                return .Some(c.ref_variable(if v.is_array() { v.whole() } else { v }))
+                let r = c.ref_variable(if v.is_array() { v.whole() } else { v })
+                if !v.is_array() && (v.class != NO_CLASS || v.fixed_len > 0u32) {
+                    c.emit(.TagRef { dst: r, class: v.class, fixed_len: v.fixed_len })
+                }
+                return .Some(r)
             }
         },
         .Call { name, args } => {

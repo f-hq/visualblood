@@ -1502,6 +1502,21 @@ pub fn Native.array_of(mut rt: Native, at: u32, dst: u16, regs: [u16]) -> bool {
     rt.done(at, move r)
 }
 
+/// `ParamArray` built from Ref registers of the current frame.
+@inline(never)
+pub fn Native.param_array_of(mut rt: Native, at: u32, dst: u16, regs: [u16]) -> bool {
+    rt.begin(at)
+    let r = rt.vm.collect_param_array(dst, regs)
+    rt.done(at, move r)
+}
+
+/// Attaches declared class/fixed-string constraints onto a Ref register.
+@inline(never)
+pub fn Native.tag_ref(mut rt: Native, dst: u16, class: u16, fixed_len: u32) {
+    let at = rt.vm.frames[rt.vm.top].bases.refs + dst.to_u64()
+    rt.vm.refs[at] = VarRef { class, fixed_len, ..rt.vm.refs[at] }
+}
+
 /// Empties registers at the end of a statement.
 @inline(never)
 pub fn Native.drop_values(mut rt: Native, at: u32, first: u16, count: u64) -> bool {
@@ -1670,7 +1685,7 @@ pub fn Native.put_bool_behind(mut rt: Native, at: u32, r: VarRef, x: bool) -> bo
 @inline(never)
 priv fn Native.put_behind(mut rt: Native, at: u32, r: VarRef, v: VbaValue) -> bool {
     rt.note_place(at)
-    let done = rt.vm.store_ref(r, v)
+    let done = rt.vm.store_ref(rt.vp.program, r, v)
     rt.done(at, move done)
 }
 
@@ -1706,7 +1721,7 @@ priv fn Native.load_ref_to(mut rt: Native, from: VarRef, dst: u16, ty: VbaArrayE
 @inline(never)
 pub fn Native.store_behind(mut rt: Native, at: u32, dst: u16, src: u16, ty: VbaArrayElemKind) -> bool {
     let to = rt.ref_in(dst)
-    if to.ty == ty && rt.vm.loans.is_empty() {
+    if to.ty == ty && to.class == NO_CLASS && to.fixed_len == 0u32 && rt.vm.loans.is_empty() {
         if target_bases(rt.vm.frames.view_of(), rt.vm.top, to) is .Some(b) {
             let slot = to.loc.slot.to_u64()
             if ty == .Str && rt.is_quick(quick_move(mut rt.vm.strs, rt.vm.marks, rt.room(), b.strs + slot, rt.text_slot(src))) {
@@ -1719,7 +1734,7 @@ pub fn Native.store_behind(mut rt: Native, at: u32, dst: u16, src: u16, ty: VbaA
     }
     rt.begin(at)
     let v = rt.read_register(src, ty)
-    let r = rt.vm.store_ref(to, v)
+    let r = rt.vm.store_ref(rt.vp.program, to, v)
     rt.done(at, move r)
 }
 
@@ -1803,7 +1818,7 @@ pub fn Native.put_elem(mut rt: Native, at: u32, array: ArrayId, indices: [i32], 
         }
     }
     rt.note_place(at)
-    let r = rt.vm.put_element(array, indices, move v)
+    let r = rt.vm.put_element(rt.vp.program, array, indices, move v)
     rt.done(at, move r)
 }
 
@@ -1835,7 +1850,7 @@ priv fn Native.load_element(mut rt: Native, dst: u16, array: ArrayId, indices: [
 pub fn Native.store_elem(mut rt: Native, at: u32, array: ArrayId, indices: [i32], src: u16, ty: VbaArrayElemKind) -> bool {
     rt.begin(at)
     let v = rt.read_register(src, ty)
-    let r = rt.vm.put_element(array, indices, move v)
+    let r = rt.vm.put_element(rt.vp.program, array, indices, move v)
     rt.done(at, move r)
 }
 

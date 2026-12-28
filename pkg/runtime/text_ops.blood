@@ -132,6 +132,9 @@ fn Vm.place_of(vm: Vm, source: TextSource) -> Result<Option<TextPlace>, Fault> {
                 return .Ok(.Some(.Field { object: r.object.index.to_u64(), field: r.loc.slot.to_u64() }))
             }
             let slot = vm.owner_bases(r)?.slot(r.ty, r.loc.slot)
+            if r.ty == .Variant && vm.vars[slot] is .Arr(a) && !a.info.view().param_refs.is_empty() {
+                return .Ok(.None)
+            }
             .Ok(.Some(if r.ty == .Str { .Text { slot } } else { .Variant { slot } }))
         },
     }
@@ -572,6 +575,82 @@ fn Vm.collect_array(mut vm: Vm, dst: u16, regs: [u16]) -> Result<(), Fault> {
         }
     }
     vm.store_var(b.vars + dst.to_u64(), .Arr(VbaArray.from_values(.Variant, move elements)))
+}
+
+/// Reads element `at` of `a`, dereferencing live `ParamArray` ByRef slots when present.
+fn Vm.array_item_live(vm: Vm, a: VbaArray, at: u64) -> Result<VbaValue, Fault> {
+    let info = a.info.view()
+    if at < info.param_refs.len() {
+        if info.param_refs[at] is .Some(r) {
+            return vm.load_ref(r)
+        }
+    }
+    .Ok(a.get_item(at))
+}
+
+/// Materializes a `ParamArray` carrying live `VarRef`s into an ordinary value array
+/// so live frame references can never escape into another variable or return value.
+fn Vm.materialize_param_array(vm: Vm, move a: VbaArray) -> Result<VbaArray, Fault> {
+    if a.info.view().param_refs.is_empty() {
+        return .Ok(move a)
+    }
+    let count = a.item_len()
+    let elements: Vec<VbaValue> = Vec.with_capacity(count)
+    for i in 0..count {
+        let v = vm.array_item_live(a, i)?
+        let kept = match accept_value(.Empty, move v) {
+            .Ok(x) => move x,
+            .Err(e) => return .Err(vba_fault(e)),
+        }
+        elements.push(move kept)
+    }
+    .Ok(VbaArray.from_values_with_dims(a.info.view().elem_kind, a.info.view().dims.clone(), move elements))
+}
+
+/// Builds a 0-based `Variant()` `ParamArray` from caller `VarRef`s.
+/// Direct (`!is_temp`) refs stay live without retaining an extra object reference;
+/// expression/literal (`is_temp`) refs snapshot their current value.
+fn Vm.build_param_array(vm: Vm, refs: [VarRef]) -> Result<VbaArray, Fault> {
+    let elements: Vec<VbaValue> = Vec.with_capacity(refs.len)
+    let param_refs: Vec<Option<VarRef>> = Vec.with_capacity(refs.len)
+    let has_live = false
+    for r in refs {
+        if !r.is_temp {
+            elements.push(.Empty)
+            param_refs.push(.Some(r))
+            has_live = true
+        } else {
+            let v = vm.load_ref(r)?
+            let kept = match accept_value(.Empty, move v) {
+                .Ok(x) => move x,
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+            elements.push(move kept)
+            param_refs.push(.None)
+        }
+    }
+    let arr = VbaArray.from_values(.Variant, move elements)
+    if has_live {
+        let info = arr.info.view_of_mut()
+        info[0].param_refs = move param_refs
+    }
+    .Ok(move arr)
+}
+
+/// `MakeParamArray`: packs Ref registers into a live `ParamArray` in Var register `dst`.
+fn Vm.collect_param_array(mut vm: Vm, dst: u16, regs: [u16]) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let refs: Vec<VarRef> = Vec.with_capacity(regs.len)
+    for reg in regs {
+        refs.push(vm.refs[b.refs + reg.to_u64()])
+    }
+    let arr = vm.build_param_array(refs.view_of())?
+    let val: VbaValue = .Arr(move arr)
+    let size = value_text_bytes(val)
+    if size > 0 {
+        vm.reserve(size)?
+    }
+    vm.store_var_raw(b.vars + dst.to_u64(), move val)
 }
 
 /// Index of the first argument with the same place as argument `i`.

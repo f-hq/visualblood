@@ -186,16 +186,23 @@ fn Vm.value_in(vm: Vm, place: ValuePlace) -> view VbaValue {
     inner_value(vm.home_value(place.home), place.path[0..place.depth.to_u64()])
 }
 
-/// Owned value at a checked `ValuePlace`, supporting packed numeric leaf elements.
-fn Vm.read_place(vm: Vm, place: ValuePlace) -> VbaValue {
+/// Owned value at a checked `ValuePlace`, supporting packed numeric leaf elements
+/// and live `ParamArray` ByRef slots.
+fn Vm.read_place(vm: Vm, place: ValuePlace) -> Result<VbaValue, Fault> {
     let depth = place.depth.to_u64()
     if depth > 0 {
         let parent = ValuePlace { depth: place.depth - 1u8, ..place }
-        if vm.value_in(parent) is .Arr(a) && a.info.view().storage != .Boxed {
-            return a.get_item(place.path[depth - 1].to_u64())
+        if vm.value_in(parent) is .Arr(a) {
+            let idx = place.path[depth - 1].to_u64()
+            if !a.info.view().param_refs.is_empty() {
+                return vm.array_item_live(a, idx)
+            }
+            if a.info.view().storage != .Boxed {
+                return .Ok(a.get_item(idx))
+            }
         }
     }
-    vm.value_in(place).to_owned()
+    .Ok(vm.value_in(place).to_owned())
 }
 
 /// Place of an element of the array in `place`.
@@ -478,10 +485,26 @@ fn Vm.place_arrays(mut vm: Vm, home: Home, decls: [ArrayDecl], udts: [UdtInfo]) 
 // ---- Elements -----------------------------------------------------------
 
 /// Stores a value in an element, in the type of the array.
-fn Vm.store_element(mut vm: Vm, place: ValuePlace, move v: VbaValue) -> Result<(), Fault> {
+fn Vm.store_element(mut vm: Vm, prog: Program, place: ValuePlace, move v: VbaValue) -> Result<(), Fault> {
     let array = ValuePlace { depth: place.depth - 1u8, ..place }
+    let live_target: Option<VarRef> = if vm.value_in(array) is .Arr(a) {
+        let idx = place.path[place.depth.to_u64() - 1].to_u64()
+        let info = a.info.view()
+        if idx < info.param_refs.len() { info.param_refs[idx] } else { .None }
+    } else {
+        .None
+    }
+    if live_target is .Some(target_ref) {
+        return vm.store_ref(prog, target_ref, v)
+    }
+    let ready: VbaValue = if v is .Arr(a) && !a.info.view().param_refs.is_empty() {
+        let .Arr(arr) = move v else { return .Ok(()) }
+        .Arr(vm.materialize_param_array(move arr)?)
+    } else {
+        move v
+    }
     let kind: VbaArrayElemKind = if vm.value_in(array) is .Arr(a) { a.info.view().elem_kind } else { .Variant }
-    let kept: VbaValue = match into_elem_value(kind, move v) {
+    let kept: VbaValue = match into_elem_value(kind, move ready) {
         .Ok(x) => move x,
         .Err(e) => return .Err(vba_fault(e)),
     }
@@ -545,7 +568,7 @@ fn Vm.element_of(vm: Vm, array: ArrayId, indices: [i32]) -> Result<VbaValue, Fau
     let whole: view VbaValue = if slot is .Some(at) { vm.vars[at] } else { vm.value_in(vm.place_at(array)?) }
     let .Arr(a) = whole else { return .Err(vba_fault(not_an_array())) }
     match a.offset(indices) {
-        .Ok(at) => .Ok(a.get_item(at)),
+        .Ok(at) => vm.array_item_live(a, at),
         .Err(e) => .Err(vba_fault(e)),
     }
 }
@@ -565,7 +588,19 @@ fn Vm.keep_element(mut vm: Vm, dst: u16, move v: VbaValue, ty: VbaArrayElemKind)
 
 /// Reference to an element.
 fn Vm.element_ref(vm: Vm, array: ArrayId, indices: [i32]) -> Result<VarRef, Fault> {
-    .Ok(vm.refer(array, vm.element_place(vm.place_at(array)?, indices)?))
+    let base = vm.place_at(array)?
+    if vm.value_in(base) is .Arr(a) && !a.info.view().param_refs.is_empty() {
+        let at = match a.offset(indices) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(vba_fault(e)),
+        }
+        if at < a.info.view().param_refs.len() {
+            if a.info.view().param_refs[at] is .Some(target_ref) {
+                return .Ok(target_ref)
+            }
+        }
+    }
+    .Ok(vm.refer(array, vm.element_place(base, indices)?))
 }
 
 /// Reference to an element that `place` names. `array` is the variable around it.
@@ -707,13 +742,14 @@ priv fn Vm.group_indices(vm: Vm, table: [u16], group: ItemGroup) -> Result<Vec<i
 }
 
 /// How far the groups go into arrays, and which group meets a value that is none.
-@derive(Copy)
 priv struct ItemWalk {
     place: ValuePlace,
     /// Groups that found their element.
     used: u64,
     /// Place in the table of the first group that did not.
     next: u64,
+    /// Set when the final step landed on a live `ParamArray` ByRef slot.
+    direct_ref: Option<VarRef> = .None,
 }
 
 priv fn Vm.walk_items(vm: Vm, array: ArrayId, table: [u16], start: u64, groups: u64) -> Result<ItemWalk, Fault> {
@@ -721,9 +757,30 @@ priv fn Vm.walk_items(vm: Vm, array: ArrayId, table: [u16], start: u64, groups: 
     let at = start
     let used: u64 = 0
     while used < groups && vm.value_in(place) is .Arr(a) {
-        let is_packed = a.info.view().storage != .Boxed
+        let info = a.info.view()
+        let is_packed = info.storage != .Boxed
+        let has_refs = !info.param_refs.is_empty()
         let group = read_group(table, at)
-        place = vm.element_place(place, vm.group_indices(table, group)?.view_of())?
+        let idxs = vm.group_indices(table, group)?
+        if has_refs {
+            let elem_idx = match a.offset(idxs.view_of()) {
+                .Ok(n) => n,
+                .Err(e) => return .Err(vba_fault(e)),
+            }
+            if elem_idx < info.param_refs.len() && info.param_refs[elem_idx] is .Some(target_ref) {
+                at = group.start + group.count
+                used = used + 1
+                if used == groups {
+                    return .Ok(ItemWalk { place, used, next: at, direct_ref: .Some(target_ref) })
+                }
+                if bank_of(target_ref.ty) == .Var || target_ref.loc.depth > 0u8 || !target_ref.object.is_nothing() {
+                    place = vm.ref_place(target_ref)?
+                    continue
+                }
+                return .Err(vba_fault(not_an_array()))
+            }
+        }
+        place = vm.element_place(place, idxs.view_of())?
         at = group.start + group.count
         used = used + 1
         if is_packed {
@@ -756,7 +813,7 @@ fn Vm.load_item(mut vm: Vm, prog: Program, linked: Linked, dst: u16, array: Arra
         return vm.call_member(prog, linked, dst, DEFAULT_NAME, .Get, table[group.start..group.start + group.count], dst)
     }
     let at = vm.frames[vm.top].bases.vars + dst.to_u64()
-    let v: VbaValue = vm.read_place(walk.place)
+    let v: VbaValue = if walk.direct_ref is .Some(r) { vm.load_ref(r)? } else { vm.read_place(walk.place)? }
     vm.store_var(at, move v)?
     if walk.used == args.groups {
         return .Ok(())
@@ -783,12 +840,16 @@ fn Vm.store_item(mut vm: Vm, prog: Program, linked: Linked, dst: u16, array: Arr
     }
     if walk.used == args.groups {
         let v = vm.load_ref(vm.refs[b.refs + table[end].to_u64()])?
-        return vm.store_element(walk.place, move v)
+        if walk.direct_ref is .Some(r) {
+            return vm.store_ref(prog, r, v)
+        }
+        return vm.store_element(prog, walk.place, move v)
     }
     if walk.used + 1 < args.groups {
-        return .Err(if vm.read_place(walk.place) is .Obj(_) { deep_member_stop() } else { vba_fault(not_an_array()) })
+        let cur = if walk.direct_ref is .Some(r) { vm.load_ref(r)? } else { vm.read_place(walk.place)? }
+        return .Err(if cur is .Obj(_) { deep_member_stop() } else { vba_fault(not_an_array()) })
     }
-    let v: VbaValue = vm.read_place(walk.place)
+    let v: VbaValue = if walk.direct_ref is .Some(r) { vm.load_ref(r)? } else { vm.read_place(walk.place)? }
     vm.store_var(b.vars + dst.to_u64(), move v)?
     let group = read_group(table, walk.next)
     vm.call_member(prog, linked, dst, DEFAULT_NAME, mode, table[group.start..end + 1], dst)
@@ -799,7 +860,7 @@ fn Vm.refer_item(mut vm: Vm, dst: u16, array: ArrayId, args: ItemArgs) -> Result
     if walk.used < args.groups {
         return .Err(vba_fault(not_an_array()))
     }
-    vm.refs[vm.frames[vm.top].bases.refs + dst.to_u64()] = vm.refer(array, walk.place)
+    vm.refs[vm.frames[vm.top].bases.refs + dst.to_u64()] = if walk.direct_ref is .Some(r) { r } else { vm.refer(array, walk.place) }
     .Ok(())
 }
 
@@ -815,7 +876,7 @@ fn Vm.exec_array(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Res
     let b = vm.frames[vm.top].bases
     match instr {
         .LoadElem { dst, array, index, rank, ty } => return vm.keep_element(dst, vm.element_of(array, vm.indices(index, rank))?, ty),
-        .StoreElem { array, index, rank, src, ty } => return vm.put_element(array, vm.indices(index, rank).to_vec().view_of(), vm.read_slot(ty, b.slot(ty, src))),
+        .StoreElem { array, index, rank, src, ty } => return vm.put_element(prog, array, vm.indices(index, rank).to_vec().view_of(), vm.read_slot(ty, b.slot(ty, src))),
         .RefElem { dst, array, index, rank } => {
             vm.refs[b.refs + dst.to_u64()] = vm.element_ref(array, vm.indices(index, rank))?
         },
@@ -851,6 +912,6 @@ fn Vm.index_value(mut vm: Vm, at: u64, args: [u16], dst: u16) -> Result<(), Faul
         }
     }
     let place = vm.element_place(ValuePlace { home: .Slot { at } }, indices.view_of())?
-    let v: VbaValue = vm.read_place(place)
+    let v: VbaValue = vm.read_place(place)?
     vm.store_var(b.vars + dst.to_u64(), move v)
 }

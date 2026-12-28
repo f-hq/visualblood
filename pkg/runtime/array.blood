@@ -224,6 +224,8 @@ pub struct ArrayInfo {
     pub udt_id: u16 = NO_CLASS,
     /// Deep-cloned default element template for UDT arrays (`ReDim`/`Erase`).
     pub udt_template: Option<Box<VbaUdt>> = .None,
+    /// Live ByRef element references for a `ParamArray` (empty for ordinary arrays).
+    pub param_refs: Vec<Option<VarRef>> = [],
 }
 
 /// The rest stands behind a pointer, because every value is as large as the largest one.
@@ -519,6 +521,7 @@ pub fn VbaArray.redim(mut arr: VbaArray, dims: [Bounds], preserve: bool) -> Resu
             .Boxed => {
                 let info = arr.info.view_of_mut()
                 info[0].dims[0].upper = dims[0].upper
+                info[0].param_refs.truncate(count)
                 arr.elements.truncate(count)
                 for _ in arr.elements.len()..count {
                     arr.elements.push(default_array_item(arr))
@@ -572,7 +575,13 @@ pub fn VbaArray.redim(mut arr: VbaArray, dims: [Bounds], preserve: bool) -> Resu
         },
         .Boxed => {
             // The last dimension varies slowest, so its elements are added or dropped at the end.
-            arr.set_dims(dims.to_vec())
+            let info = arr.info.view_of_mut()
+            if !preserve || old.is_empty() {
+                info[0].param_refs.clear()
+            } else {
+                info[0].param_refs.truncate(count)
+            }
+            info[0].dims = dims.to_vec()
             arr.elements.truncate(count)
             for _ in arr.elements.len()..count {
                 arr.elements.push(default_array_item(arr))
@@ -622,7 +631,9 @@ pub fn VbaArray.erase(mut arr: VbaArray) -> Result<(), VbaRuntimeErr> {
             }
         },
         .Boxed => {
-            if arr.info.view().declared == .Fixed {
+            let info = arr.info.view_of_mut()
+            info[0].param_refs.clear()
+            if info[0].declared == .Fixed {
                 for i in 0..arr.elements.len() {
                     arr.elements[i] = default_array_item(arr)
                 }

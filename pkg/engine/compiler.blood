@@ -2412,12 +2412,12 @@ priv fn Compiler.bind_rmw_target(mut c: Compiler, m: Module, target: u32, value:
                 c.emit(.StoreUdtPath { root, arg_start, depth, src: stored.reg, ty: store_ty })
                 return
             }
-            let .Some(cur_raw) = c.bind_expr(m, target, .None) else { return }
-            let cur = if allow_udt && cur_raw.ty == .Udt { cur_raw } else { c.plain(m, target, cur_raw, .Operand) }
-            let .Some(updated) = c.bind_rmw_compute(m, cur, value, kind, span) else { return }
-            let new = NewValue { id: value, bound: .Some(updated) }
             match c.owner_of(m, whole(object)) {
                 .Module { module } => {
+                    let .Some(cur_raw) = c.bind_expr(m, target, .None) else { return }
+                    let cur = if allow_udt && cur_raw.ty == .Udt { cur_raw } else { c.plain(m, target, cur_raw, .Operand) }
+                    let .Some(updated) = c.bind_rmw_compute(m, cur, value, kind, span) else { return }
+                    let new = NewValue { id: value, bound: .Some(updated) }
                     let symbol = c.module_symbol(module, name)
                     if symbol is .Some(Symbol { kind: .Var { var }, .. }) && margs.is_empty() {
                         let stored = if allow_udt && var.ty == .Udt { updated } else { c.convert(updated, var.ty, .None) }
@@ -2426,15 +2426,30 @@ priv fn Compiler.bind_rmw_target(mut c: Compiler, m: Module, target: u32, value:
                         c.bind_property_put(m, symbol, name, .Own, margs.view_of(), new, false, span)
                     }
                 },
-                .Object { class } if class != NO_CLASS => {
-                    let symbol = c.class_symbol(class, name)
-                    if symbol is .Some(Symbol { kind: .Var { var }, .. }) && margs.is_empty() {
-                        c.bind_field_put(m, whole(object), class, var, new, false, span)
+                .Object { class } => {
+                    let .Some(recv_val) = c.bind_receiver(m, whole(object)) else { return }
+                    let held_recv = if c.is_kept(recv_val) { c.copy_to_temp(recv_val) } else { recv_val }
+                    let once: Receiver = .Value { v: held_recv }
+                    let .Some(cur_raw) = c.bind_member_of(m, once, name, margs.view_of(), true, .None, span) else { return }
+                    let cur = if allow_udt && cur_raw.ty == .Udt { cur_raw } else { c.plain(m, target, cur_raw, .Operand) }
+                    let .Some(updated) = c.bind_rmw_compute(m, cur, value, kind, span) else { return }
+                    let new = NewValue { id: value, bound: .Some(updated) }
+                    if class != NO_CLASS {
+                        let symbol = c.class_symbol(class, name)
+                        if symbol is .Some(Symbol { kind: .Var { var }, .. }) && margs.is_empty() {
+                            c.bind_field_put(m, once, class, var, new, false, span)
+                        } else {
+                            c.bind_property_put(m, symbol, name, once, margs.view_of(), new, false, span)
+                        }
                     } else {
-                        c.bind_property_put(m, symbol, name, whole(object), margs.view_of(), new, false, span)
+                        let _ = c.bind_late(m, once, name, margs.view_of(), .Let, .Some(new))
                     }
                 },
                 _ => {
+                    let .Some(cur_raw) = c.bind_expr(m, target, .None) else { return }
+                    let cur = if allow_udt && cur_raw.ty == .Udt { cur_raw } else { c.plain(m, target, cur_raw, .Operand) }
+                    let .Some(updated) = c.bind_rmw_compute(m, cur, value, kind, span) else { return }
+                    let new = NewValue { id: value, bound: .Some(updated) }
                     let _ = c.bind_late(m, whole(object), name, margs.view_of(), .Let, .Some(new))
                 },
             }
@@ -3592,6 +3607,7 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
         udt_regs: std.mem.take(mut c.udt_regs),
         fixed_str_regs: std.mem.take(mut c.fixed_str_regs),
         compile_error,
+        has_param_array: !proc.params.is_empty() && proc.params[proc.params.len() - 1].is_param_array,
     }
 }
 

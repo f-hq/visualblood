@@ -357,39 +357,53 @@ fn Vm.call_member_on(
     // The new value of a Let or Set belongs to the last parameter.
     let given = args.len - (if is_put { 1 } else { 0 })
     let takes = wanted - (if is_put && wanted > 0 { 1 } else { 0 })
+    let is_pa = callee.has_param_array && takes > 0
+    let fixed_takes = if is_pa { takes - 1 } else { takes }
     let ordered_args: Vec<Option<u16>> = []
     if named_start != NO_ARG_NAMES {
-        if callee.param_names.len() < takes + 1 {
-            return .Err(numbered_fault(448i32))
-        }
-        let nbase = named_start.to_u64()
-        for i in 0..given {
-            let name_id = prog.arg_names[nbase + i]
-            if name_id == POSITIONAL_ARG {
-                ordered_args.push(.Some(args[i]))
-            } else {
-                let wanted_str = prog.member_names[name_id.to_u64()]
-                let at = takes
-                for j in 0..takes {
-                    let pname_id = callee.param_names[j + 1]
-                    if pname_id != POSITIONAL_ARG && ascii_eq_ignore_case(prog.member_names[pname_id.to_u64()], wanted_str) {
-                        at = j
-                    }
-                }
-                if at == takes || (at < ordered_args.len() && ordered_args[at].is_some()) {
+        if is_pa {
+            let nbase = named_start.to_u64()
+            for i in 0..given {
+                if prog.arg_names[nbase + i] != POSITIONAL_ARG {
                     return .Err(numbered_fault(448i32))
                 }
-                for _ in ordered_args.len()..at + 1 {
-                    ordered_args.push(.None)
-                }
-                ordered_args[at] = .Some(args[i])
             }
-        }
-        if ordered_args.len() > takes {
-            return .Err(numbered_fault(450i32))
-        }
-        for _ in ordered_args.len()..takes {
-            ordered_args.push(.None)
+            for i in 0..given {
+                ordered_args.push(.Some(args[i]))
+            }
+        } else {
+            if callee.param_names.len() < takes + 1 {
+                return .Err(numbered_fault(448i32))
+            }
+            let nbase = named_start.to_u64()
+            for i in 0..given {
+                let name_id = prog.arg_names[nbase + i]
+                if name_id == POSITIONAL_ARG {
+                    ordered_args.push(.Some(args[i]))
+                } else {
+                    let wanted_str = prog.member_names[name_id.to_u64()]
+                    let at = takes
+                    for j in 0..takes {
+                        let pname_id = callee.param_names[j + 1]
+                        if pname_id != POSITIONAL_ARG && ascii_eq_ignore_case(prog.member_names[pname_id.to_u64()], wanted_str) {
+                            at = j
+                        }
+                    }
+                    if at == takes || (at < ordered_args.len() && ordered_args[at].is_some()) {
+                        return .Err(numbered_fault(448i32))
+                    }
+                    for _ in ordered_args.len()..at + 1 {
+                        ordered_args.push(.None)
+                    }
+                    ordered_args[at] = .Some(args[i])
+                }
+            }
+            if ordered_args.len() > takes {
+                return .Err(numbered_fault(450i32))
+            }
+            for _ in ordered_args.len()..takes {
+                ordered_args.push(.None)
+            }
         }
     } else {
         for i in 0..given {
@@ -397,15 +411,15 @@ fn Vm.call_member_on(
         }
     }
     let is_short = false
-    for i in 0..takes {
+    for i in 0..fixed_takes {
         if i >= ordered_args.len() || ordered_args[i].is_none() {
             is_short = is_short || callee.param_defaults.len() <= i + 1 || callee.param_defaults[i + 1].is_none()
         }
     }
-    if given > takes || is_short || (is_put && wanted == 0) {
+    if (!is_pa && given > takes) || is_short || (is_put && wanted == 0) {
         return .Err(numbered_fault(if args.len < wanted && !vm.is_script { 449i32 } else if wanted_name == DEFAULT_NAME { 13i32 } else { 450i32 }))
     }
-    for i in 0..takes {
+    for i in 0..fixed_takes {
         if i < ordered_args.len() && ordered_args[i] is .Some(arg_reg) {
             let at = i + 1
             let param = callee.param_types[at]
@@ -434,6 +448,16 @@ fn Vm.call_member_on(
     for i in 0..wanted {
         if i >= takes {
             sources.push(vm.refs[b.refs + args[given].to_u64()])
+            continue
+        }
+        if is_pa && i == fixed_takes {
+            let tail_refs: Vec<VarRef> = []
+            for k in fixed_takes..given {
+                tail_refs.push(vm.refs[b.refs + args[k].to_u64()])
+            }
+            let pa = vm.build_param_array(tail_refs.view_of())?
+            sources.push(vm.add_spare_raw(.Arr(move pa))?)
+            made = true
             continue
         }
         let default: Option<VbaValue> = if i + 1 < callee.param_defaults.len() { callee.param_defaults[i + 1].clone() } else { .None }
@@ -481,7 +505,7 @@ fn Vm.call_member_on(
                 .Ok(x) => x,
                 .Err(e) => return .Err(vba_fault(e)),
             }
-            vm.store_ref(from, converted)?
+            vm.store_ref(prog, from, converted)?
         }
         vm.refs[to.refs] = from
         to.refs = to.refs + 1
@@ -536,6 +560,18 @@ priv fn Vm.add_spare(mut vm: Vm, move v: VbaValue) -> Result<VarRef, Fault> {
     vm.store_var(vm.vars.len() - 1, move v)?
     let loc = RefLocation.local(vm.top.to_u32(), vm.frames[vm.top].generation, slot.to_u16())
     .Ok(VarRef { loc, ty: .Variant, is_temp: true })
+}
+
+/// Like `add_spare`, preserving live `ParamArray` element references without materializing.
+priv fn Vm.add_spare_raw(mut vm: Vm, move v: VbaValue) -> Result<VarRef, Fault> {
+    let slot = vm.vars.len() - vm.frames[vm.top].bases.vars
+    if slot > 65_535 {
+        return .Err(host_stop(.PolicyStop, "VB0005", "procedure needs too many registers"))
+    }
+    vm.vars.push(.Empty)
+    vm.store_var_raw(vm.vars.len() - 1, move v)?
+    let loc = RefLocation.local(vm.top.to_u32(), vm.frames[vm.top].generation, slot.to_u16())
+    .Ok(VarRef { loc, ty: .Variant, is_temp: false })
 }
 
 /// Removes the spare registers of an earlier instruction.

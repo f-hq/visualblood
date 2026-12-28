@@ -114,12 +114,16 @@ struct FrameShape {
 
 /// Target of a ByRef parameter and the declared type of the storage it names.
 @derive(Copy)
-struct VarRef {
-    loc: RefLocation,
-    ty: VbaArrayElemKind,
+pub struct VarRef {
+    pub loc: RefLocation,
+    pub ty: VbaArrayElemKind,
     /// Owner of the field, or Nothing for a register. `loc.slot` is then the field.
-    object: ObjRef = NOTHING,
-    is_temp: bool = false,
+    pub object: ObjRef = NOTHING,
+    pub is_temp: bool = false,
+    /// Target class constraint for `.Object` refs (`NO_CLASS` when unconstrained).
+    pub class: u16 = NO_CLASS,
+    /// Fixed-length string width for `.Str` refs (`0` for variable-length).
+    pub fixed_len: u32 = 0u32,
 }
 
 /// A Ref register before its first use. It names no frame that can exist.
@@ -338,6 +342,20 @@ fn Vm.store_var(mut vm: Vm, at: u64, move raw: VbaValue) -> Result<(), Fault> {
         vm.vars[at] = move raw
         return .Ok(())
     }
+    let ready: VbaValue = if raw is .Arr(a) && !a.info.view().param_refs.is_empty() {
+        let .Arr(arr) = move raw else { return .Ok(()) }
+        .Arr(vm.materialize_param_array(move arr)?)
+    } else {
+        move raw
+    }
+    vm.store_var_raw(at, move ready)
+}
+
+fn Vm.store_var_raw(mut vm: Vm, at: u64, move raw: VbaValue) -> Result<(), Fault> {
+    if is_simple(raw) && is_simple(vm.vars[at]) {
+        vm.vars[at] = move raw
+        return .Ok(())
+    }
     let v: VbaValue = if raw is .Arr(_) || vm.vars[at] is .Arr(_) {
         if vm.refuse_value(vm.vars[at]) is .Some(refused) {
             return move refused
@@ -496,22 +514,40 @@ fn Vm.owner_bases(vm: Vm, r: VarRef) -> Result<Bases, Fault> {
 }
 
 fn Vm.load_ref(vm: Vm, r: VarRef) -> Result<VbaValue, Fault> {
-    if r.loc.depth > 0u8 || bank_of(r.ty) == .Var || !r.object.is_nothing() {
-        return .Ok(vm.read_place(vm.ref_place(r)?))
+    let val: VbaValue = if r.loc.depth > 0u8 || bank_of(r.ty) == .Var || !r.object.is_nothing() {
+        vm.read_place(vm.ref_place(r)?)?
+    } else {
+        let bases = vm.owner_bases(r)?
+        vm.read_slot(r.ty, bases.slot(r.ty, r.loc.slot))
     }
-    let bases = vm.owner_bases(r)?
-    .Ok(vm.read_slot(r.ty, bases.slot(r.ty, r.loc.slot)))
+    if val is .Arr(a) && !a.info.view().param_refs.is_empty() {
+        let .Arr(arr) = move val else { return .Ok(.Empty) }
+        return .Ok(.Arr(vm.materialize_param_array(move arr)?))
+    }
+    .Ok(move val)
 }
 
-fn Vm.store_ref(mut vm: Vm, r: VarRef, v: VbaValue) -> Result<(), Fault> {
+fn Vm.store_ref(mut vm: Vm, prog: Program, r: VarRef, v: VbaValue) -> Result<(), Fault> {
+    if r.ty == .Object && r.class != NO_CLASS {
+        vm.check_object(prog, v, r.class)?
+    }
+    let val: VbaValue = if r.ty == .Str && r.fixed_len > 0u32 {
+        let s = match vba_cstr(v) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(vba_fault(e)),
+        }
+        .Str(vba_fixed_str(s, r.fixed_len))
+    } else {
+        v
+    }
     if r.loc.depth > 0u8 {
-        return vm.store_element(vm.ref_place(r)?, v.clone())
+        return vm.store_element(prog, vm.ref_place(r)?, val.clone())
     }
     if !r.object.is_nothing() {
-        return vm.store_field(r.object.index.to_u64(), r.loc.slot.to_u64(), r.ty, v)
+        return vm.store_field(r.object.index.to_u64(), r.loc.slot.to_u64(), r.ty, val)
     }
     let bases = vm.owner_bases(r)?
-    vm.write_slot(r.ty, bases.slot(r.ty, r.loc.slot), v)
+    vm.write_slot(r.ty, bases.slot(r.ty, r.loc.slot), val)
 }
 
 // ---- Frames -------------------------------------------------------------
@@ -1102,6 +1138,11 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
             }
         },
         .MakeArray { dst, arg_start, count } => return vm.collect_array(dst, prog.args_of(vm.frames[vm.top].proc_id, arg_start, count.to_u64())),
+        .MakeParamArray { dst, arg_start, count } => return vm.collect_param_array(dst, prog.args_of(vm.frames[vm.top].proc_id, arg_start, count.to_u64())),
+        .TagRef { dst, class, fixed_len } => {
+            let at = b.refs + dst.to_u64()
+            vm.refs[at] = VarRef { class, fixed_len, ..vm.refs[at] }
+        },
         .FindText { .. } | .CountText { .. } | .CutText { .. } => {
             let none: Vec<LentText> = []
             return vm.read_text(instr, mut none)
@@ -1117,7 +1158,7 @@ fn Vm.exec(mut vm: Vm, prog: Program, linked: Linked, instr: Instr) -> Result<()
         .StoreRef { dst, src, ty } => {
             let v = vm.read_slot(ty, b.slot(ty, src))
             let r = vm.refs[b.refs + dst.to_u64()]
-            return vm.store_ref(r, v)
+            return vm.store_ref(prog, r, v)
         },
         .LoadElem { .. } | .StoreElem { .. } | .RefElem { .. } | .ArrayBound { .. } | .RedimArray { .. } | .EraseArray { .. }
         | .HoldsArray { .. } | .LoadItem { .. } | .StoreItem { .. } | .RefItem { .. } => {
