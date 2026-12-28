@@ -1707,23 +1707,39 @@ fn Parser.parse_erase(mut p: Parser) -> Option<u32> {
         let item_span = p.span()
         let name: str = ""
         let target: Option<u32> = .None
-        if p.kind() == .Dot || (p.kind() == .Ident && p.kind_at(1) == .Dot) {
+        let is_member_target = p.kind() == .Dot ||
+            (p.kind() == .Ident && (p.kind_at(1) == .Dot || p.lparen_followed_by_dot(1)))
+        if is_member_target {
             let base: Option<u32> = if p.kind() == .Dot {
                 p.module.uses_objects = true
                 p.add_expr(.WithTarget, item_span, 0u32)
-            } else if p.eat_word("me") {
+            } else if p.kind_at(1) == .Dot && p.eat_word("me") {
                 p.module.uses_objects = true
                 p.add_expr(.Me, item_span, 0u32)
             } else {
                 let .Some(root_name) = p.parse_name("an array name") else { return .None }
-                p.add_expr(.Name { name: move root_name }, item_span, 0u32)
+                if p.lparen_followed_by_dot(0) {
+                    let args: Vec<u32> = []
+                    if !p.parse_paren_args(mut args) {
+                        return .None
+                    }
+                    p.add_expr(.Call { name: move root_name, args: move args }, p.span_from(item_span), 1u32)
+                } else {
+                    p.add_expr(.Name { name: move root_name }, item_span, 0u32)
+                }
             }
             let .Some(cur) = base else { return .None }
             let member_name = ""
             while p.eat(.Dot) {
                 let .Some(seg) = p.parse_name("a member name") else { return .None }
                 member_name = seg.clone()
-                let .Some(next) = p.add_expr(.Member { object: cur, name: move seg, args: [] }, p.span_from(item_span), p.height_of(cur) + 1u32) else { return .None }
+                let margs: Vec<u32> = []
+                if p.lparen_followed_by_dot(0) {
+                    if !p.parse_paren_args(mut margs) {
+                        return .None
+                    }
+                }
+                let .Some(next) = p.add_expr(.Member { object: cur, name: move seg, args: move margs }, p.span_from(item_span), p.height_of(cur) + 1u32) else { return .None }
                 cur = next
             }
             name = move member_name

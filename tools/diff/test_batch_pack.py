@@ -308,6 +308,11 @@ EXPECTED_CASES = {
     "math.trig-log-exp-sqr-errors",
     "strings.space-string-split-filter-edges",
     "arrays.redim-and-paramarray-ubound",
+    "types.nested-udt-array-fields",
+    "strings.format-percent-sci-and-sections",
+    "types.date-serial-overflow-and-rollover",
+    "classes.implements-and-typeof-poly",
+    "controlflow.select-case-strings-and-to",
 }
 
 
