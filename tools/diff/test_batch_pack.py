@@ -263,6 +263,7 @@ EXPECTED_CASES = {
     "types.date-part-add-diff-weeks",
     "strings.val-and-instrrev-edges",
     "strings.format-helpers-rounding",
+    "math.mirr-partition-cvdate",
 }
 
 

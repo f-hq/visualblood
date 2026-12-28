@@ -105,6 +105,9 @@ pub enum Builtin {
     NPV,
     Rate,
     IRR,
+    MIRR,
+    Partition,
+    CVDate,
     /// `LenB(expr)`: UTF-16LE byte length for strings or declared byte size for numbers/UDTs.
     LenB,
     /// `LeftB(string, length)`: first `length` UTF-16LE bytes.
@@ -243,6 +246,9 @@ pub fn builtin_arity(id: Builtin) -> (u64, u64) {
         .NPV => (2, 2),
         .Rate => (3, 6),
         .IRR => (1, 2),
+        .MIRR => (3, 3),
+        .Partition => (4, 4),
+        .CVDate => (1, 1),
         .Rnd | .Randomize => (0, 1),
         .DoEvents | .Beep => (0, 0),
         .MidAssign | .MidBAssign => (3, 4),
@@ -300,6 +306,9 @@ pub fn builtin_param_names(id: Builtin) -> Vec<str> {
         .NPV => ["Rate", "Values"],
         .Rate => ["NPer", "Pmt", "PV", "FV", "Due", "Guess"],
         .IRR => ["Values", "Guess"],
+        .MIRR => ["Values", "FinanceRate", "ReinvestRate"],
+        .Partition => ["Number", "Start", "Stop", "Interval"],
+        .CVDate => ["Expression"],
         _ => [],
     }
 }
@@ -396,7 +405,7 @@ pub fn builtin_result_type(id: Builtin, arg: VbaArrayElemKind, declared: VbaArra
         .DoEvents => .Integer,
         .ErrGetHelpFile => .Str,
         .ErrGetHelpContext => .Long,
-        .SLN | .SYD | .DDB | .PV | .FV | .PMT | .NPer | .IPmt | .PPmt | .NPV | .Rate | .IRR => .Double,
+        .SLN | .SYD | .DDB | .PV | .FV | .PMT | .NPer | .IPmt | .PPmt | .NPV | .Rate | .IRR | .MIRR => .Double,
         .MidAssign | .MidBAssign | .LSetStr | .RSetStr | .MonthName | .WeekdayName | .FormatNumber | .FormatCurrency | .FormatPercent | .FormatDateTime => .Str,
         .Int | .Fix | .Abs => match arg {
             .Byte => .Byte,
@@ -545,6 +554,9 @@ pub fn find_library_name(key: str) -> Option<LibraryName> {
         "npv" => function_name(.NPV, .Double),
         "rate" => function_name(.Rate, .Double),
         "irr" => function_name(.IRR, .Double),
+        "mirr" => function_name(.MIRR, .Double),
+        "partition" => function_name(.Partition, .Variant),
+        "cvdate" => function_name(.CVDate, .Variant),
         "ismissing" => function_name(.IsMissing, .Bool),
         "iif" => function_name(.IIf, .Variant),
         "chr" => function_name(.Chr, .Variant),
@@ -889,6 +901,14 @@ priv fn eval_builtin(id: Builtin, args: [VbaValue], limits: Allowance, mut mark:
         .IRR => {
             let guess = if args.len > 1 { vba_cdbl(args[1])? } else { 0.1 }
             return .Double(vba_fin_irr(first, guess)?)
+        },
+        .MIRR => return .Double(vba_fin_mirr(first, vba_cdbl(args[1])?, vba_cdbl(args[2])?)?),
+        .Partition => return vba_partition(first, args[1], args[2], args[3])?,
+        .CVDate => {
+            if first is .Null {
+                return .Null
+            }
+            return .Date(vba_cdate(first)?)
         },
         .MidAssign | .MidBAssign => {
             let t_made = made_text(first)?

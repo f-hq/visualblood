@@ -1778,3 +1778,87 @@ pub fn vba_fin_irr(values_val: VbaValue, guess: f64) -> Result<f64, VbaRuntimeEr
     }
     .Err(VbaRuntimeErr.invalid_procedure_call())
 }
+
+/// `MIRR(values(), finance_rate, reinvest_rate)` matching Excel VBA 7.1.
+pub fn vba_fin_mirr(values_val: VbaValue, finance_rate: f64, reinvest_rate: f64) -> Result<f64, VbaRuntimeErr> {
+    let values = fin_cashflows(values_val)?
+    let n = values.len()
+    if n < 2 || finance_rate == -1.0 || reinvest_rate == -1.0 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let pos_fv: f64 = 0.0
+    let neg_pv: f64 = 0.0
+    let f_base = 1.0 + finance_rate
+    let r_base = 1.0 + reinvest_rate
+    for i in 0..n {
+        let cf = values[i]
+        if cf > 0.0 {
+            let exp = (n - 1 - i).to_f64()
+            pos_fv = pos_fv + cf * std.f64.pow(r_base, exp)
+        } else if cf < 0.0 {
+            let exp = i.to_f64()
+            neg_pv = neg_pv + cf / std.f64.pow(f_base, exp)
+        }
+    }
+    if neg_pv == 0.0 {
+        return .Err(VbaRuntimeErr.division_by_zero())
+    }
+    let ratio = (0.0 - pos_fv) / neg_pv
+    if ratio <= 0.0 || std.f64.is_nan(ratio) || std.f64.is_infinite(ratio) {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let res = std.f64.pow(ratio, 1.0 / (n - 1).to_f64()) - 1.0
+    if std.f64.is_nan(res) || std.f64.is_infinite(res) {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    .Ok(res)
+}
+
+priv fn pad_left_spaces(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = std.text.repeat(" ", width - s.len())
+    out.push(s)
+    out
+}
+
+/// `Partition(number, start, stop, interval)` matching Excel VBA 7.1.
+pub fn vba_partition(num_val: VbaValue, start_val: VbaValue, stop_val: VbaValue, interval_val: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    if num_val is .Null {
+        return .Ok(.Null)
+    }
+    let start = vba_clng(start_val)?.to_i64()
+    let stop = vba_clng(stop_val)?.to_i64()
+    let interval = vba_clng(interval_val)?.to_i64()
+    if start < 0 || stop <= start || interval < 1 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    let raw_f = vba_cdbl(num_val)?
+    if std.f64.is_nan(raw_f) || std.f64.is_infinite(raw_f) {
+        return .Err(VbaRuntimeErr.overflow())
+    }
+    let trunc_f = std.f64.trunc(raw_f)
+    if trunc_f < -9.0e18 || trunc_f > 9.0e18 {
+        return .Err(VbaRuntimeErr.overflow())
+    }
+    let n = trunc_f.to_i64()
+    let s_below = "${start - 1}"
+    let s_above = "${stop + 1}"
+    let width = if s_above.len() > s_below.len() { s_above.len() } else { s_below.len() }
+    let blank = std.text.repeat(" ", width)
+    if n < start {
+        return .Ok(.Str("$blank:${pad_left_spaces(s_below, width)}"))
+    }
+    if n > stop {
+        return .Ok(.Str("${pad_left_spaces(s_above, width)}:$blank"))
+    }
+    if interval == 1 {
+        let sn = pad_left_spaces("$n", width)
+        return .Ok(.Str("$sn:$sn"))
+    }
+    let lo = start + ((n - start) / interval) * interval
+    let hi_raw = lo + interval - 1
+    let hi = if hi_raw > stop { stop } else { hi_raw }
+    .Ok(.Str("${pad_left_spaces("$lo", width)}:${pad_left_spaces("$hi", width)}"))
+}
