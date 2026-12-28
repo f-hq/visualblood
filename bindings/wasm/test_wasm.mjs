@@ -1961,3 +1961,171 @@ test("Stage 2 WASM TLV: all 18 Excel 7.1 FileIoScenarios.bas match Microsoft Exc
     assert.equal(got[name], want, `WASM File I/O mismatch on ${name}`);
   }
 });
+
+test("Stage 2 WASM TLV: interleaved FileRequest inside mid-run RaiseEvent + nested VB4001 drains outer & inner handles", () => {
+  const SID = 8102n;
+  const APP_H = { sessionId: SID, objectId: 1, generation: 1 };
+  const DOC_H = { sessionId: SID, objectId: 2, generation: 1 };
+  const keyOf = (h) => `${h.sessionId}:${h.objectId}:${h.generation}`;
+  const live = new Set();
+  const files = new Map();
+  const openHandles = new Map();
+  let nextFd = 1;
+  let cancelObserved = null;
+
+  const fsState = {
+    close(h) {
+      openHandles.delete(h.id);
+    },
+    handle(req) {
+      const k = (req.path || "").toLowerCase();
+      switch (req.op) {
+        case "open": {
+          if (req.mode === "read" && !files.has(k)) return { kind: "err", error: "not_found" };
+          if (req.mode === "write_truncate" || !files.has(k)) files.set(k, new Uint8Array(0));
+          const id = nextFd++;
+          openHandles.set(id, k);
+          return { kind: "handle", handle: { id, generation: 1 } };
+        }
+        case "close":
+          openHandles.delete(req.handle.id);
+          return { kind: "unit" };
+        case "read_at": {
+          const fk = openHandles.get(req.handle.id);
+          const data = files.get(fk) || new Uint8Array(0);
+          const off = Number(req.offset);
+          const len = Number(req.len);
+          return { kind: "bytes", data: off >= data.length ? new Uint8Array(0) : data.slice(off, off + len) };
+        }
+        case "write_at": {
+          const fk = openHandles.get(req.handle.id);
+          const cur = files.get(fk) || new Uint8Array(0);
+          const off = Number(req.offset);
+          const next = new Uint8Array(Math.max(cur.length, off + req.data.length));
+          next.set(cur);
+          next.set(req.data, off);
+          files.set(fk, next);
+          return { kind: "unit" };
+        }
+        case "metadata": {
+          if (k === "c:\\" || k === "c:") return { kind: "meta", size: 0n, isDir: true, mtimeSerial: 0 };
+          const d = files.get(k);
+          if (!d) return { kind: "err", error: "not_found" };
+          return { kind: "meta", size: BigInt(d.length), isDir: false, mtimeSerial: 45293.0 };
+        }
+        default:
+          return { kind: "err", error: "denied", message: req.op };
+      }
+    },
+  };
+
+  const clsSrc = [
+    'Attribute VB_Name = "Watcher"',
+    "Option Explicit",
+    "Public WithEvents App As Word.Application",
+    "Public DoShell As Boolean",
+    "Private Sub App_DocumentBeforeSave(ByVal Doc As Word.Document, ByRef SaveAsUI As Boolean, ByRef Cancel As Boolean)",
+    "  Dim f2 As Integer: f2 = FreeFile",
+    '  Open "C:\\ev.log" For Output As #f2',
+    '  Print #f2, "before-save-f=" & CStr(f2)',
+    "  If DoShell Then",
+    "    On Error Resume Next",
+    '    Shell "calc.exe"',
+    "  End If",
+    "  Close #f2",
+    "  Cancel = True",
+    "End Sub",
+  ].join("\n");
+
+  const modSrc = [
+    'Attribute VB_Name = "Runner"',
+    "Option Explicit",
+    "Public Sub RunInterleaved()",
+    "  Dim w As New Watcher",
+    "  Set w.App = Application",
+    "  Dim f1 As Integer: f1 = FreeFile",
+    '  Open "C:\\outer.log" For Output As #f1',
+    '  Print #f1, "line1"',
+    "  ActiveDocument.Save",
+    '  Print #f1, "line2"',
+    "  Close #f1",
+    "  Dim s1 As String, s2 As String, s3 As String",
+    '  Open "C:\\outer.log" For Input As #1: Line Input #1, s1: Line Input #1, s2: Close #1',
+    '  Open "C:\\ev.log" For Input As #1: Line Input #1, s3: Close #1',
+    '  Debug.Print s1 & "|" & s2 & "|" & s3',
+    "End Sub",
+    "Public Sub RunPolicyStopInsideEvent()",
+    "  Dim w As New Watcher",
+    "  w.DoShell = True",
+    "  Set w.App = Application",
+    '  Open "C:\\outer2.log" For Output As #1',
+    '  Print #1, "holding"',
+    "  ActiveDocument.Save",
+    "End Sub",
+  ].join("\n");
+
+  const host = {
+    sessionId: SID,
+    roots: ["Application", "ActiveDocument"],
+    getRoot(name) {
+      const l = name.toLowerCase();
+      if (l === "application") {
+        live.add(keyOf(APP_H));
+        return APP_H;
+      }
+      if (l === "activedocument") {
+        live.add(keyOf(DOC_H));
+        return DOC_H;
+      }
+      return { err: { kind: "unknown_root", name } };
+    },
+    invoke(recv, member) {
+      if (recv.objectId === 2 && member.toLowerCase() === "save") {
+        return {
+          raise: {
+            source: APP_H,
+            eventName: "DocumentBeforeSave",
+            args: [
+              { kind: "object", handle: DOC_H },
+              { kind: "bool", value: false },
+              { kind: "bool", value: false },
+            ],
+          },
+        };
+      }
+      return { err: { kind: "unknown_member", name: member } };
+    },
+    onEventDone(msg) {
+      cancelObserved = msg.args[2]?.value;
+      return { ok: { kind: "empty" } };
+    },
+    releaseHandle(h) {
+      live.delete(keyOf(h));
+    },
+    filesystem: fsState,
+  };
+
+  const opened = vb.openProjectHosted(
+    [
+      { name: "Watcher.cls", kind: "class", source: clsSrc },
+      { name: "Runner.bas", kind: "standard", source: modSrc },
+    ],
+    host,
+    { sessionId: SID, typelibs: TYPELIB.WORD, capabilities: { filesystem: true } }
+  );
+  assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+
+  const r1 = opened.session.call("Runner.RunInterleaved");
+  assert.equal(r1.status, STATUS.OK, r1.diagnostics);
+  assert.equal(r1.output.trim(), "line1|line2|before-save-f=2");
+  assert.equal(cancelObserved, true);
+  assert.equal(openHandles.size, 0, "zero open FsHandles after interleaved call");
+
+  const r2 = opened.session.call("Runner.RunPolicyStopInsideEvent");
+  assert.equal(r2.status, STATUS.LIMIT);
+  assert.equal(r2.errorCode, "VB4001");
+  assert.equal(r2.ended, true);
+  assert.equal(opened.session.close(), true);
+  assert.equal(openHandles.size, 0, "outer #1 and inner #2 FsHandles drained on nested VB4001");
+  assert.equal(live.size, 0, "all COM HostHandles drained on nested VB4001");
+});
