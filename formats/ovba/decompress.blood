@@ -41,6 +41,7 @@ priv fn expand_tokens(
     data: [u8],
     from: u64,
     end: u64,
+    has_more_chunks: bool,
     max_output_bytes: u64,
     mut out: Vec<u8>,
 ) fails { DecompressError } {
@@ -69,9 +70,22 @@ priv fn expand_tokens(
                 if offset > produced {
                     fail DecompressError.BadCopyOffset { at: i }
                 }
-                check_room(out.len(), chunk_start, length, max_output_bytes, i)?
+                // Some real Microsoft Excel MS-OVBA streams emit an unclamped final 4-bit CopyToken
+                // at the end of a full 4096-byte chunk (matching across the chunk boundary) while
+                // starting the next chunk at byte 4096. Clamp that final token to the chunk boundary.
+                let eff_length = if has_more_chunks
+                    && i + 2 == end
+                    && produced > 2048
+                    && produced < CHUNK_OUTPUT_MAX
+                    && produced + length > CHUNK_OUTPUT_MAX
+                {
+                    CHUNK_OUTPUT_MAX - produced
+                } else {
+                    length
+                }
+                check_room(out.len(), chunk_start, eff_length, max_output_bytes, i)?
                 // Byte by byte: a copy may overlap the bytes that it produces.
-                for _ in 0u64..length {
+                for _ in 0u64..eff_length {
                     let b = out[out.len() - offset]
                     out.push(b)
                 }
@@ -102,8 +116,9 @@ pub fn decompress(data: [u8], max_output_bytes: u64) -> Vec<u8> fails { Decompre
         if size > data.len - body {
             fail DecompressError.TruncatedChunk { at: i }
         }
+        let has_more_chunks = body + size < data.len
         if header >> 15 == 1 {
-            expand_tokens(data, body, body + size, max_output_bytes, mut out)?
+            expand_tokens(data, body, body + size, has_more_chunks, max_output_bytes, mut out)?
         } else {
             // A raw chunk always stores exactly 4096 bytes.
             if size != CHUNK_OUTPUT_MAX {

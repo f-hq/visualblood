@@ -367,6 +367,35 @@ test "decompress refuses corrupt containers" {
     assert decompress_error([0x01u8, 0x03u8, 0xB0u8, 0x02u8, 0x61u8, 0xFFu8, 0x0Fu8], 9999) == .Some(.ChunkTooLarge { at: 5 })
 }
 
+test "decompress clamps Excel unclamped final copy token at 4096-byte chunk boundary" {
+    // Build a chunk that produces 4092 'A' bytes, then ends with a 4-bit CopyToken
+    // of length 10 (offset 1) spilling 6 bytes past 4096, followed by chunk 2 ("Yes").
+    let chunk1_body: Vec<u8> = []
+    // First group: 1 literal 'A' + 1 copy of 4091 'A's (at produced=1: offset_bits=4, length_bits=12, len=4091 -> raw=4088=0x0FF8, offset=1 -> 0)
+    // Wait: produced=1 -> 1 literal + 4091 = 4092 > 2048!
+    chunk1_body.push(0x06u8) // bit0=lit, bit1=copy(4091), bit2=copy(10, offset 1)
+    chunk1_body.push(0x41u8) // 'A'
+    chunk1_body.push(0xF8u8)
+    chunk1_body.push(0x0Fu8) // copy len=4091, offset=1 -> produced becomes 4092
+    // At produced=4092: offset_bits=12, length_bits=4. offset=1 -> 0, len=10 -> raw=7 => token=0x0007
+    chunk1_body.push(0x07u8)
+    chunk1_body.push(0x00u8)
+    let hdr1: u16 = 0xB000u16 | (chunk1_body.len().to_u16() - 1u16)
+    let chunk2_body: Vec<u8> = [0x00u8, 0x59u8, 0x65u8, 0x73u8] // "Yes"
+    let hdr2: u16 = 0xB000u16 | (chunk2_body.len().to_u16() - 1u16)
+    let stream: Vec<u8> = [0x01u8, (hdr1 & 0xFFu16).to_u8(), (hdr1 >> 8u16).to_u8()]
+    for b in chunk1_body { stream.push(b) }
+    stream.push((hdr2 & 0xFFu16).to_u8())
+    stream.push((hdr2 >> 8u16).to_u8())
+    for b in chunk2_body { stream.push(b) }
+    let out = decompress(stream.view_of(), 8192)?
+    assert out.len() == 4099
+    assert out[4095] == 0x41u8
+    assert out[4096] == 0x59u8
+    assert out[4097] == 0x65u8
+    assert out[4098] == 0x73u8
+}
+
 // ---- Project records ----
 
 test "a bad TextOffset is refused and a good one skips the cached code" {
