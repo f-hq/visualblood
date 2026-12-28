@@ -1126,3 +1126,119 @@ Public Function WorksheetFunctionPiRadiansDegreesGeomeanHarmean() As String
     Note "mean=" & CStr(Round(wf.Geomean(ActiveSheet.Range("A1:A2")), 6)) & "," & CStr(Round(wf.Harmean(ActiveSheet.Range("A1:A2")), 6))
     WorksheetFunctionPiRadiansDegreesGeomeanHarmean = Finish()
 End Function
+
+Public Function RangeCutDestinationShiftsFormulaAndClearsSource() As String
+    ActiveSheet.Range("A1").Value = 3
+    ActiveSheet.Range("A2").Value = 4
+    ActiveSheet.Range("B1").Formula = "=A1*2"
+    ActiveSheet.Range("B1").Cut Destination:=ActiveSheet.Range("C2")
+    Note "src=" & CStr(IsEmpty(ActiveSheet.Range("B1").Value)) & ",dst=" & ActiveSheet.Range("C2").Formula & "=" & CStr(ActiveSheet.Range("C2").Value)
+    RangeCutDestinationShiftsFormulaAndClearsSource = Finish()
+End Function
+
+Public Function RangeCommentsAddReadEditAndClear() As String
+    Note "none=" & CStr(ActiveSheet.Range("A1").Comment Is Nothing)
+    ActiveSheet.Range("A1").AddComment "first note"
+    Note "t1=" & ActiveSheet.Range("A1").Comment.Text
+    ActiveSheet.Range("A1").Comment.Text "updated"
+    Note "t2=" & ActiveSheet.Range("A1").Comment.Text
+    ActiveSheet.Range("A1").ClearComments
+    Note "gone=" & CStr(ActiveSheet.Range("A1").Comment Is Nothing)
+    RangeCommentsAddReadEditAndClear = Finish()
+End Function
+
+Public Function WorksheetProtectUnprotectAndPasswordCheck() As String
+    Note "p0=" & CStr(ActiveSheet.ProtectContents)
+    ActiveSheet.Protect Password:="sec"
+    Note "p1=" & CStr(ActiveSheet.ProtectContents)
+    On Error Resume Next
+    Err.Clear
+    ActiveSheet.Unprotect Password:="wrong"
+    Dim badErr As Long: badErr = Err.Number
+    Err.Clear
+    ActiveSheet.Unprotect Password:="sec"
+    Dim okErr As Long: okErr = Err.Number
+    On Error GoTo 0
+    Note "u=" & CStr(badErr) & "," & CStr(okErr) & "," & CStr(ActiveSheet.ProtectContents)
+    WorksheetProtectUnprotectAndPasswordCheck = Finish()
+End Function
+
+Public Function WorksheetMoveBeforeAndAfterReordersSheets() As String
+    Dim s1 As Worksheet: Set s1 = ActiveSheet
+    Dim s2 As Worksheet: Set s2 = ActiveWorkbook.Worksheets.Add(After:=s1)
+    s2.Name = "Two"
+    Dim s3 As Worksheet: Set s3 = ActiveWorkbook.Worksheets.Add(After:=s2)
+    s3.Name = "Three"
+    s3.Move Before:=s1
+    Note "m1=" & ActiveWorkbook.Worksheets(1).Name & "," & ActiveWorkbook.Worksheets(2).Name & "," & ActiveWorkbook.Worksheets(3).Name
+    s3.Move After:=s2
+    Note "m2=" & ActiveWorkbook.Worksheets(1).Name & "," & ActiveWorkbook.Worksheets(2).Name & "," & ActiveWorkbook.Worksheets(3).Name
+    WorksheetMoveBeforeAndAfterReordersSheets = Finish()
+End Function
+
+Public Function RangeSpecialCellsConstantsFormulasAndBlanks() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("A2").Value = 20
+    ActiveSheet.Range("B1").Formula = "=A1+1"
+    ActiveSheet.Range("B2").Formula = "=A2+1"
+    ActiveSheet.Range("D2").Value = 99
+    Note "c=" & ActiveSheet.Range("A1:C2").SpecialCells(2).Address(False, False)
+    Note "f=" & ActiveSheet.Range("A1:C2").SpecialCells(-4123).Address(False, False)
+    Note "b=" & ActiveSheet.Range("A1:C2").SpecialCells(4).Address(False, False)
+    RangeSpecialCellsConstantsFormulasAndBlanks = Finish()
+End Function
+
+Public Function WorksheetHyperlinksAddInspectAndDelete() As String
+    ActiveSheet.Hyperlinks.Add Anchor:=ActiveSheet.Range("A1"), Address:="https://example.com", TextToDisplay:="Home"
+    ActiveSheet.Hyperlinks.Add Anchor:=ActiveSheet.Range("A2"), Address:="", SubAddress:="Sheet1!B2", TextToDisplay:="Jump"
+    Note "cnt=" & CStr(ActiveSheet.Hyperlinks.Count)
+    Note "h1=" & ActiveSheet.Hyperlinks(1).TextToDisplay & "|" & ActiveSheet.Hyperlinks(1).Range.Address(False, False)
+    Note "h2=" & ActiveSheet.Hyperlinks(2).SubAddress & "|" & ActiveSheet.Range("A2").Value
+    ActiveSheet.Hyperlinks(1).Delete
+    Note "after=" & CStr(ActiveSheet.Hyperlinks.Count)
+    WorksheetHyperlinksAddInspectAndDelete = Finish()
+End Function
+
+Public Function WorksheetFunctionCorrelSlopeInterceptAndRSq() As String
+    ActiveSheet.Range("A1").Value = 1: ActiveSheet.Range("B1").Value = 3
+    ActiveSheet.Range("A2").Value = 2: ActiveSheet.Range("B2").Value = 5
+    ActiveSheet.Range("A3").Value = 3: ActiveSheet.Range("B3").Value = 7
+    ActiveSheet.Range("A4").Value = 4: ActiveSheet.Range("B4").Value = 9
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim xs As Object: Set xs = ActiveSheet.Range("A1:A4")
+    Dim ys As Object: Set ys = ActiveSheet.Range("B1:B4")
+    Note "reg=" & CStr(Round(wf.Slope(ys, xs), 6)) & "," & CStr(Round(wf.Intercept(ys, xs), 6)) & "," & CStr(Round(wf.Correl(ys, xs), 6)) & "," & CStr(Round(wf.RSq(ys, xs), 6))
+    WorksheetFunctionCorrelSlopeInterceptAndRSq = Finish()
+End Function
+
+Public Function WorksheetFunctionRankEqAndRankAvgTies() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("A2").Value = 30
+    ActiveSheet.Range("A3").Value = 20
+    ActiveSheet.Range("A4").Value = 20
+    ActiveSheet.Range("A5").Value = 40
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim r As Object: Set r = ActiveSheet.Range("A1:A5")
+    Note "desc=" & CStr(wf.Rank_Eq(20, r, 0)) & "," & CStr(wf.Rank_Avg(20, r, 0))
+    Note "asc=" & CStr(wf.Rank_Eq(20, r, 1)) & "," & CStr(wf.Rank_Avg(20, r, 1))
+    WorksheetFunctionRankEqAndRankAvgTies = Finish()
+End Function
+
+Public Function RangeFormulaR1C1ReadAndWrite() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("B1").Value = 5
+    ActiveSheet.Range("C1").FormulaR1C1 = "=RC[-2]+RC[-1]*2"
+    ActiveSheet.Range("C2").FormulaR1C1 = "=R1C1+R[-1]C"
+    Note "f1=" & ActiveSheet.Range("C1").Formula & "=" & CStr(ActiveSheet.Range("C1").Value) & "|" & ActiveSheet.Range("C1").FormulaR1C1
+    Note "f2=" & ActiveSheet.Range("C2").Formula & "=" & CStr(ActiveSheet.Range("C2").Value) & "|" & ActiveSheet.Range("C2").FormulaR1C1
+    RangeFormulaR1C1ReadAndWrite = Finish()
+End Function
+
+Public Function RangeBordersLineStyleWeightAndColor() As String
+    ActiveSheet.Range("A1").Value = 42
+    ActiveSheet.Range("A1").Borders.LineStyle = 1
+    ActiveSheet.Range("A1").Borders.Weight = 2
+    ActiveSheet.Range("A1").Borders.Color = 255
+    Note "b=" & CStr(ActiveSheet.Range("A1").Borders.LineStyle) & "," & CStr(ActiveSheet.Range("A1").Borders.Weight) & "," & CStr(ActiveSheet.Range("A1").Borders.Color)
+    RangeBordersLineStyleWeightAndColor = Finish()
+End Function
