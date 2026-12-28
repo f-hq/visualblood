@@ -264,6 +264,8 @@ EXPECTED_CASES = {
     "strings.val-and-instrrev-edges",
     "strings.format-helpers-rounding",
     "math.mirr-partition-cvdate",
+    "strings.instr-empty-and-like-edges",
+    "errors.resume-and-goto-neg1",
 }
 
 
