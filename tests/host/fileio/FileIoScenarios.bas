@@ -1624,8 +1624,103 @@ Public Function LockUnlockAndBadModeErrors(ByVal root As String) As String
     LockUnlockAndBadModeErrors = r.x & ":" & r.y & "|e=" & ePrint & "," & ePut
 End Function
 
+Public Function InputModePastEofErrorAndLocLof(ByVal root As String) As String
+    Dim p As String: p = root & "\inloc.txt"
+    Dim f As Integer
+    f = FreeFile: Open p For Output As #f
+    Print #f, "1234567890";
+    Close #f
+
+    f = FreeFile: Open p For Input As #f
+    Dim a As String: a = Input$(4, #f)
+    Dim sk1 As Long: sk1 = Seek(f)
+    Dim e1 As Boolean: e1 = EOF(f)
+    Dim b As String: b = Input$(6, #f)
+    Dim e2 As Boolean: e2 = EOF(f)
+    Dim ePast As Long
+    On Error Resume Next
+    Err.Clear
+    Dim c As String: c = Input$(1, #f)
+    ePast = Err.Number
+    On Error GoTo 0
+    Close #f
+    InputModePastEofErrorAndLocLof = a & "|" & sk1 & "|" & CStr(e1) & "|" & b & "|" & CStr(e2) & "|e=" & ePast
+End Function
+
+Public Function RandomModePutSparseRecordGapAndLof(ByVal root As String) As String
+    Dim p As String: p = root & "\sparse.dat"
+    Dim w As ShortCheckRec, r1 As ShortCheckRec, r3 As ShortCheckRec
+    w.x = 123: w.y = 4567
+    Dim f As Integer
+    f = FreeFile: Open p For Random As #f Len = 16
+    Put #f, 3, w
+    Dim sz As Long: sz = LOF(f)
+    Dim skAfterPut As Long: skAfterPut = Seek(f)
+    Dim locAfterPut As Long: locAfterPut = Loc(f)
+    Get #f, 1, r1
+    Get #f, 3, r3
+    Dim skAfterGet As Long: skAfterGet = Seek(f)
+    Close #f
+    RandomModePutSparseRecordGapAndLof = sz & "|" & skAfterPut & "," & locAfterPut & "|r1=" & r1.x & ":" & r1.y & "|r3=" & r3.x & ":" & r3.y & "|sk=" & skAfterGet
+End Function
+
+Public Function BinaryPutAtOffsetPastEofZeroFills(ByVal root As String) As String
+    Dim p As String: p = root & "\gap.bin"
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f
+    Dim b As Byte: b = &H2A
+    Put #f, 6, b
+    Dim sz As Long: sz = LOF(f)
+    Dim sk As Long: sk = Seek(f)
+    Dim lc As Long: lc = Loc(f)
+    Close #f
+    BinaryPutAtOffsetPastEofZeroFills = sz & "|" & sk & "," & lc & "|" & ReadAllHex(p)
+End Function
+
+Public Function WriteAndInputBooleansDatesAndTyped(ByVal root As String) As String
+    Dim p As String: p = root & "\typed.csv"
+    Dim f As Integer
+    f = FreeFile: Open p For Output As #f
+    Write #f, True, False, DateSerial(2024, 2, 29), TimeSerial(13, 45, 59), -12.5, "a, ""b"""
+    Close #f
+
+    Dim b1 As Boolean, b2 As Boolean, d1 As Date, t1 As Date, num As Double, txt As String
+    f = FreeFile: Open p For Input As #f
+    Input #f, b1, b2, d1, t1, num, txt
+    Close #f
+    WriteAndInputBooleansDatesAndTyped = CStr(b1) & "," & CStr(b2) & "|" & Year(d1) & "-" & Month(d1) & "-" & Day(d1) & "|" & Hour(t1) & ":" & Minute(t1) & ":" & Second(t1) & "|" & CStr(num) & "|" & txt
+End Function
+
+Public Function OutputTruncatesAndCrossDirRenameRmDir(ByVal root As String) As String
+    Dim da As String: da = root & "\a"
+    Dim db As String: db = root & "\b"
+    MkDir da: MkDir db
+    Dim p1 As String: p1 = da & "\x.txt"
+    Dim p2 As String: p2 = db & "\y.txt"
+    Dim f As Integer
+    f = FreeFile: Open p1 For Output As #f
+    Print #f, "0123456789ABCDEF";
+    Close #f
+    Dim l1 As Long: l1 = FileLen(p1)
+    f = FreeFile: Open p1 For Output As #f
+    Print #f, "hi";
+    Close #f
+    Dim l2 As Long: l2 = FileLen(p1)
+    Name p1 As p2
+    Dim found As String: found = Dir(db & "\*.txt")
+    Dim eRm As Long
+    On Error Resume Next
+    Err.Clear: RmDir db: eRm = Err.Number
+    On Error GoTo 0
+    Kill p2
+    Dim afterKill As String: afterKill = Dir(db & "\*.txt")
+    RmDir db
+    RmDir da
+    OutputTruncatesAndCrossDirRenameRmDir = l1 & "->" & l2 & "|dir=" & found & "|erm=" & eRm & "|after=[" & afterKill & "]"
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 60) As String
+    Dim names(1 To 65) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -1686,11 +1781,16 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(58) = "AppendModeCreateSeekAndMultipleWrites"
     names(59) = "InputCharsCp1252AndPastEofError"
     names(60) = "LockUnlockAndBadModeErrors"
+    names(61) = "InputModePastEofErrorAndLocLof"
+    names(62) = "RandomModePutSparseRecordGapAndLof"
+    names(63) = "BinaryPutAtOffsetPastEofZeroFills"
+    names(64) = "WriteAndInputBooleansDatesAndTyped"
+    names(65) = "OutputTruncatesAndCrossDirRenameRmDir"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 60
+    For i = 1 To 65
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -1756,6 +1856,11 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 58: val = AppendModeCreateSeekAndMultipleWrites(subDir)
             Case 59: val = InputCharsCp1252AndPastEofError(subDir)
             Case 60: val = LockUnlockAndBadModeErrors(subDir)
+            Case 61: val = InputModePastEofErrorAndLocLof(subDir)
+            Case 62: val = RandomModePutSparseRecordGapAndLof(subDir)
+            Case 63: val = BinaryPutAtOffsetPastEofZeroFills(subDir)
+            Case 64: val = WriteAndInputBooleansDatesAndTyped(subDir)
+            Case 65: val = OutputTruncatesAndCrossDirRenameRmDir(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf
