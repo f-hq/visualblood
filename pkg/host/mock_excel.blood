@@ -32,6 +32,7 @@ pub struct ExcelCell {
 pub struct ExcelSheet {
     pub name: str,
     pub cells: Map<u64, ExcelCell>,
+    pub merges: Vec<(i32, i32, i32, i32)> = [],
 }
 
 @derive(Copy)
@@ -59,6 +60,10 @@ pub struct MockExcelHost {
     pub session_id: u64,
     pub sheets: Vec<ExcelSheet>,
     pub active_sheet: u64,
+    pub screen_updating: bool = true,
+    pub display_alerts: bool = true,
+    pub enable_events: bool = true,
+    pub calculation: i32 = -4105i32,
     next_sheet_num: u32,
     next_obj_id: u32,
     slots: Vec<ExcelHandleSlot>,
@@ -1023,7 +1028,288 @@ priv fn MockExcelHost.collect_wsf_value(
     .Ok(())
 }
 
-priv fn MockExcelHost.invoke_worksheet_function(h: MockExcelHost, member: str, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
+priv fn wsf_values_equal(a: engine.HostValue, b: engine.HostValue) -> bool {
+    match (a, b) {
+        (.Str(sa), .Str(sb)) => ascii_eq_ci(sa, sb),
+        (.Bool(ba), .Bool(bb)) => ba == bb,
+        (.Empty, .Empty) => true,
+        _ => {
+            let na = wsf_try_number(a)
+            let nb = wsf_try_number(b)
+            match (na, nb) {
+                (.Some(x), .Some(y)) => x == y,
+                _ => false,
+            }
+        },
+    }
+}
+
+priv fn wsf_try_number(v: engine.HostValue) -> Option<f64> {
+    match v {
+        .Byte(n) => .Some(n.to_f64()),
+        .Integer(n) => .Some(n.to_f64()),
+        .Long(n) => .Some(n.to_f64()),
+        .Single(x) => .Some(x.to_f64()),
+        .Double(x) => .Some(x),
+        .Currency(raw) => .Some(raw.to_f64() / 10000.0),
+        .Date(d) => .Some(d),
+        _ => .None,
+    }
+}
+
+priv fn wildcard_match_ci(text: str, pat: str) -> bool {
+    let ti: u64 = 0
+    let pi: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+    while ti < text.len() {
+        if pi < pat.len() && (pat.byte(pi) == 0x3Fu8 || lower_byte(pat.byte(pi)) == lower_byte(text.byte(ti))) {
+            ti = ti + 1
+            pi = pi + 1
+        } else if pi < pat.len() && pat.byte(pi) == 0x2Au8 {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi = pi + 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti = star_ti + 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat.byte(pi) == 0x2Au8 {
+        pi = pi + 1
+    }
+    pi == pat.len()
+}
+
+priv fn wsf_matches_criteria(val: engine.HostValue, crit: engine.HostValue) -> bool {
+    if crit is .Str(raw) {
+        let op = ""
+        let rest = raw.clone()
+        if raw.starts_with(">=") || raw.starts_with("<=") || raw.starts_with("<>") {
+            op = raw[0..2].clone()
+            rest = raw[2..raw.len()].clone()
+        } else if raw.starts_with(">") || raw.starts_with("<") || raw.starts_with("=") {
+            op = raw[0..1].clone()
+            rest = raw[1..raw.len()].clone()
+        }
+        if !op.is_empty() {
+            let parsed: Option<f64> = try std.num.parse_f64(rest.trim())
+            if parsed is .Some(target) {
+                let .Some(x) = wsf_try_number(val) else { return op == "<>" }
+                return match op {
+                    ">" => x > target,
+                    ">=" => x >= target,
+                    "<" => x < target,
+                    "<=" => x <= target,
+                    "=" => x == target,
+                    "<>" => x != target,
+                    _ => false,
+                }
+            }
+            let s = cell_text_for_find(val)
+            return match op {
+                "=" => wildcard_match_ci(s, rest),
+                "<>" => !wildcard_match_ci(s, rest),
+                _ => false,
+            }
+        }
+        if val is .Str(vs) {
+            return wildcard_match_ci(vs, raw)
+        }
+        let parsed: Option<f64> = try std.num.parse_f64(raw.trim())
+        if parsed is .Some(target) {
+            if wsf_try_number(val) is .Some(x) {
+                return x == target
+            }
+        }
+        return false
+    }
+    wsf_values_equal(val, crit)
+}
+
+priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: str, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
+    if ascii_eq_ci(member, "Match") {
+        if args.len < 2 || args.len > 3 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Match property of the WorksheetFunction class"))
+        }
+        let mtype = if args.len == 3 && !(args[2] is .Missing) { arg_i32(args[2])? } else { 1i32 }
+        let items: Vec<engine.HostValue> = []
+        if args[1] is .Obj(handle) {
+            let idx = h.slot_index(handle)?
+            let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[idx].kind else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Match property of the WorksheetFunction class"))
+            }
+            if r1 != r2 && c1 != c2 {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Match property of the WorksheetFunction class"))
+            }
+            let _ = check_dense_range(r1, c1, r2, c2)?
+            for r in r1..r2 + 1i32 {
+                for c in c1..c2 + 1i32 {
+                    items.push(h.cell_value(sheet_idx, r, c))
+                }
+            }
+        } else if args[1] is .Array(arr) {
+            for x in arr { items.push(x.clone()) }
+        } else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Match property of the WorksheetFunction class"))
+        }
+        if mtype == 0i32 {
+            for i in 0..items.len() {
+                if wsf_values_equal(items[i], args[0]) {
+                    return .Ok(.Double((i + 1).to_f64()))
+                }
+            }
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Match property of the WorksheetFunction class"))
+        }
+        let .Some(target) = wsf_try_number(args[0]) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Match property of the WorksheetFunction class"))
+        }
+        let best: Option<u64> = .None
+        for i in 0..items.len() {
+            if wsf_try_number(items[i]) is .Some(x) {
+                if (mtype > 0i32 && x <= target) || (mtype < 0i32 && x >= target) {
+                    best = .Some(i)
+                }
+            }
+        }
+        return match best {
+            .Some(pos) => .Ok(.Double((pos + 1).to_f64())),
+            .None => .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Match property of the WorksheetFunction class")),
+        }
+    }
+    if ascii_eq_ci(member, "Index") {
+        if args.len < 2 || args.len > 3 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Index property of the WorksheetFunction class"))
+        }
+        let .Obj(handle) = args[0] else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Index property of the WorksheetFunction class"))
+        }
+        let idx = h.slot_index(handle)?
+        let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[idx].kind else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Index property of the WorksheetFunction class"))
+        }
+        let rows = r2 - r1 + 1i32
+        let cols = c2 - c1 + 1i32
+        let a1 = arg_i32(args[1])?
+        let has_a2 = args.len >= 3 && !(args[2] is .Missing)
+        let r_off = if !has_a2 && rows == 1i32 { 1i32 } else { a1 }
+        let c_off = if has_a2 { arg_i32(args[2])? } else if rows == 1i32 { a1 } else { 1i32 }
+        if r_off < 1i32 || r_off > rows || c_off < 1i32 || c_off > cols {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Index property of the WorksheetFunction class"))
+        }
+        let rr = r1 + r_off - 1i32
+        let cc = c1 + c_off - 1i32
+        return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: rr, c1: cc, r2: rr, c2: cc })))
+    }
+    if ascii_eq_ci(member, "VLookup") {
+        if args.len < 3 || args.len > 4 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the VLookup property of the WorksheetFunction class"))
+        }
+        let .Obj(handle) = args[1] else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the VLookup property of the WorksheetFunction class"))
+        }
+        let idx = h.slot_index(handle)?
+        let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[idx].kind else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the VLookup property of the WorksheetFunction class"))
+        }
+        let col_idx = arg_i32(args[2])?
+        if col_idx < 1i32 || col_idx > c2 - c1 + 1i32 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the VLookup property of the WorksheetFunction class"))
+        }
+        let approx = if args.len == 4 && !(args[3] is .Missing) { arg_bool(args[3])? } else { true }
+        let _ = check_dense_range(r1, c1, r2, c1)?
+        let out_c = c1 + col_idx - 1i32
+        if !approx {
+            for r in r1..r2 + 1i32 {
+                if wsf_values_equal(h.cell_value(sheet_idx, r, c1), args[0]) {
+                    return .Ok(h.cell_value(sheet_idx, r, out_c))
+                }
+            }
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the VLookup property of the WorksheetFunction class"))
+        }
+        let .Some(target) = wsf_try_number(args[0]) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the VLookup property of the WorksheetFunction class"))
+        }
+        let best_r: Option<i32> = .None
+        for r in r1..r2 + 1i32 {
+            if wsf_try_number(h.cell_value(sheet_idx, r, c1)) is .Some(x) && x <= target {
+                best_r = .Some(r)
+            }
+        }
+        return match best_r {
+            .Some(r) => .Ok(h.cell_value(sheet_idx, r, out_c)),
+            .None => .Err(xl_vba_err(XL_ERR_APP, "Unable to get the VLookup property of the WorksheetFunction class")),
+        }
+    }
+    if ascii_eq_ci(member, "CountIf") {
+        if args.len != 2 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the CountIf property of the WorksheetFunction class"))
+        }
+        let .Obj(handle) = args[0] else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the CountIf property of the WorksheetFunction class"))
+        }
+        let idx = h.slot_index(handle)?
+        let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[idx].kind else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the CountIf property of the WorksheetFunction class"))
+        }
+        let count: u64 = 0
+        for k in h.sheets[sheet_idx].cells.keys_view() {
+            let cr = (k >> 20).to_i32()
+            let cc = (k & 0xFFFFFu64).to_i32()
+            if cr < r1 || cr > r2 || cc < c1 || cc > c2 {
+                continue
+            }
+            if wsf_matches_criteria(h.cell_value(sheet_idx, cr, cc), args[1]) {
+                count = count + 1
+            }
+        }
+        return .Ok(.Double(count.to_f64()))
+    }
+    if ascii_eq_ci(member, "SumIf") {
+        if args.len < 2 || args.len > 3 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the SumIf property of the WorksheetFunction class"))
+        }
+        let .Obj(handle) = args[0] else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the SumIf property of the WorksheetFunction class"))
+        }
+        let idx = h.slot_index(handle)?
+        let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[idx].kind else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the SumIf property of the WorksheetFunction class"))
+        }
+        let sum_sh = sheet_idx
+        let sr1 = r1
+        let sc1 = c1
+        if args.len == 3 && !(args[2] is .Missing) {
+            let .Obj(sh) = args[2] else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the SumIf property of the WorksheetFunction class"))
+            }
+            let sidx = h.slot_index(sh)?
+            let .Range { sheet_idx: ssh, r1: r0, c1: c0, .. } = h.slots[sidx].kind else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the SumIf property of the WorksheetFunction class"))
+            }
+            sum_sh = ssh
+            sr1 = r0
+            sc1 = c0
+        }
+        let total = 0.0
+        for k in h.sheets[sheet_idx].cells.keys_view() {
+            let cr = (k >> 20).to_i32()
+            let cc = (k & 0xFFFFFu64).to_i32()
+            if cr < r1 || cr > r2 || cc < c1 || cc > c2 {
+                continue
+            }
+            if wsf_matches_criteria(h.cell_value(sheet_idx, cr, cc), args[1]) {
+                let sv = h.cell_value(sum_sh, sr1 + (cr - r1), sc1 + (cc - c1))
+                if wsf_try_number(sv) is .Some(x) {
+                    total = total + x
+                }
+            }
+        }
+        return .Ok(.Double(total))
+    }
     let nums: Vec<f64> = []
     let non_empty: u64 = 0
     let bad_scalar_str = false
@@ -1150,6 +1436,78 @@ priv fn MockExcelHost.invoke_range(
     if ascii_eq_ci(member, "CountLarge") {
         let area: u64 = rows.to_u64() * cols.to_u64()
         return .Ok(.Double(area.to_f64()))
+    }
+    if ascii_eq_ci(member, "Text") {
+        if rows == 1i32 && cols == 1i32 {
+            return .Ok(.Str(cell_text_for_find(h.cell_value(sheet_idx, r1, c1))))
+        }
+        return .Ok(.Null)
+    }
+    if ascii_eq_ci(member, "Merge") {
+        let kept: Vec<(i32, i32, i32, i32)> = []
+        for m in h.sheets[sheet_idx].merges {
+            let overlaps = !(m.2 < r1 || m.0 > r2 || m.3 < c1 || m.1 > c2)
+            if !overlaps {
+                kept.push(m)
+            }
+        }
+        kept.push((r1, c1, r2, c2))
+        h.sheets[sheet_idx].merges = move kept
+        let drop: Vec<u64> = []
+        for k in h.sheets[sheet_idx].cells.keys_view() {
+            let cr = (k >> 20).to_i32()
+            let cc = (k & 0xFFFFFu64).to_i32()
+            if cr >= r1 && cr <= r2 && cc >= c1 && cc <= c2 && !(cr == r1 && cc == c1) {
+                drop.push(k)
+            }
+        }
+        for k in drop {
+            let _ = h.sheets[sheet_idx].cells.remove(k)
+        }
+        return .Ok(.Empty)
+    }
+    if ascii_eq_ci(member, "UnMerge") {
+        let kept: Vec<(i32, i32, i32, i32)> = []
+        for m in h.sheets[sheet_idx].merges {
+            let overlaps = !(m.2 < r1 || m.0 > r2 || m.3 < c1 || m.1 > c2)
+            if !overlaps {
+                kept.push(m)
+            }
+        }
+        h.sheets[sheet_idx].merges = move kept
+        return .Ok(.Empty)
+    }
+    if ascii_eq_ci(member, "MergeArea") {
+        for m in h.sheets[sheet_idx].merges {
+            if r1 >= m.0 && r1 <= m.2 && c1 >= m.1 && c1 <= m.3 {
+                return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: m.0, c1: m.1, r2: m.2, c2: m.3 })))
+            }
+        }
+        return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1, c1, r2: r1, c2: c1 })))
+    }
+    if ascii_eq_ci(member, "MergeCells") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            let want = arg_bool(args[0])?
+            return h.invoke_range(sheet_idx, r1, c1, r2, c2, if want { "Merge" } else { "UnMerge" }, .Method, [])
+        }
+        let covered: u64 = 0
+        for m in h.sheets[sheet_idx].merges {
+            let or1 = if m.0 > r1 { m.0 } else { r1 }
+            let oc1 = if m.1 > c1 { m.1 } else { c1 }
+            let or2 = if m.2 < r2 { m.2 } else { r2 }
+            let oc2 = if m.3 < c2 { m.3 } else { c2 }
+            if or1 <= or2 && oc1 <= oc2 {
+                covered = covered + (or2 - or1 + 1i32).to_u64() * (oc2 - oc1 + 1i32).to_u64()
+            }
+        }
+        let total = rows.to_u64() * cols.to_u64()
+        if covered == 0 {
+            return .Ok(.Bool(false))
+        }
+        if covered >= total {
+            return .Ok(.Bool(true))
+        }
+        return .Ok(.Null)
     }
     if ascii_eq_ci(member, "Address") {
         let row_abs = if args.len >= 1 && !(args[0] is .Missing) { arg_bool(args[0])? } else { true }
@@ -1378,6 +1736,34 @@ impl engine.Host for MockExcelHost {
                         return h.evaluate_on(h.active_sheet, expr)
                     }
                     return .Err(xl_vba_err(13i32, "Type mismatch"))
+                }
+                if ascii_eq_ci(member, "ScreenUpdating") {
+                    if call_kind == .PropertyLet && args.len == 1 {
+                        h.screen_updating = arg_bool(args[0])?
+                        return .Ok(.Empty)
+                    }
+                    return .Ok(.Bool(h.screen_updating))
+                }
+                if ascii_eq_ci(member, "DisplayAlerts") {
+                    if call_kind == .PropertyLet && args.len == 1 {
+                        h.display_alerts = arg_bool(args[0])?
+                        return .Ok(.Empty)
+                    }
+                    return .Ok(.Bool(h.display_alerts))
+                }
+                if ascii_eq_ci(member, "EnableEvents") {
+                    if call_kind == .PropertyLet && args.len == 1 {
+                        h.enable_events = arg_bool(args[0])?
+                        return .Ok(.Empty)
+                    }
+                    return .Ok(.Bool(h.enable_events))
+                }
+                if ascii_eq_ci(member, "Calculation") {
+                    if call_kind == .PropertyLet && args.len == 1 {
+                        h.calculation = arg_i32(args[0])?
+                        return .Ok(.Empty)
+                    }
+                    return .Ok(.Long(h.calculation))
                 }
                 if ascii_eq_ci(member, "WorksheetFunction") {
                     return .Ok(.Obj(h.alloc(.WorksheetFunction)))

@@ -321,3 +321,123 @@ Public Function FontStyleAndInteriorColor() As String
     Note "it=" & CStr(r.Font.Italic) & ",sz=" & CStr(r.Font.Size) & ",bg=" & CStr(r.Interior.Color)
     FontStyleAndInteriorColor = Finish()
 End Function
+
+Public Function ApplicationSettingsRoundtrip() As String
+    Dim su0 As Boolean, da0 As Boolean, ee0 As Boolean, calc0 As Long
+    su0 = Application.ScreenUpdating
+    da0 = Application.DisplayAlerts
+    ee0 = Application.EnableEvents
+    calc0 = Application.Calculation
+    Application.ScreenUpdating = False
+    Application.DisplayAlerts = False
+    Application.EnableEvents = False
+    Application.Calculation = -4135
+    Note "off=" & CStr(Application.ScreenUpdating) & "," & CStr(Application.DisplayAlerts) & "," & CStr(Application.EnableEvents) & "," & CStr(Application.Calculation)
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = True
+    Application.EnableEvents = True
+    Application.Calculation = -4105
+    Note "on=" & CStr(Application.ScreenUpdating) & "," & CStr(Application.DisplayAlerts) & "," & CStr(Application.EnableEvents) & "," & CStr(Application.Calculation)
+    Application.ScreenUpdating = su0
+    Application.DisplayAlerts = da0
+    Application.EnableEvents = ee0
+    Application.Calculation = calc0
+    ApplicationSettingsRoundtrip = Finish()
+End Function
+
+Public Function WorksheetFunctionMatchIndex() As String
+    ActiveSheet.Range("A1").Value = "Red"
+    ActiveSheet.Range("A2").Value = "Green"
+    ActiveSheet.Range("A3").Value = "Blue"
+    ActiveSheet.Range("B1").Value = 100
+    ActiveSheet.Range("B2").Value = 200
+    ActiveSheet.Range("B3").Value = 300
+    Dim wf As Object
+    Set wf = Application.WorksheetFunction
+    Note "m=" & CStr(wf.Match("green", ActiveSheet.Range("A1:A3"), 0))
+    Note "idx=" & CStr(wf.Index(ActiveSheet.Range("A1:B3"), 2, 2))
+    Dim missErr As Long
+    On Error Resume Next
+    Dim x As Variant: x = wf.Match("yellow", ActiveSheet.Range("A1:A3"), 0)
+    missErr = Err.Number
+    On Error GoTo 0
+    Note "miss=" & CStr(missErr)
+    WorksheetFunctionMatchIndex = Finish()
+End Function
+
+Public Function WorksheetFunctionVLookup() As String
+    ActiveSheet.Range("A1").Value = "k1": ActiveSheet.Range("B1").Value = 11
+    ActiveSheet.Range("A2").Value = "k2": ActiveSheet.Range("B2").Value = 22
+    ActiveSheet.Range("A3").Value = "k3": ActiveSheet.Range("B3").Value = 33
+    Dim wf As Object
+    Set wf = Application.WorksheetFunction
+    Note "hit=" & CStr(wf.VLookup("K2", ActiveSheet.Range("A1:B3"), 2, False))
+    Dim e1 As Long, e2 As Long
+    On Error Resume Next
+    Err.Clear: Dim v1 As Variant: v1 = wf.VLookup("k9", ActiveSheet.Range("A1:B3"), 2, False): e1 = Err.Number
+    Err.Clear: Dim v2 As Variant: v2 = wf.VLookup("k1", ActiveSheet.Range("A1:B3"), 5, False): e2 = Err.Number
+    On Error GoTo 0
+    Note "errs=" & CStr(e1) & "," & CStr(e2)
+    WorksheetFunctionVLookup = Finish()
+End Function
+
+Public Function WorksheetFunctionCountIfSumIf() As String
+    ActiveSheet.Range("A1").Value = "apple": ActiveSheet.Range("B1").Value = 10
+    ActiveSheet.Range("A2").Value = "apricot": ActiveSheet.Range("B2").Value = 25
+    ActiveSheet.Range("A3").Value = "banana": ActiveSheet.Range("B3").Value = 40
+    Dim wf As Object
+    Set wf = Application.WorksheetFunction
+    Note "c_wild=" & CStr(wf.CountIf(ActiveSheet.Range("A1:A3"), "ap*"))
+    Note "c_gt=" & CStr(wf.CountIf(ActiveSheet.Range("B1:B3"), ">15"))
+    Note "s_wild=" & CStr(wf.SumIf(ActiveSheet.Range("A1:A3"), "ap*", ActiveSheet.Range("B1:B3")))
+    Note "s_gt=" & CStr(wf.SumIf(ActiveSheet.Range("B1:B3"), ">=25"))
+    WorksheetFunctionCountIfSumIf = Finish()
+End Function
+
+Public Function RangeFindAfterWrap() As String
+    ActiveSheet.Range("A1").Value = "dup"
+    ActiveSheet.Range("B1").Value = "other"
+    ActiveSheet.Range("A2").Value = "dup"
+    Dim f1 As Object, f2 As Object
+    Set f1 = ActiveSheet.Range("A1:B2").Find(What:="dup", LookAt:=1)
+    Set f2 = ActiveSheet.Range("A1:B2").Find(What:="dup", After:=ActiveSheet.Range("A2"), LookAt:=1)
+    Note "f1=" & f1.Address
+    Note "f2=" & f2.Address
+    RangeFindAfterWrap = Finish()
+End Function
+
+Public Function RangeCountOverflowAndCountLarge() As String
+    Dim e As Long
+    On Error Resume Next
+    Dim c As Long: c = ActiveSheet.Cells.Count
+    e = Err.Number
+    On Error GoTo 0
+    Note "err=" & CStr(e)
+    Note "large=" & CStr(ActiveSheet.Cells.CountLarge)
+    RangeCountOverflowAndCountLarge = Finish()
+End Function
+
+Public Function RangeTextAndMergeArea() As String
+    ActiveSheet.Range("B2").Value = "Header"
+    ActiveSheet.Range("B2:D3").Merge
+    Note "txt=" & ActiveSheet.Range("B2").Text
+    Note "mc=" & CStr(ActiveSheet.Range("C3").MergeCells)
+    Note "area=" & ActiveSheet.Range("C3").MergeArea.Address
+    ActiveSheet.Range("B2:D3").UnMerge
+    Note "after=" & CStr(ActiveSheet.Range("C3").MergeCells)
+    RangeTextAndMergeArea = Finish()
+End Function
+
+Public Function WorksheetFunctionArraysAndErrors() As String
+    Dim wf As Object
+    Set wf = Application.WorksheetFunction
+    Note "arr=" & CStr(wf.Sum(Array(1, 2, 3), "4"))
+    ActiveSheet.Range("A1").Value = CVErr(2042)
+    Dim e As Long
+    On Error Resume Next
+    Dim x As Variant: x = wf.Sum(ActiveSheet.Range("A1"))
+    e = Err.Number
+    On Error GoTo 0
+    Note "err=" & CStr(e)
+    WorksheetFunctionArraysAndErrors = Finish()
+End Function
