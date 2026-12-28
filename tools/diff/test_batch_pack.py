@@ -303,6 +303,11 @@ EXPECTED_CASES = {
     "bitwise.imp-eqv-xor-and-nulls",
     "classes.property-set-let-and-nothing",
     "types.currency-boundaries-and-scale",
+    "calls.typed-suffix-func-and-rem",
+    "types.is-predicates-matrix",
+    "math.trig-log-exp-sqr-errors",
+    "strings.space-string-split-filter-edges",
+    "arrays.redim-and-paramarray-ubound",
 }
 
 
