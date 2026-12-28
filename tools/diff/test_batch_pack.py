@@ -338,6 +338,16 @@ EXPECTED_CASES = {
     "types.decimal-mul-div-and-rounding",
     "controlflow.for-each-collection-and-array",
     "calls.byref-array-element-and-paramarray-alias",
+    "types.currency-int-div-and-mod",
+    "strings.strcomp-and-compare-modes",
+    "arrays.multidim-fixed-and-preserve-shrink",
+    "classes.withevents-multi-listeners-and-cancel",
+    "controlflow.do-while-until-exit-and-goto",
+    "calls.optional-defaults-and-ismissing",
+    "math.bitwise-shifts-and-eqv-imp-long",
+    "strings.format-custom-negative-zero-null",
+    "errors.err-raise-in-class-property",
+    "types.udt-copy-isolation-and-lset",
 }
 
 
