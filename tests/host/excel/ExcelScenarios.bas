@@ -232,3 +232,92 @@ Public Function EmptyCellCoercion() As String
     Note CStr(IsEmpty(v)) & "," & CStr(VarType(v)) & "," & CStr(v + 5) & ",[" & ("" & v) & "]"
     EmptyCellCoercion = Finish()
 End Function
+
+Public Function HasFormulaAndValue2() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("A2").Formula = "=A1*3"
+    Note "A1=" & CStr(ActiveSheet.Range("A1").HasFormula) & ",v2=" & CStr(ActiveSheet.Range("A1").Value2)
+    Note "A2=" & CStr(ActiveSheet.Range("A2").HasFormula) & ",v2=" & CStr(ActiveSheet.Range("A2").Value2)
+    Note "A3=" & CStr(ActiveSheet.Range("A3").HasFormula)
+    Note "mix=" & CStr(IsNull(ActiveSheet.Range("A1:A2").HasFormula))
+    HasFormulaAndValue2 = Finish()
+End Function
+
+Public Function EntireRowAndColumn() As String
+    Dim er As Object, ec As Object
+    Set er = ActiveSheet.Range("B2:C4").EntireRow
+    Set ec = ActiveSheet.Range("B2:C4").EntireColumn
+    Note "er=" & er.Address & "," & CStr(er.Rows.Count) & "," & CStr(er.Columns.Count)
+    Note "ec=" & ec.Address & "," & CStr(ec.Rows.Count) & "," & CStr(ec.Columns.Count)
+    EntireRowAndColumn = Finish()
+End Function
+
+Public Function CurrentRegionBlock() As String
+    ActiveSheet.Range("B2").Value = "h1"
+    ActiveSheet.Range("C2").Value = "h2"
+    ActiveSheet.Range("B3").Value = 10
+    ActiveSheet.Range("C3").Value = 20
+    ActiveSheet.Range("D4").Value = 30
+    ActiveSheet.Range("F6").Value = "far"
+    Note ActiveSheet.Range("B2").CurrentRegion.Address
+    Note ActiveSheet.Range("F6").CurrentRegion.Address
+    CurrentRegionBlock = Finish()
+End Function
+
+Public Function WorksheetFunctionAggregates() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("A2").Value = 20
+    ActiveSheet.Range("A3").Value = 30
+    ActiveSheet.Range("A4").Value = "label"
+    Dim wf As Object
+    Set wf = Application.WorksheetFunction
+    Note "sum=" & CStr(wf.Sum(ActiveSheet.Range("A1:A4")))
+    Note "avg=" & CStr(wf.Average(ActiveSheet.Range("A1:A4")))
+    Note "min=" & CStr(wf.Min(ActiveSheet.Range("A1:A4")))
+    Note "max=" & CStr(wf.Max(ActiveSheet.Range("A1:A4")))
+    Note "cnt=" & CStr(wf.Count(ActiveSheet.Range("A1:A4")))
+    Note "cnta=" & CStr(wf.CountA(ActiveSheet.Range("A1:A4")))
+    WorksheetFunctionAggregates = Finish()
+End Function
+
+Public Function IntersectRanges() As String
+    Dim hit As Object, miss As Object
+    Set hit = Application.Intersect(ActiveSheet.Range("A1:C3"), ActiveSheet.Range("B2:D4"))
+    Set miss = Application.Intersect(ActiveSheet.Range("A1:B2"), ActiveSheet.Range("D4:E5"))
+    Note "hit=" & hit.Address
+    Note "miss=" & CStr(miss Is Nothing)
+    IntersectRanges = Finish()
+End Function
+
+Public Function RangeFindWholeAndPart() As String
+    ActiveSheet.Range("A1").Value = "Alpha"
+    ActiveSheet.Range("B1").Value = "Alphabet"
+    ActiveSheet.Range("A2").Value = "Beta"
+    Dim f1 As Object, f2 As Object, f3 As Object
+    Set f1 = ActiveSheet.Range("A1:B2").Find(What:="bet", LookAt:=2, MatchCase:=False)
+    Set f2 = ActiveSheet.Range("A1:B2").Find(What:="beta", LookAt:=1, MatchCase:=False)
+    Set f3 = ActiveSheet.Range("A1:B2").Find(What:="gamma", LookAt:=2, MatchCase:=False)
+    Note "f1=" & f1.Address
+    Note "f2=" & f2.Address
+    Note "f3=" & CStr(f3 Is Nothing)
+    RangeFindWholeAndPart = Finish()
+End Function
+
+Public Function RangeWorksheetAndIndex() As String
+    Dim ws2 As Object
+    Set ws2 = Worksheets.Add
+    ws2.Name = "Summary"
+    Note "rws=" & ws2.Range("C5").Worksheet.Name & "," & ws2.Range("C5").Parent.Name
+    Note "idx=" & CStr(Worksheets("Sheet1").Index) & "," & CStr(ws2.Index)
+    RangeWorksheetAndIndex = Finish()
+End Function
+
+Public Function FontStyleAndInteriorColor() As String
+    Dim r As Object
+    Set r = ActiveSheet.Range("A1")
+    r.Font.Italic = True
+    r.Font.Size = 14
+    r.Interior.Color = RGB(255, 255, 0)
+    Note "it=" & CStr(r.Font.Italic) & ",sz=" & CStr(r.Font.Size) & ",bg=" & CStr(r.Interior.Color)
+    FontStyleAndInteriorColor = Finish()
+End Function
