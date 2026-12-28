@@ -313,6 +313,11 @@ EXPECTED_CASES = {
     "types.date-serial-overflow-and-rollover",
     "classes.implements-and-typeof-poly",
     "controlflow.select-case-strings-and-to",
+    "strings.instrrev-and-replace-start-edges",
+    "types.fixed-string-udt-and-arrays",
+    "errors.resume-retry-and-erl-clear",
+    "controlflow.nested-loops-and-exit-scope",
+    "math.bankers-rounding-and-ccur-edges",
 }
 
 
