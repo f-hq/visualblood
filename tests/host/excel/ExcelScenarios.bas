@@ -623,3 +623,81 @@ Public Function ApplicationMatchErrorValueVsThrow() As String
     Note "wsf_err=" & CStr(e)
     ApplicationMatchErrorValueVsThrow = Finish()
 End Function
+
+Public Function RowAndColumnInsertDelete() As String
+    ActiveSheet.Range("A1").Value = "r1a": ActiveSheet.Range("B1").Value = "r1b"
+    ActiveSheet.Range("A2").Value = "r2a": ActiveSheet.Range("B2").Value = "r2b"
+    ActiveSheet.Range("A3").Value = "r3a": ActiveSheet.Range("B3").Value = "r3b"
+    ActiveSheet.Rows(2).Insert
+    Note "insR=" & CStr(IsEmpty(ActiveSheet.Range("A2").Value)) & "," & ActiveSheet.Range("A3").Value & "," & ActiveSheet.Range("A4").Value
+    ActiveSheet.Rows(3).Delete
+    Note "delR=" & ActiveSheet.Range("A1").Value & "," & CStr(IsEmpty(ActiveSheet.Range("A2").Value)) & "," & ActiveSheet.Range("A3").Value
+    ActiveSheet.Columns("B").Insert
+    Note "insC=" & ActiveSheet.Range("A1").Value & "," & CStr(IsEmpty(ActiveSheet.Range("B1").Value)) & "," & ActiveSheet.Range("C1").Value
+    ActiveSheet.Columns("B").Delete
+    Note "delC=" & ActiveSheet.Range("A1").Value & "," & ActiveSheet.Range("B1").Value & "," & ActiveSheet.Range("B3").Value
+    RowAndColumnInsertDelete = Finish()
+End Function
+
+Public Function WorksheetFunctionHLookupAndRank() As String
+    ActiveSheet.Range("A1").Value = 10: ActiveSheet.Range("B1").Value = 20: ActiveSheet.Range("C1").Value = 30
+    ActiveSheet.Range("A2").Value = "low": ActiveSheet.Range("B2").Value = "mid": ActiveSheet.Range("C2").Value = "high"
+    Note "hl_exact=" & Application.WorksheetFunction.HLookup(20, ActiveSheet.Range("A1:C2"), 2, False)
+    Note "hl_approx=" & Application.WorksheetFunction.HLookup(25, ActiveSheet.Range("A1:C2"), 2, True)
+    Dim missErr As Long
+    On Error Resume Next
+    Dim bad As Variant: bad = Application.WorksheetFunction.HLookup(99, ActiveSheet.Range("A1:C2"), 2, False)
+    missErr = Err.Number
+    Err.Clear
+    On Error GoTo 0
+    Note "hl_err=" & CStr(missErr)
+    ActiveSheet.Range("E1").Value = 50: ActiveSheet.Range("E2").Value = 20: ActiveSheet.Range("E3").Value = 50: ActiveSheet.Range("E4").Value = 10
+    Note "rk_desc=" & CStr(Application.WorksheetFunction.Rank(50, ActiveSheet.Range("E1:E4"), 0)) & "," & CStr(Application.WorksheetFunction.Rank(20, ActiveSheet.Range("E1:E4"), 0))
+    Note "rk_asc=" & CStr(Application.WorksheetFunction.Rank(10, ActiveSheet.Range("E1:E4"), 1)) & "," & CStr(Application.WorksheetFunction.Rank(50, ActiveSheet.Range("E1:E4"), 1))
+    WorksheetFunctionHLookupAndRank = Finish()
+End Function
+
+Public Function WorksheetFunctionTextHelpers() As String
+    Note "proper=" & Application.WorksheetFunction.Proper("hELLo wORld-vba")
+    Note "clean=" & Application.WorksheetFunction.Clean("ab" & Chr$(7) & "cd" & Chr$(10) & "ef")
+    Note "trim=[" & Application.WorksheetFunction.Trim("   foo   bar   baz  ") & "]"
+    Note "rept=" & Application.WorksheetFunction.Rept("ab", 3)
+    Note "sub_all=" & Application.WorksheetFunction.Substitute("a-b-a-c-a", "a", "X")
+    Note "sub_2=" & Application.WorksheetFunction.Substitute("a-b-a-c-a", "a", "X", 2)
+    WorksheetFunctionTextHelpers = Finish()
+End Function
+
+Public Function RangeAlignmentAndWrapText() As String
+    ActiveSheet.Range("A1").WrapText = True
+    ActiveSheet.Range("A1").HorizontalAlignment = -4108
+    ActiveSheet.Range("A1").VerticalAlignment = -4160
+    ActiveSheet.Range("A2").WrapText = False
+    ActiveSheet.Range("A2").HorizontalAlignment = -4152
+    ActiveSheet.Range("A2").VerticalAlignment = -4108
+    Note "a1=" & CStr(ActiveSheet.Range("A1").WrapText) & "," & CStr(ActiveSheet.Range("A1").HorizontalAlignment) & "," & CStr(ActiveSheet.Range("A1").VerticalAlignment)
+    Note "mix=" & CStr(IsNull(ActiveSheet.Range("A1:A2").WrapText)) & "," & CStr(IsNull(ActiveSheet.Range("A1:A2").HorizontalAlignment)) & "," & CStr(IsNull(ActiveSheet.Range("A1:A2").VerticalAlignment))
+    ActiveSheet.Range("A1").ClearFormats
+    Note "clr=" & CStr(ActiveSheet.Range("A1").WrapText) & "," & CStr(ActiveSheet.Range("A1").HorizontalAlignment) & "," & CStr(ActiveSheet.Range("A1").VerticalAlignment)
+    RangeAlignmentAndWrapText = Finish()
+End Function
+
+Public Function RangeRowHeightAndColWidth() As String
+    ActiveSheet.Rows(2).RowHeight = 24
+    ActiveSheet.Rows(3).RowHeight = 30
+    ActiveSheet.Columns("B").ColumnWidth = 15
+    ActiveSheet.Columns("C").ColumnWidth = 20
+    Note "rh=" & CStr(ActiveSheet.Rows(2).RowHeight) & "," & CStr(ActiveSheet.Rows(3).RowHeight) & ",mix=" & CStr(IsNull(ActiveSheet.Range("A2:A3").RowHeight))
+    Note "cw=" & CStr(ActiveSheet.Columns("B").ColumnWidth) & "," & CStr(ActiveSheet.Columns("C").ColumnWidth) & ",mix=" & CStr(IsNull(ActiveSheet.Range("B1:C1").ColumnWidth))
+    RangeRowHeightAndColWidth = Finish()
+End Function
+
+Public Function WorksheetFunctionMathExact() As String
+    ActiveSheet.Range("A1").Value = 2: ActiveSheet.Range("A2").Value = 3: ActiveSheet.Range("A3").Value = 5
+    Note "prod=" & CStr(Application.WorksheetFunction.Product(ActiveSheet.Range("A1:A3")))
+    Note "pow=" & CStr(Application.WorksheetFunction.Power(2, 10))
+    Note "fact=" & CStr(Application.WorksheetFunction.Fact(6))
+    Note "gcd=" & CStr(Application.WorksheetFunction.Gcd(24, 36, 60))
+    Note "lcm=" & CStr(Application.WorksheetFunction.Lcm(4, 6, 15))
+    Note "comb=" & CStr(Application.WorksheetFunction.Combin(8, 3))
+    WorksheetFunctionMathExact = Finish()
+End Function

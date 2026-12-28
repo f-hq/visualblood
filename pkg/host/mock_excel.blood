@@ -30,6 +30,9 @@ pub struct ExcelCell {
     pub font_underline: i32 = -4142i32,
     pub interior_color: i32 = 16_777_215i32,
     pub number_format: str = "General",
+    pub wrap_text: bool = false,
+    pub horiz_align: i32 = 1i32,
+    pub vert_align: i32 = -4107i32,
 }
 
 pub struct ExcelSheet {
@@ -39,6 +42,8 @@ pub struct ExcelSheet {
     pub visible: i32 = -1i32,
     pub hidden_rows: Map<i32, bool> = Map.new(),
     pub hidden_cols: Map<i32, bool> = Map.new(),
+    pub row_heights: Map<i32, f64> = Map.new(),
+    pub col_widths: Map<i32, f64> = Map.new(),
 }
 
 @derive(Copy)
@@ -1150,6 +1155,19 @@ priv fn MockExcelHost.resolve_after_key(h: MockExcelHost, sheet_idx: u64, r1: i3
     .Ok(cell_key(ar, ac))
 }
 
+priv fn MockExcelHost.wsf_collect_numbers(h: MockExcelHost, args: [engine.HostValue]) -> Result<Vec<f64>, engine.HostError> {
+    let nums: Vec<f64> = []
+    let non_empty: u64 = 0
+    let bad_scalar_str = false
+    for a in args {
+        let _ = h.collect_wsf_value(a, false, mut nums, mut non_empty, mut bad_scalar_str)?
+    }
+    if bad_scalar_str {
+        return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the WorksheetFunction property"))
+    }
+    .Ok(move nums)
+}
+
 priv fn MockExcelHost.collect_wsf_value(
     h: MockExcelHost,
     arg: engine.HostValue,
@@ -1433,6 +1451,276 @@ priv fn MockExcelHost.replace_in_range(
 }
 
 priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: str, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
+    if ascii_eq_ci(member, "HLookup") {
+        if args.len < 3 || args.len > 4 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the HLookup property of the WorksheetFunction class"))
+        }
+        let .Obj(handle) = args[1] else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the HLookup property of the WorksheetFunction class"))
+        }
+        let idx = h.slot_index(handle)?
+        let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[idx].kind else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the HLookup property of the WorksheetFunction class"))
+        }
+        let row_idx = arg_i32(args[2])?
+        if row_idx < 1i32 || row_idx > r2 - r1 + 1i32 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the HLookup property of the WorksheetFunction class"))
+        }
+        let approx = if args.len == 4 && !(args[3] is .Missing) { arg_bool(args[3])? } else { true }
+        let _ = check_dense_range(r1, c1, r1, c2)?
+        let out_r = r1 + row_idx - 1i32
+        if !approx {
+            for c in c1..c2 + 1i32 {
+                if wsf_values_equal(h.cell_value(sheet_idx, r1, c), args[0]) {
+                    return .Ok(h.cell_value(sheet_idx, out_r, c))
+                }
+            }
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the HLookup property of the WorksheetFunction class"))
+        }
+        let .Some(target) = wsf_try_number(args[0]) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the HLookup property of the WorksheetFunction class"))
+        }
+        let best_c: Option<i32> = .None
+        for c in c1..c2 + 1i32 {
+            if wsf_try_number(h.cell_value(sheet_idx, r1, c)) is .Some(x) && x <= target {
+                best_c = .Some(c)
+            }
+        }
+        return match best_c {
+            .Some(c) => .Ok(h.cell_value(sheet_idx, out_r, c)),
+            .None => .Err(xl_vba_err(XL_ERR_APP, "Unable to get the HLookup property of the WorksheetFunction class")),
+        }
+    }
+    if ascii_eq_ci(member, "Rank") {
+        if args.len < 2 || args.len > 3 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Rank property of the WorksheetFunction class"))
+        }
+        let .Some(target) = wsf_try_number(args[0]) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Rank property of the WorksheetFunction class"))
+        }
+        let asc = if args.len == 3 && !(args[2] is .Missing) { arg_i32(args[2])? != 0i32 } else { false }
+        let nums = h.wsf_collect_numbers(args[1..2])?
+        let found = false
+        let better: i32 = 0i32
+        for x in nums {
+            if x == target {
+                found = true
+            } else if asc {
+                if x < target { better = better + 1i32 }
+            } else {
+                if x > target { better = better + 1i32 }
+            }
+        }
+        if !found {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Rank property of the WorksheetFunction class"))
+        }
+        return .Ok(.Double((better + 1i32).to_f64()))
+    }
+    if ascii_eq_ci(member, "Proper") && args.len == 1 {
+        let s = cell_text_for_find(args[0])
+        let out: Vec<u8> = Vec.with_capacity(s.len())
+        let cap_next = true
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            let is_upper = b >= 0x41u8 && b <= 0x5Au8
+            let is_lower = b >= 0x61u8 && b <= 0x7Au8
+            if is_upper || is_lower {
+                let nb = if cap_next {
+                    if is_lower { b - 0x20u8 } else { b }
+                } else {
+                    if is_upper { b + 0x20u8 } else { b }
+                }
+                out.push(nb)
+                cap_next = false
+            } else {
+                out.push(b)
+                cap_next = true
+            }
+        }
+        return .Ok(.Str(std.text.from_utf8_lossy(out.view_of())))
+    }
+    if ascii_eq_ci(member, "Clean") && args.len == 1 {
+        let s = cell_text_for_find(args[0])
+        let out: Vec<u8> = Vec.with_capacity(s.len())
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if b >= 0x20u8 {
+                out.push(b)
+            }
+        }
+        return .Ok(.Str(std.text.from_utf8_lossy(out.view_of())))
+    }
+    if ascii_eq_ci(member, "Trim") && args.len == 1 {
+        let s = cell_text_for_find(args[0])
+        let out: Vec<u8> = Vec.with_capacity(s.len())
+        let in_space = true
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if b == 0x20u8 {
+                if !in_space {
+                    out.push(0x20u8)
+                    in_space = true
+                }
+            } else {
+                out.push(b)
+                in_space = false
+            }
+        }
+        if out.len() > 0 && out[out.len() - 1] == 0x20u8 {
+            out.truncate(out.len() - 1)
+        }
+        return .Ok(.Str(std.text.from_utf8_lossy(out.view_of())))
+    }
+    if ascii_eq_ci(member, "Rept") && args.len == 2 {
+        let s = cell_text_for_find(args[0])
+        let n = arg_i32(args[1])?
+        if n < 0i32 || (n.to_u64() * s.len()) > 32_767 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Rept property of the WorksheetFunction class"))
+        }
+        let out = ""
+        for _ in 0..n {
+            out.push(s)
+        }
+        return .Ok(.Str(move out))
+    }
+    if ascii_eq_ci(member, "Substitute") && (args.len == 3 || args.len == 4) {
+        let text = cell_text_for_find(args[0])
+        let old_s = cell_text_for_find(args[1])
+        let new_s = cell_text_for_find(args[2])
+        if old_s.is_empty() {
+            return .Ok(.Str(move text))
+        }
+        let target_occ: i32 = if args.len == 4 && !(args[3] is .Missing) {
+            let k = arg_i32(args[3])?
+            if k < 1i32 {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Substitute property of the WorksheetFunction class"))
+            }
+            k
+        } else {
+            0i32
+        }
+        let out: Vec<u8> = Vec.with_capacity(text.len())
+        let i: u64 = 0
+        let occ: i32 = 0i32
+        let n = text.len()
+        let m = old_s.len()
+        while i < n {
+            if i + m <= n && text[i..i + m] == old_s {
+                occ = occ + 1i32
+                if target_occ == 0i32 || occ == target_occ {
+                    for j in 0..new_s.len() {
+                        out.push(new_s.byte(j))
+                    }
+                    i = i + m
+                    continue
+                }
+            }
+            out.push(text.byte(i))
+            i = i + 1
+        }
+        return .Ok(.Str(std.text.from_utf8_lossy(out.view_of())))
+    }
+    if ascii_eq_ci(member, "Product") {
+        let nums = h.wsf_collect_numbers(args)?
+        if nums.is_empty() {
+            return .Ok(.Double(0.0))
+        }
+        let acc = 1.0
+        for x in nums { acc = acc * x }
+        return .Ok(.Double(acc))
+    }
+    if ascii_eq_ci(member, "Power") && args.len == 2 {
+        let .Some(b) = wsf_try_number(args[0]) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Power property of the WorksheetFunction class"))
+        }
+        let .Some(e) = wsf_try_number(args[1]) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Power property of the WorksheetFunction class"))
+        }
+        let res = b.pow(e)
+        if !res.is_finite() {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Power property of the WorksheetFunction class"))
+        }
+        return .Ok(.Double(res))
+    }
+    if ascii_eq_ci(member, "Fact") && args.len == 1 {
+        let .Some(x) = wsf_try_number(args[0]) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Fact property of the WorksheetFunction class"))
+        }
+        let n = x.trunc().to_i64()
+        if x < 0.0 || n > 170i64 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Fact property of the WorksheetFunction class"))
+        }
+        let acc = 1.0
+        let k: i64 = 2i64
+        while k <= n {
+            acc = acc * k.to_f64()
+            k = k + 1i64
+        }
+        return .Ok(.Double(acc))
+    }
+    if ascii_eq_ci(member, "Gcd") || ascii_eq_ci(member, "Lcm") {
+        let is_lcm = ascii_eq_ci(member, "Lcm")
+        let nums = h.wsf_collect_numbers(args)?
+        if nums.is_empty() {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Gcd/Lcm property of the WorksheetFunction class"))
+        }
+        let acc: i64 = 0i64
+        let first = true
+        for x in nums {
+            if x < 0.0 {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Gcd/Lcm property of the WorksheetFunction class"))
+            }
+            let v = x.trunc().to_i64()
+            if first {
+                acc = v
+                first = false
+            } else if is_lcm {
+                if acc == 0i64 || v == 0i64 {
+                    acc = 0i64
+                } else {
+                    let a = acc
+                    let b = v
+                    while b != 0i64 {
+                        let t = a % b
+                        a = b
+                        b = t
+                    }
+                    acc = (acc / a) * v
+                }
+            } else {
+                let a = acc
+                let b = v
+                while b != 0i64 {
+                    let t = a % b
+                    a = b
+                    b = t
+                }
+                acc = a
+            }
+        }
+        return .Ok(.Double(acc.to_f64()))
+    }
+    if ascii_eq_ci(member, "Combin") && args.len == 2 {
+        let .Some(nx) = wsf_try_number(args[0]) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Combin property of the WorksheetFunction class"))
+        }
+        let .Some(kx) = wsf_try_number(args[1]) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Combin property of the WorksheetFunction class"))
+        }
+        let n = nx.trunc().to_i64()
+        let k = kx.trunc().to_i64()
+        if nx < 0.0 || kx < 0.0 || k > n {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Combin property of the WorksheetFunction class"))
+        }
+        let kk = if k > n - k { n - k } else { k }
+        let res = 1.0
+        let i: i64 = 1i64
+        while i <= kk {
+            res = res * (n - kk + i).to_f64() / i.to_f64()
+            i = i + 1i64
+        }
+        return .Ok(.Double(res.round()))
+    }
     if ascii_eq_ci(member, "Round") || ascii_eq_ci(member, "RoundUp") || ascii_eq_ci(member, "RoundDown") {
         if args.len != 2 {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Round property of the WorksheetFunction class"))
@@ -2196,6 +2484,9 @@ priv fn MockExcelHost.invoke_range(
                 cell.font_underline = -4142i32
                 cell.interior_color = 16_777_215i32
                 cell.number_format = "General"
+                cell.wrap_text = false
+                cell.horiz_align = 1i32
+                cell.vert_align = -4107i32
                 h.sheets[sheet_idx].cells.insert(k, move cell)
             }
         }
@@ -2346,6 +2637,165 @@ priv fn MockExcelHost.invoke_range(
         let cell = h.get_cell_or_default(sheet_idx, r1, c1)
         return .Ok(.Str(cell.number_format.clone()))
     }
+    if ascii_eq_ci(member, "WrapText") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            let wt = arg_bool(args[0])?
+            let _ = check_dense_range(r1, c1, r2, c2)?
+            for r in r1..r2 + 1i32 {
+                for c in c1..c2 + 1i32 {
+                    let cell = h.get_cell_or_default(sheet_idx, r, c)
+                    cell.wrap_text = wt
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                }
+            }
+            return .Ok(.Empty)
+        }
+        let _ = check_dense_range(r1, c1, r2, c2)?
+        let first = h.get_cell_or_default(sheet_idx, r1, c1).wrap_text
+        for r in r1..r2 + 1i32 {
+            for c in c1..c2 + 1i32 {
+                if h.get_cell_or_default(sheet_idx, r, c).wrap_text != first {
+                    return .Ok(.Null)
+                }
+            }
+        }
+        return .Ok(.Bool(first))
+    }
+    if ascii_eq_ci(member, "HorizontalAlignment") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            let ha = arg_i32(args[0])?
+            let _ = check_dense_range(r1, c1, r2, c2)?
+            for r in r1..r2 + 1i32 {
+                for c in c1..c2 + 1i32 {
+                    let cell = h.get_cell_or_default(sheet_idx, r, c)
+                    cell.horiz_align = ha
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                }
+            }
+            return .Ok(.Empty)
+        }
+        let _ = check_dense_range(r1, c1, r2, c2)?
+        let first = h.get_cell_or_default(sheet_idx, r1, c1).horiz_align
+        for r in r1..r2 + 1i32 {
+            for c in c1..c2 + 1i32 {
+                if h.get_cell_or_default(sheet_idx, r, c).horiz_align != first {
+                    return .Ok(.Null)
+                }
+            }
+        }
+        return .Ok(.Long(first))
+    }
+    if ascii_eq_ci(member, "VerticalAlignment") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            let va = arg_i32(args[0])?
+            let _ = check_dense_range(r1, c1, r2, c2)?
+            for r in r1..r2 + 1i32 {
+                for c in c1..c2 + 1i32 {
+                    let cell = h.get_cell_or_default(sheet_idx, r, c)
+                    cell.vert_align = va
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                }
+            }
+            return .Ok(.Empty)
+        }
+        let _ = check_dense_range(r1, c1, r2, c2)?
+        let first = h.get_cell_or_default(sheet_idx, r1, c1).vert_align
+        for r in r1..r2 + 1i32 {
+            for c in c1..c2 + 1i32 {
+                if h.get_cell_or_default(sheet_idx, r, c).vert_align != first {
+                    return .Ok(.Null)
+                }
+            }
+        }
+        return .Ok(.Long(first))
+    }
+    if ascii_eq_ci(member, "RowHeight") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            let .Some(rh) = wsf_try_number(args[0]) else {
+                return .Err(xl_vba_err(13i32, "Type mismatch"))
+            }
+            if rh < 0.0 || rh > 409.5 {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to set the RowHeight property of the Range class"))
+            }
+            if (r2 - r1 + 1i32).to_u64() > XL_MAX_DENSE_CELLS {
+                return .Err(xl_vba_err(7i32, "Out of memory"))
+            }
+            for r in r1..r2 + 1i32 {
+                h.sheets[sheet_idx].row_heights.insert(r, rh)
+            }
+            return .Ok(.Empty)
+        }
+        let first = h.sheets[sheet_idx].row_heights.lookup(r1) ?? 15.0
+        return .Ok(.Double(first))
+    }
+    if ascii_eq_ci(member, "ColumnWidth") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            let .Some(cw) = wsf_try_number(args[0]) else {
+                return .Err(xl_vba_err(13i32, "Type mismatch"))
+            }
+            if cw < 0.0 || cw > 255.0 {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to set the ColumnWidth property of the Range class"))
+            }
+            if (c2 - c1 + 1i32).to_u64() > XL_MAX_DENSE_CELLS {
+                return .Err(xl_vba_err(7i32, "Out of memory"))
+            }
+            for c in c1..c2 + 1i32 {
+                h.sheets[sheet_idx].col_widths.insert(c, cw)
+            }
+            return .Ok(.Empty)
+        }
+        let first = h.sheets[sheet_idx].col_widths.lookup(c1) ?? 8.43
+        return .Ok(.Double(first))
+    }
+    if ascii_eq_ci(member, "Insert") || ascii_eq_ci(member, "Delete") {
+        let is_insert = ascii_eq_ci(member, "Insert")
+        let is_full_row = c1 == 1i32 && c2 == XL_MAX_COL
+        let is_full_col = r1 == 1i32 && r2 == XL_MAX_ROW
+        let next_cells: Map<u64, ExcelCell> = Map.new()
+        let keys: Vec<u64> = []
+        for k in h.sheets[sheet_idx].cells.keys_view() { keys.push(k) }
+        if is_full_row && !is_full_col {
+            let delta = r2 - r1 + 1i32
+            for k in keys {
+                let cr = (k >> 20).to_i32()
+                let cc = (k & 0xFFFFFu64).to_i32()
+                let .Some(cell) = h.sheets[sheet_idx].cells.lookup(k) else { continue }
+                if is_insert {
+                    let nr = if cr >= r1 { cr + delta } else { cr }
+                    if nr <= XL_MAX_ROW {
+                        next_cells.insert(cell_key(nr, cc), move cell)
+                    }
+                } else {
+                    if cr >= r1 && cr <= r2 { continue }
+                    let nr = if cr > r2 { cr - delta } else { cr }
+                    next_cells.insert(cell_key(nr, cc), move cell)
+                }
+            }
+            h.sheets[sheet_idx].cells = move next_cells
+            return .Ok(.Bool(true))
+        }
+        if is_full_col && !is_full_row {
+            let delta = c2 - c1 + 1i32
+            for k in keys {
+                let cr = (k >> 20).to_i32()
+                let cc = (k & 0xFFFFFu64).to_i32()
+                let .Some(cell) = h.sheets[sheet_idx].cells.lookup(k) else { continue }
+                if is_insert {
+                    let nc = if cc >= c1 { cc + delta } else { cc }
+                    if nc <= XL_MAX_COL {
+                        next_cells.insert(cell_key(cr, nc), move cell)
+                    }
+                } else {
+                    if cc >= c1 && cc <= c2 { continue }
+                    let nc = if cc > c2 { cc - delta } else { cc }
+                    next_cells.insert(cell_key(cr, nc), move cell)
+                }
+            }
+            h.sheets[sheet_idx].cells = move next_cells
+            return .Ok(.Bool(true))
+        }
+        return .Err(xl_vba_err(XL_ERR_APP, "Insert/Delete currently supports whole rows or whole columns"))
+    }
     if ascii_eq_ci(member, "_NewEnum") {
         let area = check_dense_range(r1, c1, r2, c2)?
         let items: Vec<engine.HostValue> = Vec.with_capacity(area)
@@ -2456,6 +2906,11 @@ impl engine.Host for MockExcelHost {
                     || ascii_eq_ci(member, "Transpose") || ascii_eq_ci(member, "Round") || ascii_eq_ci(member, "RoundUp")
                     || ascii_eq_ci(member, "RoundDown") || ascii_eq_ci(member, "Median") || ascii_eq_ci(member, "Large")
                     || ascii_eq_ci(member, "Small") || ascii_eq_ci(member, "SumProduct") || ascii_eq_ci(member, "CountBlank")
+                    || ascii_eq_ci(member, "HLookup") || ascii_eq_ci(member, "Rank") || ascii_eq_ci(member, "Proper")
+                    || ascii_eq_ci(member, "Clean") || ascii_eq_ci(member, "Trim") || ascii_eq_ci(member, "Rept")
+                    || ascii_eq_ci(member, "Substitute") || ascii_eq_ci(member, "Product") || ascii_eq_ci(member, "Power")
+                    || ascii_eq_ci(member, "Fact") || ascii_eq_ci(member, "Gcd") || ascii_eq_ci(member, "Lcm")
+                    || ascii_eq_ci(member, "Combin")
                 {
                     let res = h.invoke_worksheet_function(member, args)
                     if res is .Err(.VbaError { number, .. }) && number == XL_ERR_APP {
