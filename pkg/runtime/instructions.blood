@@ -327,6 +327,13 @@ fn Vm.pending_error(mut vm: Vm, raised: VbaRuntimeErr) -> PendingError {
 
 /// Builds a default-initialized `VbaValue.Udt` for `udt_id` in `udts`.
 pub fn default_udt_value_from(udts: [UdtInfo], udt_id: u16) -> VbaValue {
+    default_udt_value_depth(udts, udt_id, 0u32)
+}
+
+priv fn default_udt_value_depth(udts: [UdtInfo], udt_id: u16, depth: u32) -> VbaValue {
+    if depth >= 32u32 || udt_id.to_u64() >= udts.len {
+        return .Udt(Box.new(VbaUdt { type_id: udt_id, fields: [] }))
+    }
     let info = udts[udt_id.to_u64()]
     let fields: Vec<VbaValue> = Vec.with_capacity(info.fields.len())
     for f in info.fields {
@@ -334,9 +341,9 @@ pub fn default_udt_value_from(udts: [UdtInfo], udt_id: u16) -> VbaValue {
             match VbaArray.from_bounds_packed(f.ty, f.dims.view_of()) {
                 .Ok(arr) => {
                     arr.set_declared(.Fixed)
-                    if f.ty == .Udt && f.udt_id != NO_CLASS {
-                        for elem in mut arr.elements {
-                            elem = default_udt_value_from(udts, f.udt_id)
+                    if f.ty == .Udt && f.udt_id != NO_CLASS && f.udt_id.to_u64() < udts.len {
+                        if default_udt_value_depth(udts, f.udt_id, depth + 1u32) is .Udt(tpl) {
+                            arr.init_udt_elements(f.udt_id, tpl.take())
                         }
                     } else if f.ty == .Str && f.fixed_len > 0u32 {
                         for elem in mut arr.elements {
@@ -350,9 +357,14 @@ pub fn default_udt_value_from(udts: [UdtInfo], udt_id: u16) -> VbaValue {
         } else if f.is_dynamic_array {
             let arr = VbaArray.new_unallocated_packed(f.ty)
             arr.set_declared(.Dynamic)
+            if f.ty == .Udt && f.udt_id != NO_CLASS && f.udt_id.to_u64() < udts.len {
+                if default_udt_value_depth(udts, f.udt_id, depth + 1u32) is .Udt(tpl) {
+                    arr.init_udt_elements(f.udt_id, tpl.take())
+                }
+            }
             fields.push(.Arr(move arr))
         } else if f.ty == .Udt && f.udt_id != NO_CLASS {
-            fields.push(default_udt_value_from(udts, f.udt_id))
+            fields.push(default_udt_value_depth(udts, f.udt_id, depth + 1u32))
         } else if f.ty == .Str && f.fixed_len > 0u32 {
             fields.push(.Str(vba_fixed_str_init(f.fixed_len)))
         } else {

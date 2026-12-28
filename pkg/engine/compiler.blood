@@ -1782,22 +1782,17 @@ fn Compiler.bind_ref_arg(mut c: Compiler, m: Module, id: u32, param: ParamSig) -
             if c.udt_chain(m, id) is .Some(chain) && chain.trailing.is_empty() {
                 let udt_match = if param.ty == .Udt { chain.leaf_udt_id == param.class } else { true }
                 if chain.leaf_is_array && ((param.is_array && chain.leaf_ty == param.ty && udt_match) || param.ty == .Variant) {
-                    let .Some(root) = c.udt_chain_root(m, UdtChain {
-                        root_var: chain.root_var,
-                        root_name: chain.root_name,
-                        root_elem_args: chain.root_elem_args,
-                        path: [],
-                        leaf_ty: chain.leaf_ty,
-                        leaf_udt_id: chain.leaf_udt_id,
-                        leaf_is_array: true,
-                        trailing: [],
-                        leaf_fixed: 0u32,
-                    }, expr.span) else { return .None }
+                    let .Some((root, steps)) = c.open_udt_chain(m, chain.root_var, chain.root_name, chain.root_elem_args.view_of(), chain.mid_steps.view_of(), expr.span) else { return .None }
                     let arg_start = c.emit_udt_path_args(chain.path.view_of())
                     let depth = chain.path.len().to_u8()
                     let tmp = c.temp(.Var)
                     c.emit(.LoadUdtPath { dst: tmp, root, arg_start, depth, ty: .Variant })
                     c.udt_writebacks.push(.UdtField { root, arg_start, depth, tmp })
+                    let si = steps.len()
+                    while si > 0 {
+                        si = si - 1
+                        c.udt_writebacks.push(.UdtElem { step: steps[si] })
+                    }
                     return .Some(c.ref_to(Value { ty: .Variant, reg: tmp }))
                 }
             }
@@ -2407,9 +2402,8 @@ priv fn Compiler.bind_rmw_target(mut c: Compiler, m: Module, target: u32, value:
         },
         .Member { object, name, args: margs, .. } => {
             if c.udt_chain(m, target) is .Some(uchain) && uchain.trailing.is_empty() {
-                let UdtChain { root_var, root_name, root_elem_args, path, leaf_ty, leaf_udt_id, leaf_is_array, leaf_fixed, .. } = move uchain
-                let root_info = UdtChain { root_var, root_name, root_elem_args, path: [], leaf_ty, leaf_udt_id, leaf_is_array: false, trailing: [], leaf_fixed }
-                let .Some(root) = c.udt_chain_root(m, root_info, span) else { return }
+                let UdtChain { root_var, root_name, root_elem_args, mid_steps, path, leaf_ty, leaf_udt_id, leaf_is_array, .. } = move uchain
+                let .Some((root, steps)) = c.open_udt_chain(m, root_var, root_name, root_elem_args.view_of(), mid_steps.view_of(), span) else { return }
                 let arg_start = c.emit_udt_path_args(path.view_of())
                 let depth = path.len().to_u8()
                 let store_ty: VbaArrayElemKind = if leaf_is_array { .Variant } else { leaf_ty }
@@ -2420,6 +2414,7 @@ priv fn Compiler.bind_rmw_target(mut c: Compiler, m: Module, target: u32, value:
                 let .Some(updated) = c.bind_rmw_compute(m, cur, value, kind, span) else { return }
                 let stored = if allow_udt && store_ty == .Udt { updated } else { c.convert(updated, store_ty, .None) }
                 c.emit(.StoreUdtPath { root, arg_start, depth, src: stored.reg, ty: store_ty })
+                c.flush_udt_steps(steps.view_of())
                 return
             }
             match c.owner_of(m, whole(object)) {
@@ -2729,9 +2724,8 @@ priv fn Compiler.store_file_target(mut c: Compiler, m: Module, target: u32, val:
         },
         .Member { .. } => {
             if c.udt_chain(m, target) is .Some(uchain) && uchain.trailing.is_empty() {
-                let UdtChain { root_var, root_name, root_elem_args, path, leaf_ty, leaf_udt_id, leaf_is_array, leaf_fixed, .. } = move uchain
-                let root_info = UdtChain { root_var, root_name, root_elem_args, path: [], leaf_ty, leaf_udt_id, leaf_is_array: false, trailing: [], leaf_fixed }
-                let .Some(root) = c.udt_chain_root(m, root_info, span) else { return }
+                let UdtChain { root_var, root_name, root_elem_args, mid_steps, path, leaf_ty, leaf_is_array, leaf_fixed, .. } = move uchain
+                let .Some((root, steps)) = c.open_udt_chain(m, root_var, root_name, root_elem_args.view_of(), mid_steps.view_of(), span) else { return }
                 let arg_start = c.emit_udt_path_args(path.view_of())
                 let depth = path.len().to_u8()
                 let store_ty: VbaArrayElemKind = if leaf_is_array { .Variant } else { leaf_ty }
@@ -2744,6 +2738,7 @@ priv fn Compiler.store_file_target(mut c: Compiler, m: Module, target: u32, val:
                     rhs.reg
                 }
                 c.emit(.StoreUdtPath { root, arg_start, depth, src: src_reg, ty: store_ty })
+                c.flush_udt_steps(steps.view_of())
                 return
             }
             c.invalid("VB2108", "cannot assign file input to this target", span)
