@@ -19,7 +19,7 @@ remove_remote() { [ -z "$REMOTE_DIR" ] || remote "rm -rf '$REMOTE_DIR'" || true;
 trap 'rm -rf "$WORK"; remove_remote' EXIT
 
 mkdir -p "$WORK/mods" "$CAPTURES_DIR"
-cp "$EXCEL_DIR/ExcelScenarios.bas" "$EXCEL_DIR/ExcelHarness.bas" "$WORK/mods/"
+cp "$EXCEL_DIR/ExcelScenarios.bas" "$EXCEL_DIR/ExcelScenarios2.bas" "$EXCEL_DIR/ExcelHarness.bas" "$WORK/mods/"
 
 # Generate a tiny entry module passing the scenario list from scenarios.json.
 python3 - "$EXCEL_DIR/scenarios.json" "$WORK/mods/RunEntry.bas" <<'PY'
@@ -39,7 +39,7 @@ Path(sys.argv[2]).write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
 
 python3 tools/reference/pack_xlsm.py -o "$WORK/ExcelHostScenarios.xlsm" \
-  "$WORK/mods/ExcelScenarios.bas" "$WORK/mods/ExcelHarness.bas" "$WORK/mods/RunEntry.bas"
+  "$WORK/mods/ExcelScenarios.bas" "$WORK/mods/ExcelScenarios2.bas" "$WORK/mods/ExcelHarness.bas" "$WORK/mods/RunEntry.bas"
 
 WIN_BASE="$(remote '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command "[Console]::Write(\$env:LOCALAPPDATA)"' | tr -d '\r')"
 

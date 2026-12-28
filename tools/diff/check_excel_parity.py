@@ -30,7 +30,13 @@ def load_observation(path: Path) -> dict[str, Any]:
 
 
 def run_mock(runner: Path, scenario: dict[str, Any]) -> dict[str, Any]:
-    cmd = [str(runner), "--excel", scenario["entry"], str(EXCEL_HOST_DIR / "ExcelScenarios.bas")]
+    cmd = [
+        str(runner),
+        "--excel",
+        scenario["entry"],
+        str(EXCEL_HOST_DIR / "ExcelScenarios.bas"),
+        str(EXCEL_HOST_DIR / "ExcelScenarios2.bas"),
+    ]
     done = subprocess.run(cmd, capture_output=True, timeout=RUN_TIMEOUT_SECONDS, check=False)
     if done.returncode != 0:
         raise ValueError(f"{scenario['id']}: {done.stderr.decode('utf-8', 'replace').strip()}")

@@ -28,15 +28,29 @@ pub struct ExcelCell {
     pub font_color: i32 = 0i32,
     pub font_name: str = "Calibri",
     pub font_underline: i32 = -4142i32,
+    pub font_strikethrough: bool = false,
     pub interior_color: i32 = 16_777_215i32,
     pub number_format: str = "General",
     pub wrap_text: bool = false,
     pub horiz_align: i32 = 1i32,
     pub vert_align: i32 = -4107i32,
+    pub indent_level: i32 = 0i32,
     pub comment: Option<str> = .None,
     pub border_line_style: i32 = -4142i32,
     pub border_weight: i32 = 2i32,
     pub border_color: i32 = 0i32,
+    pub validation_type: i32 = 0i32,
+    pub validation_formula1: str = "",
+}
+
+pub struct ExcelListObject {
+    pub id: u32,
+    pub name: str,
+    pub r1: i32,
+    pub c1: i32,
+    pub r2: i32,
+    pub c2: i32,
+    pub has_headers: bool,
 }
 
 pub struct ExcelHyperlink {
@@ -65,6 +79,7 @@ pub struct ExcelSheet {
     pub protected: bool = false,
     pub protect_password: str = "",
     pub hyperlinks: Vec<ExcelHyperlink> = [],
+    pub list_objects: Vec<ExcelListObject> = [],
 }
 
 pub struct ExcelClipboard {
@@ -96,6 +111,15 @@ priv enum ExcelObjKind {
     Comment { sheet_idx: u64, r: i32, c: i32 },
     Hyperlinks { sheet_idx: u64 },
     Hyperlink { sheet_idx: u64, link_id: u32 },
+    ListObjects { sheet_idx: u64 },
+    ListObject { sheet_idx: u64, lo_id: u32 },
+    ListRows { sheet_idx: u64, lo_id: u32 },
+    ListColumns { sheet_idx: u64, lo_id: u32 },
+    ListColumn { sheet_idx: u64, lo_id: u32, col_idx: i32 },
+    MultiRange { area_id: u32 },
+    RangeAreas { sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32, area_id: u32 },
+    Validation { sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32 },
+    Characters { sheet_idx: u64, r: i32, c: i32, start: i32, length: i32 },
     WorksheetFunction,
 }
 
@@ -117,6 +141,8 @@ pub struct MockExcelHost {
     pub names: Vec<ExcelDefinedName> = [],
     next_name_id: u32 = 1u32,
     next_hyperlink_id: u32 = 1u32,
+    next_list_object_id: u32 = 1u32,
+    multi_areas: Vec<Vec<(u64, i32, i32, i32, i32)>> = [],
     clipboard: Option<ExcelClipboard> = .None,
     has_last_find: bool = false,
     last_find_what: str = "",
@@ -1475,6 +1501,7 @@ priv fn ExcelSheet.clone_sheet(s: ExcelSheet, new_name: str) -> ExcelSheet {
         protected: s.protected,
         protect_password: s.protect_password.clone(),
         hyperlinks: s.hyperlinks.clone(),
+        list_objects: s.list_objects.clone(),
     }
 }
 
@@ -1882,6 +1909,14 @@ priv fn MockExcelHost.insert_sheet_at(mut h: MockExcelHost, at: u64, move sheet:
             .Comment { sheet_idx, r, c } if sheet_idx >= at => s.kind = .Comment { sheet_idx: sheet_idx + 1, r, c },
             .Hyperlinks { sheet_idx } if sheet_idx >= at => s.kind = .Hyperlinks { sheet_idx: sheet_idx + 1 },
             .Hyperlink { sheet_idx, link_id } if sheet_idx >= at => s.kind = .Hyperlink { sheet_idx: sheet_idx + 1, link_id },
+            .ListObjects { sheet_idx } if sheet_idx >= at => s.kind = .ListObjects { sheet_idx: sheet_idx + 1 },
+            .ListObject { sheet_idx, lo_id } if sheet_idx >= at => s.kind = .ListObject { sheet_idx: sheet_idx + 1, lo_id },
+            .ListRows { sheet_idx, lo_id } if sheet_idx >= at => s.kind = .ListRows { sheet_idx: sheet_idx + 1, lo_id },
+            .ListColumns { sheet_idx, lo_id } if sheet_idx >= at => s.kind = .ListColumns { sheet_idx: sheet_idx + 1, lo_id },
+            .ListColumn { sheet_idx, lo_id, col_idx } if sheet_idx >= at => s.kind = .ListColumn { sheet_idx: sheet_idx + 1, lo_id, col_idx },
+            .RangeAreas { sheet_idx, r1, c1, r2, c2, area_id } if sheet_idx >= at => s.kind = .RangeAreas { sheet_idx: sheet_idx + 1, r1, c1, r2, c2, area_id },
+            .Validation { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .Validation { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
+            .Characters { sheet_idx, r, c, start, length } if sheet_idx >= at => s.kind = .Characters { sheet_idx: sheet_idx + 1, r, c, start, length },
             _ => {},
         }
     }
@@ -1947,11 +1982,355 @@ priv fn MockExcelHost.move_sheet_at(mut h: MockExcelHost, src_idx: u64, before_a
             .Comment { sheet_idx, r, c } => s.kind = .Comment { sheet_idx: old_to_new[sheet_idx], r, c },
             .Hyperlinks { sheet_idx } => s.kind = .Hyperlinks { sheet_idx: old_to_new[sheet_idx] },
             .Hyperlink { sheet_idx, link_id } => s.kind = .Hyperlink { sheet_idx: old_to_new[sheet_idx], link_id },
+            .ListObjects { sheet_idx } => s.kind = .ListObjects { sheet_idx: old_to_new[sheet_idx] },
+            .ListObject { sheet_idx, lo_id } => s.kind = .ListObject { sheet_idx: old_to_new[sheet_idx], lo_id },
+            .ListRows { sheet_idx, lo_id } => s.kind = .ListRows { sheet_idx: old_to_new[sheet_idx], lo_id },
+            .ListColumns { sheet_idx, lo_id } => s.kind = .ListColumns { sheet_idx: old_to_new[sheet_idx], lo_id },
+            .ListColumn { sheet_idx, lo_id, col_idx } => s.kind = .ListColumn { sheet_idx: old_to_new[sheet_idx], lo_id, col_idx },
+            .RangeAreas { sheet_idx, r1, c1, r2, c2, area_id } => s.kind = .RangeAreas { sheet_idx: old_to_new[sheet_idx], r1, c1, r2, c2, area_id },
+            .Validation { sheet_idx, r1, c1, r2, c2 } => s.kind = .Validation { sheet_idx: old_to_new[sheet_idx], r1, c1, r2, c2 },
+            .Characters { sheet_idx, r, c, start, length } => s.kind = .Characters { sheet_idx: old_to_new[sheet_idx], r, c, start, length },
             _ => {},
         }
     }
     h.active_sheet = old_to_new[src_idx]
     .Ok(.Empty)
+}
+
+priv fn MockExcelHost.auto_fill_range(mut h: MockExcelHost, sheet_idx: u64, r1: i32, c1: i32, r2: i32, c2: i32, dest_val: engine.HostValue) -> Result<engine.HostValue, engine.HostError> {
+    let .Obj(dh) = dest_val else { return .Err(xl_vba_err(XL_ERR_APP, "AutoFill method of Range class failed")) }
+    let didx = h.slot_index(dh)?
+    let .Range { sheet_idx: dsh, r1: dr1, c1: dc1, r2: dr2, c2: dc2 } = h.slots[didx].kind else {
+        return .Err(xl_vba_err(XL_ERR_APP, "AutoFill method of Range class failed"))
+    }
+    if dsh != sheet_idx || dr1 != r1 || dc1 != c1 || dr2 < r2 || dc2 < c2 {
+        return .Err(xl_vba_err(XL_ERR_APP, "AutoFill method of Range class failed"))
+    }
+    let _ = check_dense_range(dr1, dc1, dr2, dc2)?
+    let src_rows = r2 - r1 + 1i32
+    let src_cols = c2 - c1 + 1i32
+    if dc2 == c2 && dr2 > r2 {
+        for c in c1..c2 + 1i32 {
+            let is_linear = false
+            let step = 0.0
+            let base_v = 0.0
+            if src_rows >= 2i32 {
+                let c0 = h.get_cell_or_default(sheet_idx, r1, c)
+                let c1c = h.get_cell_or_default(sheet_idx, r1 + 1i32, c)
+                if c0.formula.is_empty() && c1c.formula.is_empty() {
+                    if wsf_try_number(c0.value) is .Some(v0) && wsf_try_number(c1c.value) is .Some(v1) && !(c0.value is .Bool(_)) && !(c1c.value is .Bool(_)) {
+                        is_linear = true
+                        base_v = v0
+                        step = v1 - v0
+                    }
+                }
+            }
+            for r in r2 + 1i32..dr2 + 1i32 {
+                let off = r - r1
+                let src_r = r1 + (off % src_rows)
+                let src_cell = h.get_cell_or_default(sheet_idx, src_r, c)
+                if is_linear {
+                    let next = ExcelCell { value: .Double(base_v + step * off.to_f64()), formula: "", ..src_cell }
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move next)
+                } else if !src_cell.formula.is_empty() {
+                    let shifted = shift_formula_refs(src_cell.formula, r - src_r, 0i32)
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move src_cell)
+                    h.set_cell_formula(sheet_idx, r, c, shifted)
+                } else {
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move src_cell)
+                }
+            }
+        }
+        return .Ok(.Bool(true))
+    }
+    if dr2 == r2 && dc2 > c2 {
+        for r in r1..r2 + 1i32 {
+            let is_linear = false
+            let step = 0.0
+            let base_v = 0.0
+            if src_cols >= 2i32 {
+                let c0 = h.get_cell_or_default(sheet_idx, r, c1)
+                let c1c = h.get_cell_or_default(sheet_idx, r, c1 + 1i32)
+                if c0.formula.is_empty() && c1c.formula.is_empty() {
+                    if wsf_try_number(c0.value) is .Some(v0) && wsf_try_number(c1c.value) is .Some(v1) && !(c0.value is .Bool(_)) && !(c1c.value is .Bool(_)) {
+                        is_linear = true
+                        base_v = v0
+                        step = v1 - v0
+                    }
+                }
+            }
+            for c in c2 + 1i32..dc2 + 1i32 {
+                let off = c - c1
+                let src_c = c1 + (off % src_cols)
+                let src_cell = h.get_cell_or_default(sheet_idx, r, src_c)
+                if is_linear {
+                    let next = ExcelCell { value: .Double(base_v + step * off.to_f64()), formula: "", ..src_cell }
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move next)
+                } else if !src_cell.formula.is_empty() {
+                    let shifted = shift_formula_refs(src_cell.formula, 0i32, c - src_c)
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move src_cell)
+                    h.set_cell_formula(sheet_idx, r, c, shifted)
+                } else {
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move src_cell)
+                }
+            }
+        }
+        return .Ok(.Bool(true))
+    }
+    .Err(xl_vba_err(XL_ERR_APP, "AutoFill method of Range class failed"))
+}
+
+priv fn is_ttc_delim(b: u8, tab: bool, semi: bool, comma: bool, space: bool, other_b: Option<u8>) -> bool {
+    if tab && b == 0x09u8 { return true }
+    if semi && b == 0x3Bu8 { return true }
+    if comma && b == 0x2Cu8 { return true }
+    if space && b == 0x20u8 { return true }
+    if other_b is .Some(ob) && b == ob { return true }
+    false
+}
+
+priv fn MockExcelHost.text_to_columns(
+    mut h: MockExcelHost,
+    sheet_idx: u64,
+    r1: i32,
+    c1: i32,
+    r2: i32,
+    c2: i32,
+    dest_opt: Option<engine.HostValue>,
+    tab: bool,
+    semi: bool,
+    comma: bool,
+    space: bool,
+    other: bool,
+    other_char: str,
+) -> Result<engine.HostValue, engine.HostError> {
+    if c1 != c2 {
+        return .Err(xl_vba_err(XL_ERR_APP, "TextToColumns requires a single column"))
+    }
+    let _ = check_dense_range(r1, c1, r2, c2)?
+    let dst_sheet = sheet_idx
+    let dr1 = r1
+    let dc1 = c1
+    if dest_opt is .Some(dv) && !(dv is .Missing) && !(dv is .Empty) && !(dv is .Nothing) {
+        let .Obj(dh) = dv else { return .Err(xl_vba_err(XL_ERR_APP, "TextToColumns method of Range class failed")) }
+        let didx = h.slot_index(dh)?
+        let .Range { sheet_idx: ds, r1: d_r, c1: d_c, .. } = h.slots[didx].kind else {
+            return .Err(xl_vba_err(XL_ERR_APP, "TextToColumns method of Range class failed"))
+        }
+        dst_sheet = ds
+        dr1 = d_r
+        dc1 = d_c
+    }
+    let other_b: Option<u8> = if other && !other_char.is_empty() { .Some(other_char.byte(0)) } else { .None }
+    let rows_src: Vec<str> = []
+    for r in r1..r2 + 1i32 {
+        rows_src.push(cell_text_for_find(h.cell_value(sheet_idx, r, c1)))
+    }
+    for ri in 0..rows_src.len() {
+        let s = rows_src[ri]
+        let dst_r = dr1 + ri.to_i32()
+        let col_off: i32 = 0i32
+        let start: u64 = 0
+        for i in 0..s.len() {
+            if is_ttc_delim(s.byte(i), tab, semi, comma, space, other_b) {
+                let tok = s[start..i].clone()
+                let tc = dc1 + col_off
+                if tc <= XL_MAX_COL {
+                    h.set_cell_value(dst_sheet, dst_r, tc, parse_replaced_cell_value(tok))
+                }
+                col_off = col_off + 1i32
+                start = i + 1
+            }
+        }
+        let last_tok = s[start..s.len()].clone()
+        let tc = dc1 + col_off
+        if tc <= XL_MAX_COL {
+            h.set_cell_value(dst_sheet, dst_r, tc, parse_replaced_cell_value(last_tok))
+        }
+    }
+    .Ok(.Empty)
+}
+
+priv fn MockExcelHost.add_list_object(mut h: MockExcelHost, sheet_idx: u64, src_val: engine.HostValue, has_headers: bool) -> Result<engine.HostValue, engine.HostError> {
+    let .Obj(sh) = src_val else { return .Err(xl_vba_err(XL_ERR_APP, "Add method of ListObjects class failed")) }
+    let sidx = h.slot_index(sh)?
+    let .Range { sheet_idx: rsh, r1, c1, r2, c2 } = h.slots[sidx].kind else {
+        return .Err(xl_vba_err(XL_ERR_APP, "Add method of ListObjects class failed"))
+    }
+    let target_sh = if rsh < h.sheets.len() { rsh } else { sheet_idx }
+    let lid = h.next_list_object_id
+    h.next_list_object_id = h.next_list_object_id + 1u32
+    let name = "Table$lid"
+    h.sheets[target_sh].list_objects.push(ExcelListObject { id: lid, name, r1, c1, r2, c2, has_headers })
+    .Ok(.Obj(h.alloc(.ListObject { sheet_idx: target_sh, lo_id: lid })))
+}
+
+priv fn MockExcelHost.find_list_object_idx(h: MockExcelHost, sheet_idx: u64, lo_id: u32) -> Result<u64, engine.HostError> {
+    for i in 0..h.sheets[sheet_idx].list_objects.len() {
+        if h.sheets[sheet_idx].list_objects[i].id == lo_id {
+            return .Ok(i)
+        }
+    }
+    .Err(xl_vba_err(XL_ERR_APP, "Application-defined or object-defined error"))
+}
+
+priv fn MockExcelHost.invoke_list_objects(mut h: MockExcelHost, sheet_idx: u64, member: str, call_kind: engine.InvokeKind, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
+    let _ = call_kind
+    if ascii_eq_ci(member, "Count") {
+        return .Ok(.Long(h.sheets[sheet_idx].list_objects.len().to_i32()))
+    }
+    if ascii_eq_ci(member, "Add") {
+        if args.len < 2 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Add method of ListObjects class failed"))
+        }
+        let hdr = if args.len >= 4 && !(args[3] is .Missing) { arg_i32(args[3])? != 2i32 } else { true }
+        return h.add_list_object(sheet_idx, args[1], hdr)
+    }
+    if ascii_eq_ci(member, "_NewEnum") {
+        let items: Vec<engine.HostValue> = Vec.with_capacity(h.sheets[sheet_idx].list_objects.len())
+        for lo in h.sheets[sheet_idx].list_objects {
+            items.push(.Obj(h.alloc(.ListObject { sheet_idx, lo_id: lo.id })))
+        }
+        return .Ok(.Array(move items))
+    }
+    if (member.is_empty() || ascii_eq_ci(member, "Item")) && args.len == 1 {
+        if args[0] is .Str(target) {
+            for lo in h.sheets[sheet_idx].list_objects {
+                if unicode_eq_ci(lo.name, target) {
+                    return .Ok(.Obj(h.alloc(.ListObject { sheet_idx, lo_id: lo.id })))
+                }
+            }
+            return .Err(xl_vba_err(XL_ERR_SUBSCRIPT, "Subscript out of range"))
+        }
+        let i = arg_i32(args[0])?
+        if i < 1i32 || i.to_u64() > h.sheets[sheet_idx].list_objects.len() {
+            return .Err(xl_vba_err(XL_ERR_SUBSCRIPT, "Subscript out of range"))
+        }
+        let lid = h.sheets[sheet_idx].list_objects[(i - 1i32).to_u64()].id
+        return .Ok(.Obj(h.alloc(.ListObject { sheet_idx, lo_id: lid })))
+    }
+    .Err(.UnknownMember { name: member.clone() })
+}
+
+priv fn MockExcelHost.invoke_list_object(mut h: MockExcelHost, sheet_idx: u64, lo_id: u32, member: str, call_kind: engine.InvokeKind, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
+    let idx = h.find_list_object_idx(sheet_idx, lo_id)?
+    let lo = h.sheets[sheet_idx].list_objects[idx]
+    if ascii_eq_ci(member, "Name") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            h.sheets[sheet_idx].list_objects[idx].name = cell_text_for_find(args[0])
+            return .Ok(.Empty)
+        }
+        return .Ok(.Str(lo.name.clone()))
+    }
+    if ascii_eq_ci(member, "Range") {
+        return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: lo.r1, c1: lo.c1, r2: lo.r2, c2: lo.c2 })))
+    }
+    if ascii_eq_ci(member, "HeaderRowRange") {
+        if !lo.has_headers {
+            return .Ok(.Nothing)
+        }
+        return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: lo.r1, c1: lo.c1, r2: lo.r1, c2: lo.c2 })))
+    }
+    if ascii_eq_ci(member, "DataBodyRange") {
+        let br1 = if lo.has_headers { lo.r1 + 1i32 } else { lo.r1 }
+        if br1 > lo.r2 {
+            return .Ok(.Nothing)
+        }
+        return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: br1, c1: lo.c1, r2: lo.r2, c2: lo.c2 })))
+    }
+    if ascii_eq_ci(member, "ListRows") {
+        if args.len > 0 {
+            return h.invoke_list_rows(sheet_idx, lo_id, "", call_kind, args)
+        }
+        return .Ok(.Obj(h.alloc(.ListRows { sheet_idx, lo_id })))
+    }
+    if ascii_eq_ci(member, "ListColumns") {
+        if args.len > 0 {
+            return h.invoke_list_columns(sheet_idx, lo_id, "", call_kind, args)
+        }
+        return .Ok(.Obj(h.alloc(.ListColumns { sheet_idx, lo_id })))
+    }
+    if ascii_eq_ci(member, "Delete") {
+        let kept: Vec<ExcelListObject> = []
+        for i in 0..h.sheets[sheet_idx].list_objects.len() {
+            if i != idx { kept.push(h.sheets[sheet_idx].list_objects[i].clone()) }
+        }
+        h.sheets[sheet_idx].list_objects = move kept
+        return .Ok(.Empty)
+    }
+    .Err(.UnknownMember { name: member.clone() })
+}
+
+priv fn MockExcelHost.invoke_list_rows(mut h: MockExcelHost, sheet_idx: u64, lo_id: u32, member: str, call_kind: engine.InvokeKind, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
+    let _ = call_kind
+    let idx = h.find_list_object_idx(sheet_idx, lo_id)?
+    let lo = h.sheets[sheet_idx].list_objects[idx]
+    let br1 = if lo.has_headers { lo.r1 + 1i32 } else { lo.r1 }
+    let cnt = if lo.r2 >= br1 { lo.r2 - br1 + 1i32 } else { 0i32 }
+    if ascii_eq_ci(member, "Count") {
+        return .Ok(.Long(cnt))
+    }
+    if (member.is_empty() || ascii_eq_ci(member, "Item")) && args.len == 1 {
+        let i = arg_i32(args[0])?
+        if i < 1i32 || i > cnt {
+            return .Err(xl_vba_err(XL_ERR_SUBSCRIPT, "Subscript out of range"))
+        }
+        let rr = br1 + i - 1i32
+        return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: rr, c1: lo.c1, r2: rr, c2: lo.c2 })))
+    }
+    .Err(.UnknownMember { name: member.clone() })
+}
+
+priv fn MockExcelHost.invoke_list_columns(mut h: MockExcelHost, sheet_idx: u64, lo_id: u32, member: str, call_kind: engine.InvokeKind, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
+    let _ = call_kind
+    let idx = h.find_list_object_idx(sheet_idx, lo_id)?
+    let lo = h.sheets[sheet_idx].list_objects[idx]
+    let cnt = lo.c2 - lo.c1 + 1i32
+    if ascii_eq_ci(member, "Count") {
+        return .Ok(.Long(cnt))
+    }
+    if (member.is_empty() || ascii_eq_ci(member, "Item")) && args.len == 1 {
+        if args[0] is .Str(target) {
+            for ci in 0i32..cnt {
+                let hdr_text = cell_text_for_find(h.cell_value(sheet_idx, lo.r1, lo.c1 + ci))
+                if unicode_eq_ci(hdr_text, target) {
+                    return .Ok(.Obj(h.alloc(.ListColumn { sheet_idx, lo_id, col_idx: ci + 1i32 })))
+                }
+            }
+            return .Err(xl_vba_err(XL_ERR_SUBSCRIPT, "Subscript out of range"))
+        }
+        let i = arg_i32(args[0])?
+        if i < 1i32 || i > cnt {
+            return .Err(xl_vba_err(XL_ERR_SUBSCRIPT, "Subscript out of range"))
+        }
+        return .Ok(.Obj(h.alloc(.ListColumn { sheet_idx, lo_id, col_idx: i })))
+    }
+    .Err(.UnknownMember { name: member.clone() })
+}
+
+priv fn MockExcelHost.invoke_list_column(mut h: MockExcelHost, sheet_idx: u64, lo_id: u32, col_idx: i32, member: str, call_kind: engine.InvokeKind, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
+    let _ = call_kind
+    let _ = args
+    let idx = h.find_list_object_idx(sheet_idx, lo_id)?
+    let lo = h.sheets[sheet_idx].list_objects[idx]
+    let c = lo.c1 + col_idx - 1i32
+    if ascii_eq_ci(member, "Index") {
+        return .Ok(.Long(col_idx))
+    }
+    if ascii_eq_ci(member, "Name") {
+        return .Ok(.Str(cell_text_for_find(h.cell_value(sheet_idx, lo.r1, c))))
+    }
+    if ascii_eq_ci(member, "Range") {
+        return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: lo.r1, c1: c, r2: lo.r2, c2: c })))
+    }
+    if ascii_eq_ci(member, "DataBodyRange") {
+        let br1 = if lo.has_headers { lo.r1 + 1i32 } else { lo.r1 }
+        if br1 > lo.r2 {
+            return .Ok(.Nothing)
+        }
+        return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1: br1, c1: c, r2: lo.r2, c2: c })))
+    }
+    .Err(.UnknownMember { name: member.clone() })
 }
 
 priv fn MockExcelHost.add_hyperlink(
@@ -2417,6 +2796,12 @@ priv fn MockExcelHost.invoke_worksheet(mut h: MockExcelHost, sheet_idx: u64, mem
         }
         return .Ok(.Obj(h.alloc(.Hyperlinks { sheet_idx })))
     }
+    if ascii_eq_ci(member, "ListObjects") {
+        if args.len > 0 {
+            return h.invoke_list_objects(sheet_idx, "", call_kind, args)
+        }
+        return .Ok(.Obj(h.alloc(.ListObjects { sheet_idx })))
+    }
     if ascii_eq_ci(member, "Move") {
         let before_arg: Option<engine.HostValue> = if args.len >= 1 { .Some(args[0].clone()) } else { .None }
         let after_arg: Option<engine.HostValue> = if args.len >= 2 { .Some(args[1].clone()) } else { .None }
@@ -2460,6 +2845,22 @@ priv fn MockExcelHost.invoke_worksheet(mut h: MockExcelHost, sheet_idx: u64, mem
                 .Hyperlinks { sheet_idx: si } if si > sheet_idx => s.kind = .Hyperlinks { sheet_idx: si - 1 },
                 .Hyperlink { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
                 .Hyperlink { sheet_idx: si, link_id } if si > sheet_idx => s.kind = .Hyperlink { sheet_idx: si - 1, link_id },
+                .ListObjects { sheet_idx: si } if si == sheet_idx => s.live = false,
+                .ListObjects { sheet_idx: si } if si > sheet_idx => s.kind = .ListObjects { sheet_idx: si - 1 },
+                .ListObject { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
+                .ListObject { sheet_idx: si, lo_id } if si > sheet_idx => s.kind = .ListObject { sheet_idx: si - 1, lo_id },
+                .ListRows { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
+                .ListRows { sheet_idx: si, lo_id } if si > sheet_idx => s.kind = .ListRows { sheet_idx: si - 1, lo_id },
+                .ListColumns { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
+                .ListColumns { sheet_idx: si, lo_id } if si > sheet_idx => s.kind = .ListColumns { sheet_idx: si - 1, lo_id },
+                .ListColumn { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
+                .ListColumn { sheet_idx: si, lo_id, col_idx } if si > sheet_idx => s.kind = .ListColumn { sheet_idx: si - 1, lo_id, col_idx },
+                .RangeAreas { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
+                .RangeAreas { sheet_idx: si, r1, c1, r2, c2, area_id } if si > sheet_idx => s.kind = .RangeAreas { sheet_idx: si - 1, r1, c1, r2, c2, area_id },
+                .Validation { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
+                .Validation { sheet_idx: si, r1, c1, r2, c2 } if si > sheet_idx => s.kind = .Validation { sheet_idx: si - 1, r1, c1, r2, c2 },
+                .Characters { sheet_idx: si, .. } if si == sheet_idx => s.live = false,
+                .Characters { sheet_idx: si, r, c, start, length } if si > sheet_idx => s.kind = .Characters { sheet_idx: si - 1, r, c, start, length },
                 _ => {},
             }
         }
@@ -3172,6 +3573,234 @@ priv fn MockExcelHost.replace_in_range(
 }
 
 priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: str, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
+    if ascii_eq_ci(member, "TextJoin") {
+        if args.len < 3 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the TextJoin property of the WorksheetFunction class"))
+        }
+        let delim = cell_text_for_find(h.unwrap_scalar_arg(args[0]))
+        let ignore_empty = arg_bool(h.unwrap_scalar_arg(args[1]))?
+        let parts: Vec<str> = []
+        for ai in 2..args.len {
+            let a = args[ai]
+            if a is .Missing { continue }
+            if a is .Obj(handle) {
+                let idx = h.slot_index(handle)?
+                let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[idx].kind else {
+                    return .Err(xl_vba_err(13i32, "Type mismatch"))
+                }
+                let _ = check_dense_range(r1, c1, r2, c2)?
+                for r in r1..r2 + 1i32 {
+                    for c in c1..c2 + 1i32 {
+                        let s = cell_text_for_find(h.cell_value(sheet_idx, r, c))
+                        if !ignore_empty || !s.is_empty() {
+                            parts.push(move s)
+                        }
+                    }
+                }
+            } else if a is .Array(items) | .Array1D { items, .. } | .Array2D { items, .. } {
+                for it in items {
+                    let s = cell_text_for_find(it)
+                    if !ignore_empty || !s.is_empty() {
+                        parts.push(move s)
+                    }
+                }
+            } else {
+                let s = cell_text_for_find(a)
+                if !ignore_empty || !s.is_empty() {
+                    parts.push(move s)
+                }
+            }
+        }
+        let out = ""
+        for i in 0..parts.len() {
+            if i > 0 { out.push(delim) }
+            out.push(parts[i])
+        }
+        return .Ok(.Str(move out))
+    }
+    if ascii_eq_ci(member, "Concat") || ascii_eq_ci(member, "Concatenate") {
+        let out = ""
+        for a in args {
+            if a is .Missing { continue }
+            if a is .Obj(handle) {
+                let idx = h.slot_index(handle)?
+                let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[idx].kind else {
+                    return .Err(xl_vba_err(13i32, "Type mismatch"))
+                }
+                let _ = check_dense_range(r1, c1, r2, c2)?
+                for r in r1..r2 + 1i32 {
+                    for c in c1..c2 + 1i32 {
+                        out.push(cell_text_for_find(h.cell_value(sheet_idx, r, c)))
+                    }
+                }
+            } else if a is .Array(items) | .Array1D { items, .. } | .Array2D { items, .. } {
+                for it in items {
+                    out.push(cell_text_for_find(it))
+                }
+            } else {
+                out.push(cell_text_for_find(a))
+            }
+        }
+        return .Ok(.Str(move out))
+    }
+    if ascii_eq_ci(member, "XLookup") {
+        if args.len < 3 || args.len > 6 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the XLookup property of the WorksheetFunction class"))
+        }
+        let lookup = h.unwrap_scalar_arg(args[0])
+        let keys_v: Vec<engine.HostValue> = []
+        if args[1] is .Obj(kh) {
+            let kidx = h.slot_index(kh)?
+            let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[kidx].kind else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the XLookup property of the WorksheetFunction class"))
+            }
+            let _ = check_dense_range(r1, c1, r2, c2)?
+            for r in r1..r2 + 1i32 {
+                for c in c1..c2 + 1i32 {
+                    keys_v.push(h.cell_value(sheet_idx, r, c))
+                }
+            }
+        } else if args[1] is .Array(items) | .Array1D { items, .. } {
+            for it in items { keys_v.push(it.clone()) }
+        } else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the XLookup property of the WorksheetFunction class"))
+        }
+        let rets_v: Vec<engine.HostValue> = []
+        if args[2] is .Obj(rh) {
+            let ridx = h.slot_index(rh)?
+            let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[ridx].kind else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the XLookup property of the WorksheetFunction class"))
+            }
+            let _ = check_dense_range(r1, c1, r2, c2)?
+            for r in r1..r2 + 1i32 {
+                for c in c1..c2 + 1i32 {
+                    rets_v.push(h.cell_value(sheet_idx, r, c))
+                }
+            }
+        } else if args[2] is .Array(items) | .Array1D { items, .. } {
+            for it in items { rets_v.push(it.clone()) }
+        } else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the XLookup property of the WorksheetFunction class"))
+        }
+        if keys_v.len() != rets_v.len() || keys_v.is_empty() {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the XLookup property of the WorksheetFunction class"))
+        }
+        let has_nf = args.len >= 4 && !(args[3] is .Missing)
+        let match_mode = if args.len >= 5 && !(args[4] is .Missing) { arg_i32(h.unwrap_scalar_arg(args[4]))? } else { 0i32 }
+        let search_mode = if args.len >= 6 && !(args[5] is .Missing) { arg_i32(h.unwrap_scalar_arg(args[5]))? } else { 1i32 }
+        let n = keys_v.len()
+        let found: Option<u64> = .None
+        if match_mode == 0i32 || match_mode == 2i32 {
+            let rev = search_mode == -1i32
+            for step in 0..n {
+                let i = if rev { n - 1 - step } else { step }
+                let ok = if match_mode == 2i32 {
+                    wsf_values_equal_wildcard(keys_v[i], lookup)
+                } else {
+                    wsf_values_equal(keys_v[i], lookup)
+                }
+                if ok {
+                    found = .Some(i)
+                    break
+                }
+            }
+        } else if wsf_try_number(lookup) is .Some(target) {
+            let best_val = 0.0
+            for i in 0..n {
+                if wsf_try_number(keys_v[i]) is .Some(x) {
+                    if x == target {
+                        found = .Some(i)
+                        break
+                    }
+                    if match_mode == -1i32 && x < target {
+                        if found.is_none() || x > best_val {
+                            found = .Some(i)
+                            best_val = x
+                        }
+                    } else if match_mode == 1i32 && x > target {
+                        if found.is_none() || x < best_val {
+                            found = .Some(i)
+                            best_val = x
+                        }
+                    }
+                }
+            }
+        }
+        if found is .Some(fi) {
+            return .Ok(rets_v[fi].clone())
+        }
+        if has_nf {
+            return .Ok(h.unwrap_scalar_arg(args[3]))
+        }
+        return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the XLookup property of the WorksheetFunction class"))
+    }
+    if ascii_eq_ci(member, "MaxIfs") || ascii_eq_ci(member, "MinIfs") {
+        let is_min = ascii_eq_ci(member, "MinIfs")
+        if args.len < 3 || args.len % 2 != 1 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MaxIfs/MinIfs property of the WorksheetFunction class"))
+        }
+        let .Obj(sh0) = args[0] else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MaxIfs/MinIfs property of the WorksheetFunction class"))
+        }
+        let sidx0 = h.slot_index(sh0)?
+        let .Range { sheet_idx: val_sh, r1: sr1, c1: sc1, r2: sr2, c2: sc2 } = h.slots[sidx0].kind else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MaxIfs/MinIfs property of the WorksheetFunction class"))
+        }
+        let rows0 = sr2 - sr1 + 1i32
+        let cols0 = sc2 - sc1 + 1i32
+        let _ = check_dense_range(sr1, sc1, sr2, sc2)?
+        let ranges: Vec<(u64, i32, i32, i32, i32)> = []
+        let pair_i: u64 = 1
+        while pair_i < args.len {
+            let .Obj(handle) = args[pair_i] else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MaxIfs/MinIfs property of the WorksheetFunction class"))
+            }
+            let idx = h.slot_index(handle)?
+            let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[idx].kind else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MaxIfs/MinIfs property of the WorksheetFunction class"))
+            }
+            if r2 - r1 + 1i32 != rows0 || c2 - c1 + 1i32 != cols0 {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MaxIfs/MinIfs property of the WorksheetFunction class"))
+            }
+            ranges.push((sheet_idx, r1, c1, r2, c2))
+            pair_i = pair_i + 2
+        }
+        let crits: Vec<engine.HostValue> = []
+        for p in 0..ranges.len() {
+            let raw_c = h.unwrap_scalar_arg(args[p * 2 + 2])
+            let cval: engine.HostValue = if args[p * 2 + 2] is .Obj(_) && raw_c is .Empty { .Double(0.0) } else { move raw_c }
+            crits.push(move cval)
+        }
+        let best: Option<f64> = .None
+        for dr in 0i32..rows0 {
+            for dc in 0i32..cols0 {
+                let ok = for p in 0..ranges.len() {
+                    let rg = ranges[p]
+                    if !wsf_matches_criteria(h.cell_value(rg.0, rg.1 + dr, rg.2 + dc), crits[p]) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok {
+                    let cv = h.cell_value(val_sh, sr1 + dr, sc1 + dc)
+                    if !(cv is .Str(_)) && !(cv is .Bool(_)) {
+                        if wsf_try_number(cv) is .Some(x) {
+                            match best {
+                                .None => best = .Some(x),
+                                .Some(cur) => {
+                                    if (is_min && x < cur) || (!is_min && x > cur) {
+                                        best = .Some(x)
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return .Ok(.Double(best ?? 0.0))
+    }
     if ascii_eq_ci(member, "HLookup") {
         if args.len < 3 || args.len > 4 {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the HLookup property of the WorksheetFunction class"))
@@ -4646,11 +5275,13 @@ priv fn MockExcelHost.invoke_range(
                 cell.font_color = 0i32
                 cell.font_name = "Calibri"
                 cell.font_underline = -4142i32
+                cell.font_strikethrough = false
                 cell.interior_color = 16_777_215i32
                 cell.number_format = "General"
                 cell.wrap_text = false
                 cell.horiz_align = 1i32
                 cell.vert_align = -4107i32
+                cell.indent_level = 0i32
                 cell.border_line_style = -4142i32
                 cell.border_weight = 2i32
                 cell.border_color = 0i32
@@ -4741,6 +5372,19 @@ priv fn MockExcelHost.invoke_range(
     if ascii_eq_ci(member, "FillRight") {
         return h.fill_axis(sheet_idx, r1, c1, r2, c2, false)
     }
+    if ascii_eq_ci(member, "AutoFill") && args.len >= 1 {
+        return h.auto_fill_range(sheet_idx, r1, c1, r2, c2, args[0])
+    }
+    if ascii_eq_ci(member, "TextToColumns") {
+        let dest_opt: Option<engine.HostValue> = if args.len >= 1 { .Some(args[0].clone()) } else { .None }
+        let tab = if args.len >= 5 && !(args[4] is .Missing) { arg_bool(args[4])? } else { false }
+        let semi = if args.len >= 6 && !(args[5] is .Missing) { arg_bool(args[5])? } else { false }
+        let comma = if args.len >= 7 && !(args[6] is .Missing) { arg_bool(args[6])? } else { false }
+        let space = if args.len >= 8 && !(args[7] is .Missing) { arg_bool(args[7])? } else { false }
+        let other = if args.len >= 9 && !(args[8] is .Missing) { arg_bool(args[8])? } else { false }
+        let other_char = if args.len >= 10 && !(args[9] is .Missing) { cell_text_for_find(args[9]) } else { "" }
+        return h.text_to_columns(sheet_idx, r1, c1, r2, c2, dest_opt, tab, semi, comma, space, other, other_char)
+    }
     if ascii_eq_ci(member, "Sort") {
         let k1: Option<engine.HostValue> = if args.len >= 1 { .Some(args[0].clone()) } else { .None }
         let o1 = if args.len >= 2 && !(args[1] is .Missing) { arg_i32(args[1])? } else { 1i32 }
@@ -4824,6 +5468,41 @@ priv fn MockExcelHost.invoke_range(
     }
     if ascii_eq_ci(member, "Borders") {
         return .Ok(.Obj(h.alloc(.Borders { sheet_idx, r1, c1, r2, c2 })))
+    }
+    if ascii_eq_ci(member, "Validation") {
+        return .Ok(.Obj(h.alloc(.Validation { sheet_idx, r1, c1, r2, c2 })))
+    }
+    if ascii_eq_ci(member, "Areas") {
+        if args.len == 1 {
+            let i = arg_i32(args[0])?
+            if i != 1i32 { return .Err(xl_vba_err(XL_ERR_SUBSCRIPT, "Subscript out of range")) }
+            return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1, c1, r2, c2 })))
+        }
+        return .Ok(.Obj(h.alloc(.RangeAreas { sheet_idx, r1, c1, r2, c2, area_id: 0u32 })))
+    }
+    if ascii_eq_ci(member, "Characters") {
+        let st = if args.len >= 1 && !(args[0] is .Missing) { arg_i32(args[0])? } else { 1i32 }
+        let ln = if args.len >= 2 && !(args[1] is .Missing) { arg_i32(args[1])? } else { -1i32 }
+        return .Ok(.Obj(h.alloc(.Characters { sheet_idx, r: r1, c: c1, start: st, length: ln })))
+    }
+    if ascii_eq_ci(member, "IndentLevel") {
+        if call_kind == .PropertyLet && args.len == 1 {
+            let lvl = arg_i32(args[0])?
+            if lvl < 0i32 || lvl > 15i32 {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to set the IndentLevel property of the Range class"))
+            }
+            let _ = check_dense_range(r1, c1, r2, c2)?
+            for r in r1..r2 + 1i32 {
+                for c in c1..c2 + 1i32 {
+                    let cell = h.get_cell_or_default(sheet_idx, r, c)
+                    cell.indent_level = lvl
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                }
+            }
+            return .Ok(.Empty)
+        }
+        let cell = h.get_cell_or_default(sheet_idx, r1, c1)
+        return .Ok(.Long(cell.indent_level))
     }
     if ascii_eq_ci(member, "HasFormula") {
         let total: u64 = rows.to_u64() * cols.to_u64()
@@ -5348,6 +6027,9 @@ impl engine.Host for MockExcelHost {
                     || ascii_eq_ci(member, "Rank_Eq") || ascii_eq_ci(member, "Rank_Avg")
                     || ascii_eq_ci(member, "Correl") || ascii_eq_ci(member, "Slope")
                     || ascii_eq_ci(member, "Intercept") || ascii_eq_ci(member, "RSq")
+                    || ascii_eq_ci(member, "TextJoin") || ascii_eq_ci(member, "Concat")
+                    || ascii_eq_ci(member, "Concatenate") || ascii_eq_ci(member, "XLookup")
+                    || ascii_eq_ci(member, "MaxIfs") || ascii_eq_ci(member, "MinIfs")
                 {
                     let res = h.invoke_worksheet_function(member, args)
                     if res is .Err(.VbaError { number, .. }) && number == XL_ERR_APP {
@@ -5389,6 +6071,49 @@ impl engine.Host for MockExcelHost {
                         return .Ok(.Nothing)
                     }
                     return .Ok(.Obj(h.alloc(.Range { sheet_idx: sh, r1: ir1, c1: ic1, r2: ir2, c2: ic2 })))
+                }
+                if ascii_eq_ci(member, "Union") && args.len >= 2 {
+                    let areas: Vec<(u64, i32, i32, i32, i32)> = []
+                    let sh: Option<u64> = .None
+                    for a in args {
+                        if a is .Missing { continue }
+                        let .Obj(handle) = a else { return .Err(xl_vba_err(13i32, "Type mismatch")) }
+                        let sidx = h.slot_index(handle)?
+                        match h.slots[sidx].kind {
+                            .Range { sheet_idx, r1, c1, r2, c2 } => {
+                                if sh is .Some(prev) {
+                                    if prev != sheet_idx {
+                                        return .Err(xl_vba_err(XL_ERR_APP, "Method 'Union' of object '_Application' failed"))
+                                    }
+                                }
+                                sh = .Some(sheet_idx)
+                                areas.push((sheet_idx, r1, c1, r2, c2))
+                            },
+                            .MultiRange { area_id } => {
+                                let list = h.multi_areas[(area_id - 1u32).to_u64()]
+                                for item in list {
+                                    if sh is .Some(prev) {
+                                        if prev != item.0 {
+                                            return .Err(xl_vba_err(XL_ERR_APP, "Method 'Union' of object '_Application' failed"))
+                                        }
+                                    }
+                                    sh = .Some(item.0)
+                                    areas.push(item)
+                                }
+                            },
+                            _ => return .Err(xl_vba_err(13i32, "Type mismatch")),
+                        }
+                    }
+                    if areas.is_empty() {
+                        return .Err(xl_vba_err(XL_ERR_APP, "Method 'Union' of object '_Application' failed"))
+                    }
+                    if areas.len() == 1 {
+                        let a0 = areas[0]
+                        return .Ok(.Obj(h.alloc(.Range { sheet_idx: a0.0, r1: a0.1, c1: a0.2, r2: a0.3, c2: a0.4 })))
+                    }
+                    h.multi_areas.push(move areas)
+                    let aid = h.multi_areas.len().to_u32()
+                    return .Ok(.Obj(h.alloc(.MultiRange { area_id: aid })))
                 }
                 .Err(.UnknownMember { name: member.clone() })
             },
@@ -5581,6 +6306,22 @@ impl engine.Host for MockExcelHost {
                     let cell = h.get_cell_or_default(sheet_idx, r1, c1)
                     return .Ok(.Long(cell.font_underline))
                 }
+                if ascii_eq_ci(member, "Strikethrough") {
+                    if call_kind == .PropertyLet && args.len == 1 {
+                        let st = arg_bool(args[0])?
+                        let _ = check_dense_range(r1, c1, r2, c2)?
+                        for r in r1..r2 + 1i32 {
+                            for c in c1..c2 + 1i32 {
+                                let cell = h.get_cell_or_default(sheet_idx, r, c)
+                                cell.font_strikethrough = st
+                                h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                            }
+                        }
+                        return .Ok(.Empty)
+                    }
+                    let cell = h.get_cell_or_default(sheet_idx, r1, c1)
+                    return .Ok(.Bool(cell.font_strikethrough))
+                }
                 .Err(.UnknownMember { name: member.clone() })
             },
             .Interior { sheet_idx, r1, c1, r2, c2 } => {
@@ -5675,6 +6416,191 @@ impl engine.Host for MockExcelHost {
             },
             .Hyperlinks { sheet_idx } => h.invoke_hyperlinks(sheet_idx, member, call_kind, args),
             .Hyperlink { sheet_idx, link_id } => h.invoke_hyperlink(sheet_idx, link_id, member, call_kind, args),
+            .ListObjects { sheet_idx } => h.invoke_list_objects(sheet_idx, member, call_kind, args),
+            .ListObject { sheet_idx, lo_id } => h.invoke_list_object(sheet_idx, lo_id, member, call_kind, args),
+            .ListRows { sheet_idx, lo_id } => h.invoke_list_rows(sheet_idx, lo_id, member, call_kind, args),
+            .ListColumns { sheet_idx, lo_id } => h.invoke_list_columns(sheet_idx, lo_id, member, call_kind, args),
+            .ListColumn { sheet_idx, lo_id, col_idx } => h.invoke_list_column(sheet_idx, lo_id, col_idx, member, call_kind, args),
+            .MultiRange { area_id } => {
+                let list = h.multi_areas[(area_id - 1u32).to_u64()].clone()
+                if ascii_eq_ci(member, "Areas") {
+                    if args.len == 1 {
+                        let i = arg_i32(args[0])?
+                        if i < 1i32 || i.to_u64() > list.len() { return .Err(xl_vba_err(XL_ERR_SUBSCRIPT, "Subscript out of range")) }
+                        let a = list[(i - 1i32).to_u64()]
+                        return .Ok(.Obj(h.alloc(.Range { sheet_idx: a.0, r1: a.1, c1: a.2, r2: a.3, c2: a.4 })))
+                    }
+                    let a0 = list[0]
+                    return .Ok(.Obj(h.alloc(.RangeAreas { sheet_idx: a0.0, r1: a0.1, c1: a0.2, r2: a0.3, c2: a0.4, area_id })))
+                }
+                if ascii_eq_ci(member, "Address") {
+                    let row_abs = if args.len >= 1 && !(args[0] is .Missing) { arg_bool(args[0])? } else { true }
+                    let col_abs = if args.len >= 2 && !(args[1] is .Missing) { arg_bool(args[1])? } else { true }
+                    let out = ""
+                    for i in 0..list.len() {
+                        if i > 0 { out.push(",") }
+                        let a = list[i]
+                        out.push(format_excel_address(a.1, a.2, a.3, a.4, row_abs, col_abs))
+                    }
+                    return .Ok(.Str(move out))
+                }
+                if ascii_eq_ci(member, "Count") || ascii_eq_ci(member, "CountLarge") {
+                    let total: u64 = 0
+                    for a in list {
+                        total = total + (a.3 - a.1 + 1i32).to_u64() * (a.4 - a.2 + 1i32).to_u64()
+                    }
+                    if ascii_eq_ci(member, "CountLarge") { return .Ok(.Double(total.to_f64())) }
+                    return .Ok(.Long(total.to_i32()))
+                }
+                if (member.is_empty() || ascii_eq_ci(member, "Value") || ascii_eq_ci(member, "Value2")) && call_kind == .PropertyLet && args.len == 1 {
+                    for a in list {
+                        let _ = h.invoke_range(a.0, a.1, a.2, a.3, a.4, member, call_kind, args)?
+                    }
+                    return .Ok(.Empty)
+                }
+                if ascii_eq_ci(member, "ClearContents") || ascii_eq_ci(member, "Clear") || ascii_eq_ci(member, "ClearFormats") {
+                    for a in list {
+                        let _ = h.invoke_range(a.0, a.1, a.2, a.3, a.4, member, call_kind, args)?
+                    }
+                    return .Ok(.Empty)
+                }
+                if ascii_eq_ci(member, "_NewEnum") {
+                    let items: Vec<engine.HostValue> = []
+                    for a in list {
+                        let _ = check_dense_range(a.1, a.2, a.3, a.4)?
+                        for r in a.1..a.3 + 1i32 {
+                            for c in a.2..a.4 + 1i32 {
+                                items.push(.Obj(h.alloc(.Range { sheet_idx: a.0, r1: r, c1: c, r2: r, c2: c })))
+                            }
+                        }
+                    }
+                    return .Ok(.Array(move items))
+                }
+                if ascii_eq_ci(member, "Worksheet") || ascii_eq_ci(member, "Parent") {
+                    return .Ok(.Obj(h.alloc(.Worksheet { sheet_idx: list[0].0 })))
+                }
+                let a0 = list[0]
+                h.invoke_range(a0.0, a0.1, a0.2, a0.3, a0.4, member, call_kind, args)
+            },
+            .RangeAreas { sheet_idx, r1, c1, r2, c2, area_id } => {
+                if area_id == 0u32 {
+                    if ascii_eq_ci(member, "Count") { return .Ok(.Long(1i32)) }
+                    if ascii_eq_ci(member, "_NewEnum") {
+                        return .Ok(.Array([.Obj(h.alloc(.Range { sheet_idx, r1, c1, r2, c2 }))]))
+                    }
+                    if (member.is_empty() || ascii_eq_ci(member, "Item")) && args.len == 1 {
+                        let i = arg_i32(args[0])?
+                        if i != 1i32 { return .Err(xl_vba_err(XL_ERR_SUBSCRIPT, "Subscript out of range")) }
+                        return .Ok(.Obj(h.alloc(.Range { sheet_idx, r1, c1, r2, c2 })))
+                    }
+                    return .Err(.UnknownMember { name: member.clone() })
+                }
+                let list = h.multi_areas[(area_id - 1u32).to_u64()].clone()
+                if ascii_eq_ci(member, "Count") { return .Ok(.Long(list.len().to_i32())) }
+                if ascii_eq_ci(member, "_NewEnum") {
+                    let items: Vec<engine.HostValue> = Vec.with_capacity(list.len())
+                    for a in list {
+                        items.push(.Obj(h.alloc(.Range { sheet_idx: a.0, r1: a.1, c1: a.2, r2: a.3, c2: a.4 })))
+                    }
+                    return .Ok(.Array(move items))
+                }
+                if (member.is_empty() || ascii_eq_ci(member, "Item")) && args.len == 1 {
+                    let i = arg_i32(args[0])?
+                    if i < 1i32 || i.to_u64() > list.len() { return .Err(xl_vba_err(XL_ERR_SUBSCRIPT, "Subscript out of range")) }
+                    let a = list[(i - 1i32).to_u64()]
+                    return .Ok(.Obj(h.alloc(.Range { sheet_idx: a.0, r1: a.1, c1: a.2, r2: a.3, c2: a.4 })))
+                }
+                .Err(.UnknownMember { name: member.clone() })
+            },
+            .Validation { sheet_idx, r1, c1, r2, c2 } => {
+                if ascii_eq_ci(member, "Add") {
+                    if args.len < 1 { return .Err(xl_vba_err(XL_ERR_APP, "Add method of Validation class failed")) }
+                    let vty = arg_i32(args[0])?
+                    let f1 = if args.len >= 4 && !(args[3] is .Missing) { cell_text_for_find(args[3]) } else { "" }
+                    let _ = check_dense_range(r1, c1, r2, c2)?
+                    for r in r1..r2 + 1i32 {
+                        for c in c1..c2 + 1i32 {
+                            let cell = h.get_cell_or_default(sheet_idx, r, c)
+                            cell.validation_type = vty
+                            cell.validation_formula1 = f1.clone()
+                            h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                        }
+                    }
+                    return .Ok(.Empty)
+                }
+                if ascii_eq_ci(member, "Delete") {
+                    let _ = check_dense_range(r1, c1, r2, c2)?
+                    for r in r1..r2 + 1i32 {
+                        for c in c1..c2 + 1i32 {
+                            let cell = h.get_cell_or_default(sheet_idx, r, c)
+                            cell.validation_type = 0i32
+                            cell.validation_formula1 = ""
+                            h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                        }
+                    }
+                    return .Ok(.Empty)
+                }
+                let cell = h.get_cell_or_default(sheet_idx, r1, c1)
+                if cell.validation_type == 0i32 {
+                    return .Err(xl_vba_err(XL_ERR_APP, "Application-defined or object-defined error"))
+                }
+                if ascii_eq_ci(member, "Type") { return .Ok(.Long(cell.validation_type)) }
+                if ascii_eq_ci(member, "Formula1") { return .Ok(.Str(cell.validation_formula1.clone())) }
+                .Err(.UnknownMember { name: member.clone() })
+            },
+            .Characters { sheet_idx, r, c, start, length } => {
+                let raw = cell_text_for_find(h.cell_value(sheet_idx, r, c))
+                let cps = utf8_codepoints(raw)
+                let n = cps.len().to_i32()
+                let s0 = if start < 1i32 { 0i32 } else if start - 1i32 > n { n } else { start - 1i32 }
+                let e0 = if length < 0i32 || s0 + length > n { n } else { s0 + length }
+                if ascii_eq_ci(member, "Count") {
+                    return .Ok(.Long(e0 - s0))
+                }
+                if ascii_eq_ci(member, "Text") {
+                    if call_kind == .PropertyLet && args.len == 1 {
+                        let repl = cell_text_for_find(args[0])
+                        let prefix = ""
+                        let suffix = ""
+                        let idx: i32 = 0i32
+                        let byte_i: u64 = 0
+                        let b_start: u64 = raw.len()
+                        let b_end: u64 = raw.len()
+                        while byte_i < raw.len() {
+                            if idx == s0 { b_start = byte_i }
+                            if idx == e0 { b_end = byte_i }
+                            let b0 = raw.byte(byte_i)
+                            let step: u64 = if b0 < 0x80u8 { 1 } else if (b0 & 0xE0u8) == 0xC0u8 { 2 } else if (b0 & 0xF0u8) == 0xE0u8 { 3 } else { 4 }
+                            byte_i = byte_i + step
+                            idx = idx + 1i32
+                        }
+                        if idx == s0 { b_start = raw.len() }
+                        if idx == e0 { b_end = raw.len() }
+                        prefix.push(raw[0..b_start])
+                        prefix.push(repl)
+                        suffix.push(raw[b_end..raw.len()])
+                        prefix.push(suffix)
+                        h.set_cell_value(sheet_idx, r, c, .Str(move prefix))
+                        return .Ok(.Empty)
+                    }
+                    let idx: i32 = 0i32
+                    let byte_i: u64 = 0
+                    let b_start: u64 = raw.len()
+                    let b_end: u64 = raw.len()
+                    while byte_i < raw.len() {
+                        if idx == s0 { b_start = byte_i }
+                        if idx == e0 { b_end = byte_i }
+                        let b0 = raw.byte(byte_i)
+                        let step: u64 = if b0 < 0x80u8 { 1 } else if (b0 & 0xE0u8) == 0xC0u8 { 2 } else if (b0 & 0xF0u8) == 0xE0u8 { 3 } else { 4 }
+                        byte_i = byte_i + step
+                        idx = idx + 1i32
+                    }
+                    if idx == s0 { b_start = raw.len() }
+                    if idx == e0 { b_end = raw.len() }
+                    return .Ok(.Str(raw[b_start..b_end].clone()))
+                }
+                .Err(.UnknownMember { name: member.clone() })
+            },
             .WorksheetFunction => h.invoke_worksheet_function(member, args),
         }
     }
@@ -5717,6 +6643,52 @@ impl engine.Host for MockExcelHost {
                 return .Err(xl_vba_err(XL_ERR_APP, "Add method of Hyperlinks class failed"))
             }
             return h.add_hyperlink(sheet_idx, anchor, addr, sub, disp)
+        }
+        if h.slots[idx].kind is .Range { sheet_idx, r1, c1, r2, c2 } && ascii_eq_ci(member, "AutoFill") {
+            let dest_opt: Option<engine.HostValue> = if positional.len >= 1 { .Some(positional[0].clone()) } else { .None }
+            for na in named {
+                if ascii_eq_ci(na.name, "Destination") { dest_opt = .Some(na.value.clone()) }
+            }
+            let .Some(dest) = dest_opt else { return .Err(xl_vba_err(XL_ERR_APP, "AutoFill method of Range class failed")) }
+            return h.auto_fill_range(sheet_idx, r1, c1, r2, c2, dest)
+        }
+        if h.slots[idx].kind is .Range { sheet_idx, r1, c1, r2, c2 } && ascii_eq_ci(member, "TextToColumns") {
+            let dest_opt: Option<engine.HostValue> = if positional.len >= 1 { .Some(positional[0].clone()) } else { .None }
+            let tab = if positional.len >= 5 && !(positional[4] is .Missing) { arg_bool(positional[4])? } else { false }
+            let semi = if positional.len >= 6 && !(positional[5] is .Missing) { arg_bool(positional[5])? } else { false }
+            let comma = if positional.len >= 7 && !(positional[6] is .Missing) { arg_bool(positional[6])? } else { false }
+            let space = if positional.len >= 8 && !(positional[7] is .Missing) { arg_bool(positional[7])? } else { false }
+            let other = if positional.len >= 9 && !(positional[8] is .Missing) { arg_bool(positional[8])? } else { false }
+            let other_char = if positional.len >= 10 && !(positional[9] is .Missing) { cell_text_for_find(positional[9]) } else { "" }
+            for na in named {
+                if ascii_eq_ci(na.name, "Destination") { dest_opt = .Some(na.value.clone()) }
+                else if ascii_eq_ci(na.name, "Tab") && !(na.value is .Missing) { tab = arg_bool(na.value)? }
+                else if ascii_eq_ci(na.name, "Semicolon") && !(na.value is .Missing) { semi = arg_bool(na.value)? }
+                else if ascii_eq_ci(na.name, "Comma") && !(na.value is .Missing) { comma = arg_bool(na.value)? }
+                else if ascii_eq_ci(na.name, "Space") && !(na.value is .Missing) { space = arg_bool(na.value)? }
+                else if ascii_eq_ci(na.name, "Other") && !(na.value is .Missing) { other = arg_bool(na.value)? }
+                else if ascii_eq_ci(na.name, "OtherChar") && !(na.value is .Missing) { other_char = cell_text_for_find(na.value) }
+            }
+            return h.text_to_columns(sheet_idx, r1, c1, r2, c2, dest_opt, tab, semi, comma, space, other, other_char)
+        }
+        if h.slots[idx].kind is .Validation { sheet_idx, r1, c1, r2, c2 } && ascii_eq_ci(member, "Add") {
+            let vty_opt: Option<i32> = if positional.len >= 1 && !(positional[0] is .Missing) { .Some(arg_i32(positional[0])?) } else { .None }
+            let f1 = if positional.len >= 4 && !(positional[3] is .Missing) { cell_text_for_find(positional[3]) } else { "" }
+            for na in named {
+                if ascii_eq_ci(na.name, "Type") && !(na.value is .Missing) { vty_opt = .Some(arg_i32(na.value)?) }
+                else if ascii_eq_ci(na.name, "Formula1") && !(na.value is .Missing) { f1 = cell_text_for_find(na.value) }
+            }
+            let .Some(vty) = vty_opt else { return .Err(xl_vba_err(XL_ERR_APP, "Add method of Validation class failed")) }
+            let _ = check_dense_range(r1, c1, r2, c2)?
+            for r in r1..r2 + 1i32 {
+                for c in c1..c2 + 1i32 {
+                    let cell = h.get_cell_or_default(sheet_idx, r, c)
+                    cell.validation_type = vty
+                    cell.validation_formula1 = f1.clone()
+                    h.sheets[sheet_idx].cells.insert(cell_key(r, c), move cell)
+                }
+            }
+            return .Ok(.Empty)
         }
         if h.slots[idx].kind is .Range { sheet_idx, r1, c1, r2, c2 } && ascii_eq_ci(member, "Cut") {
             for na in named {

@@ -13,7 +13,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXCEL_HOST_DIR = REPO_ROOT / "tests" / "host" / "excel"
 OBS_DIR = REPO_ROOT / "tests" / "host" / "observations"
-SOURCES = ("ExcelScenarios.bas", "ExcelHarness.bas", "scenarios.json")
+SOURCES = ("ExcelScenarios.bas", "ExcelScenarios2.bas", "ExcelHarness.bas", "scenarios.json")
 
 
 def load_scenarios() -> list[dict[str, Any]]:
