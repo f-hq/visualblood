@@ -201,6 +201,21 @@ pub enum HostValue {
     Nothing,
     /// Omitted optional `Variant` argument (`IsMissing`).
     Missing,
+    /// VBA `CVErr(code)` error value (for example `2042` for Excel `#N/A`).
+    Error(i32),
+    /// A row-major two-dimensional array of host values (for example an Excel `Range.Value` matrix).
+    Array2D {
+        /// Number of rows.
+        rows: u32,
+        /// Number of columns.
+        cols: u32,
+        /// Lower bound of dimension 1 (`LBound(v, 1)`).
+        lower_row: i32,
+        /// Lower bound of dimension 2 (`LBound(v, 2)`).
+        lower_col: i32,
+        /// Row-major elements (`items.len() == rows * cols`).
+        items: Vec<HostValue>,
+    },
 }
 
 /// Type libraries that can be attached to an [`Engine`] for host object models.

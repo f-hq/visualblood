@@ -84,6 +84,8 @@ typedef struct vb_session vb_session;
 #define VB_HOST_VAL_NOTHING 11u
 #define VB_HOST_VAL_ARRAY 12u   /* Element slice in `arr_data`/`arr_len`. */
 #define VB_HOST_VAL_MISSING 13u /* Omitted optional Variant argument (`IsMissing`). */
+#define VB_HOST_VAL_ERROR 14u   /* VBA `CVErr(code)` in `int_val` (i32, != -2147352572). */
+#define VB_HOST_VAL_ARRAY2D 15u /* Row-major 2D matrix in `arr_data`/`arr_len` (`arr_rows * arr_cols`). */
 
 /* Error codes returned by host callbacks. Only VB_HOST_ERR_VBA reaches `On Error`. */
 #define VB_HOST_ERR_OK 0u
@@ -153,8 +155,12 @@ typedef struct vb_host_value {
     const uint8_t *str_data; /* UTF-8 bytes when kind == VB_HOST_VAL_STRING. */
     uint64_t str_len;
     vb_host_handle obj;      /* Object handle when kind == VB_HOST_VAL_OBJECT. */
-    const struct vb_host_value *arr_data; /* Elements when kind == VB_HOST_VAL_ARRAY. */
+    const struct vb_host_value *arr_data; /* Elements when kind == VB_HOST_VAL_ARRAY or ARRAY2D. */
     uint64_t arr_len;
+    uint32_t arr_rows;      /* Row count when kind == VB_HOST_VAL_ARRAY2D. */
+    uint32_t arr_cols;      /* Column count when kind == VB_HOST_VAL_ARRAY2D. */
+    int32_t arr_lower_row;  /* First row index (LBound 1) when kind == VB_HOST_VAL_ARRAY2D. */
+    int32_t arr_lower_col;  /* First column index (LBound 2) when kind == VB_HOST_VAL_ARRAY2D. */
 } vb_host_value;
 
 /*

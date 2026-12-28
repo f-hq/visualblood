@@ -99,6 +99,10 @@ struct RawHostValue {
     obj: RawHostHandle,
     arr_data: *const RawHostValue,
     arr_len: u64,
+    arr_rows: u32,
+    arr_cols: u32,
+    arr_lower_row: i32,
+    arr_lower_col: i32,
 }
 
 /// `vb_host_error`.
@@ -190,6 +194,8 @@ const HOST_VAL_OBJECT: u32 = 10;
 const HOST_VAL_NOTHING: u32 = 11;
 const HOST_VAL_ARRAY: u32 = 12;
 const HOST_VAL_MISSING: u32 = 13;
+const HOST_VAL_ERROR: u32 = 14;
+const HOST_VAL_ARRAY2D: u32 = 15;
 
 const MAX_HOST_ARRAY_DEPTH: usize = 16;
 const MAX_HOST_ARRAY_ELEMS: usize = 65_536;
@@ -232,6 +238,41 @@ fn invoke_kind_from_raw(raw: u32) -> Option<InvokeKind> {
     }
 }
 
+fn decode_host_array_items(
+    arr_data: *const RawHostValue,
+    arr_len: u64,
+    depth: usize,
+) -> Result<Vec<HostValue>, HostError> {
+    if depth >= MAX_HOST_ARRAY_DEPTH {
+        return Err(HostError::InvalidArgs(
+            "host array nesting exceeds limit".to_owned(),
+        ));
+    }
+    if arr_len == 0 {
+        return Ok(Vec::new());
+    }
+    if arr_data.is_null() {
+        return Err(HostError::InvalidArgs(
+            "host array pointer is NULL".to_owned(),
+        ));
+    }
+    let len = usize::try_from(arr_len)
+        .map_err(|_| HostError::InvalidArgs("host array length overflow".to_owned()))?;
+    if len > MAX_HOST_ARRAY_ELEMS {
+        return Err(HostError::InvalidArgs(
+            "host array length exceeds limit".to_owned(),
+        ));
+    }
+    // SAFETY: the C engine guarantees `arr_data` points to `len` readable `RawHostValue`
+    // entries for the duration of the callback.
+    let elems = unsafe { slice::from_raw_parts(arr_data, len) };
+    let mut out = Vec::with_capacity(len);
+    for elem in elems {
+        out.push(decode_host_value(elem, depth + 1)?);
+    }
+    Ok(out)
+}
+
 fn decode_host_value(raw: &RawHostValue, depth: usize) -> Result<HostValue, HostError> {
     match raw.kind {
         HOST_VAL_EMPTY => Ok(HostValue::Empty),
@@ -270,35 +311,36 @@ fn decode_host_value(raw: &RawHostValue, depth: usize) -> Result<HostValue, Host
         HOST_VAL_OBJECT => Ok(HostValue::Object(HostHandle::from(raw.obj))),
         HOST_VAL_NOTHING => Ok(HostValue::Nothing),
         HOST_VAL_MISSING => Ok(HostValue::Missing),
-        HOST_VAL_ARRAY => {
-            if depth >= MAX_HOST_ARRAY_DEPTH {
+        HOST_VAL_ERROR => {
+            let code = i32::try_from(raw.int_val)
+                .map_err(|_| HostError::InvalidArgs("host Error code out of range".to_owned()))?;
+            if code == -2_147_352_572 {
                 return Err(HostError::InvalidArgs(
-                    "host array nesting exceeds limit".to_owned(),
+                    "reserved DISP_E_PARAMNOTFOUND error code".to_owned(),
                 ));
             }
-            if raw.arr_len == 0 {
-                return Ok(HostValue::Array(Vec::new()));
-            }
-            if raw.arr_data.is_null() {
+            Ok(HostValue::Error(code))
+        }
+        HOST_VAL_ARRAY => Ok(HostValue::Array(decode_host_array_items(
+            raw.arr_data,
+            raw.arr_len,
+            depth,
+        )?)),
+        HOST_VAL_ARRAY2D => {
+            let expected = u64::from(raw.arr_rows).saturating_mul(u64::from(raw.arr_cols));
+            if expected != raw.arr_len || raw.arr_len > MAX_HOST_ARRAY_ELEMS as u64 {
                 return Err(HostError::InvalidArgs(
-                    "host array pointer is NULL".to_owned(),
+                    "host 2D array dimensions do not match length or exceed limit".to_owned(),
                 ));
             }
-            let len = usize::try_from(raw.arr_len)
-                .map_err(|_| HostError::InvalidArgs("host array length overflow".to_owned()))?;
-            if len > MAX_HOST_ARRAY_ELEMS {
-                return Err(HostError::InvalidArgs(
-                    "host array length exceeds limit".to_owned(),
-                ));
-            }
-            // SAFETY: the C engine guarantees `arr_data` points to `len` readable `RawHostValue`
-            // entries for the duration of the callback.
-            let elems = unsafe { slice::from_raw_parts(raw.arr_data, len) };
-            let mut out = Vec::with_capacity(len);
-            for elem in elems {
-                out.push(decode_host_value(elem, depth + 1)?);
-            }
-            Ok(HostValue::Array(out))
+            let items = decode_host_array_items(raw.arr_data, raw.arr_len, depth)?;
+            Ok(HostValue::Array2D {
+                rows: raw.arr_rows,
+                cols: raw.arr_cols,
+                lower_row: raw.arr_lower_row,
+                lower_col: raw.arr_lower_col,
+                items,
+            })
         }
         other => Err(HostError::InvalidArgs(format!(
             "unknown host value kind {other}"
@@ -321,26 +363,65 @@ impl ValueScratch {
     }
 }
 
+fn encode_host_array_items(
+    items: Vec<HostValue>,
+    scratch: &mut ValueScratch,
+    depth: usize,
+) -> Result<(*const RawHostValue, u64), HostError> {
+    if depth >= MAX_HOST_ARRAY_DEPTH {
+        return Err(HostError::InvalidArgs(
+            "host array nesting exceeds limit".to_owned(),
+        ));
+    }
+    if items.len() > MAX_HOST_ARRAY_ELEMS {
+        return Err(HostError::InvalidArgs(
+            "host array length exceeds limit".to_owned(),
+        ));
+    }
+    if items.is_empty() {
+        return Ok((ptr::null(), 0));
+    }
+    let mut encoded = Vec::with_capacity(items.len());
+    for item in items {
+        encoded.push(encode_host_value(item, scratch, depth + 1)?);
+    }
+    let boxed = encoded.into_boxed_slice();
+    let ptr = boxed.as_ptr();
+    let len = boxed.len() as u64;
+    scratch.arrays.push(boxed);
+    Ok((ptr, len))
+}
+
+impl RawHostValue {
+    const fn zero() -> Self {
+        Self {
+            kind: HOST_VAL_EMPTY,
+            reserved: 0,
+            int_val: 0,
+            float_val: 0.0,
+            str_data: ptr::null(),
+            str_len: 0,
+            obj: RawHostHandle {
+                session_id: 0,
+                object_id: 0,
+                generation: 0,
+            },
+            arr_data: ptr::null(),
+            arr_len: 0,
+            arr_rows: 0,
+            arr_cols: 0,
+            arr_lower_row: 0,
+            arr_lower_col: 0,
+        }
+    }
+}
+
 fn encode_host_value(
     value: HostValue,
     scratch: &mut ValueScratch,
     depth: usize,
 ) -> Result<RawHostValue, HostError> {
-    let mut raw = RawHostValue {
-        kind: HOST_VAL_EMPTY,
-        reserved: 0,
-        int_val: 0,
-        float_val: 0.0,
-        str_data: ptr::null(),
-        str_len: 0,
-        obj: RawHostHandle {
-            session_id: 0,
-            object_id: 0,
-            generation: 0,
-        },
-        arr_data: ptr::null(),
-        arr_len: 0,
-    };
+    let mut raw = RawHostValue::zero();
     match value {
         HostValue::Empty => {}
         HostValue::Null => raw.kind = HOST_VAL_NULL,
@@ -387,28 +468,48 @@ fn encode_host_value(
         }
         HostValue::Nothing => raw.kind = HOST_VAL_NOTHING,
         HostValue::Missing => raw.kind = HOST_VAL_MISSING,
+        HostValue::Error(code) => {
+            if code == -2_147_352_572 {
+                return Err(HostError::InvalidArgs(
+                    "reserved DISP_E_PARAMNOTFOUND error code".to_owned(),
+                ));
+            }
+            raw.kind = HOST_VAL_ERROR;
+            raw.int_val = i64::from(code);
+        }
         HostValue::Array(items) => {
-            if depth >= MAX_HOST_ARRAY_DEPTH {
-                return Err(HostError::InvalidArgs(
-                    "host array nesting exceeds limit".to_owned(),
-                ));
-            }
-            if items.len() > MAX_HOST_ARRAY_ELEMS {
-                return Err(HostError::InvalidArgs(
-                    "host array length exceeds limit".to_owned(),
-                ));
-            }
             raw.kind = HOST_VAL_ARRAY;
-            if !items.is_empty() {
-                let mut encoded = Vec::with_capacity(items.len());
-                for item in items {
-                    encoded.push(encode_host_value(item, scratch, depth + 1)?);
-                }
-                let boxed = encoded.into_boxed_slice();
-                raw.arr_data = boxed.as_ptr();
-                raw.arr_len = boxed.len() as u64;
-                scratch.arrays.push(boxed);
+            (raw.arr_data, raw.arr_len) = encode_host_array_items(items, scratch, depth)?;
+        }
+        HostValue::Array2D {
+            rows,
+            cols,
+            lower_row,
+            lower_col,
+            items,
+        } => {
+            let expected = u64::from(rows).saturating_mul(u64::from(cols));
+            if expected != items.len() as u64 {
+                return Err(HostError::InvalidArgs(
+                    "host 2D array dimensions do not match length".to_owned(),
+                ));
             }
+            if rows > 0 && i64::from(lower_row) + i64::from(rows) - 1 > i64::from(i32::MAX) {
+                return Err(HostError::InvalidArgs(
+                    "host 2D array row bounds overflow".to_owned(),
+                ));
+            }
+            if cols > 0 && i64::from(lower_col) + i64::from(cols) - 1 > i64::from(i32::MAX) {
+                return Err(HostError::InvalidArgs(
+                    "host 2D array column bounds overflow".to_owned(),
+                ));
+            }
+            raw.kind = HOST_VAL_ARRAY2D;
+            raw.arr_rows = rows;
+            raw.arr_cols = cols;
+            raw.arr_lower_row = lower_row;
+            raw.arr_lower_col = lower_col;
+            (raw.arr_data, raw.arr_len) = encode_host_array_items(items, scratch, depth)?;
         }
     }
     Ok(raw)
@@ -958,21 +1059,7 @@ impl Handle {
         let count = unsafe { vb_result_arg_count(self.0) };
         let mut args = Vec::with_capacity(count);
         for i in 0..count {
-            let mut raw = RawHostValue {
-                kind: HOST_VAL_EMPTY,
-                reserved: 0,
-                int_val: 0,
-                float_val: 0.0,
-                str_data: ptr::null(),
-                str_len: 0,
-                obj: RawHostHandle {
-                    session_id: 0,
-                    object_id: 0,
-                    generation: 0,
-                },
-                arr_data: ptr::null(),
-                arr_len: 0,
-            };
+            let mut raw = RawHostValue::zero();
             // SAFETY: `self.0` is live and `raw` is writable for the duration of this call.
             let ok = unsafe { vb_result_arg(self.0, i, &raw mut raw) };
             if ok == 1
@@ -1755,9 +1842,9 @@ fn require_abi() -> Result<(), Failure> {
 
 const _: () = assert!(size_of::<RawLimits>() == 56 && size_of::<usize>() == 8);
 const _: () = assert!(size_of::<RawModule>() == 40 && size_of::<RawText>() == 16);
-const _: () = assert!(size_of::<RawHostHandle>() == 16 && size_of::<RawHostValue>() == 72);
+const _: () = assert!(size_of::<RawHostHandle>() == 16 && size_of::<RawHostValue>() == 88);
 const _: () = assert!(size_of::<RawHostError>() == 24 && size_of::<RawHost>() == 56);
-const _: () = assert!(size_of::<RawHostNamedArg>() == 88 && size_of::<RawHostOptions>() == 16);
+const _: () = assert!(size_of::<RawHostNamedArg>() == 104 && size_of::<RawHostOptions>() == 16);
 
 #[cfg(test)]
 mod tests {

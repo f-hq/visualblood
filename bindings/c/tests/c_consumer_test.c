@@ -1572,16 +1572,19 @@ static void test_audit_d965dfe_c_regressions(void) {
     vb_result_free(&r);
     vb_session_close(&s);
 
-    /* 2. ByRef event args returning CVErr or 2D array must fail VB4003 instead of silent Empty/flatten (Opus P1-3). */
+    /* 2. ByRef event args and host calls support lossless bidirectional CVErr and Array2D (Opus Refactor #2). */
     const char *ev_cls =
         "Option Explicit\n"
         "Public WithEvents App As Word.Application\n"
         "Private Sub App_ErrOut(ByRef v As Variant)\n"
+        "  If IsError(v) Then Debug.Print \"in-err=\" & CStr(v)\n"
         "  v = CVErr(2042)\n"
         "End Sub\n"
         "Private Sub App_MatOut(ByRef v As Variant)\n"
+        "  Debug.Print LBound(v, 1) & \":\" & UBound(v, 1) & \",\" & LBound(v, 2) & \":\" & UBound(v, 2) & \"=\" & v(2, -1)\n"
         "  Dim m(1 To 2, 1 To 2) As Long\n"
         "  m(1, 1) = 7\n"
+        "  m(2, 2) = 99\n"
         "  v = m\n"
         "End Sub\n";
     const char *ev_mod =
@@ -1614,14 +1617,43 @@ static void test_audit_d965dfe_c_regressions(void) {
     CHECK(vb_result_status(r) == VB_STATUS_OK);
     vb_result_free(&r);
     vb_host_handle doc_h = {.session_id = 321u, .object_id = 1u, .generation = 1u};
-    vb_host_value arg = {.kind = VB_HOST_VAL_EMPTY};
-    r = vb_session_raise_event(s, doc_h, bytes("ErrOut"), 6u, &arg, 1u);
-    CHECK(vb_result_status(r) == VB_STATUS_UNSUPPORTED);
-    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB4003"));
+    vb_host_value err_in = {.kind = VB_HOST_VAL_ERROR, .int_val = 2007};
+    r = vb_session_raise_event(s, doc_h, bytes("ErrOut"), 6u, &err_in, 1u);
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    CHECK(text_is(vb_result_output_ptr(r), vb_result_output_len(r), "in-err=Error 2007\n"));
+    CHECK(vb_result_arg_count(r) == 1u);
+    vb_host_value out_v = {0};
+    CHECK(vb_result_arg(r, 0u, &out_v) == 1);
+    CHECK(out_v.kind == VB_HOST_VAL_ERROR && out_v.int_val == 2042);
     vb_result_free(&r);
-    r = vb_session_raise_event(s, doc_h, bytes("MatOut"), 6u, &arg, 1u);
-    CHECK(vb_result_status(r) == VB_STATUS_UNSUPPORTED);
-    CHECK(text_is(vb_result_error_code_ptr(r), vb_result_error_code_len(r), "VB4003"));
+
+    vb_host_value mat_items[4] = {
+        {.kind = VB_HOST_VAL_LONG, .int_val = 42},
+        {.kind = VB_HOST_VAL_LONG, .int_val = 43},
+        {.kind = VB_HOST_VAL_LONG, .int_val = 44},
+        {.kind = VB_HOST_VAL_LONG, .int_val = 45},
+    };
+    vb_host_value mat_in = {
+        .kind = VB_HOST_VAL_ARRAY2D,
+        .arr_data = mat_items,
+        .arr_len = 4u,
+        .arr_rows = 2u,
+        .arr_cols = 2u,
+        .arr_lower_row = 2,
+        .arr_lower_col = -1,
+    };
+    r = vb_session_raise_event(s, doc_h, bytes("MatOut"), 6u, &mat_in, 1u);
+    CHECK(vb_result_status(r) == VB_STATUS_OK);
+    CHECK(text_is(vb_result_output_ptr(r), vb_result_output_len(r), "2:3,-1:0=42\n"));
+    CHECK(vb_result_arg_count(r) == 1u);
+    out_v = (vb_host_value){0};
+    CHECK(vb_result_arg(r, 0u, &out_v) == 1);
+    CHECK(out_v.kind == VB_HOST_VAL_ARRAY2D);
+    CHECK(out_v.arr_rows == 2u && out_v.arr_cols == 2u);
+    CHECK(out_v.arr_lower_row == 1 && out_v.arr_lower_col == 1);
+    CHECK(out_v.arr_len == 4u && out_v.arr_data != NULL);
+    CHECK(out_v.arr_data[0].kind == VB_HOST_VAL_LONG && out_v.arr_data[0].int_val == 7);
+    CHECK(out_v.arr_data[3].kind == VB_HOST_VAL_LONG && out_v.arr_data[3].int_val == 99);
     vb_result_free(&r);
     vb_session_close(&s);
     CHECK(st.live_mask == 0u);

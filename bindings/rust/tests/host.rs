@@ -1462,3 +1462,125 @@ fn docm_host_type_events_byref_cancel_and_program_info() {
     drop(sess);
     assert!(live.lock().unwrap().is_empty());
 }
+
+struct MatrixHost {
+    session_id: u64,
+    written_matrix: Option<HostValue>,
+    written_error: Option<HostValue>,
+    live: HashSet<u32>,
+}
+
+impl Host for MatrixHost {
+    fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    fn roots(&self) -> &[&str] {
+        &["Sheet"]
+    }
+
+    fn get_root(&mut self, name: &str) -> Result<HostHandle, HostError> {
+        if name.eq_ignore_ascii_case("Sheet") {
+            self.live.insert(1);
+            return Ok(HostHandle {
+                session_id: self.session_id,
+                object_id: 1,
+                generation: 1,
+            });
+        }
+        Err(HostError::UnknownRoot(name.to_owned()))
+    }
+
+    fn invoke(
+        &mut self,
+        receiver: HostHandle,
+        member: &str,
+        kind: InvokeKind,
+        args: &[HostValue],
+    ) -> Result<HostValue, HostError> {
+        if receiver.object_id == 1
+            && member.eq_ignore_ascii_case("Matrix")
+            && kind == InvokeKind::PropertyGet
+        {
+            return Ok(HostValue::Array2D {
+                rows: 2,
+                cols: 2,
+                lower_row: 2,
+                lower_col: -1,
+                items: vec![
+                    HostValue::Long(10),
+                    HostValue::Error(2042),
+                    HostValue::String("ok".to_owned()),
+                    HostValue::Bool(true),
+                ],
+            });
+        }
+        if receiver.object_id == 1
+            && member.eq_ignore_ascii_case("Matrix")
+            && kind == InvokeKind::PropertyLet
+            && args.len() == 1
+        {
+            self.written_matrix = Some(args[0].clone());
+            return Ok(HostValue::Empty);
+        }
+        if receiver.object_id == 1
+            && member.eq_ignore_ascii_case("CellErr")
+            && kind == InvokeKind::PropertyLet
+            && args.len() == 1
+        {
+            self.written_error = Some(args[0].clone());
+            return Ok(HostValue::Empty);
+        }
+        Err(HostError::UnknownMember(member.to_owned()))
+    }
+
+    fn release_handle(&mut self, handle: HostHandle) {
+        self.live.remove(&handle.object_id);
+    }
+}
+
+#[test]
+fn host_value_error_and_array2d_round_trip_in_rust() {
+    let src = b"Option Explicit\n\
+Public Sub Main()\n\
+  Dim m As Variant\n\
+  m = Sheet.Matrix\n\
+  Debug.Print LBound(m, 1) & \":\" & UBound(m, 1) & \",\" & LBound(m, 2) & \":\" & UBound(m, 2)\n\
+  Debug.Print m(2, -1) & \"|\" & IsError(m(2, 0)) & \"|\" & CStr(m(2, 0)) & \"|\" & m(3, -1)\n\
+  Dim out(1 To 2, 1 To 2) As Variant\n\
+  out(1, 1) = 77: out(1, 2) = CVErr(2007): out(2, 1) = \"hi\": out(2, 2) = False\n\
+  Sheet.Matrix = out\n\
+  Sheet.CellErr = CVErr(2042)\n\
+End Sub\n";
+    let mut host = MatrixHost {
+        session_id: 808,
+        written_matrix: None,
+        written_error: None,
+        live: HashSet::new(),
+    };
+    let out = Engine::default()
+        .run_with_host(
+            &[ModuleSource::standard("Main.bas", src)],
+            "Main",
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(out.printed, "2:3,-1:0\n10|True|Error 2042|ok\n");
+    assert_eq!(host.written_error, Some(HostValue::Error(2042)));
+    assert_eq!(
+        host.written_matrix,
+        Some(HostValue::Array2D {
+            rows: 2,
+            cols: 2,
+            lower_row: 1,
+            lower_col: 1,
+            items: vec![
+                HostValue::Int(77),
+                HostValue::Error(2007),
+                HostValue::String("hi".to_owned()),
+                HostValue::Bool(false),
+            ],
+        })
+    );
+    assert!(host.live.is_empty());
+}
