@@ -276,8 +276,8 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                     return .Err(bad_file_reply("FileSystem.metadata returned an unexpected reply kind"))
                 },
             }
-            let pos = if mode == VBA_OPEN_APPEND { size } else { 0 }
-            vm.files.open_files.insert(file_num, OpenFileSlot { handle, mode, access, pos, len: size, rec_len, col: 0, width: 0 })
+            let pos: u64 = 0
+            vm.files.open_files.insert(file_num, OpenFileSlot { handle, mode, access, pos, len: size, rec_len, col: 0, width: 0, past_eof: false })
             vm.files.open_paths.insert(file_num, ascii_lower(path))
             .Ok(())
         },
@@ -418,6 +418,15 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             }
             if buf.len() < want {
                 if got == 0 {
+                    let slot = vm.require_open_file(file_num)?
+                    if slot.mode == VBA_OPEN_BINARY {
+                        vm.files.open_files.insert(file_num, OpenFileSlot { pos: slot.pos + buf.len(), past_eof: true, ..slot })
+                        if is_bytes {
+                            let arr = VbaArray.from_bytes(move buf)
+                            return vm.store_file_dst(dst, .Arr(move arr))
+                        }
+                        return vm.store_file_dst(dst, .Str(raw_bytes_to_str(buf.view_of())))
+                    }
                     return .Err(vba_fault(VbaRuntimeErr.new(62i32, "Input past end of file")))
                 }
                 let slot = vm.require_open_file(file_num)?
@@ -428,7 +437,7 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                 return vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: next_ask })
             }
             if vm.files.open_files.lookup(file_num) is .Some(slot) {
-                vm.files.open_files.insert(file_num, OpenFileSlot { pos: slot.pos + buf.len(), ..slot })
+                vm.files.open_files.insert(file_num, OpenFileSlot { pos: slot.pos + buf.len(), past_eof: false, ..slot })
             }
             if is_bytes {
                 let arr = VbaArray.from_bytes(move buf)
@@ -459,11 +468,12 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                 vm.files.pending = .Some(.GetRead { file_num, start_pos, want_bytes, proto: move proto, buf: move buf, asked: next_ask })
                 return vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: next_ask })
             }
+            let hit_eof = buf.len() < want_bytes
             let val = deserialize_get_fixed(proto, buf.view_of())?
             vm.store_file_dst(dst, move val)?
             if vm.files.open_files.lookup(file_num) is .Some(slot) {
                 let advance = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { want_bytes }
-                vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + advance, ..slot })
+                vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + advance, past_eof: hit_eof, ..slot })
             }
             .Ok(())
         },
@@ -1103,8 +1113,9 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
             let nbytes = bytes.len()
             vm.reserve(nbytes)?
             vm.charge_bytes(nbytes)
-            vm.files.pending = .Some(.WriteWait { file_num, new_pos: slot.pos + nbytes, written_end: slot.pos + nbytes, new_col: col })
-            vm.ask_file(.WriteAt { handle: slot.handle, offset: slot.pos, data: move bytes })
+            let write_pos = if slot.mode == VBA_OPEN_APPEND { slot.len } else { slot.pos }
+            vm.files.pending = .Some(.WriteWait { file_num, new_pos: write_pos + nbytes, written_end: write_pos + nbytes, new_col: col })
+            vm.ask_file(.WriteAt { handle: slot.handle, offset: write_pos, data: move bytes })
         },
         .Write => {
             if args.len < 1 {
@@ -1129,8 +1140,9 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
             let nbytes = bytes.len()
             vm.reserve(nbytes)?
             vm.charge_bytes(nbytes)
-            vm.files.pending = .Some(.WriteWait { file_num, new_pos: slot.pos + nbytes, written_end: slot.pos + nbytes, new_col: 0 })
-            vm.ask_file(.WriteAt { handle: slot.handle, offset: slot.pos, data: move bytes })
+            let write_pos = if slot.mode == VBA_OPEN_APPEND { slot.len } else { slot.pos }
+            vm.files.pending = .Some(.WriteWait { file_num, new_pos: write_pos + nbytes, written_end: write_pos + nbytes, new_col: 0 })
+            vm.ask_file(.WriteAt { handle: slot.handle, offset: write_pos, data: move bytes })
         },
         .LineInput => {
             if args.len < 1 {
@@ -1366,7 +1378,12 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
             }
             let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
             let slot = vm.require_open_file(file_num)?
-            vm.store_file_dst(dst, .Bool(slot.pos >= slot.len))
+            let is_eof = if slot.mode == VBA_OPEN_BINARY {
+                slot.past_eof
+            } else {
+                slot.pos >= slot.len
+            }
+            vm.store_file_dst(dst, .Bool(is_eof))
         },
         .Lof => {
             if args.len != 1 {
@@ -1416,7 +1433,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                 .Err(e) => return .Err(vba_fault(e)),
             }
             let new_pos = if slot.mode == VBA_OPEN_RANDOM { (target - 1) * slot.rec_len } else { target - 1 }
-            vm.files.open_files.insert(file_num, OpenFileSlot { pos: new_pos, ..slot })
+            vm.files.open_files.insert(file_num, OpenFileSlot { pos: new_pos, past_eof: false, ..slot })
             .Ok(())
         },
         .FileAttr => {

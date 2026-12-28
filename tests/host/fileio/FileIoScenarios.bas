@@ -1506,8 +1506,126 @@ Public Function LineInputLongLineAndTrailingBlankLines(ByVal root As String) As 
     LineInputLongLineAndTrailingBlankLines = CStr(n) & "|" & out
 End Function
 
+Public Function BinaryPutGet3DArrayAndVariantTypedArrays(ByVal root As String) As String
+    Dim p As String: p = root & "\arr3d.bin"
+    Dim a() As Integer
+    ReDim a(0 To 1, 1 To 2, 2 To 3)
+    Dim i As Long, j As Long, k As Long
+    For i = 0 To 1
+        For j = 1 To 2
+            For k = 2 To 3
+                a(i, j, k) = i * 100 + j * 10 + k
+            Next k
+        Next j
+    Next i
+    Dim bArr(1 To 2) As Boolean: bArr(1) = True: bArr(2) = False
+    Dim cArr(0 To 1) As Currency: cArr(0) = CCur(1.25): cArr(1) = CCur(-2.5)
+    Dim v3 As Variant: v3 = a
+    Dim vb As Variant: vb = bArr
+    Dim vc As Variant: vc = cArr
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f
+    Put #f, 1, v3
+    Put #f, , vb
+    Put #f, , vc
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+
+    Dim r3 As Variant, rb As Variant, rc As Variant
+    f = FreeFile: Open p For Binary Access Read As #f
+    Get #f, 1, r3
+    Get #f, , rb
+    Get #f, , rc
+    Close #f
+    BinaryPutGet3DArrayAndVariantTypedArrays = CStr(sz) & "|" & ReadAllHex(p) & "|" & _
+        LBound(r3, 1) & ".." & UBound(r3, 1) & "," & LBound(r3, 2) & ".." & UBound(r3, 2) & "," & LBound(r3, 3) & ".." & UBound(r3, 3) & ":" & _
+        r3(0, 1, 2) & "," & r3(1, 2, 3) & "|" & CStr(rb(1)) & "," & CStr(rb(2)) & "|" & CStr(rc(0)) & "," & CStr(rc(1))
+End Function
+
+Public Function BinaryPutOverwriteMiddlePreservesTail(ByVal root As String) As String
+    Dim p As String: p = root & "\mid.bin"
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f
+    Dim initS As String: initS = "ABCDEFGHIJ"
+    Put #f, 1, initS
+    Dim patch As String: patch = "xyz"
+    Put #f, 4, patch
+    Dim sk As Long: sk = Seek(f)
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+    Dim all As String: all = Space$(sz)
+    f = FreeFile: Open p For Binary Access Read As #f
+    Get #f, 1, all
+    Close #f
+    BinaryPutOverwriteMiddlePreservesTail = CStr(sz) & "|" & CStr(sk) & "|" & all & "|" & ReadAllHex(p)
+End Function
+
+Public Function AppendModeCreateSeekAndMultipleWrites(ByVal root As String) As String
+    Dim p As String: p = root & "\app.txt"
+    Dim f As Integer
+    f = FreeFile: Open p For Append As #f
+    Dim s0 As Long: s0 = Seek(f)
+    Dim l0 As Long: l0 = LOF(f)
+    Print #f, "line1"
+    Close #f
+
+    f = FreeFile: Open p For Append As #f
+    Dim s1 As Long: s1 = Seek(f)
+    Dim l1 As Long: l1 = LOF(f)
+    Print #f, "line2"
+    Dim l2 As Long: l2 = LOF(f)
+    Close #f
+    AppendModeCreateSeekAndMultipleWrites = s0 & "/" & l0 & "|" & s1 & "/" & l1 & "|" & l2 & "|" & ReadAllHex(p)
+End Function
+
+Public Function InputCharsCp1252AndPastEofError(ByVal root As String) As String
+    Dim p As String: p = root & "\cp.txt"
+    Dim f As Integer
+    f = FreeFile: Open p For Output As #f
+    Print #f, "caf" & Chr$(233) & "123";
+    Close #f
+
+    f = FreeFile: Open p For Binary Access Read As #f
+    Dim a As String: a = Input$(4, #f)
+    Dim sk1 As Long: sk1 = Seek(f)
+    Dim b As String: b = Input$(3, #f)
+    Dim atEof As Boolean: atEof = EOF(f)
+    Dim e62 As Long
+    On Error Resume Next
+    Err.Clear
+    Dim c As String: c = Input$(1, #f)
+    e62 = Err.Number
+    On Error GoTo 0
+    Close #f
+    InputCharsCp1252AndPastEofError = Len(a) & ":" & Asc(Mid$(a, 4, 1)) & "|sk=" & sk1 & "|b=" & b & "|eof=" & CStr(atEof) & "|e=" & e62
+End Function
+
+Public Function LockUnlockAndBadModeErrors(ByVal root As String) As String
+    Dim p As String: p = root & "\lock.dat"
+    Dim w As ShortCheckRec, r As ShortCheckRec
+    w.x = 77: w.y = 888
+    Dim f As Integer
+    f = FreeFile: Open p For Random Access Read Write As #f Len = 8
+    Lock #f, 1
+    Lock #f, 2 To 4
+    Put #f, 1, w
+    Get #f, 1, r
+    Unlock #f, 2 To 4
+    Unlock #f, 1
+    Close #f
+
+    Dim ePrint As Long, ePut As Long
+    f = FreeFile: Open p For Input As #f
+    On Error Resume Next
+    Err.Clear: Print #f, "nope": ePrint = Err.Number
+    Err.Clear: Put #f, 1, w: ePut = Err.Number
+    On Error GoTo 0
+    Close #f
+    LockUnlockAndBadModeErrors = r.x & ":" & r.y & "|e=" & ePrint & "," & ePut
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 55) As String
+    Dim names(1 To 60) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -1563,11 +1681,16 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(53) = "BinaryDynamicArrayEmptyAndNegativeBounds"
     names(54) = "PrintAndWriteSpecialTypesAndWidth"
     names(55) = "LineInputLongLineAndTrailingBlankLines"
+    names(56) = "BinaryPutGet3DArrayAndVariantTypedArrays"
+    names(57) = "BinaryPutOverwriteMiddlePreservesTail"
+    names(58) = "AppendModeCreateSeekAndMultipleWrites"
+    names(59) = "InputCharsCp1252AndPastEofError"
+    names(60) = "LockUnlockAndBadModeErrors"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 55
+    For i = 1 To 60
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -1628,6 +1751,11 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 53: val = BinaryDynamicArrayEmptyAndNegativeBounds(subDir)
             Case 54: val = PrintAndWriteSpecialTypesAndWidth(subDir)
             Case 55: val = LineInputLongLineAndTrailingBlankLines(subDir)
+            Case 56: val = BinaryPutGet3DArrayAndVariantTypedArrays(subDir)
+            Case 57: val = BinaryPutOverwriteMiddlePreservesTail(subDir)
+            Case 58: val = AppendModeCreateSeekAndMultipleWrites(subDir)
+            Case 59: val = InputCharsCp1252AndPastEofError(subDir)
+            Case 60: val = LockUnlockAndBadModeErrors(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf
