@@ -393,6 +393,103 @@ priv fn decode_dbcs_with_cache(bytes: [u8], code_page: u16, mut cache: DbcsCache
     .Some(out.into_str_lossy())
 }
 
+/// Lossy DBCS decoder matching Windows `MultiByteToWideChar(cp, 0, ...)` for module source
+/// streams: lone invalid lead bytes (e.g. a CP1252 punctuation byte embedded in a CP932 comment
+/// or string) become U+FFFD without swallowing a following ASCII byte.
+priv fn decode_dbcs_lossy_cached(bytes: [u8], code_page: u16, mut cache: DbcsCache) -> str {
+    if cache.code_page != code_page {
+        cache.code_page = code_page
+        cache.table = []
+        cache.loaded = false
+        cache.ext_table = []
+        cache.ext_loaded = false
+    }
+    let _ = cache.ensure()
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            let _ = out.push_scalar(b.to_u32())
+            i = i + 1
+            continue
+        }
+        if code_page == 932 {
+            if b == 0x80u8 {
+                let _ = out.push_scalar(0x0080u32)
+                i = i + 1
+                continue
+            }
+            if b == 0xA0u8 {
+                let _ = out.push_scalar(0xF8F0u32)
+                i = i + 1
+                continue
+            }
+            if b >= 0xA1u8 && b <= 0xDFu8 {
+                let _ = out.push_scalar(0xFF61u32 + (b - 0xA1u8).to_u32())
+                i = i + 1
+                continue
+            }
+            if b >= 0xFDu8 {
+                let _ = out.push_scalar(0xF8F1u32 + (b - 0xFDu8).to_u32())
+                i = i + 1
+                continue
+            }
+        } else if code_page == 936 && b == 0x80u8 {
+            let _ = out.push_scalar(0x20ACu32)
+            i = i + 1
+            continue
+        }
+        let lead_idx_opt: Option<u64> = if code_page == 932 {
+            if b >= 0x81u8 && b <= 0x9Fu8 {
+                .Some((b - 0x81u8).to_u64())
+            } else if b >= 0xE0u8 && b <= 0xFCu8 {
+                .Some(31 + (b - 0xE0u8).to_u64())
+            } else {
+                .None
+            }
+        } else if b >= 0x81u8 && b <= 0xFEu8 {
+            .Some((b - 0x81u8).to_u64())
+        } else {
+            .None
+        }
+        let .Some(lead_idx) = lead_idx_opt else {
+            let _ = out.push_scalar(0xFFFDu32)
+            i = i + 1
+            continue
+        }
+        if i + 1 >= bytes.len {
+            let _ = out.push_scalar(0xFFFDu32)
+            i = i + 1
+            continue
+        }
+        let trail = bytes[i + 1]
+        if trail < 0x40u8 || trail == 0x7Fu8 || trail > 0xFEu8 {
+            let _ = out.push_scalar(0xFFFDu32)
+            i = i + 1
+            continue
+        }
+        let trail_idx = (trail - 0x40u8).to_u64() - (if trail > 0x7Fu8 { 1 } else { 0 })
+        let cell = lead_idx * 190 + trail_idx
+        if cell >= cache.table.len() {
+            let _ = out.push_scalar(0xFFFDu32)
+            i = i + 2
+            continue
+        }
+        let ch = cache.table[cell]
+        let scalar: u32 = if ch != 0u16 {
+            ch.to_u32()
+        } else if code_page == 950 && cache.ensure_ext() && cell < cache.ext_table.len() && cache.ext_table[cell] != 0u16 {
+            0x20000u32 + cache.ext_table[cell].to_u32()
+        } else {
+            0xFFFDu32
+        }
+        let _ = out.push_scalar(scalar)
+        i = i + 2
+    }
+    out.into_str_lossy()
+}
+
 priv const CP932_DBCS_RLE: str = r#"
 ggAwwgz/Dv/7MIEa/8Ef/wH/gZswxbQAQP+oAD7/4/8//4H9MIGdMMEDMN1OggUwyfwwFSAQIA//PP9e/yUiXP8mICUggRgggRwg
 gQj/gRQwwzv/Pf9b/13/iQgwyAv/Df+xANcA9wAd/2AiHP8e/4FmIsQeIjQiQiZAJrAAgTIgwgMh5f8E/4Hg/9UF/wP/Bv8K/yD/
