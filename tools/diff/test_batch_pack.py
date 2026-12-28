@@ -278,6 +278,11 @@ EXPECTED_CASES = {
     "classes.indexed-optional-property",
     "strings.like-charclass-and-escapes",
     "controlflow.select-case-ranges-and-order",
+    "arrays.redim-preserve-bounds",
+    "types.negative-date-serials",
+    "strings.ascw-chrw-signed",
+    "classes.implements-polymorphism",
+    "controlflow.for-step-and-mutation",
 }
 
 
