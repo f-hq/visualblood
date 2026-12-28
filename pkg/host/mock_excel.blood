@@ -352,7 +352,7 @@ priv fn normalize_cell_value(v: engine.HostValue) -> engine.HostValue {
         .Integer(n) => .Double(n.to_f64()),
         .Long(n) => .Double(n.to_f64()),
         .Currency(raw) => .Double(raw.to_f64() / 10000.0),
-        .Date(d) => .Double(d),
+        .Date(d) => .Date(d),
         .Single(x) => .Double(x.to_f64()),
         .Double(x) => .Double(x),
         .Str(s) => if s.is_empty() { .Empty } else { .Str(s.clone()) },
@@ -368,6 +368,7 @@ priv fn host_val_as_f64(v: engine.HostValue) -> f64 {
         .Long(n) => n.to_f64(),
         .Integer(n) => n.to_f64(),
         .Byte(b) => b.to_f64(),
+        .Date(d) => d,
         .Bool(b) => if b { 1.0 } else { 0.0 },
         _ => 0.0,
     }
@@ -1764,7 +1765,7 @@ priv fn MockExcelHost.collect_wsf_value(
         }
         return .Err(xl_vba_err(13i32, "Type mismatch"))
     }
-    if arg is .Array(items) {
+    if arg is .Array(items) | .Array1D { items, .. } {
         for item in items {
             h.collect_wsf_value(item, true, mut nums, mut non_empty, mut bad_scalar_str)?
         }
@@ -2662,7 +2663,7 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
                         vals.push(wsf_try_number(cv) ?? 0.0)
                     }
                 }
-            } else if arg is .Array(arr) {
+            } else if arg is .Array(arr) | .Array1D { items: arr, .. } {
                 for item in arr { vals.push(wsf_try_number(item) ?? 0.0) }
             } else {
                 return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the SumProduct property of the WorksheetFunction class"))
@@ -2892,20 +2893,26 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
                 }
             }
             if cols == 1u32 {
-                return .Ok(.Array(move items))
+                return .Ok(.Array1D { lower: 1i32, items: move items })
             }
             return .Ok(.Array2D { rows: cols, cols: rows, lower_row: 1i32, lower_col: 1i32, items: move items })
         }
         if args[0] is .Array2D { rows, cols, items, .. } {
+            if rows == 1u32 && cols == 1u32 {
+                return .Ok(items[0].clone())
+            }
             let out: Vec<engine.HostValue> = Vec.with_capacity(items.len())
             for c: u32 in 0u32..cols {
                 for r: u32 in 0u32..rows {
                     out.push(items[r.to_u64() * cols.to_u64() + c.to_u64()].clone())
                 }
             }
+            if cols == 1u32 {
+                return .Ok(.Array1D { lower: 1i32, items: move out })
+            }
             return .Ok(.Array2D { rows: cols, cols: rows, lower_row: 1i32, lower_col: 1i32, items: move out })
         }
-        if args[0] is .Array(items) {
+        if args[0] is .Array(items) | .Array1D { items, .. } {
             let rows = items.len().to_u32()
             if rows == 0u32 {
                 return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Transpose property of the WorksheetFunction class"))
@@ -2938,7 +2945,7 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
                     items.push(h.cell_value(sheet_idx, r, c))
                 }
             }
-        } else if args[1] is .Array(arr) {
+        } else if args[1] is .Array(arr) | .Array1D { items: arr, .. } {
             for x in arr { items.push(x.clone()) }
         } else {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Match property of the WorksheetFunction class"))

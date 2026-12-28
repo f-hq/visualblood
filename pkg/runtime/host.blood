@@ -41,6 +41,8 @@ pub enum HostValue {
     Str(str),
     Obj(HostHandle),
     Array(Vec<HostValue>),
+    /// One-dimensional Variant array with explicit VBA lower bound (e.g. `Application.Transpose(column)`).
+    Array1D { lower: i32, items: Vec<HostValue> },
     /// Two-dimensional Variant matrix in row-major order (e.g. Excel `Range.Value`).
     Array2D { rows: u32, cols: u32, lower_row: i32, lower_col: i32, items: Vec<HostValue> },
     Nothing,
@@ -214,7 +216,7 @@ priv fn Vm.release_unaccepted_value(mut vm: Vm, hv: HostValue, depth: u32) {
             }
             vm.push_freed_handle(handle)
         },
-        .Array(items) | .Array2D { items, .. } => {
+        .Array(items) | .Array1D { items, .. } | .Array2D { items, .. } => {
             for item in items {
                 vm.release_unaccepted_value(item, depth + 1u32)
             }
@@ -300,6 +302,25 @@ fn Vm.host_to_vba_value(mut vm: Vm, hv: HostValue, depth: u32) -> Result<VbaValu
                 elems.push(vm.host_to_vba_value(item, depth + 1u32)?)
             }
             .Ok(.Arr(VbaArray.from_values(.Variant, move elems)))
+        },
+        .Array1D { lower, items } => {
+            let count = items.len()
+            if count > 0 {
+                let upper64 = lower.to_i64() + count.to_i64() - 1
+                if upper64 > 2_147_483_647 || upper64 < -2_147_483_648 {
+                    return .Err(host_stop(.UnsupportedFeature, "VB4003", "host 1D array upper bound overflows VBA Long"))
+                }
+            }
+            let size = count * VALUE_BYTES
+            if size > 0 {
+                vm.reserve(size)?
+                vm.charge_bytes(size)
+            }
+            let elems: Vec<VbaValue> = Vec.with_capacity(count)
+            for item in items {
+                elems.push(vm.host_to_vba_value(item, depth + 1u32)?)
+            }
+            .Ok(.Arr(VbaArray.from_values_base(.Variant, lower, move elems)))
         },
         .Array2D { rows, cols, lower_row, lower_col, items } => {
             if rows == 0u32 || cols == 0u32 {

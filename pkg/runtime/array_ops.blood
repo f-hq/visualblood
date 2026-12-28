@@ -887,6 +887,36 @@ fn Vm.unlock_array(mut vm: Vm, place: ValuePlace) {
     }
 }
 
+/// Locks all ancestor arrays along the `VarRef` in `src` for a `With` block,
+/// storing an RAII guard object into `Var` register `dst` so `End With` or frame
+/// unwinding always releases the lock cleanly.
+fn Vm.lock_ref(mut vm: Vm, dst: u16, src: u16) -> Result<(), Fault> {
+    let b = vm.frames[vm.top].bases
+    let r = vm.refs[b.refs + src.to_u64()]
+    if r.loc.owner_frame == WITH_UNSET_REF.loc.owner_frame {
+        return vm.store_var(b.vars + dst.to_u64(), .Empty)
+    }
+    let place = vm.ref_place(r)?
+    let has_arr = for d in 0..place.depth.to_u64() + 1 {
+        let prefix = ValuePlace { depth: d.to_u8(), ..place }
+        if vm.is_place_valid(prefix) && vm.value_in(prefix) is .Arr(_) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_arr {
+        return vm.store_var(b.vars + dst.to_u64(), .Empty)
+    }
+    let guard = vm.add_enumerator(Enumerator { source: .Array { at: Box.new(place) }, next: 0 })?
+    if vm.lock_array(place) is .Err(fault) {
+        vm.objects[guard.index.to_u64()].cursor = Enumerator { source: .Ended, next: 0 }
+        vm.release(.Obj(guard))
+        return .Err(fault)
+    }
+    vm.store_var(b.vars + dst.to_u64(), .Obj(guard))
+}
+
 // ---- Items of a value that is known at run time -------------------------
 
 /// The Ref registers of one group of arguments.

@@ -353,6 +353,7 @@ EXPECTED_CASES = {
     "classes.udt-typed-object-byref-and-set",
     "controlflow.inline-rem-after-then-and-else",
     "strings.mid-lset-rset-eval-and-fixed-len",
+    "types.with-locks-parent-array",
 }
 
 

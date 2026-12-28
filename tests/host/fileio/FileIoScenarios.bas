@@ -56,6 +56,20 @@ Private Type AuditShortVarRec
     v As Variant
 End Type
 
+Private Type DynChildRec
+    x As Long
+    s As String * 2
+End Type
+
+Private Type DynParentRec
+    items() As DynChildRec
+End Type
+
+Private Type DynMixedRec
+    words() As String
+    vals() As Variant
+End Type
+
 Private gFixedVarArr(1 To 2) As Variant
 
 Private Type InnerRec
@@ -1135,8 +1149,131 @@ Public Function RandomGetShortRecordPreservesSentinelAndSeek(ByVal root As Strin
     RandomGetShortRecordPreservesSentinelAndSeek = s1 & "|" & s2 & "|" & s3
 End Function
 
+Public Function BinaryUdtDynamicNestedUdtArray(ByVal root As String) As String
+    Dim p As String: p = root & "\udtdyn.bin"
+    Dim o1 As DynParentRec, o2 As DynParentRec
+    ReDim o1.items(1 To 2)
+    o1.items(1).x = 11: o1.items(1).s = "AB"
+    o1.items(2).x = 22: o1.items(2).s = "CD"
+    Dim empty1 As DynParentRec, empty2 As DynParentRec
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f
+    Put #f, 1, o1
+    Put #f, , empty1
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+
+    f = FreeFile: Open p For Binary Access Read As #f
+    Get #f, 1, o2
+    Get #f, , empty2
+    Close #f
+    Dim eEmpty As Long
+    On Error Resume Next
+    Err.Clear
+    Dim ub As Long: ub = UBound(empty2.items)
+    eEmpty = Err.Number
+    On Error GoTo 0
+    BinaryUdtDynamicNestedUdtArray = CStr(sz) & "|" & LBound(o2.items) & ".." & UBound(o2.items) & ":" & _
+        o2.items(1).x & o2.items(1).s & "," & o2.items(2).x & o2.items(2).s & "|emptyErr=" & CStr(eEmpty) & "|" & ReadAllHex(p)
+End Function
+
+Public Function BinaryVariantErrorAndDecimal(ByVal root As String) As String
+    Dim p As String: p = root & "\var_ed.bin"
+    Dim vErr As Variant, vDecPos As Variant, vDecNeg As Variant
+    vErr = CVErr(2042)
+    vDecPos = CDec("12.345")
+    vDecNeg = CDec("-98765432109876543210.1234")
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f
+    Put #f, 1, vErr
+    Put #f, , vDecPos
+    Put #f, , vDecNeg
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+
+    Dim rErr As Variant, rDecPos As Variant, rDecNeg As Variant
+    f = FreeFile: Open p For Binary Access Read As #f
+    Get #f, 1, rErr
+    Get #f, , rDecPos
+    Get #f, , rDecNeg
+    Close #f
+    BinaryVariantErrorAndDecimal = CStr(sz) & "|" & VarType(rErr) & ":" & CLng(rErr) & "|" & _
+        VarType(rDecPos) & ":" & CStr(rDecPos) & "|" & VarType(rDecNeg) & ":" & CStr(rDecNeg)
+End Function
+
+Public Function BinaryVariantNestedArrays(ByVal root As String) As String
+    Dim p As String: p = root & "\var_arr.bin"
+    Dim la(1 To 2) As Long: la(1) = 10: la(2) = 20
+    Dim sa(0 To 1, 1 To 2) As String
+    sa(0, 1) = "a": sa(0, 2) = "bb": sa(1, 1) = "ccc": sa(1, 2) = ""
+    Dim va(1 To 2) As Variant: va(1) = CVErr(2007): va(2) = CDec("3.5")
+    Dim v1 As Variant, v2 As Variant, v3 As Variant
+    v1 = la: v2 = sa: v3 = va
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f
+    Put #f, 1, v1
+    Put #f, , v2
+    Put #f, , v3
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+
+    Dim r1 As Variant, r2 As Variant, r3 As Variant
+    f = FreeFile: Open p For Binary Access Read As #f
+    Get #f, 1, r1
+    Get #f, , r2
+    Get #f, , r3
+    Close #f
+    BinaryVariantNestedArrays = CStr(sz) & "|" & TypeName(r1) & ":" & LBound(r1) & ".." & UBound(r1) & ":" & r1(1) & "," & r1(2) & "|" & _
+        TypeName(r2) & ":" & LBound(r2, 1) & ".." & UBound(r2, 1) & "," & LBound(r2, 2) & ".." & UBound(r2, 2) & ":" & r2(0, 1) & "/" & r2(0, 2) & "/" & r2(1, 1) & "/" & r2(1, 2) & "|" & _
+        TypeName(r3) & ":" & VarType(r3(1)) & ":" & CLng(r3(1)) & "," & VarType(r3(2)) & ":" & CStr(r3(2))
+End Function
+
+Public Function BinaryUdtDynamicStringAndVariantArray(ByVal root As String) As String
+    Dim p As String: p = root & "\udtmixed.bin"
+    Dim m1 As DynMixedRec, m2 As DynMixedRec
+    ReDim m1.words(2 To 3)
+    m1.words(2) = "hello": m1.words(3) = "world"
+    ReDim m1.vals(0 To 1)
+    m1.vals(0) = CInt(9): m1.vals(1) = CDec("4.25")
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f
+    Put #f, 1, m1
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+
+    f = FreeFile: Open p For Binary Access Read As #f
+    Get #f, 1, m2
+    Close #f
+    BinaryUdtDynamicStringAndVariantArray = CStr(sz) & "|" & LBound(m2.words) & ".." & UBound(m2.words) & ":" & m2.words(2) & "," & m2.words(3) & "|" & _
+        LBound(m2.vals) & ".." & UBound(m2.vals) & ":" & VarType(m2.vals(0)) & ":" & m2.vals(0) & "," & VarType(m2.vals(1)) & ":" & CStr(m2.vals(1))
+End Function
+
+Public Function RandomModeVariantErrorDecimalArray(ByVal root As String) As String
+    Dim p As String: p = root & "\rnd_var.bin"
+    Dim v1 As Variant, v2 As Variant, v3 As Variant
+    v1 = CVErr(2029)
+    v2 = CDec("-0.005")
+    Dim ba(1 To 3) As Byte: ba(1) = 5: ba(2) = 10: ba(3) = 15
+    v3 = ba
+    Dim f As Integer
+    f = FreeFile: Open p For Random As #f Len = 64
+    Put #f, 1, v1
+    Put #f, 2, v2
+    Put #f, 3, v3
+    Close #f
+
+    Dim g1 As Variant, g2 As Variant, g3 As Variant
+    f = FreeFile: Open p For Random As #f Len = 64
+    Get #f, 3, g3
+    Get #f, 1, g1
+    Get #f, 2, g2
+    Close #f
+    RandomModeVariantErrorDecimalArray = VarType(g1) & ":" & CLng(g1) & "|" & VarType(g2) & ":" & CStr(g2) & "|" & _
+        TypeName(g3) & ":" & g3(1) & "," & g3(2) & "," & g3(3)
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 40) As String
+    Dim names(1 To 45) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -1177,11 +1314,16 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(38) = "BinaryGetGlobalFixedVariantArray"
     names(39) = "BinaryPutVariantExpressionsAndParenlessFn"
     names(40) = "RandomGetShortRecordPreservesSentinelAndSeek"
+    names(41) = "BinaryUdtDynamicNestedUdtArray"
+    names(42) = "BinaryVariantErrorAndDecimal"
+    names(43) = "BinaryVariantNestedArrays"
+    names(44) = "BinaryUdtDynamicStringAndVariantArray"
+    names(45) = "RandomModeVariantErrorDecimalArray"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 40
+    For i = 1 To 45
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -1227,6 +1369,11 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 38: val = BinaryGetGlobalFixedVariantArray(subDir)
             Case 39: val = BinaryPutVariantExpressionsAndParenlessFn(subDir)
             Case 40: val = RandomGetShortRecordPreservesSentinelAndSeek(subDir)
+            Case 41: val = BinaryUdtDynamicNestedUdtArray(subDir)
+            Case 42: val = BinaryVariantErrorAndDecimal(subDir)
+            Case 43: val = BinaryVariantNestedArrays(subDir)
+            Case 44: val = BinaryUdtDynamicStringAndVariantArray(subDir)
+            Case 45: val = RandomModeVariantErrorDecimalArray(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf

@@ -1000,3 +1000,25 @@ Public Function WorksheetFunctionIfsBlankRangeCriteria() As String
     Note "s=" & CStr(wf.SumIfs(ActiveSheet.Range("B1:B3"), ActiveSheet.Range("A1:A3"), ActiveSheet.Range("C1")))
     WorksheetFunctionIfsBlankRangeCriteria = Finish()
 End Function
+
+Public Function DateCellValueTypeNameAndVarType() As String
+    ActiveSheet.Range("A1").Value = DateSerial(2024, 1, 2)
+    Dim v As Variant: v = ActiveSheet.Range("A1").Value
+    Note "t=" & TypeName(v) & "," & CStr(VarType(v)) & "," & CStr(Year(v)) & "-" & CStr(Month(v)) & "-" & CStr(Day(v))
+    ActiveSheet.Range("A2").Formula = "=A1+5"
+    Note "f=" & CStr(CLng(ActiveSheet.Range("A2").Value))
+    ActiveSheet.Range("A1:A2").ClearContents
+    DateCellValueTypeNameAndVarType = Finish()
+End Function
+
+Public Function WorksheetFunctionTransposeColumnAndValueArray2D() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("A2").Value = 20
+    ActiveSheet.Range("A3").Value = 30
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim t1 As Variant: t1 = wf.Transpose(ActiveSheet.Range("A1:A3"))
+    Dim t2 As Variant: t2 = wf.Transpose(ActiveSheet.Range("A1:A3").Value)
+    Note "r=" & CStr(LBound(t1)) & ".." & CStr(UBound(t1)) & ":" & CStr(t1(1)) & "," & CStr(t1(3))
+    Note "v=" & CStr(LBound(t2)) & ".." & CStr(UBound(t2)) & ":" & CStr(t2(1)) & "," & CStr(t2(3))
+    WorksheetFunctionTransposeColumnAndValueArray2D = Finish()
+End Function
