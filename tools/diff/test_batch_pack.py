@@ -283,6 +283,11 @@ EXPECTED_CASES = {
     "strings.ascw-chrw-signed",
     "classes.implements-polymorphism",
     "controlflow.for-step-and-mutation",
+    "errors.cverr-implicit-vs-explicit",
+    "calls.paramarray-byref-aliasing",
+    "strings.format-custom-and-currency",
+    "types.decimal-carry-and-mixed-add",
+    "strings.mid-lset-rset-index-once",
 }
 
 
