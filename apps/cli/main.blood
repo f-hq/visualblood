@@ -53,6 +53,7 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
     let values = Map.new<str, str>()
     let entry_args: Vec<launch.EntryArg> = []
     let show_info = false
+    let on_demand = false
     let i: u64 = 0
     while i < args.len {
         let arg = args[i]
@@ -76,6 +77,14 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
                 return .Err("--info given more than once")
             }
             show_info = true
+            i = i + 1
+            continue
+        }
+        if arg == "--on-demand" {
+            if on_demand {
+                return .Err("--on-demand given more than once")
+            }
+            on_demand = true
             i = i + 1
             continue
         }
@@ -125,6 +134,9 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
         return .Err("--module needs an .xlsm, .xlam, .docm or .dotm file")
     }
     let profile = choose_profile(paths.view_of(), values.lookup("--dialect"), values.lookup("--target"), values.lookup("--locale"), values.lookup("--host"))?
+    if on_demand {
+        profile.on_demand_bodies = true
+    }
     if profile.dialect == .VbScript && (has_office || has_extension(paths[0], ".cls")) {
         return .Err("VBScript takes one script file")
     }
@@ -145,7 +157,7 @@ priv fn parse_file_args(command: str, args: [str], allowed: [str]) -> Result<Fil
     })
 }
 
-priv const RUN_OPTIONS: [str; 6] = ["--module", "--entry", "--max-instructions", "--max-storage-bytes", "--arg", "--arg-file"]
+priv const RUN_OPTIONS: [str; 7] = ["--module", "--entry", "--max-instructions", "--max-storage-bytes", "--arg", "--arg-file", "--on-demand"]
 
 priv fn parse_args(args: [str]) -> Command {
     if args.len == 0 {
@@ -160,7 +172,7 @@ priv fn parse_args(args: [str]) -> Command {
         return .Version
     }
     if first == "check" {
-        return match parse_file_args(first, rest, ["--module", "--info"]) {
+        return match parse_file_args(first, rest, ["--module", "--info", "--on-demand"]) {
             .Ok(parsed) => .Check { args: move parsed },
             .Err(message) => .BadArgs { message: move message },
         }
@@ -335,6 +347,12 @@ priv fn format_program_info(info: engine.ProgramInfo) -> str {
     } else {
         for m in info.macros {
             out.push("  ${printable(m.module)}.${printable(m.name)}\n")
+        }
+    }
+    if !info.broken_procedures.is_empty() {
+        out.push("broken:\n")
+        for bp in info.broken_procedures {
+            out.push("  ${printable(bp.module)}.${printable(bp.name)}:${bp.line} [${printable(bp.code)}] ${printable(bp.message)}\n")
         }
     }
     out

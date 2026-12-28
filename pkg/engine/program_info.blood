@@ -44,12 +44,23 @@ pub struct MacroInfo {
     pub is_function: bool = false,
 }
 
+/// Procedure whose body had a deferred compile error under `Profile.on_demand_bodies`.
+@derive(Eq, Show)
+pub struct BrokenProcInfo {
+    pub module: str,
+    pub name: str,
+    pub code: str,
+    pub line: u32,
+    pub message: str,
+}
+
 /// Derived metadata computed from a `VerifiedProgram`.
 @derive(Eq, Show)
 pub struct ProgramInfo {
     pub capabilities: Vec<CapabilityUse>,
     pub handlers: Vec<EventHandlerInfo>,
     pub macros: Vec<MacroInfo>,
+    pub broken_procedures: Vec<BrokenProcInfo> = [],
 }
 
 priv fn file_op_capability(op: FileOp) -> CapabilityKind {
@@ -100,12 +111,37 @@ pub fn program_info(vp: VerifiedProgram) -> ProgramInfo {
     let caps: Vec<CapabilityUse> = []
     let handlers: Vec<EventHandlerInfo> = []
     let macros: Vec<MacroInfo> = []
+    let broken_procedures: Vec<BrokenProcInfo> = []
 
     let macro_entries: Vec<(u64, str, u32, bool)> = []
 
     for proc in prog.procs {
         let mod_idx = proc.module.to_u64()
         let mod_is_class = mod_idx < prog.modules.len() && prog.modules[mod_idx].is_class
+
+        if proc.compile_error is .Some(err_id) {
+            let module = if mod_idx < prog.modules.len() { prog.modules[mod_idx].name.clone() } else { prog.module_name.clone() }
+            if err_id.to_u64() < prog.proc_errors.len() {
+                let seen = for existing in broken_procedures {
+                    if ascii_eq_ignore_case(existing.module, module) && ascii_eq_ignore_case(existing.name, proc.name) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !seen {
+                    let d = prog.proc_errors[err_id.to_u64()]
+                    broken_procedures.push(BrokenProcInfo {
+                        module,
+                        name: proc.name.clone(),
+                        code: d.code.clone(),
+                        line: d.span.line,
+                        message: d.message.clone(),
+                    })
+                }
+            }
+            continue
+        }
 
         if proc.is_public && !mod_is_class && proc.class == NO_CLASS {
             let arity = proc.param_kinds.len().to_u32()
@@ -181,7 +217,7 @@ pub fn program_info(vp: VerifiedProgram) -> ProgramInfo {
         macros.push(MacroInfo { module, name: move name, arity, is_function })
     }
 
-    ProgramInfo { capabilities: move caps, handlers: move handlers, macros: move macros }
+    ProgramInfo { capabilities: move caps, handlers: move handlers, macros: move macros, broken_procedures: move broken_procedures }
 }
 
 priv fn set_str_reg(mut regs: Vec<(u16, str)>, reg: u16, move val: str) {

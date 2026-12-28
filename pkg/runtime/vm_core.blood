@@ -161,6 +161,8 @@ enum Fault {
     EndRun,
     /// Ends the run. No VBA code sees it.
     Stop { kind: DiagKind, code: str, message: str },
+    /// Pre-built diagnostic (such as a deferred per-procedure compile error). No VBA code sees it.
+    Diag { diag: Diagnostic },
 }
 
 struct Vm {
@@ -835,6 +837,9 @@ fn Vm.enter(mut vm: Vm, prog: Program, linked: Linked, callee_id: u32, has_dst: 
     }
     let bases = vm.next_bases(layout_of(prog, linked, vm.frames[vm.top].proc_id))
     let callee = prog.procs[callee_id.to_u64()]
+    if callee.compile_error is .Some(err_id) {
+        return .Err(.Diag { diag: prog.proc_errors[err_id.to_u64()].clone() })
+    }
     // Check frame storage BEFORE advancing `vm.top` so a StorageStop never leaves `vm.top >= vm.frames.len()`.
     vm.reserve(frame_bytes(callee))?
     vm.top = vm.top + 1
@@ -1270,6 +1275,7 @@ fn Vm.stop_diag(vm: Vm, prog: Program, proc_id: u32, line: u32, fault: Fault) ->
     let label = prog.label_of(proc_id)
     match fault {
         .Stop { kind, code, message } => run_diag(label, line, kind, code, message),
+        .Diag { diag } => diag.clone(),
         .Vba { err } => uncaught_diag(label, line, err),
         .EndRun => run_diag(label, line, .PolicyStop, "VB0000", "ended"),
     }

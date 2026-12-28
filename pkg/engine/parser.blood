@@ -3274,6 +3274,8 @@ fn Parser.parse_proc(mut p: Parser, is_public: bool, start: Span) {
     let word = if is_property { "Property" } else if is_function { "Function" } else { "Sub" }
     let wanted: BlockEnd = if is_property { .EndProperty } else if is_function { .EndFunction } else { .EndSub }
     let body: Vec<u32> = []
+    let body_diag_start = p.diags.len()
+    let body_error: Option<Diagnostic> = .None
     p.saw_jump = false
     let end_span = span
     loop {
@@ -3300,6 +3302,20 @@ fn Parser.parse_proc(mut p: Parser, is_public: bool, start: Span) {
         p.invalid("VB2003", "'$shown' has no matching block start", end_span)
         p.skip_stmt()
     }
+    if p.profile.on_demand_bodies && p.diags.len() > body_diag_start {
+        let has_policy = for di in body_diag_start..p.diags.len() {
+            if p.diags[di].kind == .PolicyStop {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_policy {
+            body_error = .Some(p.diags[body_diag_start].clone())
+            p.diags.truncate(body_diag_start)
+            body.clear()
+        }
+    }
     p.module.procs.push(ProcDecl {
         name: move name,
         is_public,
@@ -3313,6 +3329,7 @@ fn Parser.parse_proc(mut p: Parser, is_public: bool, start: Span) {
         has_jumps: p.saw_jump,
         span,
         end_span,
+        body_error: move body_error,
     })
 }
 

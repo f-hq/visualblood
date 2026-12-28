@@ -2505,3 +2505,58 @@ test("audit 0986391 regressions: throwing releaseHandle unwinds step & delivers 
     }
   }
 });
+
+test("onDemandBodies isolates broken dead procedures while running healthy macros and reporting broken_procedures", () => {
+  const SID = 920n;
+  const src = [
+    "Option Explicit",
+    "Public Sub RunHealthy()",
+    '  Debug.Print "healthy-ok"',
+    "End Sub",
+    "Public Sub DeadOrphan()",
+    "  MissingControl1.Text = 1",
+    "End Sub",
+    "Public Sub CallDead()",
+    "  On Error Resume Next",
+    "  DeadOrphan",
+    '  Debug.Print "should-not-run"',
+    "End Sub",
+  ].join("\n");
+  const host = {
+    sessionId: SID,
+    roots: [],
+    getRoot: (name) => ({ err: { kind: "unknown_root", name } }),
+    invoke: (_r, m) => ({ err: { kind: "unknown_member", name: m } }),
+  };
+
+  // Default strict mode refuses the project cleanly.
+  const strict = vb.openProjectHosted([{ name: "M.bas", kind: "standard", source: src }], host, { sessionId: SID });
+  assert.equal(strict.status, STATUS.INVALID);
+
+  // Opt-in onDemandBodies compiles healthy macros, lists DeadOrphan in broken_procedures,
+  // and fails uncatchably with VB2103 only if DeadOrphan is actually called.
+  const lazy = vb.openProjectHosted([{ name: "M.bas", kind: "standard", source: src }], host, {
+    sessionId: SID,
+    onDemandBodies: true,
+  });
+  assert.equal(lazy.status, STATUS.OK, lazy.diagnostics);
+  const info = lazy.session.programInfo();
+  assert.equal(info.status, STATUS.OK);
+  assert.deepEqual(
+    info.info.macros.map((m) => m.name),
+    ["RunHealthy", "CallDead"],
+  );
+  assert.equal(info.info.broken_procedures?.length, 1);
+  assert.equal(info.info.broken_procedures[0].name, "DeadOrphan");
+  assert.equal(info.info.broken_procedures[0].code, "VB2103");
+
+  const ok = lazy.session.call("RunHealthy");
+  assert.equal(ok.status, STATUS.OK, ok.diagnostics);
+  assert.equal(ok.output, "healthy-ok\n");
+
+  const fail = lazy.session.call("CallDead");
+  assert.equal(fail.status, STATUS.INVALID);
+  assert.equal(fail.errorCode, "VB2103");
+  assert.equal(fail.output, "");
+  assert.equal(lazy.session.close(), true);
+});

@@ -138,10 +138,19 @@ export interface MacroInfo {
   is_function: boolean;
 }
 
+export interface BrokenProcedureInfo {
+  module: string;
+  name: string;
+  code: string;
+  line: number;
+  message: string;
+}
+
 export interface ProgramInfo {
   capabilities: CapabilityUse[];
   handlers: EventHandlerInfo[];
   macros: MacroInfo[];
+  broken_procedures?: BrokenProcedureInfo[];
 }
 
 export interface OfficeModuleInfo {
@@ -310,6 +319,12 @@ export interface HostedOptions {
   docHandles?: Record<string, HostHandle>;
   limits?: HostLimits;
   capabilities?: HostCapabilities;
+  /**
+   * When `true`, matches Microsoft Office VBE7 on-demand procedure body compilation:
+   * broken dead procedures are isolated and reported in `programInfo().info.broken_procedures`
+   * while healthy macros and event handlers still compile and run cleanly.
+   */
+  onDemandBodies?: boolean;
 }
 
 export interface SyncHost {

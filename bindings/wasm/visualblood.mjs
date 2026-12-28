@@ -931,6 +931,12 @@ function serializeConfig(config) {
     }
     out.capabilities = { filesystem: fsCap === true };
   }
+  if (config.onDemandBodies !== undefined) {
+    if (typeof config.onDemandBodies !== "boolean") {
+      throw new TypeError("onDemandBodies must be a boolean");
+    }
+    out.on_demand_bodies = config.onDemandBodies;
+  }
   return JSON.stringify(out);
 }
 
@@ -1219,6 +1225,7 @@ export class VisualBlood {
       docHandles: options.docHandles,
       limits: options.limits,
       capabilities: options.capabilities,
+      onDemandBodies: options.onDemandBodies,
     };
     const res = this.#call([data, serializeConfig(config)], this.#exports.vb_wasm_session_open_office_hosted);
     return this.#openHosted(res, host);
@@ -1233,6 +1240,7 @@ export class VisualBlood {
       docHandles: options.docHandles,
       limits: options.limits,
       capabilities: options.capabilities,
+      onDemandBodies: options.onDemandBodies,
     };
     const res = this.#call([packModules(modules, true), serializeConfig(config)], this.#exports.vb_wasm_session_open_project_hosted);
     return this.#openHosted(res, host);

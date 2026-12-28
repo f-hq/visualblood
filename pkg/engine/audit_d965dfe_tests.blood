@@ -740,3 +740,66 @@ test "audit Opus N6 / R4: unified Const <-> Enum graph resolves interleaved chai
     let cyc = "Option Explicit\nConst A = E1.X\nEnum E1\n  X = A\nEnd Enum\nSub Main()\nEnd Sub\n"
     assert audit_compile(cyc) is .Err(_)
 }
+
+test "audit Opus P1-8: on_demand_bodies matches Excel 7.1 c1-c5 (isolates dead proc bodies, rejects module-header 32-bit Declare)" {
+    let on_demand = Profile { on_demand_bodies: true, ..Profile.default() }
+    let good_mod = "Attribute VB_Name = \"ModGood\"\nOption Explicit\nPublic Sub RunGood()\n  Debug.Print \"OK\"\nEnd Sub\nPublic Sub CallDead()\n  On Error Resume Next\n  ModBad.Dead\n  Debug.Print \"SHOULD_NOT_RUN\"\nEnd Sub\n"
+
+    // c1: broken undefined procedure call in another module — RunGood succeeds, calling Dead fails uncatchably with VB2102!
+    let c1_bad = "Attribute VB_Name = \"ModBad\"\nOption Explicit\nPublic Sub Dead()\n  DoesNotExist\nEnd Sub\n"
+    let .Ok(vp1) = compile_project(
+        [
+            ModuleSource { label: "ModGood.bas", kind: .Standard, bytes: std.bytes.of_str(good_mod) },
+            ModuleSource { label: "ModBad.bas", kind: .Standard, bytes: std.bytes.of_str(c1_bad) },
+        ],
+        on_demand,
+        Limits.default(),
+    ) else { assert false; return }
+    let pi1 = program_info(vp1)
+    assert pi1.broken_procedures.len() == 1 && pi1.broken_procedures[0].name == "Dead" && pi1.broken_procedures[0].code == "VB2102"
+    match run_entry(vp1, "ModGood.RunGood", [], Limits.default()) {
+        .Completed { output, .. } => assert output == "OK\n",
+        .Failed { .. } => assert false,
+    }
+    match run_entry(vp1, "ModGood.CallDead", [], Limits.default()) {
+        .Failed { diagnostics, .. } => assert diagnostics[0].code == "VB2102",
+        .Completed { .. } => assert false,
+    }
+
+    // c2 & c5: same module has undeclared var OR unclosed If in Dead() — RunGood still succeeds!
+    let c2_src = "Attribute VB_Name = \"ModGood\"\nOption Explicit\nPublic Sub RunGood()\n  Debug.Print \"OK2\"\nEnd Sub\nPublic Sub DeadVar()\n  undeclaredVar = 1\nEnd Sub\nPublic Sub DeadIf()\n  If True Then\n    Dim x As Long\nEnd Sub\n"
+    let .Ok(vp2) = compile_project(
+        [ModuleSource { label: "ModGood.bas", kind: .Standard, bytes: std.bytes.of_str(c2_src) }],
+        on_demand,
+        Limits.default(),
+    ) else { assert false; return }
+    let pi2 = program_info(vp2)
+    assert pi2.broken_procedures.len() == 2
+    match run_entry(vp2, "ModGood.RunGood", [], Limits.default()) {
+        .Completed { output, .. } => assert output == "OK2\n",
+        .Failed { .. } => assert false,
+    }
+    match run_entry(vp2, "ModGood.DeadIf", [], Limits.default()) {
+        .Failed { diagnostics, .. } => assert diagnostics[0].code == "VB2003",
+        .Completed { .. } => assert false,
+    }
+
+    // c4: module-header 32-bit Declare without PtrSafe STILL fails project load, matching 64-bit Excel 7.1!
+    let c4_bad = "Attribute VB_Name = \"ModBad\"\nOption Explicit\nPrivate Declare Function Foo Lib \"user32\" () As Long\nPublic Sub Dead()\nEnd Sub\n"
+    let c4_res = compile_project(
+        [
+            ModuleSource { label: "ModGood.bas", kind: .Standard, bytes: std.bytes.of_str(good_mod) },
+            ModuleSource { label: "ModBad.bas", kind: .Standard, bytes: std.bytes.of_str(c4_bad) },
+        ],
+        on_demand,
+        Limits.default(),
+    )
+    assert c4_res is .Err(_)
+
+    // Default strict mode (on_demand_bodies = false) STILL rejects c1 and c2 cleanly!
+    assert compile_project(
+        [ModuleSource { label: "ModGood.bas", kind: .Standard, bytes: std.bytes.of_str(c2_src) }],
+        Profile.default(),
+        Limits.default(),
+    ) is .Err(_)
+}

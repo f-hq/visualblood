@@ -217,6 +217,7 @@ struct Compiler {
     string_consts: Vec<str>,
     string_ids: Map<str, u32>,
     diags: Vec<Diagnostic>,
+    proc_errors: Vec<Diagnostic>,
 
     // The module and procedure being compiled.
     module: u32,
@@ -3524,18 +3525,73 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
         return_kind = return_kind_of(sig_result)
     }
     c.dim_count = param_count
-    if c.is_script {
-        c.hoist_dims(m, proc.body.view_of())
-    }
-    c.bind_block(m, proc.body.view_of())
-    if proc.native is .Some(library) {
+    let header_banks = c.banks.clone()
+    let header_diag_end = c.diags.len()
+    let header_arrays_len = c.arrays.len()
+    let header_nothing_len = c.nothing_regs.len()
+    let header_ll_len = c.long_long_regs.len()
+    let header_sgl_len = c.single_regs.len()
+    let header_byte_len = c.byte_regs.len()
+    let header_cur_len = c.currency_regs.len()
+    let header_date_len = c.date_regs.len()
+    let header_udt_len = c.udt_regs.len()
+    let header_fstr_len = c.fixed_str_regs.len()
+    let compile_error: Option<u32> = .None
+    if c.profile.on_demand_bodies && proc.body_error is .Some(err_diag) {
+        let eid = c.proc_errors.len().to_u32()
+        c.proc_errors.push(err_diag.clone())
+        compile_error = .Some(eid)
+        c.line = proc.end_span.line
         c.mark_stmt()
-        c.emit(.DenyNative { name: c.string_const(library) })
+        c.emit_return()
+    } else {
+        if c.is_script {
+            c.hoist_dims(m, proc.body.view_of())
+        }
+        c.bind_block(m, proc.body.view_of())
+        if proc.native is .Some(library) {
+            c.mark_stmt()
+            c.emit(.DenyNative { name: c.string_const(library) })
+        }
+        c.line = proc.end_span.line
+        c.mark_stmt()
+        c.emit_return()
+        c.resolve_labels()
+        if c.profile.on_demand_bodies && c.diags.len() > header_diag_end {
+            let has_policy = for di in header_diag_end..c.diags.len() {
+                if c.diags[di].kind == .PolicyStop {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_policy {
+                let first_diag = c.diags[header_diag_end].clone()
+                c.diags.truncate(header_diag_end)
+                let eid = c.proc_errors.len().to_u32()
+                c.proc_errors.push(move first_diag)
+                compile_error = .Some(eid)
+                c.code.clear()
+                c.stmt_lines.clear()
+                c.stmt_starts.clear()
+                c.call_arg_regs.clear()
+                c.locals.truncate(param_count)
+                c.arrays.truncate(header_arrays_len)
+                c.nothing_regs.truncate(header_nothing_len)
+                c.long_long_regs.truncate(header_ll_len)
+                c.single_regs.truncate(header_sgl_len)
+                c.byte_regs.truncate(header_byte_len)
+                c.currency_regs.truncate(header_cur_len)
+                c.date_regs.truncate(header_date_len)
+                c.udt_regs.truncate(header_udt_len)
+                c.fixed_str_regs.truncate(header_fstr_len)
+                c.banks = header_banks
+                c.line = proc.end_span.line
+                c.mark_stmt()
+                c.emit_return()
+            }
+        }
     }
-    c.line = proc.end_span.line
-    c.mark_stmt()
-    c.emit_return()
-    c.resolve_labels()
 
     ProcCode {
         name: proc.name.clone(),
@@ -3573,6 +3629,7 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
         date_regs: std.mem.take(mut c.date_regs),
         udt_regs: std.mem.take(mut c.udt_regs),
         fixed_str_regs: std.mem.take(mut c.fixed_str_regs),
+        compile_error,
     }
 }
 
@@ -3657,6 +3714,7 @@ priv fn new_compiler() -> Compiler {
         string_consts: [],
         string_ids: Map.new(),
         diags: [],
+        proc_errors: [],
         module: 0u32,
         class: NO_CLASS,
         proc_id: 0u32,
@@ -3830,6 +3888,7 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
                 ]
                 let thunk_lines: Vec<u32> = [proc_line, proc_line, proc_line, proc_line, proc_line, proc_line, proc_line]
                 let thunk_id = procs.len().to_u32()
+                let thunk_err = procs[real_id.to_u64()].compile_error
                 procs.push(ProcCode {
                     name: move proc_name,
                     param_kinds: [],
@@ -3844,6 +3903,7 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
                     is_public: true,
                     module: mod_idx,
                     class: NO_CLASS,
+                    compile_error: thunk_err,
                 })
                 if ascii_eq_ignore_case(procs[thunk_id.to_u64()].name, entry_name) {
                     entry_proc = .Some(thunk_id)
@@ -3894,7 +3954,7 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
         udt_regs: std.mem.take(mut c.global_udts),
         fixed_str_regs: std.mem.take(mut c.global_fixed_strs),
     }
-    let Compiler { diags, string_consts, classes, udts, member_names, arg_names, used_roots, .. } = move c
+    let Compiler { diags, proc_errors, string_consts, classes, udts, member_names, arg_names, used_roots, .. } = move c
     if diags.len() > 0 {
         return .Err(move diags)
     }
@@ -3911,5 +3971,6 @@ pub fn compile_modules(infos: [ProjectModule], modules: [Module], roots: [str], 
         globals: .Some(move globals),
         host_roots: move used_roots,
         is_script: profile.is_script(),
+        proc_errors: move proc_errors,
     })
 }
