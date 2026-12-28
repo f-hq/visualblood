@@ -276,6 +276,8 @@ EXPECTED_CASES = {
     "static.class-and-proc-static",
     "events.withevents-byref-multi",
     "classes.indexed-optional-property",
+    "strings.like-charclass-and-escapes",
+    "controlflow.select-case-ranges-and-order",
 }
 
 
