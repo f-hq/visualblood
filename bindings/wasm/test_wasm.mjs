@@ -2597,3 +2597,56 @@ test("sourceBytes defaults to 1 MiB for plain projects and honors explicit overr
   assert.equal(res.output, "big-ok\n");
   assert.equal(plainExpanded.session.close(), true);
 });
+
+test("Stage 2 WASM TLV: hitting instruction limit right after Close reply never double-releases FsHandle", () => {
+  const SID = 922n;
+  const src = [
+    "Sub Main()",
+    '  Open "C:\\a.txt" For Output As #1',
+    "  Close #1",
+    '  Debug.Print "done"',
+    "End Sub",
+  ].join("\n");
+  // Sweep small instruction budgets around Close #1 so VB5002 lands right after Close reply.
+  for (let budget = 1; budget <= 20; budget++) {
+    const openFs = new Set();
+    let nextId = 1;
+    const host = {
+      sessionId: SID,
+      roots: [],
+      getRoot: (n) => ({ err: { kind: "unknown_root", name: n } }),
+      invoke: (_r, m) => ({ err: { kind: "unknown_member", name: m } }),
+      filesystem: {
+        close(h) {
+          const k = `${h.id}:${h.generation}`;
+          assert.equal(openFs.has(k), true, `budget=${budget}: double-released FsHandle ${k}`);
+          openFs.delete(k);
+        },
+        handle(req) {
+          if (req.op === "open") {
+            const h = { id: nextId++, generation: 1 };
+            openFs.add(`${h.id}:${h.generation}`);
+            return { kind: "handle", handle: h };
+          }
+          if (req.op === "close") {
+            const k = `${req.handle.id}:${req.handle.generation}`;
+            assert.equal(openFs.has(k), true, `budget=${budget}: double-closed FsHandle ${k}`);
+            openFs.delete(k);
+            return { kind: "unit" };
+          }
+          return { kind: "unit" };
+        },
+      },
+    };
+    const opened = vb.openProjectHosted([{ name: "CloseBudget.bas", kind: "standard", source: src }], host, {
+      sessionId: SID,
+      capabilities: { filesystem: true },
+      limits: { instructions: budget },
+    });
+    assert.equal(opened.status, STATUS.OK, opened.diagnostics);
+    const r = opened.session.call("Main");
+    assert.ok(r.status === STATUS.OK || r.status === STATUS.LIMIT, `budget=${budget}: unexpected status ${r.status}`);
+    assert.equal(opened.session.close(), true);
+    assert.equal(openFs.size, 0, `budget=${budget}: leaked FsHandles ${[...openFs]}`);
+  }
+});
