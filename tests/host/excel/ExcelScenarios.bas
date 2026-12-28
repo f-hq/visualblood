@@ -547,3 +547,79 @@ Public Function CrossSheetCopyAndNamedIndex() As String
     Note "cnt=" & CStr(Worksheets.Count) & "," & Worksheets(2).Name
     CrossSheetCopyAndNamedIndex = Finish()
 End Function
+
+Public Function WorksheetFunctionCountIfsSumIfs() As String
+    ActiveSheet.Range("A1").Value = "East": ActiveSheet.Range("B1").Value = "A": ActiveSheet.Range("C1").Value = 10
+    ActiveSheet.Range("A2").Value = "East": ActiveSheet.Range("B2").Value = "B": ActiveSheet.Range("C2").Value = 20
+    ActiveSheet.Range("A3").Value = "West": ActiveSheet.Range("B3").Value = "A": ActiveSheet.Range("C3").Value = 30
+    ActiveSheet.Range("A4").Value = "East": ActiveSheet.Range("B4").Value = "A": ActiveSheet.Range("C4").Value = 40
+    Dim wf As Object
+    Set wf = Application.WorksheetFunction
+    Note "ci=" & CStr(wf.CountIfs(ActiveSheet.Range("A1:A4"), "east", ActiveSheet.Range("B1:B4"), "a"))
+    Note "si=" & CStr(wf.SumIfs(ActiveSheet.Range("C1:C4"), ActiveSheet.Range("A1:A4"), "east", ActiveSheet.Range("B1:B4"), "a"))
+    WorksheetFunctionCountIfsSumIfs = Finish()
+End Function
+
+Public Function WorksheetFunctionAverageIfAndIfs() As String
+    ActiveSheet.Range("A1").Value = "x": ActiveSheet.Range("B1").Value = 10: ActiveSheet.Range("C1").Value = 1
+    ActiveSheet.Range("A2").Value = "x": ActiveSheet.Range("B2").Value = 30: ActiveSheet.Range("C2").Value = 2
+    ActiveSheet.Range("A3").Value = "y": ActiveSheet.Range("B3").Value = 50: ActiveSheet.Range("C3").Value = 2
+    Dim wf As Object
+    Set wf = Application.WorksheetFunction
+    Note "ai=" & CStr(wf.AverageIf(ActiveSheet.Range("A1:A3"), "x", ActiveSheet.Range("B1:B3")))
+    Note "ais=" & CStr(wf.AverageIfs(ActiveSheet.Range("B1:B3"), ActiveSheet.Range("A1:A3"), "x", ActiveSheet.Range("C1:C3"), ">1"))
+    Dim e As Long
+    On Error Resume Next
+    Dim z As Variant: z = wf.AverageIf(ActiveSheet.Range("A1:A3"), "none", ActiveSheet.Range("B1:B3"))
+    e = Err.Number
+    On Error GoTo 0
+    Note "err=" & CStr(e)
+    WorksheetFunctionAverageIfAndIfs = Finish()
+End Function
+
+Public Function WorksheetFunctionTransposeRange() As String
+    ActiveSheet.Range("A1").Value = 1: ActiveSheet.Range("B1").Value = 2
+    ActiveSheet.Range("A2").Value = 3: ActiveSheet.Range("B2").Value = 4
+    ActiveSheet.Range("A3").Value = 5: ActiveSheet.Range("B3").Value = 6
+    Dim t As Variant, t2 As Variant
+    t = Application.WorksheetFunction.Transpose(ActiveSheet.Range("A1:B3"))
+    Note "dims=" & LBound(t, 1) & ":" & UBound(t, 1) & "x" & LBound(t, 2) & ":" & UBound(t, 2)
+    Note "vals=" & t(1, 1) & "," & t(1, 2) & "," & t(1, 3) & ";" & t(2, 1) & "," & t(2, 2) & "," & t(2, 3)
+    t2 = Application.WorksheetFunction.Transpose(t)
+    Note "back=" & LBound(t2, 1) & ":" & UBound(t2, 1) & "x" & LBound(t2, 2) & ":" & UBound(t2, 2) & "=" & t2(3, 2)
+    WorksheetFunctionTransposeRange = Finish()
+End Function
+
+Public Function RangeHiddenRowsAndColumns() As String
+    ActiveSheet.Rows(2).Hidden = True
+    ActiveSheet.Columns("C").Hidden = True
+    Note "r=" & CStr(ActiveSheet.Rows(1).Hidden) & "," & CStr(ActiveSheet.Rows(2).Hidden)
+    Note "c=" & CStr(ActiveSheet.Columns("B").Hidden) & "," & CStr(ActiveSheet.Columns("C").Hidden)
+    ActiveSheet.Rows(2).Hidden = False
+    ActiveSheet.Columns("C").Hidden = False
+    Note "after=" & CStr(ActiveSheet.Rows(2).Hidden) & "," & CStr(ActiveSheet.Columns("C").Hidden)
+    RangeHiddenRowsAndColumns = Finish()
+End Function
+
+Public Function RangeWholeRowAndColumnRefs() As String
+    Note "r=" & CStr(ActiveSheet.Range("2:4").Rows.Count) & "," & CStr(ActiveSheet.Range("2:4").Columns.Count)
+    Note "c=" & CStr(ActiveSheet.Range("B:D").Rows.Count) & "," & CStr(ActiveSheet.Range("B:D").Columns.Count)
+    Note "rc=" & CStr(ActiveSheet.Range("2:4").Row) & "," & CStr(ActiveSheet.Range("B:D").Column)
+    RangeWholeRowAndColumnRefs = Finish()
+End Function
+
+Public Function ApplicationMatchErrorValueVsThrow() As String
+    ActiveSheet.Range("A1").Value = "alpha"
+    ActiveSheet.Range("A2").Value = "beta"
+    Dim hit As Variant, miss As Variant
+    hit = Application.Match("beta", ActiveSheet.Range("A1:A2"), 0)
+    miss = Application.Match("gamma", ActiveSheet.Range("A1:A2"), 0)
+    Note "hit=" & CStr(hit) & ",miss_err=" & CStr(IsError(miss)) & ",vt=" & CStr(VarType(miss)) & ",str=" & CStr(miss)
+    Dim e As Long
+    On Error Resume Next
+    Dim x As Variant: x = Application.WorksheetFunction.Match("gamma", ActiveSheet.Range("A1:A2"), 0)
+    e = Err.Number
+    On Error GoTo 0
+    Note "wsf_err=" & CStr(e)
+    ApplicationMatchErrorValueVsThrow = Finish()
+End Function

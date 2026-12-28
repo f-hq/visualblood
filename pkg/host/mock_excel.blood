@@ -37,6 +37,8 @@ pub struct ExcelSheet {
     pub cells: Map<u64, ExcelCell>,
     pub merges: Vec<(i32, i32, i32, i32)> = [],
     pub visible: i32 = -1i32,
+    pub hidden_rows: Map<i32, bool> = Map.new(),
+    pub hidden_cols: Map<i32, bool> = Map.new(),
 }
 
 @derive(Copy)
@@ -186,6 +188,39 @@ priv fn parse_a1_cell(raw: str) -> Option<(i32, i32)> {
     if row >= 1 { .Some((row.to_i32(), col)) } else { .None }
 }
 
+priv fn parse_row_num(raw: str) -> Option<i32> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let i: u64 = if s.byte(0) == 0x24u8 { 1 } else { 0 }
+    if i >= s.len() {
+        return .None
+    }
+    let row: i64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        row = row * 10 + (b - 0x30u8).to_i64()
+        if row > XL_MAX_ROW.to_i64() {
+            return .None
+        }
+        i = i + 1
+    }
+    if row >= 1 { .Some(row.to_i32()) } else { .None }
+}
+
+priv fn parse_col_ref(raw: str) -> Option<i32> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let start: u64 = if s.byte(0) == 0x24u8 { 1 } else { 0 }
+    parse_col_letters(s[start..s.len()].clone())
+}
+
 priv fn parse_a1_range(raw: str) -> Option<(i32, i32, i32, i32)> {
     let s = raw.trim()
     let colon: Option<u64> = .None
@@ -198,13 +233,24 @@ priv fn parse_a1_range(raw: str) -> Option<(i32, i32, i32, i32)> {
     if colon is .Some(pos) {
         let left = s[0..pos].clone()
         let right = s[pos + 1..s.len()].clone()
-        let .Some((r1, c1)) = parse_a1_cell(left) else { return .None }
-        let .Some((r2, c2)) = parse_a1_cell(right) else { return .None }
-        let lo_r = if r1 <= r2 { r1 } else { r2 }
-        let hi_r = if r1 >= r2 { r1 } else { r2 }
-        let lo_c = if c1 <= c2 { c1 } else { c2 }
-        let hi_c = if c1 >= c2 { c1 } else { c2 }
-        return .Some((lo_r, lo_c, hi_r, hi_c))
+        if parse_a1_cell(left) is .Some((r1, c1)) && parse_a1_cell(right) is .Some((r2, c2)) {
+            let lo_r = if r1 <= r2 { r1 } else { r2 }
+            let hi_r = if r1 >= r2 { r1 } else { r2 }
+            let lo_c = if c1 <= c2 { c1 } else { c2 }
+            let hi_c = if c1 >= c2 { c1 } else { c2 }
+            return .Some((lo_r, lo_c, hi_r, hi_c))
+        }
+        if parse_row_num(left) is .Some(r1) && parse_row_num(right) is .Some(r2) {
+            let lo_r = if r1 <= r2 { r1 } else { r2 }
+            let hi_r = if r1 >= r2 { r1 } else { r2 }
+            return .Some((lo_r, 1i32, hi_r, XL_MAX_COL))
+        }
+        if parse_col_ref(left) is .Some(c1) && parse_col_ref(right) is .Some(c2) {
+            let lo_c = if c1 <= c2 { c1 } else { c2 }
+            let hi_c = if c1 >= c2 { c1 } else { c2 }
+            return .Some((1i32, lo_c, XL_MAX_ROW, hi_c))
+        }
+        return .None
     }
     let .Some((r, c)) = parse_a1_cell(s) else { return .None }
     .Some((r, c, r, c))
@@ -681,6 +727,82 @@ priv fn MockExcelHost.copy_range(mut h: MockExcelHost, src_sheet: u64, r1: i32, 
 
 // ---- Dispatch by object kind --------------------------------------------
 
+priv fn ExcelSheet.clone_sheet(s: ExcelSheet, new_name: str) -> ExcelSheet {
+    ExcelSheet {
+        name: new_name.clone(),
+        cells: s.cells.clone(),
+        merges: s.merges.clone(),
+        visible: s.visible,
+        hidden_rows: s.hidden_rows.clone(),
+        hidden_cols: s.hidden_cols.clone(),
+    }
+}
+
+priv fn MockExcelHost.insert_sheet_at(mut h: MockExcelHost, at: u64, move sheet: ExcelSheet) -> u64 {
+    let next_sheets: Vec<ExcelSheet> = []
+    let pending: Option<ExcelSheet> = .Some(move sheet)
+    for i in 0..h.sheets.len() {
+        if i == at {
+            if std.mem.take(mut pending) is .Some(sh) {
+                next_sheets.push(move sh)
+            }
+        }
+        next_sheets.push(h.sheets[i].clone_sheet(h.sheets[i].name.clone()))
+    }
+    if std.mem.take(mut pending) is .Some(sh) {
+        next_sheets.push(move sh)
+    }
+    h.sheets = move next_sheets
+    for s in mut h.slots {
+        match s.kind {
+            .Worksheet { sheet_idx } if sheet_idx >= at => s.kind = .Worksheet { sheet_idx: sheet_idx + 1 },
+            .Range { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .Range { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
+            .RangeRows { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .RangeRows { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
+            .RangeCols { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .RangeCols { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
+            .Font { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .Font { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
+            .Interior { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .Interior { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
+            _ => {},
+        }
+    }
+    h.active_sheet = at
+    at
+}
+
+priv fn MockExcelHost.copy_sheet_at(mut h: MockExcelHost, src_idx: u64, before_arg: Option<engine.HostValue>, after_arg: Option<engine.HostValue>) -> Result<engine.HostValue, engine.HostError> {
+    let at = src_idx
+    if before_arg is .Some(bv) && !(bv is .Missing) && !(bv is .Empty) && !(bv is .Nothing) {
+        let .Obj(bh) = bv else { return .Err(xl_vba_err(13i32, "Type mismatch")) }
+        let idx = h.slot_index(bh)?
+        let .Worksheet { sheet_idx } = h.slots[idx].kind else { return .Err(xl_vba_err(13i32, "Type mismatch")) }
+        at = sheet_idx
+    } else if after_arg is .Some(av) && !(av is .Missing) && !(av is .Empty) && !(av is .Nothing) {
+        let .Obj(ah) = av else { return .Err(xl_vba_err(13i32, "Type mismatch")) }
+        let idx = h.slot_index(ah)?
+        let .Worksheet { sheet_idx } = h.slots[idx].kind else { return .Err(xl_vba_err(13i32, "Type mismatch")) }
+        at = sheet_idx + 1
+    }
+    let base = h.sheets[src_idx].name.clone()
+    let n: u32 = 2u32
+    let cand = "$base ($n)"
+    while true {
+        let clash = for sh in h.sheets {
+            if ascii_eq_ci(sh.name, cand) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !clash {
+            break
+        }
+        n = n + 1u32
+        cand = "$base ($n)"
+    }
+    let cloned = h.sheets[src_idx].clone_sheet(cand)
+    let _ = h.insert_sheet_at(at, move cloned)
+    .Ok(.Empty)
+}
+
 priv fn MockExcelHost.add_worksheet_at(mut h: MockExcelHost, before_arg: Option<engine.HostValue>, after_arg: Option<engine.HostValue>) -> Result<engine.HostValue, engine.HostError> {
     let at = h.active_sheet
     if before_arg is .Some(bv) && !(bv is .Missing) && !(bv is .Empty) && !(bv is .Nothing) {
@@ -696,35 +818,8 @@ priv fn MockExcelHost.add_worksheet_at(mut h: MockExcelHost, before_arg: Option<
     }
     let name = "Sheet${h.next_sheet_num}"
     h.next_sheet_num = h.next_sheet_num + 1u32
-    let next_sheets: Vec<ExcelSheet> = []
-    for i in 0..h.sheets.len() {
-        if i == at {
-            next_sheets.push(ExcelSheet { name: name.clone(), cells: Map.new() })
-        }
-        next_sheets.push(ExcelSheet {
-            name: h.sheets[i].name.clone(),
-            cells: h.sheets[i].cells.clone(),
-            merges: h.sheets[i].merges.clone(),
-            visible: h.sheets[i].visible,
-        })
-    }
-    if at >= h.sheets.len() {
-        next_sheets.push(ExcelSheet { name: name.clone(), cells: Map.new() })
-    }
-    h.sheets = move next_sheets
-    for s in mut h.slots {
-        match s.kind {
-            .Worksheet { sheet_idx } if sheet_idx >= at => s.kind = .Worksheet { sheet_idx: sheet_idx + 1 },
-            .Range { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .Range { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
-            .RangeRows { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .RangeRows { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
-            .RangeCols { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .RangeCols { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
-            .Font { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .Font { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
-            .Interior { sheet_idx, r1, c1, r2, c2 } if sheet_idx >= at => s.kind = .Interior { sheet_idx: sheet_idx + 1, r1, c1, r2, c2 },
-            _ => {},
-        }
-    }
-    h.active_sheet = at
-    .Ok(.Obj(h.alloc(.Worksheet { sheet_idx: at })))
+    let idx = h.insert_sheet_at(at, ExcelSheet { name: move name, cells: Map.new() })
+    .Ok(.Obj(h.alloc(.Worksheet { sheet_idx: idx })))
 }
 
 priv fn MockExcelHost.invoke_worksheets(mut h: MockExcelHost, member: str, call_kind: engine.InvokeKind, args: [engine.HostValue]) -> Result<engine.HostValue, engine.HostError> {
@@ -847,6 +942,11 @@ priv fn MockExcelHost.invoke_worksheet(mut h: MockExcelHost, sheet_idx: u64, mem
         }
         return .Ok(.Long(h.sheets[sheet_idx].visible))
     }
+    if ascii_eq_ci(member, "Copy") {
+        let before_arg: Option<engine.HostValue> = if args.len >= 1 { .Some(args[0].clone()) } else { .None }
+        let after_arg: Option<engine.HostValue> = if args.len >= 2 { .Some(args[1].clone()) } else { .None }
+        return h.copy_sheet_at(sheet_idx, before_arg, after_arg)
+    }
     if ascii_eq_ci(member, "Delete") {
         if h.sheets.len() <= 1 {
             return .Err(xl_vba_err(XL_ERR_APP, "Delete method of Worksheet class failed"))
@@ -854,12 +954,7 @@ priv fn MockExcelHost.invoke_worksheet(mut h: MockExcelHost, sheet_idx: u64, mem
         let next_sheets: Vec<ExcelSheet> = []
         for i in 0..h.sheets.len() {
             if i != sheet_idx {
-                next_sheets.push(ExcelSheet {
-                    name: h.sheets[i].name.clone(),
-                    cells: h.sheets[i].cells.clone(),
-                    merges: h.sheets[i].merges.clone(),
-                    visible: h.sheets[i].visible,
-                })
+                next_sheets.push(h.sheets[i].clone_sheet(h.sheets[i].name.clone()))
             }
         }
         h.sheets = move next_sheets
@@ -1437,6 +1532,194 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         let idx = if ascii_eq_ci(member, "Small") { (k - 1i32).to_u64() } else { nums.len() - k.to_u64() }
         return .Ok(.Double(nums[idx]))
     }
+    if ascii_eq_ci(member, "CountIfs") {
+        if args.len < 2 || args.len % 2 != 0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the CountIfs property of the WorksheetFunction class"))
+        }
+        let ranges: Vec<(u64, i32, i32, i32, i32)> = []
+        let rows0: i32 = 0i32
+        let cols0: i32 = 0i32
+        let pair_i: u64 = 0
+        while pair_i < args.len {
+            let .Obj(handle) = args[pair_i] else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the CountIfs property of the WorksheetFunction class"))
+            }
+            let idx = h.slot_index(handle)?
+            let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[idx].kind else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the CountIfs property of the WorksheetFunction class"))
+            }
+            let r_cnt = r2 - r1 + 1i32
+            let c_cnt = c2 - c1 + 1i32
+            if pair_i == 0 {
+                rows0 = r_cnt
+                cols0 = c_cnt
+                let _ = check_dense_range(r1, c1, r2, c2)?
+            } else if r_cnt != rows0 || c_cnt != cols0 {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the CountIfs property of the WorksheetFunction class"))
+            }
+            ranges.push((sheet_idx, r1, c1, r2, c2))
+            pair_i = pair_i + 2
+        }
+        let count: u64 = 0
+        for dr in 0i32..rows0 {
+            for dc in 0i32..cols0 {
+                let ok = for p in 0..ranges.len() {
+                    let rg = ranges[p]
+                    if !wsf_matches_criteria(h.cell_value(rg.0, rg.1 + dr, rg.2 + dc), args[p * 2 + 1]) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok {
+                    count = count + 1
+                }
+            }
+        }
+        return .Ok(.Double(count.to_f64()))
+    }
+    if ascii_eq_ci(member, "SumIfs") || ascii_eq_ci(member, "AverageIfs") {
+        let is_avg = ascii_eq_ci(member, "AverageIfs")
+        if args.len < 3 || args.len % 2 != 1 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the SumIfs/AverageIfs property of the WorksheetFunction class"))
+        }
+        let .Obj(sh0) = args[0] else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the SumIfs/AverageIfs property of the WorksheetFunction class"))
+        }
+        let sidx0 = h.slot_index(sh0)?
+        let .Range { sheet_idx: sum_sh, r1: sr1, c1: sc1, r2: sr2, c2: sc2 } = h.slots[sidx0].kind else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the SumIfs/AverageIfs property of the WorksheetFunction class"))
+        }
+        let rows0 = sr2 - sr1 + 1i32
+        let cols0 = sc2 - sc1 + 1i32
+        let _ = check_dense_range(sr1, sc1, sr2, sc2)?
+        let ranges: Vec<(u64, i32, i32, i32, i32)> = []
+        let pair_i: u64 = 1
+        while pair_i < args.len {
+            let .Obj(handle) = args[pair_i] else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the SumIfs/AverageIfs property of the WorksheetFunction class"))
+            }
+            let idx = h.slot_index(handle)?
+            let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[idx].kind else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the SumIfs/AverageIfs property of the WorksheetFunction class"))
+            }
+            if r2 - r1 + 1i32 != rows0 || c2 - c1 + 1i32 != cols0 {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the SumIfs/AverageIfs property of the WorksheetFunction class"))
+            }
+            ranges.push((sheet_idx, r1, c1, r2, c2))
+            pair_i = pair_i + 2
+        }
+        let total = 0.0
+        let count: u64 = 0
+        for dr in 0i32..rows0 {
+            for dc in 0i32..cols0 {
+                let ok = for p in 0..ranges.len() {
+                    let rg = ranges[p]
+                    if !wsf_matches_criteria(h.cell_value(rg.0, rg.1 + dr, rg.2 + dc), args[p * 2 + 2]) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok {
+                    if wsf_try_number(h.cell_value(sum_sh, sr1 + dr, sc1 + dc)) is .Some(x) {
+                        total = total + x
+                        count = count + 1
+                    }
+                }
+            }
+        }
+        if is_avg {
+            if count == 0 {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the AverageIfs property of the WorksheetFunction class"))
+            }
+            return .Ok(.Double(total / count.to_f64()))
+        }
+        return .Ok(.Double(total))
+    }
+    if ascii_eq_ci(member, "AverageIf") {
+        if args.len < 2 || args.len > 3 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the AverageIf property of the WorksheetFunction class"))
+        }
+        let .Obj(handle) = args[0] else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the AverageIf property of the WorksheetFunction class"))
+        }
+        let idx = h.slot_index(handle)?
+        let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[idx].kind else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the AverageIf property of the WorksheetFunction class"))
+        }
+        let sum_sh = sheet_idx
+        let sr1 = r1
+        let sc1 = c1
+        if args.len == 3 && !(args[2] is .Missing) {
+            let .Obj(sh) = args[2] else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the AverageIf property of the WorksheetFunction class"))
+            }
+            let sidx = h.slot_index(sh)?
+            let .Range { sheet_idx: ssh, r1: r0, c1: c0, .. } = h.slots[sidx].kind else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the AverageIf property of the WorksheetFunction class"))
+            }
+            sum_sh = ssh
+            sr1 = r0
+            sc1 = c0
+        }
+        let total = 0.0
+        let count: u64 = 0
+        for k in h.sheets[sheet_idx].cells.keys_view() {
+            let cr = (k >> 20).to_i32()
+            let cc = (k & 0xFFFFFu64).to_i32()
+            if cr < r1 || cr > r2 || cc < c1 || cc > c2 {
+                continue
+            }
+            if wsf_matches_criteria(h.cell_value(sheet_idx, cr, cc), args[1]) {
+                if wsf_try_number(h.cell_value(sum_sh, sr1 + (cr - r1), sc1 + (cc - c1))) is .Some(x) {
+                    total = total + x
+                    count = count + 1
+                }
+            }
+        }
+        if count == 0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the AverageIf property of the WorksheetFunction class"))
+        }
+        return .Ok(.Double(total / count.to_f64()))
+    }
+    if ascii_eq_ci(member, "Transpose") {
+        if args.len != 1 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Transpose property of the WorksheetFunction class"))
+        }
+        if args[0] is .Obj(handle) {
+            let idx = h.slot_index(handle)?
+            let .Range { sheet_idx, r1, c1, r2, c2 } = h.slots[idx].kind else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Transpose property of the WorksheetFunction class"))
+            }
+            let area = check_dense_range(r1, c1, r2, c2)?
+            let rows = (r2 - r1 + 1i32).to_u32()
+            let cols = (c2 - c1 + 1i32).to_u32()
+            if rows == 1u32 && cols == 1u32 {
+                return .Ok(h.cell_value(sheet_idx, r1, c1))
+            }
+            let items: Vec<engine.HostValue> = Vec.with_capacity(area)
+            for c in c1..c2 + 1i32 {
+                for r in r1..r2 + 1i32 {
+                    items.push(h.cell_value(sheet_idx, r, c))
+                }
+            }
+            if cols == 1u32 {
+                return .Ok(.Array(move items))
+            }
+            return .Ok(.Array2D { rows: cols, cols: rows, lower_row: 1i32, lower_col: 1i32, items: move items })
+        }
+        if args[0] is .Array2D { rows, cols, items, .. } {
+            let out: Vec<engine.HostValue> = Vec.with_capacity(items.len())
+            for c: u32 in 0u32..cols {
+                for r: u32 in 0u32..rows {
+                    out.push(items[r.to_u64() * cols.to_u64() + c.to_u64()].clone())
+                }
+            }
+            return .Ok(.Array2D { rows: cols, cols: rows, lower_row: 1i32, lower_col: 1i32, items: move out })
+        }
+        return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Transpose property of the WorksheetFunction class"))
+    }
     if ascii_eq_ci(member, "Match") {
         if args.len < 2 || args.len > 3 {
             return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the Match property of the WorksheetFunction class"))
@@ -1996,6 +2279,55 @@ priv fn MockExcelHost.invoke_range(
         let match_case = if args.len >= 7 && !(args[6] is .Missing) { arg_bool(args[6])? } else { false }
         return .Ok(h.find_in_range(sheet_idx, r1, c1, r2, c2, what, after_key, whole, match_case))
     }
+    if ascii_eq_ci(member, "Hidden") {
+        let is_full_row = c1 == 1i32 && c2 == XL_MAX_COL
+        let is_full_col = r1 == 1i32 && r2 == XL_MAX_ROW
+        if call_kind == .PropertyLet && args.len == 1 {
+            let hide = arg_bool(args[0])?
+            if is_full_col && !is_full_row {
+                if (c2 - c1 + 1i32).to_u64() > XL_MAX_DENSE_CELLS {
+                    return .Err(xl_vba_err(7i32, "Out of memory"))
+                }
+                for c in c1..c2 + 1i32 {
+                    if hide {
+                        h.sheets[sheet_idx].hidden_cols.insert(c, true)
+                    } else {
+                        let _ = h.sheets[sheet_idx].hidden_cols.remove(c)
+                    }
+                }
+            } else {
+                if (r2 - r1 + 1i32).to_u64() > XL_MAX_DENSE_CELLS {
+                    return .Err(xl_vba_err(7i32, "Out of memory"))
+                }
+                for r in r1..r2 + 1i32 {
+                    if hide {
+                        h.sheets[sheet_idx].hidden_rows.insert(r, true)
+                    } else {
+                        let _ = h.sheets[sheet_idx].hidden_rows.remove(r)
+                    }
+                }
+            }
+            return .Ok(.Empty)
+        }
+        if is_full_col && !is_full_row {
+            let hidden_n: u64 = 0
+            for c in h.sheets[sheet_idx].hidden_cols.keys_view() {
+                if c >= c1 && c <= c2 { hidden_n = hidden_n + 1 }
+            }
+            let total = (c2 - c1 + 1i32).to_u64()
+            if hidden_n == 0 { return .Ok(.Bool(false)) }
+            if hidden_n >= total { return .Ok(.Bool(true)) }
+            return .Ok(.Null)
+        }
+        let hidden_n: u64 = 0
+        for r in h.sheets[sheet_idx].hidden_rows.keys_view() {
+            if r >= r1 && r <= r2 { hidden_n = hidden_n + 1 }
+        }
+        let total = (r2 - r1 + 1i32).to_u64()
+        if hidden_n == 0 { return .Ok(.Bool(false)) }
+        if hidden_n >= total { return .Ok(.Bool(true)) }
+        return .Ok(.Null)
+    }
     if ascii_eq_ci(member, "NumberFormat") {
         if call_kind == .PropertyLet && args.len == 1 {
             if args[0] is .Str(fmt) {
@@ -2115,6 +2447,21 @@ impl engine.Host for MockExcelHost {
                 }
                 if ascii_eq_ci(member, "WorksheetFunction") {
                     return .Ok(.Obj(h.alloc(.WorksheetFunction)))
+                }
+                if ascii_eq_ci(member, "Match") || ascii_eq_ci(member, "VLookup") || ascii_eq_ci(member, "Index")
+                    || ascii_eq_ci(member, "Sum") || ascii_eq_ci(member, "Average") || ascii_eq_ci(member, "Min")
+                    || ascii_eq_ci(member, "Max") || ascii_eq_ci(member, "Count") || ascii_eq_ci(member, "CountA")
+                    || ascii_eq_ci(member, "CountIf") || ascii_eq_ci(member, "SumIf") || ascii_eq_ci(member, "CountIfs")
+                    || ascii_eq_ci(member, "SumIfs") || ascii_eq_ci(member, "AverageIf") || ascii_eq_ci(member, "AverageIfs")
+                    || ascii_eq_ci(member, "Transpose") || ascii_eq_ci(member, "Round") || ascii_eq_ci(member, "RoundUp")
+                    || ascii_eq_ci(member, "RoundDown") || ascii_eq_ci(member, "Median") || ascii_eq_ci(member, "Large")
+                    || ascii_eq_ci(member, "Small") || ascii_eq_ci(member, "SumProduct") || ascii_eq_ci(member, "CountBlank")
+                {
+                    let res = h.invoke_worksheet_function(member, args)
+                    if res is .Err(.VbaError { number, .. }) && number == XL_ERR_APP {
+                        return .Ok(.Error(2042i32))
+                    }
+                    return move res
                 }
                 if ascii_eq_ci(member, "Intersect") && args.len >= 2 {
                     let has_box = false
@@ -2350,6 +2697,18 @@ impl engine.Host for MockExcelHost {
 
     fn invoke_named(mut h: MockExcelHost, receiver: engine.HostHandle, member: str, call_kind: engine.InvokeKind, positional: [engine.HostValue], named: [engine.HostNamedArg]) -> Result<engine.HostValue, engine.HostError> {
         let idx = h.slot_index(receiver)?
+        if h.slots[idx].kind is .Worksheet { sheet_idx } && ascii_eq_ci(member, "Copy") {
+            let before_arg: Option<engine.HostValue> = if positional.len >= 1 { .Some(positional[0].clone()) } else { .None }
+            let after_arg: Option<engine.HostValue> = if positional.len >= 2 { .Some(positional[1].clone()) } else { .None }
+            for na in named {
+                if ascii_eq_ci(na.name, "Before") {
+                    before_arg = .Some(na.value.clone())
+                } else if ascii_eq_ci(na.name, "After") {
+                    after_arg = .Some(na.value.clone())
+                }
+            }
+            return h.copy_sheet_at(sheet_idx, before_arg, after_arg)
+        }
         if h.slots[idx].kind is .Worksheets && ascii_eq_ci(member, "Add") {
             let before_arg: Option<engine.HostValue> = if positional.len >= 1 { .Some(positional[0].clone()) } else { .None }
             let after_arg: Option<engine.HostValue> = if positional.len >= 2 { .Some(positional[1].clone()) } else { .None }

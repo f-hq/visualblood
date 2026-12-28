@@ -175,8 +175,10 @@ def _run_vb(vb: Path, args: list[str], path: Path, timeout: int) -> tuple[int, s
 def _collect_files(split_dir: Path) -> list[Path]:
     return sorted(
         path
-        for path in split_dir.iterdir()
-        if path.is_file() and path.suffix.lower() not in IGNORE_SUFFIXES
+        for path in split_dir.rglob("*")
+        if path.is_file()
+        and not any(part.startswith(".") for part in path.relative_to(split_dir).parts)
+        and path.suffix.lower() not in IGNORE_SUFFIXES
     )
 
 
@@ -211,10 +213,9 @@ def _pull_split(cli_path: Path, dataset: str, split: str, dest: Path) -> Path:
             time.sleep(1.5)
     if last_err is not None:
         raise last_err
-    split_dir = dest / split
-    if not split_dir.is_dir():
-        raise FileNotFoundError(f"Expected split directory missing: {split_dir}")
-    return split_dir
+    if not dest.is_dir() or not _collect_files(dest):
+        raise FileNotFoundError(f"No files pulled for split '{split}' into: {dest}")
+    return dest
 
 
 def _is_crash(rc: int, err: str) -> bool:
