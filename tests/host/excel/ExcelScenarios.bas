@@ -441,3 +441,109 @@ Public Function WorksheetFunctionArraysAndErrors() As String
     Note "err=" & CStr(e)
     WorksheetFunctionArraysAndErrors = Finish()
 End Function
+
+Public Function RangeReplaceAndClearFormats() As String
+    ActiveSheet.Range("A1").Value = "foo bar foo"
+    ActiveSheet.Range("A2").Value = "FOO"
+    ActiveSheet.Range("A1").Font.Bold = True
+    ActiveSheet.Range("A1").Font.Italic = True
+    ActiveSheet.Range("A1").NumberFormat = "0.00"
+    Dim ok1 As Boolean, ok2 As Boolean
+    ok1 = ActiveSheet.Range("A1:A2").Replace(What:="foo", Replacement:="baz", LookAt:=2, MatchCase:=True)
+    ok2 = ActiveSheet.Range("A1:A2").Replace(What:="foo", Replacement:="QUX", LookAt:=1, MatchCase:=False)
+    ActiveSheet.Range("A1").ClearFormats
+    Note "ok=" & CStr(ok1) & "," & CStr(ok2)
+    Note "v=" & ActiveSheet.Range("A1").Value & "|" & ActiveSheet.Range("A2").Value
+    Note "fmt=" & CStr(ActiveSheet.Range("A1").Font.Bold) & "," & CStr(ActiveSheet.Range("A1").Font.Italic) & "," & ActiveSheet.Range("A1").NumberFormat
+    RangeReplaceAndClearFormats = Finish()
+End Function
+
+Public Function WorksheetVisibleAndDelete() As String
+    Dim ws2 As Object, ws3 As Object
+    Set ws2 = Worksheets.Add(After:=Worksheets("Sheet1"))
+    ws2.Name = "Mid"
+    Set ws3 = Worksheets.Add(Before:=ws2)
+    ws3.Name = "Early"
+    Note "order=" & Worksheets(1).Name & "," & Worksheets(2).Name & "," & Worksheets(3).Name
+    ws3.Visible = 0
+    ws2.Visible = 2
+    Note "vis=" & CStr(Worksheets("Sheet1").Visible) & "," & CStr(ws3.Visible) & "," & CStr(ws2.Visible)
+    ws3.Delete
+    Note "after_del=" & CStr(Worksheets.Count) & "," & Worksheets(1).Name & "," & Worksheets(2).Name
+    WorksheetVisibleAndDelete = Finish()
+End Function
+
+Public Function WorksheetFunctionRoundAndOrderStats() As String
+    ActiveSheet.Range("A1").Value = 10
+    ActiveSheet.Range("A2").Value = 40
+    ActiveSheet.Range("A3").Value = 20
+    ActiveSheet.Range("A4").Value = 30
+    Dim wf As Object
+    Set wf = Application.WorksheetFunction
+    Note "rnd=" & CStr(wf.Round(2.5, 0)) & "," & CStr(wf.Round(-2.5, 0)) & "," & CStr(wf.Round(1234, -2))
+    Note "ud=" & CStr(wf.RoundUp(2.1, 0)) & "," & CStr(wf.RoundUp(-2.1, 0)) & "," & CStr(wf.RoundDown(2.9, 0)) & "," & CStr(wf.RoundDown(-2.9, 0))
+    Note "ord=" & CStr(wf.Median(ActiveSheet.Range("A1:A4"))) & "," & CStr(wf.Large(ActiveSheet.Range("A1:A4"), 2)) & "," & CStr(wf.Small(ActiveSheet.Range("A1:A4"), 2))
+    WorksheetFunctionRoundAndOrderStats = Finish()
+End Function
+
+Public Function WorksheetFunctionSumProductAndCountBlank() As String
+    ActiveSheet.Range("A1").Value = 2: ActiveSheet.Range("B1").Value = 10
+    ActiveSheet.Range("A2").Value = 3: ActiveSheet.Range("B2").Value = 20
+    ActiveSheet.Range("A3").Value = 4: ActiveSheet.Range("B3").Value = 30
+    ActiveSheet.Range("C1").Value = "x"
+    ActiveSheet.Range("C3").Value = ""
+    Dim wf As Object
+    Set wf = Application.WorksheetFunction
+    Note "sp=" & CStr(wf.SumProduct(ActiveSheet.Range("A1:A3"), ActiveSheet.Range("B1:B3")))
+    Note "cb=" & CStr(wf.CountBlank(ActiveSheet.Range("C1:C4")))
+    WorksheetFunctionSumProductAndCountBlank = Finish()
+End Function
+
+Public Function RangeFontColorNameAndUnderline() As String
+    Dim r As Object
+    Set r = ActiveSheet.Range("B2")
+    r.Value = "styled"
+    r.Font.Color = RGB(0, 128, 255)
+    r.Font.Name = "Arial"
+    r.Font.Underline = 2
+    Note "f=" & CStr(r.Font.Color) & "," & r.Font.Name & "," & CStr(r.Font.Underline)
+    r.Font.Underline = False
+    Note "ul_off=" & CStr(r.Font.Underline)
+    RangeFontColorNameAndUnderline = Finish()
+End Function
+
+Public Function RangeRowsAndColumnsIteration() As String
+    Dim r As Object, c As Object
+    Dim rAddrs As String, cAddrs As String
+    For Each r In ActiveSheet.Range("B2:D4").Rows
+        rAddrs = rAddrs & r.Address(False, False) & ";"
+    Next r
+    For Each c In ActiveSheet.Range("B2:D4").Columns
+        cAddrs = cAddrs & c.Address(False, False) & ";"
+    Next c
+    Note "rows=" & rAddrs
+    Note "cols=" & cAddrs
+    RangeRowsAndColumnsIteration = Finish()
+End Function
+
+Public Function RangeAddressRelativeAndMixed() As String
+    Dim r As Object
+    Set r = ActiveSheet.Range("B2:C4")
+    Note "a1=" & r.Address(True, True)
+    Note "a2=" & r.Address(False, False)
+    Note "a3=" & r.Address(True, False)
+    Note "a4=" & r.Address(False, True)
+    RangeAddressRelativeAndMixed = Finish()
+End Function
+
+Public Function CrossSheetCopyAndNamedIndex() As String
+    Dim ws2 As Object
+    Set ws2 = Worksheets.Add(After:=Worksheets("Sheet1"))
+    ws2.Name = "Dest"
+    Worksheets("Sheet1").Range("A1").Value = "src"
+    Worksheets("Sheet1").Range("A1").Font.Bold = True
+    Worksheets("Sheet1").Range("A1").Copy Destination:=ws2.Range("C3")
+    Note "dest=" & ws2.Range("C3").Value & "," & CStr(ws2.Range("C3").Font.Bold)
+    Note "cnt=" & CStr(Worksheets.Count) & "," & Worksheets(2).Name
+    CrossSheetCopyAndNamedIndex = Finish()
+End Function
