@@ -56,20 +56,32 @@ struct EnumTable {
     module: u32,
     is_public: bool,
     members: Map<str, i32>,
+    member_slots: Map<str, u32>,
 }
 
 @derive(Copy, Eq, Show)
 enum ConstState {
     Unseen,
     Active,
-    Deferred,
     Done,
+}
+
+@derive(Copy)
+enum ConstKind {
+    /// Index into `modules[module].consts`.
+    ConstDecl { decl: u64 },
+    /// Enum member backed by a slot in the unified constant dependency graph.
+    EnumMember {
+        eid: u32,
+        enum_idx: u64,
+        mem_idx: u64,
+        prev: Option<u32>,
+    },
 }
 
 struct ConstSlot {
     module: u32,
-    /// Index into the constants of that module.
-    decl: u64,
+    kind: ConstKind,
     state: ConstState,
     value: VbaValue,
 }
@@ -500,48 +512,107 @@ fn Compiler.eval_const(mut c: Compiler, m: Module, decl: ConstDecl) -> VbaValue 
     }
 }
 
-/// Evaluates a module-level constant after the ones it names, in whatever module and
-/// order they stand. When `defer_unresolved` is true, constants that are not yet resolvable
-/// (for example because they refer to an Enum member declared later in Pass 2) are marked
-/// `.Deferred` without reporting an error so each constant is visited at most once per pass.
-priv fn Compiler.resolve_const(mut c: Compiler, modules: [Module], index: u32, depth: u32, defer_unresolved: bool) {
+/// Evaluates a module-level constant or enum member after every constant/enum member it
+/// names, in whatever module and declaration order they stand. Each slot is visited at most
+/// once (strict O(V + E)), so arbitrary `Const -> Enum -> Const -> Enum` chains resolve
+/// linearly while cycles are diagnosed cleanly with `VB2121`.
+priv fn Compiler.resolve_const(mut c: Compiler, modules: [Module], index: u32, depth: u32) {
     let i = index.to_u64()
-    if c.consts[i].state == .Done || (defer_unresolved && c.consts[i].state == .Deferred) {
+    if c.consts[i].state == .Done {
         return
     }
     let module = c.consts[i].module
     let m = modules[module.to_u64()]
-    let decl = m.consts[c.consts[i].decl].decl
     c.select_module(module)
-    if c.consts[i].state == .Active || depth > MAX_CONST_DEPTH {
-        c.invalid("VB2121", "'${decl.name}' depends on itself, or on too many other constants", decl.span)
-        c.consts[i].state = .Done
-        return
+    match c.consts[i].kind {
+        .ConstDecl { decl: decl_idx } => {
+            let decl = m.consts[decl_idx].decl
+            if c.consts[i].state == .Active || depth > MAX_CONST_DEPTH {
+                c.invalid("VB2121", "'${decl.name}' depends on itself, or on too many other constants", decl.span)
+                c.consts[i].state = .Done
+                return
+            }
+            c.consts[i].state = .Active
+            let used: Vec<u32> = []
+            c.collect_consts(m, decl.value, mut used)
+            for other in used {
+                c.resolve_const(modules, other, depth + 1u32)
+            }
+            if c.consts[i].state == .Done {
+                // A cycle has already been reported.
+                return
+            }
+            c.select_module(module)
+            c.consts[i].value = c.eval_const(m, decl)
+            c.consts[i].state = .Done
+        },
+        .EnumMember { eid, enum_idx, mem_idx, prev } => {
+            let mem = m.enums[enum_idx].members[mem_idx]
+            if c.consts[i].state == .Active || depth > MAX_CONST_DEPTH {
+                c.invalid("VB2121", "'${mem.name}' depends on itself, or on too many other constants", mem.span)
+                c.consts[i].state = .Done
+                return
+            }
+            c.consts[i].state = .Active
+            let val: i32 = match mem.value {
+                .Some(expr_id) => {
+                    let used: Vec<u32> = []
+                    c.collect_consts(m, expr_id, mut used)
+                    for other in used {
+                        c.resolve_const(modules, other, depth + 1u32)
+                    }
+                    if c.consts[i].state == .Done {
+                        return
+                    }
+                    c.select_module(module)
+                    match c.const_value(m, expr_id) {
+                        .Ok(cv) => match vba_clng(cv) {
+                            .Ok(n) => n,
+                            .Err(e) => {
+                                c.invalid("VB2121", "'${mem.name}' has no value: ${e.message}", mem.span)
+                                0i32
+                            },
+                        },
+                        .Err(_) => {
+                            c.invalid("VB2121", "'${mem.name}' needs a constant expression", mem.span)
+                            0i32
+                        },
+                    }
+                },
+                .None => {
+                    let next_val: i64 = match prev {
+                        .Some(prev_idx) => {
+                            c.resolve_const(modules, prev_idx, depth + 1u32)
+                            if c.consts[i].state == .Done {
+                                return
+                            }
+                            c.select_module(module)
+                            match c.consts[prev_idx.to_u64()].value {
+                                .Long(pv) => pv.to_i64() + 1,
+                                _ => 0,
+                            }
+                        },
+                        .None => 0,
+                    }
+                    match i64_to_i32_checked(next_val) {
+                        .Ok(n) => n,
+                        .Err(_) => {
+                            c.invalid("VB2121", "'${mem.name}' overflows Long", mem.span)
+                            0i32
+                        },
+                    }
+                },
+            }
+            c.consts[i].value = .Long(val)
+            c.enums[eid.to_u64()].members.insert(ascii_lower(mem.name), val)
+            c.consts[i].state = .Done
+        },
     }
-    c.consts[i].state = .Active
-    let used: Vec<u32> = []
-    c.collect_consts(m, decl.value, mut used)
-    for other in used {
-        c.resolve_const(modules, other, depth + 1u32, defer_unresolved)
-    }
-    if c.consts[i].state == .Done {
-        // A cycle has already been reported.
-        return
-    }
-    c.select_module(module)
-    if defer_unresolved {
-        if c.const_value(m, decl.value) is .Err(.NotConstant) {
-            c.consts[i].state = .Deferred
-            return
-        }
-    }
-    c.consts[i].value = c.eval_const(m, decl)
-    c.consts[i].state = .Done
 }
 
 priv const MAX_CONST_DEPTH: u32 = 100u32
 
-/// Finds the module-level constants that an expression names.
+/// Finds the module-level constants and enum members that an expression names.
 priv fn Compiler.collect_consts(c: Compiler, m: Module, id: u32, mut used: Vec<u32>) {
     match m.exprs[id.to_u64()].kind {
         .Name { name } => {
@@ -549,11 +620,28 @@ priv fn Compiler.collect_consts(c: Compiler, m: Module, id: u32, mut used: Vec<u
                 used.push(index)
             }
         },
-        .Member { object, name, .. } => {
+        .Member { object, name, args, .. } => {
             if m.exprs[object.to_u64()].kind is .Name { name: owner } {
-                if c.find_module(owner) is .Some(module) {
-                    if c.module_symbol(module, name) is .Some(Symbol { kind: .Const { index }, .. }) {
-                        used.push(index)
+                if args.len() == 1 && m.exprs[args[0].to_u64()].kind is .StrLit { val: bracket_name } {
+                    if c.find_enum(owner) is .Some(eid) {
+                        if c.enums[eid.to_u64()].member_slots.lookup(ascii_lower(bracket_name)) is .Some(index) {
+                            used.push(index)
+                        }
+                    } else if ascii_eq_ignore_case(owner, "application") {
+                        if c.find_symbol(ascii_lower(bracket_name)) is .Some(Symbol { kind: .Const { index }, .. }) {
+                            used.push(index)
+                        }
+                    }
+                } else if args.is_empty() {
+                    if c.find_enum(owner) is .Some(eid) {
+                        if c.enums[eid.to_u64()].member_slots.lookup(ascii_lower(name)) is .Some(index) {
+                            used.push(index)
+                        }
+                    }
+                    if c.find_module(owner) is .Some(module) {
+                        if c.module_symbol(module, name) is .Some(Symbol { kind: .Const { index }, .. }) {
+                            used.push(index)
+                        }
                     }
                 }
             }
@@ -990,60 +1078,45 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
         for k in 0..modules[i].consts.len() {
             let entry = modules[i].consts[k]
             let index = c.consts.len().to_u32()
-            c.consts.push(ConstSlot { module: i.to_u32(), decl: k, state: .Unseen, value: .Empty })
+            c.consts.push(ConstSlot { module: i.to_u32(), kind: .ConstDecl { decl: k }, state: .Unseen, value: .Empty })
             c.add_symbol(entry.decl.name, entry.is_public, .Const { index }, "VB2104", "declaration of constant", entry.decl.span)
         }
-    }
-    c.publish()
-    for index in 0..c.consts.len() {
-        c.resolve_const(modules, index.to_u32(), 0u32, true)
-    }
-    // Register Enum declarations and their members as Long constants.
-    for i in 0..modules.len {
-        c.select_module(i.to_u32())
-        for en in modules[i].enums {
+        // Register Enum declarations and member slots in the same graph as Consts so
+        // arbitrary Const <-> Enum dependency order resolves in a single O(V + E) pass.
+        for eidx in 0..modules[i].enums.len() {
+            let en = modules[i].enums[eidx]
             let eid = c.enums.len().to_u32()
             c.scopes[i].enum_ids.insert(ascii_lower(en.name), eid)
-            let table = EnumTable { name: en.name.clone(), module: i.to_u32(), is_public: en.is_public, members: Map.new() }
-            let next_val: i64 = 0
+            let table = EnumTable {
+                name: en.name.clone(),
+                module: i.to_u32(),
+                is_public: en.is_public,
+                members: Map.new(),
+                member_slots: Map.new(),
+            }
             c.enums.push(move table)
-            for mem in en.members {
-                let val: i32 = match mem.value {
-                    .Some(expr_id) => match c.const_value(modules[i], expr_id) {
-                        .Ok(cv) => match vba_clng(cv) {
-                            .Ok(n) => n,
-                            .Err(e) => {
-                                c.invalid("VB2121", "'${mem.name}' has no value: ${e.message}", mem.span)
-                                0i32
-                            },
-                        },
-                        .Err(_) => {
-                            c.invalid("VB2121", "'${mem.name}' needs a constant expression", mem.span)
-                            0i32
-                        },
-                    },
-                    .None => match i64_to_i32_checked(next_val) {
-                        .Ok(n) => n,
-                        .Err(_) => {
-                            c.invalid("VB2121", "'${mem.name}' overflows Long", mem.span)
-                            0i32
-                        },
-                    },
-                }
-                next_val = val.to_i64() + 1
+            let prev_slot: Option<u32> = .None
+            for midx in 0..en.members.len() {
+                let mem = en.members[midx]
                 let mkey = ascii_lower(mem.name)
-                if c.enums[eid.to_u64()].members.contains(mkey) {
+                if c.enums[eid.to_u64()].member_slots.contains(mkey) {
                     c.invalid("VB2104", "duplicate declaration of enum member '${mem.name}'", mem.span)
                     continue
                 }
-                c.enums[eid.to_u64()].members.insert(mkey.clone(), val)
+                let cidx = c.consts.len().to_u32()
+                c.consts.push(ConstSlot {
+                    module: i.to_u32(),
+                    kind: .EnumMember { eid, enum_idx: eidx, mem_idx: midx, prev: prev_slot },
+                    state: .Unseen,
+                    value: .Long(0i32),
+                })
+                c.enums[eid.to_u64()].member_slots.insert(mkey.clone(), cidx)
+                prev_slot = .Some(cidx)
                 let existing_enum_mem = match c.scopes[i].names.lookup(mkey) {
                     .Some(sid) => c.symbols[sid.to_u64()].is_enum_member,
                     .None => false,
                 }
                 if !existing_enum_mem {
-                    let cidx = c.consts.len().to_u32()
-                    c.consts.push(ConstSlot { module: i.to_u32(), decl: 0, state: .Done, value: .Long(val) })
                     let before = c.symbols.len()
                     c.add_symbol(mem.name, en.is_public, .Const { index: cidx }, "VB2104", "declaration of enum member", mem.span)
                     if c.symbols.len() > before {
@@ -1055,12 +1128,7 @@ fn Compiler.declare_project(mut c: Compiler, modules: [Module]) {
     }
     c.publish()
     for index in 0..c.consts.len() {
-        if c.consts[index].state == .Deferred {
-            c.consts[index].state = .Unseen
-        }
-    }
-    for index in 0..c.consts.len() {
-        c.resolve_const(modules, index.to_u32(), 0u32, false)
+        c.resolve_const(modules, index.to_u32(), 0u32)
     }
     // Register UDT names first so nested UDT fields resolve regardless of declaration order.
     for i in 0..modules.len {

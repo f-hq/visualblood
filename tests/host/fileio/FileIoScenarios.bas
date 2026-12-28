@@ -29,6 +29,16 @@ Private Type TooBigRec
     e As Long
 End Type
 
+Private Type ArrUdt
+    x(1 To 2) As String * 2
+    y As Integer
+End Type
+
+Private Type ShortCheckRec
+    x As Long
+    y As Integer
+End Type
+
 Private Function ReadAllHex(ByVal path As String) As String
     Dim f As Integer
     f = FreeFile
@@ -516,8 +526,168 @@ Public Function WriteInputEmpty(ByVal root As String) As String
     WriteInputEmpty = out
 End Function
 
+Public Function Cp1252PrintGetRoundTrip(ByVal root As String) As String
+    Dim p1 As String, p2 As String
+    p1 = root & "\cp1.txt"
+    p2 = root & "\cp2.txt"
+    Dim f As Integer
+    f = FreeFile
+    Open p1 For Output As #f
+    Print #f, "caf" & ChrW(233);
+    Close #f
+
+    Dim hex1 As String
+    hex1 = ReadAllBytesHexLoop(p1)
+
+    Dim s1 As String
+    f = FreeFile
+    Open p1 For Binary As #f
+    s1 = Space$(LOF(f))
+    Get #f, 1, s1
+    Close #f
+
+    Dim putStr As String
+    putStr = "Jos" & ChrW(233) & vbCrLf
+    f = FreeFile
+    Open p2 For Binary As #f
+    Put #f, 1, putStr
+    Close #f
+
+    Dim ln As String
+    f = FreeFile
+    Open p2 For Input As #f
+    Line Input #f, ln
+    Close #f
+
+    Cp1252PrintGetRoundTrip = hex1 & "|" & CStr(Len(s1)) & ":" & CStr(AscW(Mid$(s1, 4, 1))) & "|" & CStr(Len(ln)) & ":" & CStr(AscW(Mid$(ln, 4, 1)))
+End Function
+
+Public Function All256BytesStringRoundTrip(ByVal root As String) As String
+    Dim p1 As String, p2 As String
+    p1 = root & "\b256_in.bin"
+    p2 = root & "\b256_out.bin"
+    Dim f As Integer
+    f = FreeFile
+    Open p1 For Binary As #f
+    Dim arr(0 To 255) As Byte
+    Dim i As Long
+    For i = 0 To 255
+        arr(i) = CByte(i)
+    Next i
+    Put #f, 1, arr
+    Close #f
+
+    Dim s As String
+    f = FreeFile
+    Open p1 For Binary As #f
+    s = Space$(256)
+    Get #f, 1, s
+    Close #f
+
+    f = FreeFile
+    Open p2 For Binary As #f
+    Put #f, 1, s
+    Close #f
+
+    Dim back(0 To 255) As Byte
+    f = FreeFile
+    Open p2 For Binary As #f
+    Get #f, 1, back
+    Close #f
+
+    Dim diffs As Long
+    Dim diffList As String
+    diffs = 0
+    diffList = ""
+    For i = 0 To 255
+        If back(i) <> i Then
+            diffs = diffs + 1
+            If Len(diffList) > 0 Then diffList = diffList & ","
+            diffList = diffList & Hex$(i) & "->" & Hex$(back(i))
+        End If
+    Next i
+    All256BytesStringRoundTrip = "diffs=" & CStr(diffs) & "|c1=" & Hex$(back(&H81)) & "," & Hex$(back(&H8D)) & "," & Hex$(back(&H8F)) & "," & Hex$(back(&H90)) & "," & Hex$(back(&H9D)) & "|list=" & diffList
+End Function
+
+Public Function UdtFixedStringArrayPutGet(ByVal root As String) As String
+    Dim p1 As String, p2 As String
+    p1 = root & "\audt.bin"
+    p2 = root & "\audt.rnd"
+    Dim a As ArrUdt, b As ArrUdt, c As ArrUdt
+    a.x(1) = "AB"
+    a.x(2) = "CD"
+    a.y = 123
+
+    Dim f As Integer
+    f = FreeFile
+    Open p1 For Binary As #f
+    Put #f, 1, a
+    Dim lofv As Long
+    lofv = LOF(f)
+    Get #f, 1, b
+    Close #f
+
+    f = FreeFile
+    Open p2 For Random As #f Len = 6
+    Put #f, 1, a
+    Get #f, 1, c
+    Close #f
+
+    UdtFixedStringArrayPutGet = CStr(lofv) & "|" & ReadAllBytesHexLoop(p1) & "|" & b.x(1) & "," & b.x(2) & "," & CStr(b.y) & "|" & c.x(1) & "," & c.x(2) & "," & CStr(c.y)
+End Function
+
+Public Function RandomGetShortLenError(ByVal root As String) As String
+    Dim p As String
+    p = root & "\short.dat"
+    WriteRawBytes p, "A" & Chr$(0)
+    Dim f As Integer
+    f = FreeFile
+    Open p For Random As #f Len = 2
+    Dim r As ShortCheckRec
+    r.y = 99
+    On Error Resume Next
+    Get #f, 1, r
+    Dim errNum As Long
+    errNum = Err.Number
+    Err.Clear
+    On Error GoTo 0
+    Close #f
+    RandomGetShortLenError = CStr(errNum) & "|" & CStr(r.x) & "|" & CStr(r.y)
+End Function
+
+Public Function AccessWriteAndOutputErrors(ByVal root As String) As String
+    Dim p As String
+    p = root & "\wo.bin"
+    WriteRawBytes p, "ABCD"
+    Dim f As Integer
+    f = FreeFile
+    Open p For Binary Access Write As #f
+    Dim b As Byte
+    On Error Resume Next
+    Get #f, 1, b
+    Dim eGet As Long
+    eGet = Err.Number
+    Err.Clear
+    On Error GoTo 0
+    Close #f
+
+    Dim p2 As String
+    p2 = root & "\out.txt"
+    f = FreeFile
+    Open p2 For Output As #f
+    On Error Resume Next
+    Dim s2 As String
+    s2 = Input$(1, #f)
+    Dim eOut As Long
+    eOut = Err.Number
+    Err.Clear
+    On Error GoTo 0
+    Close #f
+    AccessWriteAndOutputErrors = "get=" & CStr(eGet) & ",b=" & CStr(b) & "|out=" & CStr(eOut)
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 18) As String
+    Dim names(1 To 23) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -536,11 +706,16 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(16) = "ErrorCodesMatrix"
     names(17) = "WriteInputCvErr"
     names(18) = "WriteInputEmpty"
+    names(19) = "Cp1252PrintGetRoundTrip"
+    names(20) = "All256BytesStringRoundTrip"
+    names(21) = "UdtFixedStringArrayPutGet"
+    names(22) = "RandomGetShortLenError"
+    names(23) = "AccessWriteAndOutputErrors"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 18
+    For i = 1 To 23
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -564,6 +739,11 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 16: val = ErrorCodesMatrix(subDir)
             Case 17: val = WriteInputCvErr(subDir)
             Case 18: val = WriteInputEmpty(subDir)
+            Case 19: val = Cp1252PrintGetRoundTrip(subDir)
+            Case 20: val = All256BytesStringRoundTrip(subDir)
+            Case 21: val = UdtFixedStringArrayPutGet(subDir)
+            Case 22: val = RandomGetShortLenError(subDir)
+            Case 23: val = AccessWriteAndOutputErrors(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf

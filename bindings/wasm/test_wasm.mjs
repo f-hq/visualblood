@@ -1723,7 +1723,7 @@ test("openOfficeHosted accepts docHandles for empty ThisDocument, frees handle o
   assert.equal(live.size, 0, "zero handles leaked after close");
 });
 
-test("Stage 2 WASM TLV: all 18 Excel 7.1 FileIoScenarios.bas match Microsoft Excel byte-for-byte with 0 leaked FsHandles", () => {
+test("Stage 2 WASM TLV: all 23 Excel 7.1 FileIoScenarios.bas match Microsoft Excel byte-for-byte with 0 leaked FsHandles", () => {
   const bas = repo("tests/host/fileio/FileIoScenarios.bas").toString("utf8");
   const obs = JSON.parse(repo("tests/host/observations/fileio-win64-excel-en-SG.json").toString("utf8"));
 
