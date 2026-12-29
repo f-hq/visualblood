@@ -711,3 +711,80 @@ Public Function WorksheetFunctionComplexArithAndConjugate() As String
     Note2 "cj=" & wf.ImConjugate("3+4j") & "|" & CStr(wf.Round(wf.ImArgument("3+4i"), 6))
     WorksheetFunctionComplexArithAndConjugate = Finish2()
 End Function
+
+Public Function WorksheetFunctionComplexSqrtPowerExpLn() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim s1 As String: s1 = wf.ImSqrt("3+4i")
+    Dim p1 As String: p1 = wf.ImPower("1+i", 4)
+    Dim e1 As String: e1 = wf.ImExp("1+2i")
+    Dim l1 As String: l1 = wf.ImLn("3+4i")
+    Note2 "sp=" & CStr(wf.Round(wf.ImReal(s1), 5)) & "," & CStr(wf.Round(wf.Imaginary(s1), 5)) & "|" & CStr(wf.Round(wf.ImReal(p1), 5)) & "," & CStr(wf.Round(wf.Imaginary(p1), 5))
+    Note2 "el=" & CStr(wf.Round(wf.ImReal(e1), 5)) & "," & CStr(wf.Round(wf.Imaginary(e1), 5)) & "|" & CStr(wf.Round(wf.ImReal(l1), 5)) & "," & CStr(wf.Round(wf.Imaginary(l1), 5))
+    WorksheetFunctionComplexSqrtPowerExpLn = Finish2()
+End Function
+
+Public Function WorksheetFunctionComplexSinAndCos() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim s1 As String: s1 = wf.ImSin("1+i")
+    Dim c1 As String: c1 = wf.ImCos("1+i")
+    Note2 "sc=" & CStr(wf.Round(wf.ImReal(s1), 5)) & "," & CStr(wf.Round(wf.Imaginary(s1), 5)) & "|" & CStr(wf.Round(wf.ImReal(c1), 5)) & "," & CStr(wf.Round(wf.Imaginary(c1), 5))
+    WorksheetFunctionComplexSinAndCos = Finish2()
+End Function
+
+Public Function WorksheetFunctionRateIrrAndMIrr() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim ws As Object: Set ws = ActiveSheet
+    ws.Range("A1").Value = -120000
+    ws.Range("A2").Value = 39000
+    ws.Range("A3").Value = 30000
+    ws.Range("A4").Value = 21000
+    ws.Range("A5").Value = 37000
+    ws.Range("A6").Value = 46000
+    Note2 "r=" & CStr(wf.Round(wf.Rate(48, -200, 8000), 6))
+    Note2 "im=" & CStr(wf.Round(wf.Irr(ws.Range("A1:A6")), 6)) & "," & CStr(wf.Round(wf.MIrr(ws.Range("A1:A6"), 0.1, 0.12), 6))
+    WorksheetFunctionRateIrrAndMIrr = Finish2()
+End Function
+
+Public Function WorksheetFunctionBetaDist() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "b=" & CStr(wf.Round(wf.Beta_Dist(2, 8, 10, True, 1, 3), 6)) & "," & CStr(wf.Round(wf.Beta_Dist(2, 8, 10, False, 1, 3), 6)) & "," & CStr(wf.Round(wf.Beta_Dist(0.4, 2, 5, True), 6))
+    WorksheetFunctionBetaDist = Finish2()
+End Function
+
+Public Function WorksheetFunctionTDist2TAndRT() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "t=" & CStr(wf.Round(wf.T_Dist(1.96, 10, True), 6)) & "," & CStr(wf.Round(wf.T_Dist(1.96, 10, False), 6)) & "," & CStr(wf.Round(wf.T_Dist_2T(1.96, 10), 6)) & "," & CStr(wf.Round(wf.T_Dist_RT(1.96, 10), 6))
+    WorksheetFunctionTDist2TAndRT = Finish2()
+End Function
+
+Public Function WorksheetFunctionFDistAndRT() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "f=" & CStr(wf.Round(wf.F_Dist(3.5, 6, 4, True), 6)) & "," & CStr(wf.Round(wf.F_Dist(3.5, 6, 4, False), 6)) & "," & CStr(wf.Round(wf.F_Dist_RT(3.5, 6, 4), 6))
+    WorksheetFunctionFDistAndRT = Finish2()
+End Function
+
+Public Function WorksheetFunctionGammaInvAndChisqInv() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "gc=" & CStr(wf.Round(wf.Gamma_Inv(0.5, 9, 2), 5)) & "," & CStr(wf.Round(wf.Chisq_Inv(0.95, 10), 5)) & "," & CStr(wf.Round(wf.Chisq_Inv_RT(0.05, 10), 5))
+    WorksheetFunctionGammaInvAndChisqInv = Finish2()
+End Function
+
+Public Function WorksheetFunctionTInvAndTInv2T() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "ti=" & CStr(wf.Round(wf.T_Inv(0.975, 10), 5)) & "," & CStr(wf.Round(wf.T_Inv(0.025, 10), 5)) & "," & CStr(wf.Round(wf.T_Inv_2T(0.05, 10), 5))
+    WorksheetFunctionTInvAndTInv2T = Finish2()
+End Function
+
+Public Function WorksheetFunctionBesselJAndBesselI() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "bj=" & CStr(wf.Round(wf.BesselJ(1.9, 2), 6)) & "," & CStr(wf.Round(wf.BesselJ(0.5, 0), 6))
+    Note2 "bi=" & CStr(wf.Round(wf.BesselI(1.5, 1), 6)) & "," & CStr(wf.Round(wf.BesselI(2, 0), 6))
+    WorksheetFunctionBesselJAndBesselI = Finish2()
+End Function
+
+Public Function WorksheetFunctionConvertUnits() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "tmp=" & CStr(wf.Convert(100, "C", "F")) & "," & CStr(wf.Convert(68, "F", "C")) & "," & CStr(wf.Convert(0, "C", "K"))
+    Note2 "dm=" & CStr(wf.Round(wf.Convert(1, "mi", "km"), 5)) & "," & CStr(wf.Round(wf.Convert(10, "kg", "lbm"), 5)) & "," & CStr(wf.Convert(2, "hr", "sec"))
+    WorksheetFunctionConvertUnits = Finish2()
+End Function
