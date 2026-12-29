@@ -1994,8 +1994,114 @@ Public Function KillWildcardAndRmDirNonEmptyError(ByVal root As String) As Strin
     KillWildcardAndRmDirNonEmptyError = "rem=" & rem1 & "|erm=" & eRm & "|emiss=" & eMiss & "|after=[" & afterDir & "]"
 End Function
 
+Public Function InputCharsAndInputCp1252Strings(ByVal root As String) As String
+    Dim p As String
+    p = root & "\cp1252.txt"
+    Dim f As Integer: f = FreeFile
+    Open p For Output As #f
+    Write #f, "caf" & Chr$(233), Chr$(128) & "100", "na" & Chr$(239) & "ve"
+    Close #f
+    Dim sz As Long: sz = FileLen(p)
+    Dim s1 As String, s2 As String, s3 As String
+    f = FreeFile
+    Open p For Input As #f
+    Input #f, s1, s2, s3
+    Dim e1 As Boolean: e1 = EOF(f)
+    Close #f
+    f = FreeFile
+    Open p For Input As #f
+    Dim raw As String: raw = Input$(sz, #f)
+    Dim e2 As Boolean: e2 = EOF(f)
+    Close #f
+    InputCharsAndInputCp1252Strings = sz & "|" & Asc(Mid$(s1, 4, 1)) & "," & Asc(Left$(s2, 1)) & "," & Asc(Mid$(s3, 3, 1)) & "|eof=" & CStr(e1) & "," & CStr(e2) & "|len=" & Len(raw)
+End Function
+
+Public Function RandomModeBadRecordAndLenErrors(ByVal root As String) As String
+    Dim p As String: p = root & "\rec.dat"
+    Dim f As Integer: f = FreeFile
+    Dim eZeroLen As Long, eNegLen As Long, eGetZero As Long, ePutNeg As Long, eSeekZero As Long
+    On Error Resume Next
+    Open p For Random As #f Len = 0
+    eZeroLen = Err.Number: Err.Clear
+    Open p For Random As #f Len = -5
+    eNegLen = Err.Number: Err.Clear
+    Open p For Random As #f Len = 16
+    Dim x As Long
+    Get #f, 0, x
+    eGetZero = Err.Number: Err.Clear
+    Put #f, -1, x
+    ePutNeg = Err.Number: Err.Clear
+    Seek #f, 0
+    eSeekZero = Err.Number: Err.Clear
+    Close #f
+    On Error GoTo 0
+    RandomModeBadRecordAndLenErrors = "zl=" & eZeroLen & ",nl=" & eNegLen & ",gz=" & eGetZero & ",pn=" & ePutNeg & ",sz=" & eSeekZero
+End Function
+
+Public Function PrintWriteNumericSubtypesRawBytes(ByVal root As String) As String
+    Dim p1 As String: p1 = root & "\pr.txt"
+    Dim p2 As String: p2 = root & "\wr.txt"
+    Dim f As Integer: f = FreeFile
+    Open p1 For Output As #f
+    Print #f, CCur("12.34"); CDec("56.78"); 90^; CSng(1.5); True; False; Empty; Null
+    Close #f
+    f = FreeFile
+    Open p2 For Output As #f
+    Write #f, CCur("12.34"), CDec("56.78"), 90^, CSng(1.5), True, False, Empty, Null
+    Close #f
+    PrintWriteNumericSubtypesRawBytes = ReadAllHex(p1) & "|" & ReadAllHex(p2)
+End Function
+
+Public Function DirHiddenReadOnlyAndExhaustionError(ByVal root As String) As String
+    Dim p1 As String: p1 = root & "\vis.txt"
+    Dim p2 As String: p2 = root & "\hid.txt"
+    WriteRawBytes p1, "v"
+    WriteRawBytes p2, "h"
+    SetAttr p2, vbHidden
+    Dim d1 As String, d2 As String
+    d1 = Dir(root & "\*.txt")
+    d2 = Dir()
+    Dim eExtra As Long
+    On Error Resume Next
+    Dim d3 As String: d3 = Dir()
+    eExtra = Err.Number: Err.Clear
+    On Error GoTo 0
+    Dim cntAll As Long: cntAll = 0
+    Dim cur As String: cur = Dir(root & "\*.txt", vbHidden)
+    Do While Len(cur) > 0
+        cntAll = cntAll + 1
+        cur = Dir()
+    Loop
+    SetAttr p2, vbNormal
+    DirHiddenReadOnlyAndExhaustionError = d1 & "|next=[" & d2 & "]|extra=" & eExtra & "|withHid=" & cntAll
+End Function
+
+Public Function NameExistingOpenAndFileCopyMissingErrors(ByVal root As String) As String
+    Dim p1 As String: p1 = root & "\a.txt"
+    Dim p2 As String: p2 = root & "\b.txt"
+    Dim subD As String: subD = root & "\sub"
+    MkDir subD
+    WriteRawBytes p1, "one"
+    WriteRawBytes p2, "two"
+    Dim eExists As Long, eOpen As Long, eMissing As Long
+    On Error Resume Next
+    Name p1 As p2
+    eExists = Err.Number: Err.Clear
+    Dim f As Integer: f = FreeFile
+    Open p1 For Input As #f
+    Name p1 As root & "\c.txt"
+    eOpen = Err.Number: Err.Clear
+    Close #f
+    FileCopy root & "\nope.txt", root & "\out.txt"
+    eMissing = Err.Number: Err.Clear
+    On Error GoTo 0
+    Name p1 As subD & "\moved.txt"
+    Dim movedLen As Long: movedLen = FileLen(subD & "\moved.txt")
+    NameExistingOpenAndFileCopyMissingErrors = "ex=" & eExists & ",op=" & eOpen & ",ms=" & eMissing & "|moved=" & movedLen & "|old=[" & Dir(p1) & "]"
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 80) As String
+    Dim names(1 To 85) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -2076,11 +2182,16 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(78) = "BinaryPutGetVariantExactHexBytes"
     names(79) = "RandomModeUdtVariableStringOverwrite"
     names(80) = "KillWildcardAndRmDirNonEmptyError"
+    names(81) = "InputCharsAndInputCp1252Strings"
+    names(82) = "RandomModeBadRecordAndLenErrors"
+    names(83) = "PrintWriteNumericSubtypesRawBytes"
+    names(84) = "DirHiddenReadOnlyAndExhaustionError"
+    names(85) = "NameExistingOpenAndFileCopyMissingErrors"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 80
+    For i = 1 To 85
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -2166,6 +2277,11 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 78: val = BinaryPutGetVariantExactHexBytes(subDir)
             Case 79: val = RandomModeUdtVariableStringOverwrite(subDir)
             Case 80: val = KillWildcardAndRmDirNonEmptyError(subDir)
+            Case 81: val = InputCharsAndInputCp1252Strings(subDir)
+            Case 82: val = RandomModeBadRecordAndLenErrors(subDir)
+            Case 83: val = PrintWriteNumericSubtypesRawBytes(subDir)
+            Case 84: val = DirHiddenReadOnlyAndExhaustionError(subDir)
+            Case 85: val = NameExistingOpenAndFileCopyMissingErrors(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf
