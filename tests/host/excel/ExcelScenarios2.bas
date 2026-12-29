@@ -637,3 +637,77 @@ Public Function WorksheetFunctionComplexImRealImaginaryImAbs() As String
     Note2 "p=" & CStr(wf.ImReal(z1)) & "," & CStr(wf.Imaginary(z1)) & "," & CStr(wf.ImAbs(z1)) & "|" & CStr(wf.Imaginary(z2))
     WorksheetFunctionComplexImRealImaginaryImAbs = Finish2()
 End Function
+
+Public Function WorksheetFunctionCrossBaseConversions() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "hb=" & wf.Hex2Bin("F", 8) & "," & wf.Hex2Oct("FF", 4)
+    Note2 "ob=" & wf.Oct2Bin("12", 6) & "," & wf.Oct2Hex("77", 4)
+    Note2 "bh=" & wf.Bin2Hex("11111011", 4) & "," & wf.Bin2Oct("1001", 3)
+    WorksheetFunctionCrossBaseConversions = Finish2()
+End Function
+
+Public Function WorksheetFunctionPearsonAndSteyx() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim ws As Object: Set ws = ActiveSheet
+    ws.Range("A1").Value = 2: ws.Range("A2").Value = 3: ws.Range("A3").Value = 9: ws.Range("A4").Value = 1: ws.Range("A5").Value = 8
+    ws.Range("B1").Value = 6: ws.Range("B2").Value = 5: ws.Range("B3").Value = 11: ws.Range("B4").Value = 7: ws.Range("B5").Value = 5
+    Note2 "ps=" & CStr(wf.Round(wf.Pearson(ws.Range("A1:A5"), ws.Range("B1:B5")), 6)) & "," & CStr(wf.Round(wf.Steyx(ws.Range("B1:B5"), ws.Range("A1:A5")), 6))
+    WorksheetFunctionPearsonAndSteyx = Finish2()
+End Function
+
+Public Function WorksheetFunctionIsoCeilingMultinomialSeriesSum() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim ws As Object: Set ws = ActiveSheet
+    ws.Range("A1").Value = 1: ws.Range("A2").Value = 2: ws.Range("A3").Value = 3
+    Note2 "ic=" & CStr(wf.Iso_Ceiling(4.3)) & "," & CStr(wf.Iso_Ceiling(-4.3, 2)) & "," & CStr(wf.Iso_Ceiling(4.3, -2))
+    Note2 "ms=" & CStr(wf.Multinomial(2, 3, 4)) & "," & CStr(wf.SeriesSum(2, 1, 2, ws.Range("A1:A3")))
+    WorksheetFunctionIsoCeilingMultinomialSeriesSum = Finish2()
+End Function
+
+Public Function WorksheetFunctionErfCAndWeibullDist() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "e=" & CStr(wf.Round(wf.ErfC(1), 6)) & "," & CStr(wf.Round(wf.ErfC(0), 6))
+    Note2 "w=" & CStr(wf.Round(wf.Weibull_Dist(105, 20, 100, True), 6)) & "," & CStr(wf.Round(wf.Weibull_Dist(105, 20, 100, False), 6))
+    WorksheetFunctionErfCAndWeibullDist = Finish2()
+End Function
+
+Public Function WorksheetFunctionLogNormAndNegBinomDist() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "ln=" & CStr(wf.Round(wf.LogNorm_Dist(4, 3.5, 1.2, True), 6)) & "," & CStr(wf.Round(wf.LogNorm_Dist(4, 3.5, 1.2, False), 6)) & "," & CStr(wf.Round(wf.LogNorm_Inv(0.5, 3.5, 1.2), 5))
+    Note2 "nb=" & CStr(wf.Round(wf.NegBinom_Dist(10, 5, 0.25, False), 6)) & "," & CStr(wf.Round(wf.NegBinom_Dist(10, 5, 0.25, True), 6))
+    WorksheetFunctionLogNormAndNegBinomDist = Finish2()
+End Function
+
+Public Function WorksheetFunctionHypGeomAndGammaDist() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "hg=" & CStr(wf.Round(wf.HypGeom_Dist(1, 4, 8, 20, False), 6)) & "," & CStr(wf.Round(wf.HypGeom_Dist(1, 4, 8, 20, True), 6))
+    Note2 "gd=" & CStr(wf.Round(wf.Gamma_Dist(10, 9, 2, False), 6)) & "," & CStr(wf.Round(wf.Gamma_Dist(10, 9, 2, True), 6)) & "," & CStr(wf.Round(wf.Gamma_Dist(25, 4, 2, True), 6))
+    WorksheetFunctionHypGeomAndGammaDist = Finish2()
+End Function
+
+Public Function WorksheetFunctionChisqDistAndRT() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "c=" & CStr(wf.Round(wf.Chisq_Dist(0.5, 1, True), 6)) & "," & CStr(wf.Round(wf.Chisq_Dist(2, 3, False), 6)) & "," & CStr(wf.Round(wf.Chisq_Dist_RT(18.307, 10), 6))
+    WorksheetFunctionChisqDistAndRT = Finish2()
+End Function
+
+Public Function WorksheetFunctionIPmtPPmtAndDb() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "ip=" & CStr(wf.Round(wf.IPmt(0.1 / 12, 1, 36, 8000), 4)) & "," & CStr(wf.Round(wf.PPmt(0.1 / 12, 1, 36, 8000), 4))
+    Note2 "db=" & CStr(wf.Round(wf.Db(1000000, 100000, 6, 1, 7), 2)) & "," & CStr(wf.Round(wf.Db(1000000, 100000, 6, 2, 7), 2)) & "," & CStr(wf.Round(wf.Db(1000000, 100000, 6, 7, 7), 2))
+    WorksheetFunctionIPmtPPmtAndDb = Finish2()
+End Function
+
+Public Function WorksheetFunctionPDurationRriAndCumIPmtCumPrinc() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "pr=" & CStr(wf.Round(wf.PDuration(0.025, 2000, 2200), 5)) & "," & CStr(wf.Round(wf.Rri(8, 10000, 11000), 6))
+    Note2 "cm=" & CStr(wf.Round(wf.CumIPmt(0.09 / 12, 30 * 12, 125000, 13, 24, 0), 2)) & "," & CStr(wf.Round(wf.CumPrinc(0.09 / 12, 30 * 12, 125000, 13, 24, 0), 2))
+    WorksheetFunctionPDurationRriAndCumIPmtCumPrinc = Finish2()
+End Function
+
+Public Function WorksheetFunctionComplexArithAndConjugate() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "ca=" & wf.ImSum("3+4i", "5-3i") & "|" & wf.ImSub("13+4i", "5+3i") & "|" & wf.ImProduct("3+4i", "5-3i") & "|" & wf.ImDiv("-5+10i", "1+2i")
+    Note2 "cj=" & wf.ImConjugate("3+4j") & "|" & CStr(wf.Round(wf.ImArgument("3+4i"), 6))
+    WorksheetFunctionComplexArithAndConjugate = Finish2()
+End Function
