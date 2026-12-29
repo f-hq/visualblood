@@ -4590,6 +4590,99 @@ priv fn xl_cdiv(ar: f64, ai: f64, br: f64, bi: f64) -> Option<(f64, f64)> {
     .Some(((ar * br + ai * bi) / den, (ai * br - ar * bi) / den))
 }
 
+priv fn xl_is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+priv fn xl_yearfrac(s0: i64, e0: i64, basis: i64) -> Option<f64> {
+    if basis < 0 || basis > 4 { return .None }
+    let s = if s0 <= e0 { s0 } else { e0 }
+    let e = if s0 <= e0 { e0 } else { s0 }
+    if s == e { return .Some(0.0) }
+    if basis == 2 { return .Some((e - s).to_f64() / 360.0) }
+    if basis == 3 { return .Some((e - s).to_f64() / 365.0) }
+    let (y1, m1, d1_raw) = xl_serial_to_ymd(s)
+    let (y2, m2, d2_raw) = xl_serial_to_ymd(e)
+    if basis == 0 {
+        let d1 = d1_raw
+        let d2 = d2_raw
+        let eom1 = m1 == 2 && d1 == xl_feb_days(y1)
+        let eom2 = m2 == 2 && d2 == xl_feb_days(y2)
+        if eom1 && eom2 { d2 = 30 }
+        if eom1 { d1 = 30 }
+        if d2 == 31 && d1 >= 30 { d2 = 30 }
+        if d1 == 31 { d1 = 30 }
+        return .Some((((y2 - y1) * 360 + (m2 - m1) * 30 + (d2 - d1)).to_f64()) / 360.0)
+    }
+    if basis == 4 {
+        let d1 = if d1_raw == 31 { 30 } else { d1_raw }
+        let d2 = if d2_raw == 31 { 30 } else { d2_raw }
+        return .Some((((y2 - y1) * 360 + (m2 - m1) * 30 + (d2 - d1)).to_f64()) / 360.0)
+    }
+    // Basis 1: Actual/Actual
+    let span_le_year = (y1 == y2) || (y2 == y1 + 1 && (m2 < m1 || (m2 == m1 && d2_raw <= d1_raw)))
+    let denom = if span_le_year {
+        let has_feb29 = if y1 == y2 {
+            xl_is_leap_year(y1)
+        } else {
+            (xl_is_leap_year(y1) && (m1 < 2 || (m1 == 2 && d1_raw <= 29))) ||
+            (xl_is_leap_year(y2) && (m2 > 2 || (m2 == 2 && d2_raw == 29)))
+        }
+        if has_feb29 { 366.0 } else { 365.0 }
+    } else {
+        let total_days: f64 = 0.0
+        let y = y1
+        while y <= y2 {
+            total_days = total_days + (if xl_is_leap_year(y) { 366.0 } else { 365.0 })
+            y = y + 1
+        }
+        total_days / ((y2 - y1 + 1).to_f64())
+    }
+    .Some((e - s).to_f64() / denom)
+}
+
+priv fn xl_vdb_cum(cost: f64, salvage: f64, life: f64, period: f64, factor: f64, no_switch: bool) -> f64 {
+    if period <= 0.0 { return 0.0 }
+    let rate = factor / life
+    if rate > 1.0 { rate = 1.0 }
+    let bv = cost
+    let total = 0.0
+    let p_whole = std.f64.floor(period).to_i64()
+    let p_frac = period - std.f64.floor(period)
+    let life_i = std.f64.ceil(life).to_i64()
+    let switched = false
+    let sln_amt = 0.0
+    let k = 1i64
+    while k <= life_i {
+        let rem = life - (k - 1).to_f64()
+        let db = bv * rate
+        let sln = if rem > 0.0 { (bv - salvage) / rem } else { bv - salvage }
+        let d = if switched {
+            sln_amt
+        } else if !no_switch && sln >= db {
+            switched = true
+            sln_amt = sln
+            sln
+        } else {
+            db
+        }
+        let max_d = bv - salvage
+        if max_d < 0.0 { max_d = 0.0 }
+        if d > max_d { d = max_d }
+        if k <= p_whole {
+            total = total + d
+            bv = bv - d
+        } else {
+            if p_frac > 0.0 {
+                total = total + d * p_frac
+            }
+            break
+        }
+        k = k + 1
+    }
+    total
+}
+
 /// Converts between common Excel `CONVERT` mass/distance/time/temperature units.
 priv fn xl_convert_units(v: f64, from_u: str, to_u: str) -> Option<f64> {
     if from_u == to_u { return .Some(v) }
@@ -8136,6 +8229,245 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
             (if r1 > c1 { r1 - 1 } else { c1 - 1 }).to_f64()
         }
         return .Ok(.Double(1.0 - xl_gamma_p(df / 2.0, chi2 / 2.0)))
+    }
+    if ascii_eq_ci(member, "Vdb") && args.len >= 5 && args.len <= 7 {
+        let .Some(cost) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Vdb")) }
+        let .Some(salvage) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Vdb")) }
+        let .Some(life) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Vdb")) }
+        let .Some(sp) = wsf_try_number(h.unwrap_scalar_arg(args[3])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Vdb")) }
+        let .Some(ep) = wsf_try_number(h.unwrap_scalar_arg(args[4])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Vdb")) }
+        let factor = if args.len >= 6 && !(args[5] is .Missing) {
+            let .Some(v) = wsf_try_number(h.unwrap_scalar_arg(args[5])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Vdb")) }
+            v
+        } else { 2.0 }
+        let no_switch = if args.len >= 7 && !(args[6] is .Missing) {
+            arg_bool(h.unwrap_scalar_arg(args[6]))?
+        } else { false }
+        if cost < 0.0 || salvage < 0.0 || life <= 0.0 || sp < 0.0 || ep < sp || ep > life || factor <= 0.0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Vdb"))
+        }
+        let c_end = xl_vdb_cum(cost, salvage, life, ep, factor, no_switch)
+        let c_start = xl_vdb_cum(cost, salvage, life, sp, factor, no_switch)
+        return .Ok(.Double(c_end - c_start))
+    }
+    if ascii_eq_ci(member, "FvSchedule") && args.len == 2 {
+        let .Some(principal) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get FvSchedule")) }
+        let rates: Vec<f64> = []
+        let ne: u64 = 0
+        let bad = false
+        h.collect_wsf_value(args[1], false, mut rates, mut ne, mut bad)?
+        if bad { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get FvSchedule")) }
+        let acc = principal
+        for r in rates { acc = acc * (1.0 + r) }
+        return .Ok(.Double(acc))
+    }
+    if ascii_eq_ci(member, "Xnpv") && args.len == 3 {
+        let .Some(rate) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Xnpv")) }
+        let vals: Vec<f64> = []
+        let dates: Vec<f64> = []
+        let ne1: u64 = 0
+        let ne2: u64 = 0
+        let b1 = false
+        let b2 = false
+        h.collect_wsf_value(args[1], false, mut vals, mut ne1, mut b1)?
+        h.collect_wsf_value(args[2], false, mut dates, mut ne2, mut b2)?
+        if b1 || b2 || vals.is_empty() || vals.len() != dates.len() || rate <= -1.0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Xnpv"))
+        }
+        let d0 = std.f64.trunc(dates[0])
+        let sum = 0.0
+        for i in 0..vals.len() {
+            let di = std.f64.trunc(dates[i])
+            if di < d0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Xnpv")) }
+            sum = sum + vals[i] / std.f64.pow(1.0 + rate, (di - d0) / 365.0)
+        }
+        return .Ok(.Double(sum))
+    }
+    if ascii_eq_ci(member, "Xirr") && (args.len == 2 || args.len == 3) {
+        let vals: Vec<f64> = []
+        let dates: Vec<f64> = []
+        let ne1: u64 = 0
+        let ne2: u64 = 0
+        let b1 = false
+        let b2 = false
+        h.collect_wsf_value(args[0], false, mut vals, mut ne1, mut b1)?
+        h.collect_wsf_value(args[1], false, mut dates, mut ne2, mut b2)?
+        if b1 || b2 || vals.len() < 2 || vals.len() != dates.len() {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Xirr"))
+        }
+        let guess = if args.len == 3 && !(args[2] is .Missing) {
+            let .Some(g) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Xirr")) }
+            g
+        } else { 0.1 }
+        let d0 = std.f64.trunc(dates[0])
+        let r = guess
+        for _ in 0..100 {
+            if r <= -1.0 { r = -0.99 }
+            let f = 0.0
+            let df = 0.0
+            let base = 1.0 + r
+            for i in 0..vals.len() {
+                let t = (std.f64.trunc(dates[i]) - d0) / 365.0
+                let p = std.f64.pow(base, t)
+                f = f + vals[i] / p
+                if t != 0.0 { df = df - t * vals[i] / (p * base) }
+            }
+            if std.f64.abs(f) < 1e-10 { return .Ok(.Double(r)) }
+            if df == 0.0 || std.f64.is_nan(df) || std.f64.is_infinite(df) { break }
+            let next = r - f / df
+            if std.f64.abs(next - r) < 1e-10 { return .Ok(.Double(next)) }
+            r = next
+        }
+        return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Xirr"))
+    }
+    if ascii_eq_ci(member, "YearFrac") && (args.len == 2 || args.len == 3) {
+        let .Some(s) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get YearFrac")) }
+        let .Some(e) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get YearFrac")) }
+        let basis: i64 = if args.len == 3 && !(args[2] is .Missing) {
+            let .Some(b) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get YearFrac")) }
+            std.f64.trunc(b).to_i64()
+        } else { 0 }
+        let .Some(yf) = xl_yearfrac(std.f64.trunc(s).to_i64(), std.f64.trunc(e).to_i64(), basis) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get YearFrac"))
+        }
+        return .Ok(.Double(yf))
+    }
+    if (ascii_eq_ci(member, "Disc") || ascii_eq_ci(member, "PriceDisc") || ascii_eq_ci(member, "YieldDisc") ||
+        ascii_eq_ci(member, "IntRate") || ascii_eq_ci(member, "Received")) && (args.len == 4 || args.len == 5) {
+        let .Some(s) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get security function")) }
+        let .Some(m) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get security function")) }
+        let .Some(a2) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get security function")) }
+        let .Some(a3) = wsf_try_number(h.unwrap_scalar_arg(args[3])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get security function")) }
+        let basis: i64 = if args.len == 5 && !(args[4] is .Missing) {
+            let .Some(b) = wsf_try_number(h.unwrap_scalar_arg(args[4])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get security function")) }
+            std.f64.trunc(b).to_i64()
+        } else { 0 }
+        let si = std.f64.trunc(s).to_i64()
+        let mi = std.f64.trunc(m).to_i64()
+        if si >= mi || a2 <= 0.0 || a3 <= 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get security function")) }
+        let .Some(yf) = xl_yearfrac(si, mi, basis) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get security function")) }
+        if yf <= 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get security function")) }
+        if ascii_eq_ci(member, "Disc") {
+            return .Ok(.Double(((a3 - a2) / a3) / yf))
+        }
+        if ascii_eq_ci(member, "PriceDisc") {
+            return .Ok(.Double(a3 - a2 * a3 * yf))
+        }
+        if ascii_eq_ci(member, "YieldDisc") {
+            return .Ok(.Double(((a3 - a2) / a2) / yf))
+        }
+        if ascii_eq_ci(member, "IntRate") {
+            return .Ok(.Double(((a3 - a2) / a2) / yf))
+        }
+        // Received: investment / (1 - discount * yf)
+        let den = 1.0 - a3 * yf
+        if den <= 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Received")) }
+        return .Ok(.Double(a2 / den))
+    }
+    if ascii_eq_ci(member, "Prob") && (args.len == 3 || args.len == 4) {
+        let xs: Vec<f64> = []
+        let ps: Vec<f64> = []
+        let ne1: u64 = 0
+        let ne2: u64 = 0
+        let b1 = false
+        let b2 = false
+        h.collect_wsf_value(args[0], false, mut xs, mut ne1, mut b1)?
+        h.collect_wsf_value(args[1], false, mut ps, mut ne2, mut b2)?
+        let .Some(lo) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Prob")) }
+        let hi = if args.len == 4 && !(args[3] is .Missing) {
+            let .Some(v) = wsf_try_number(h.unwrap_scalar_arg(args[3])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Prob")) }
+            v
+        } else { lo }
+        if b1 || b2 || xs.is_empty() || xs.len() != ps.len() { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Prob")) }
+        let p_sum = 0.0
+        let total = 0.0
+        for i in 0..ps.len() {
+            if ps[i] < 0.0 || ps[i] > 1.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Prob")) }
+            p_sum = p_sum + ps[i]
+            if xs[i] >= lo && xs[i] <= hi { total = total + ps[i] }
+        }
+        if std.f64.abs(p_sum - 1.0) > 1e-6 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Prob")) }
+        return .Ok(.Double(total))
+    }
+    if ascii_eq_ci(member, "PercentRank_Exc") && (args.len == 2 || args.len == 3) {
+        let xs: Vec<f64> = []
+        let ne: u64 = 0
+        let bad = false
+        h.collect_wsf_value(args[0], false, mut xs, mut ne, mut bad)?
+        let .Some(target) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get PercentRank_Exc")) }
+        let sig: i64 = if args.len == 3 && !(args[2] is .Missing) {
+            let .Some(s) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get PercentRank_Exc")) }
+            std.f64.trunc(s).to_i64()
+        } else { 3 }
+        if bad || xs.is_empty() || sig < 1 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get PercentRank_Exc")) }
+        sort_f64_asc(mut xs)
+        let sorted = move xs
+        let n = sorted.len()
+        if target < sorted[0] || target > sorted[n - 1] {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get PercentRank_Exc"))
+        }
+        let rank = 0.0
+        let matched = for i in 0..n {
+            if sorted[i] == target {
+                rank = (i + 1).to_f64() / (n + 1).to_f64()
+                break true
+            }
+            if i + 1 < n && sorted[i] < target && target < sorted[i + 1] {
+                let frac = (target - sorted[i]) / (sorted[i + 1] - sorted[i])
+                rank = ((i + 1).to_f64() + frac) / (n + 1).to_f64()
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get PercentRank_Exc")) }
+        let mult = std.f64.pow(10.0, sig.to_f64())
+        return .Ok(.Double(std.f64.floor(rank * mult + 1e-12) / mult))
+    }
+    if (ascii_eq_ci(member, "Ceiling_Precise") || ascii_eq_ci(member, "Floor_Precise")) && (args.len == 1 || args.len == 2) {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Ceiling/Floor_Precise")) }
+        let sig = if args.len == 2 && !(args[1] is .Missing) {
+            let .Some(s) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Ceiling/Floor_Precise")) }
+            std.f64.abs(s)
+        } else { 1.0 }
+        if sig == 0.0 { return .Ok(.Double(0.0)) }
+        let q = x / sig
+        let r = if ascii_eq_ci(member, "Ceiling_Precise") { std.f64.ceil(q) } else { std.f64.floor(q) }
+        let res = r * sig
+        return .Ok(.Double(if res == 0.0 { 0.0 } else { res }))
+    }
+    if ascii_eq_ci(member, "Aggregate") && args.len >= 3 {
+        let .Some(fn_f) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Aggregate")) }
+        let .Some(opt_f) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Aggregate")) }
+        let fn_id = std.f64.trunc(fn_f).to_i64()
+        let opt = std.f64.trunc(opt_f).to_i64()
+        if fn_id < 1 || fn_id > 19 || opt < 0 || opt > 7 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Aggregate"))
+        }
+        let target_fn = match fn_id {
+            1 => "Average",
+            2 => "Count",
+            3 => "CountA",
+            4 => "Max",
+            5 => "Min",
+            6 => "Product",
+            7 => "StDev_S",
+            8 => "StDev_P",
+            9 => "Sum",
+            10 => "Var_S",
+            11 => "Var_P",
+            12 => "Median",
+            13 => "Mode_Sngl",
+            14 => "Large",
+            15 => "Small",
+            16 => "Percentile_Inc",
+            17 => "Quartile_Inc",
+            18 => "Percentile_Exc",
+            _ => "Quartile_Exc",
+        }
+        let sub_args: Vec<engine.HostValue> = []
+        for ai in 2..args.len { sub_args.push(args[ai].clone()) }
+        return h.invoke_worksheet_function(target_fn, sub_args.view_of())
     }
     let nums: Vec<f64> = []
     let non_empty: u64 = 0

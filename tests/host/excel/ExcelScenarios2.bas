@@ -876,3 +876,105 @@ Public Function WorksheetFunctionFTestTTestAndChisqTest() As String
     Note2 "cs=" & CStr(wf.Round(wf.Chisq_Test(ws.Range("C1:D2"), ws.Range("E1:F2")), 6))
     WorksheetFunctionFTestTTestAndChisqTest = Finish2()
 End Function
+
+Public Function WorksheetFunctionVdb() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "v=" & CStr(wf.Round(wf.Vdb(2400, 300, 10, 0, 1), 2)) & "," & _
+        CStr(wf.Round(wf.Vdb(2400, 300, 10, 0, 3, 1.5), 2)) & "," & _
+        CStr(wf.Round(wf.Vdb(2400, 300, 10, 6, 10, 2, False), 2)) & "," & _
+        CStr(wf.Round(wf.Vdb(2400, 300, 10, 6, 10, 2, True), 2))
+    WorksheetFunctionVdb = Finish2()
+End Function
+
+Public Function WorksheetFunctionFvSchedule() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim ws As Object: Set ws = ActiveSheet
+    ws.Range("A1").Value = 0.09: ws.Range("A2").Value = 0.11: ws.Range("A3").Value = 0.1
+    Note2 "fv=" & CStr(wf.Round(wf.FvSchedule(1000, ws.Range("A1:A3")), 4))
+    WorksheetFunctionFvSchedule = Finish2()
+End Function
+
+Public Function WorksheetFunctionXnpvAndXirr() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim ws As Object: Set ws = ActiveSheet
+    ws.Range("A1").Value = -10000: ws.Range("B1").Value = DateSerial(2008, 1, 1)
+    ws.Range("A2").Value = 2750: ws.Range("B2").Value = DateSerial(2008, 3, 1)
+    ws.Range("A3").Value = 4250: ws.Range("B3").Value = DateSerial(2008, 10, 30)
+    ws.Range("A4").Value = 3250: ws.Range("B4").Value = DateSerial(2009, 2, 15)
+    ws.Range("A5").Value = 2750: ws.Range("B5").Value = DateSerial(2009, 4, 1)
+    Note2 "xn=" & CStr(wf.Round(wf.Xnpv(0.09, ws.Range("A1:A5"), ws.Range("B1:B5")), 2))
+    Note2 "xi=" & CStr(wf.Round(wf.Xirr(ws.Range("A1:A5"), ws.Range("B1:B5")), 5))
+    WorksheetFunctionXnpvAndXirr = Finish2()
+End Function
+
+Public Function WorksheetFunctionYearFracAllBases() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim d1 As Date: d1 = DateSerial(2024, 1, 1)
+    Dim d2 As Date: d2 = DateSerial(2024, 7, 30)
+    Note2 "yf=" & CStr(wf.Round(wf.YearFrac(d1, d2, 0), 6)) & "," & _
+        CStr(wf.Round(wf.YearFrac(d1, d2, 1), 6)) & "," & _
+        CStr(wf.Round(wf.YearFrac(d1, d2, 2), 6)) & "," & _
+        CStr(wf.Round(wf.YearFrac(d1, d2, 3), 6)) & "," & _
+        CStr(wf.Round(wf.YearFrac(d1, d2, 4), 6))
+    WorksheetFunctionYearFracAllBases = Finish2()
+End Function
+
+Public Function WorksheetFunctionDiscountSecurities() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim s As Date: s = DateSerial(2024, 1, 25)
+    Dim m As Date: m = DateSerial(2024, 6, 15)
+    Note2 "d=" & CStr(wf.Round(wf.Disc(s, m, 97.975, 100, 2), 6))
+    Note2 "p=" & CStr(wf.Round(wf.PriceDisc(s, m, 0.0525, 100, 2), 4))
+    Note2 "y=" & CStr(wf.Round(wf.YieldDisc(s, m, 97.975, 100, 2), 6))
+    WorksheetFunctionDiscountSecurities = Finish2()
+End Function
+
+Public Function WorksheetFunctionIntRateAndReceived() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim s As Date: s = DateSerial(2024, 2, 15)
+    Dim m As Date: m = DateSerial(2024, 5, 15)
+    Note2 "ir=" & CStr(wf.Round(wf.IntRate(s, m, 1000000, 1014420, 2), 6))
+    Note2 "rc=" & CStr(wf.Round(wf.Received(s, m, 1000000, 0.0575, 2), 2))
+    WorksheetFunctionIntRateAndReceived = Finish2()
+End Function
+
+Public Function WorksheetFunctionProb() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim ws As Object: Set ws = ActiveSheet
+    ws.Range("A1").Value = 0: ws.Range("B1").Value = 0.2
+    ws.Range("A2").Value = 1: ws.Range("B2").Value = 0.3
+    ws.Range("A3").Value = 2: ws.Range("B3").Value = 0.1
+    ws.Range("A4").Value = 3: ws.Range("B4").Value = 0.4
+    Note2 "pr=" & CStr(wf.Round(wf.Prob(ws.Range("A1:A4"), ws.Range("B1:B4"), 2), 4)) & "," & _
+        CStr(wf.Round(wf.Prob(ws.Range("A1:A4"), ws.Range("B1:B4"), 1, 3), 4))
+    WorksheetFunctionProb = Finish2()
+End Function
+
+Public Function WorksheetFunctionPercentRankExc() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim ws As Object: Set ws = ActiveSheet
+    ws.Range("A1").Value = 1: ws.Range("A2").Value = 2: ws.Range("A3").Value = 3: ws.Range("A4").Value = 6: ws.Range("A5").Value = 10
+    Note2 "pe=" & CStr(wf.PercentRank_Exc(ws.Range("A1:A5"), 3)) & "," & _
+        CStr(wf.PercentRank_Exc(ws.Range("A1:A5"), 4.5, 4)) & "," & _
+        CStr(wf.PercentRank_Exc(ws.Range("A1:A5"), 10))
+    WorksheetFunctionPercentRankExc = Finish2()
+End Function
+
+Public Function WorksheetFunctionCeilingPreciseAndFloorPrecise() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "cp=" & CStr(wf.Ceiling_Precise(4.3)) & "," & CStr(wf.Ceiling_Precise(-4.3)) & "," & CStr(wf.Ceiling_Precise(4.3, 2)) & "," & CStr(wf.Ceiling_Precise(-4.3, -2))
+    Note2 "fp=" & CStr(wf.Floor_Precise(4.3)) & "," & CStr(wf.Floor_Precise(-4.3)) & "," & CStr(wf.Floor_Precise(-4.3, -2))
+    WorksheetFunctionCeilingPreciseAndFloorPrecise = Finish2()
+End Function
+
+Public Function WorksheetFunctionAggregate() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim ws As Object: Set ws = ActiveSheet
+    ws.Range("A1").Value = 10: ws.Range("A2").Value = 20: ws.Range("A3").Value = 30: ws.Range("A4").Value = 40: ws.Range("A5").Value = 50
+    Note2 "ag=" & CStr(wf.Aggregate(1, 0, ws.Range("A1:A5"))) & "," & _
+        CStr(wf.Aggregate(9, 0, ws.Range("A1:A5"))) & "," & _
+        CStr(wf.Aggregate(12, 0, ws.Range("A1:A5"))) & "," & _
+        CStr(wf.Aggregate(14, 0, ws.Range("A1:A5"), 2)) & "," & _
+        CStr(wf.Aggregate(15, 0, ws.Range("A1:A5"), 2))
+    WorksheetFunctionAggregate = Finish2()
+End Function
