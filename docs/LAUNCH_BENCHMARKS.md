@@ -97,4 +97,4 @@ Captured alongside the interpreter benchmarks to highlight why Blood is a strong
 - Never divide timings across different operating systems or machines.
 - Reject any sample whose checksum or `VarType` disagrees with the reference.
 - Report median, IQR, 95% paired bootstrap confidence interval, and explicit `Tie` / `Inconclusive` verdicts using a 5% practical equivalence band.
-- Keep raw captures and machine-identifying paths out of public exports; publish sanitized receipts only after reviewing every diff under [the public export procedure](PUBLIC_SYNC.md).
+- Keep raw captures and machine-identifying paths out of public exports; publish sanitized receipts only after reviewing every diff.

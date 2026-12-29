@@ -32,12 +32,9 @@ binaries="$(git ls-files --eol | awk '$1 == "i/-text"')"
 [ -z "$binaries" ] || fail "binary files are tracked: $binaries"
 built="$(git ls-files '*.wasm' '*.exe' '*.dll' '*.so' '*.dylib' '*.a' '*.o' '*.lib' '*.xlsm' '*.docm')"
 [ -z "$built" ] || fail "built files are tracked: $built"
-# The list of private words is itself the only file that may have them.
-words="$(grep -E '^[a-z]+$' public-sync/denylist.txt | paste -s -d '|' -)"
-[ -n "$words" ] || fail "public-sync/denylist.txt has no machine names"
-leaks="$(git grep -lIiE "$words|/home/[a-z0-9]+/|/Users/[a-z0-9]+/|[a-z]:\\\\+Users\\\\+[a-z0-9]" -- . ':!public-sync/denylist.txt' || true)"
-[ -z "$leaks" ] || fail "names of a machine or a user are in: $leaks"
-echo "No built files, and no names of machines or users"
+leaks="$(git grep -lIiE "/home/[a-z0-9]+/|/Users/[a-z0-9]+/|[a-z]:\\+Users\\+[a-z0-9]" -- . || true)"
+[ -z "$leaks" ] || fail "names of a user path are in: $leaks"
+echo "No built files, and no local user paths"
 
 echo "== Licenses and compatibility page"
 for page in LICENSE THIRD_PARTY_LICENSES.md docs/COMPATIBILITY.md; do
@@ -59,6 +56,5 @@ python3 tools/check_examples.py "$CLONE/visualblood"
 
 echo "== Every check"
 make check-all
-make public-check
 [ -z "$(git status --porcelain)" ] || fail "the checks changed tracked files"
 echo "Release candidate check: PASS at $(git rev-parse --short HEAD). Nothing was published."

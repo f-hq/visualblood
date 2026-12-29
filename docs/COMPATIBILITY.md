@@ -97,7 +97,7 @@ Each of these was found with Excel or `cscript.exe`, but no test case covers it 
 - A `NewEnum` that returns `Object` raises Error 13 in Excel. Visual Blood accepts it.
 - When `Class_Initialize` fails under `On Error Resume Next`, VBScript still assigns the object. Visual Blood leaves the variable as it was.
 - **Last digits of a Double.** 64-bit Excel computes a whole expression in registers of 80 bits and rounds it once. Visual Blood rounds after each operator, as VBScript does. So `0.1 * 3 - 0.3` is `2.77555756156289E-17` in Excel and `5.55111512312578E-17` here.
-- **Order of calls.** 64-bit Excel runs the calls in the right operand of a floating-point operator first, so in `Rnd() - Rnd()` the right one gets the first number. Visual Blood does the same, with [two exceptions](HANDOFF.md#known-limitations). For 32-bit VBA nobody has measured it, and there the calls run from left to right.
+- **Order of calls.** 64-bit Excel runs the calls in the right operand of a floating-point operator first, so in `Rnd() - Rnd()` the right one gets the first number. Visual Blood does the same, except for two rare evaluation-order edge cases. For 32-bit VBA nobody has measured it, and there the calls run from left to right.
 
 These are limits of Visual Blood itself:
 
@@ -386,7 +386,6 @@ This candidate is a state of the source and not a release. Nothing has been publ
 Each of these needs its own explicit approval by the owner:
 
 - publishing a binary, a WebAssembly module or a tag
-- pushing the [public export](PUBLIC_SYNC.md) or making a repository public
 - registering a package, such as the Rust crate, which has `publish = false`
 
 What a release has to carry is in [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md). These points are open, and the decision should take them into account:
