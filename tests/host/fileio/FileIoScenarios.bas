@@ -2296,8 +2296,105 @@ Public Function MkDirRmDirChDirKillErrorCodes(ByVal root As String) As String
     MkDirRmDirChDirKillErrorCodes = eMk & "," & eRm & "," & eCh & "," & eKill
 End Function
 
+Public Function BinaryGetIntoDynamicByteArraySizing(ByVal root As String) As String
+    Dim p As String: p = root & "\bsz.bin"
+    WriteRawBytes p, "ABCD"
+    Dim b() As Byte
+    ReDim b(0 To 1)
+    Dim f As Integer: f = FreeFile
+    Open p For Binary Access Read As #f
+    Get #f, 1, b
+    Dim sk1 As Long: sk1 = Seek(f)
+    Dim e1 As Boolean: e1 = EOF(f)
+    Dim r1 As String: r1 = LBound(b) & ".." & UBound(b) & ":" & b(0) & "," & b(1)
+    ReDim b(0 To 5)
+    b(4) = 99: b(5) = 88
+    Get #f, 1, b
+    Dim sk2 As Long: sk2 = Seek(f)
+    Dim e2 As Boolean: e2 = EOF(f)
+    Close #f
+    BinaryGetIntoDynamicByteArraySizing = r1 & "@" & sk1 & ":" & CStr(e1) & "|" & b(0) & "," & b(3) & "," & b(4) & "," & b(5) & "@" & sk2 & ":" & CStr(e2)
+End Function
+
+Public Function SeekZeroAndNegativeErrorsAcrossModes(ByVal root As String) As String
+    Dim p As String: p = root & "\skerr.bin"
+    WriteRawBytes p, "12345678"
+    Dim f As Integer: f = FreeFile
+    Dim eB0 As Long, eBn As Long, eI0 As Long, eR0 As Long
+    Open p For Binary Access Read As #f
+    On Error Resume Next
+    Err.Clear: Seek #f, 0: eB0 = Err.Number
+    Err.Clear: Seek #f, -3: eBn = Err.Number
+    On Error GoTo 0
+    Dim skB As Long: skB = Seek(f)
+    Close #f
+
+    f = FreeFile
+    Open p For Input As #f
+    On Error Resume Next
+    Err.Clear: Seek #f, 0: eI0 = Err.Number
+    On Error GoTo 0
+    Close #f
+
+    f = FreeFile
+    Open p For Random As #f Len = 4
+    On Error Resume Next
+    Err.Clear: Seek #f, 0: eR0 = Err.Number
+    On Error GoTo 0
+    Close #f
+    SeekZeroAndNegativeErrorsAcrossModes = eB0 & "," & eBn & "," & skB & "|" & eI0 & "|" & eR0
+End Function
+
+Public Function PrintAndWriteBareAndTrailingPunctHex(ByVal root As String) As String
+    Dim p1 As String: p1 = root & "\p1.txt"
+    Dim p2 As String: p2 = root & "\p2.txt"
+    Dim f As Integer: f = FreeFile
+    Open p1 For Output As #f
+    Print #f, "A";
+    Print #f, "B",
+    Print #f, "C"
+    Close #f
+
+    f = FreeFile
+    Open p2 For Output As #f
+    Write #f,
+    Write #f, "X"; "Y"
+    Write #f, 1, 2
+    Close #f
+    PrintAndWriteBareAndTrailingPunctHex = ReadAllHex(p1) & "|" & ReadAllHex(p2)
+End Function
+
+Public Function InputCsvWhitespaceAndNoTrailingCrlf(ByVal root As String) As String
+    Dim p As String: p = root & "\ws.csv"
+    WriteRawBytes p, "  -42  ,  3.25 , #1899-12-30# , #TRUE# , ""end"""
+    Dim n As Long, d As Double, dt As Date, b As Boolean, s As String
+    Dim f As Integer: f = FreeFile
+    Open p For Input As #f
+    Input #f, n, d, dt, b, s
+    Dim atEof As Boolean: atEof = EOF(f)
+    Close #f
+    InputCsvWhitespaceAndNoTrailingCrlf = n & "|" & CStr(d) & "|" & Year(dt) & "-" & Month(dt) & "-" & Day(dt) & "|" & CStr(b) & "|" & s & "|eof=" & CStr(atEof)
+End Function
+
+Public Function RandomModeFullUdtWithFixedArrayOverwrite(ByVal root As String) As String
+    Dim p As String: p = root & "\fulludt.dat"
+    Dim w As PackedRec, r1 As PackedRec, r2 As PackedRec
+    w.b = 7: w.i = -12: w.l = 987654: w.fl = True: w.c = CCur(42.125): w.dt = DateSerial(2025, 3, 1): w.fs = "HELL": w.vs = "long-initial-text"
+    Dim f As Integer: f = FreeFile
+    Open p For Random As #f Len = 96
+    Put #f, 1, w
+    w.vs = "ok": w.i = 99
+    Put #f, 2, w
+    Put #f, 1, w
+    Dim sz As Long: sz = LOF(f)
+    Get #f, 1, r1
+    Get #f, 2, r2
+    Close #f
+    RandomModeFullUdtWithFixedArrayOverwrite = sz & "|" & r1.b & "," & r1.i & "," & r1.l & "," & CStr(r1.fl) & "," & CStr(r1.c) & "," & Year(r1.dt) & "-" & Month(r1.dt) & "-" & Day(r1.dt) & ",[" & r1.fs & "]," & r1.vs & "|" & r2.i & "," & r2.vs
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 95) As String
+    Dim names(1 To 100) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -2393,11 +2490,16 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(93) = "WriteAndInputSpecialLiteralsRawHex"
     names(94) = "FreeFileReuseAndBadFileNumErrors"
     names(95) = "MkDirRmDirChDirKillErrorCodes"
+    names(96) = "BinaryGetIntoDynamicByteArraySizing"
+    names(97) = "SeekZeroAndNegativeErrorsAcrossModes"
+    names(98) = "PrintAndWriteBareAndTrailingPunctHex"
+    names(99) = "InputCsvWhitespaceAndNoTrailingCrlf"
+    names(100) = "RandomModeFullUdtWithFixedArrayOverwrite"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 95
+    For i = 1 To 100
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -2498,6 +2600,11 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 93: val = WriteAndInputSpecialLiteralsRawHex(subDir)
             Case 94: val = FreeFileReuseAndBadFileNumErrors(subDir)
             Case 95: val = MkDirRmDirChDirKillErrorCodes(subDir)
+            Case 96: val = BinaryGetIntoDynamicByteArraySizing(subDir)
+            Case 97: val = SeekZeroAndNegativeErrorsAcrossModes(subDir)
+            Case 98: val = PrintAndWriteBareAndTrailingPunctHex(subDir)
+            Case 99: val = InputCsvWhitespaceAndNoTrailingCrlf(subDir)
+            Case 100: val = RandomModeFullUdtWithFixedArrayOverwrite(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf
