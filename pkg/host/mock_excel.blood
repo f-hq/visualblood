@@ -4230,6 +4230,171 @@ priv fn xl_ymd_to_serial(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468 + 25569
 }
 
+priv fn xl_month_days(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => xl_feb_days(y),
+        _ => 30,
+    }
+}
+
+priv fn xl_is_weekend(serial: i64) -> bool {
+    let sun0 = ((serial - 25569 + 4) % 7 + 7) % 7
+    sun0 == 0 || sun0 == 6
+}
+
+priv fn xl_has_serial(list: [i64], target: i64) -> bool {
+    for v in list {
+        if v == target { return true }
+    }
+    false
+}
+
+priv fn xl_gammaln(x: f64) -> f64 {
+    // Lanczos approximation (g = 7, n = 9), accurate to ~1e-15 for x > 0.
+    let coeffs: [f64; 9] = [
+        0.99999999999980993,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.32342877765313,
+        -176.61502916214059,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.9843695780195716e-6,
+        1.5056327351493116e-7,
+    ]
+    let z = x - 1.0
+    let acc: f64 = coeffs[0]
+    for i in 1..9 {
+        acc = acc + coeffs[i] / (z + i.to_f64())
+    }
+    let t = z + 7.5
+    0.9189385332046727 + (z + 0.5) * std.f64.ln(t) - t + std.f64.ln(acc)
+}
+
+priv fn xl_norm_s_inv(p: f64) -> f64 {
+    // Acklam rational approximation + one Newton-Raphson refinement against xl_erf.
+    let q = if p < 0.5 { p } else { 1.0 - p }
+    let x: f64 = if q > 0.02425 {
+        let r = p - 0.5
+        let r2 = r * r
+        let num = (((((-3.969683028665376e+01 * r2 + 2.209460984245205e+02) * r2 - 2.759285104469687e+02) * r2 + 1.383577518672690e+02) * r2 - 3.066479806614716e+01) * r2 + 2.506628277459239e+00) * r
+        let den = (((((-5.447609879822406e+01 * r2 + 1.615858368580409e+02) * r2 - 1.556989798598866e+02) * r2 + 6.680131188771972e+01) * r2 - 1.328068155288572e+01) * r2 + 1.0)
+        num / den
+    } else {
+        let r = std.f64.sqrt(-2.0 * std.f64.ln(q))
+        let num = (((((-7.784894002430293e-03 * r - 3.223964580411365e-01) * r - 2.400758277161838e+00) * r - 2.549732539343734e+00) * r + 4.374664141464968e+00) * r + 2.938163982698783e+00)
+        let den = ((((7.784695709041462e-03 * r + 3.224671290700398e-01) * r + 2.445134137142996e+00) * r + 3.754408661907416e+00) * r + 1.0)
+        let z = num / den
+        if p < 0.5 { z } else { -z }
+    }
+    let cdf = 0.5 * (1.0 + xl_erf(x / 1.4142135623730951))
+    let pdf = std.f64.exp(-0.5 * x * x) / 2.5066282746310002
+    if pdf > 0.0 { x - (cdf - p) / pdf } else { x }
+}
+
+priv fn xl_matrix_inv(a_in: [f64], n: u64) -> Option<Vec<f64>> {
+    let a: Vec<f64> = a_in.to_vec()
+    let inv: Vec<f64> = Vec.with_capacity(n * n)
+    for r in 0..n {
+        for c in 0..n {
+            inv.push(if r == c { 1.0 } else { 0.0 })
+        }
+    }
+    for col in 0..n {
+        let pivot = col
+        let best = std.f64.abs(a[col * n + col])
+        for row in col + 1..n {
+            let v = std.f64.abs(a[row * n + col])
+            if v > best {
+                best = v
+                pivot = row
+            }
+        }
+        if best < 1e-15 { return .None }
+        if pivot != col {
+            for k in 0..n {
+                let t1 = a[col * n + k]; a[col * n + k] = a[pivot * n + k]; a[pivot * n + k] = t1
+                let t2 = inv[col * n + k]; inv[col * n + k] = inv[pivot * n + k]; inv[pivot * n + k] = t2
+            }
+        }
+        let diag = a[col * n + col]
+        for k in 0..n {
+            a[col * n + k] = a[col * n + k] / diag
+            inv[col * n + k] = inv[col * n + k] / diag
+        }
+        for row in 0..n {
+            if row == col { continue }
+            let factor = a[row * n + col]
+            if factor == 0.0 { continue }
+            for k in 0..n {
+                a[row * n + k] = a[row * n + k] - factor * a[col * n + k]
+                inv[row * n + k] = inv[row * n + k] - factor * inv[col * n + k]
+            }
+        }
+    }
+    .Some(move inv)
+}
+
+priv fn xl_fmt_num_compact(v: f64) -> str {
+    let iv = std.f64.trunc(v).to_i64()
+    if iv.to_f64() == v && std.f64.abs(v) < 1e15 {
+        return "$iv"
+    }
+    "$v"
+}
+
+priv fn parse_f64_str(s: str) -> Option<f64> {
+    try std.num.parse_f64(s.trim())
+}
+
+priv fn xl_parse_complex(raw: str) -> Option<(f64, f64)> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let last = s.byte(s.len() - 1)
+    if last != 0x69u8 && last != 0x6Au8 {
+        let .Some(r) = parse_f64_str(s) else { return .None }
+        return .Some((r, 0.0))
+    }
+    let body = s[0..s.len() - 1].clone()
+    if body.is_empty() || body == "+" { return .Some((0.0, 1.0)) }
+    if body == "-" { return .Some((0.0, -1.0)) }
+    // Find last +/- not preceded by E/e and at index > 0.
+    let split: Option<u64> = .None
+    let i = body.len()
+    while i > 1 {
+        i = i - 1
+        let b = body.byte(i)
+        if b == 0x2Bu8 || b == 0x2Du8 {
+            let prev = body.byte(i - 1)
+            if prev != 0x45u8 && prev != 0x65u8 {
+                split = .Some(i)
+                break
+            }
+        }
+    }
+    match split {
+        .None => {
+            let .Some(im) = parse_f64_str(body) else { return .None }
+            .Some((0.0, im))
+        },
+        .Some(pos) => {
+            let .Some(re) = parse_f64_str(body[0..pos].clone()) else { return .None }
+            let im_s = body[pos..body.len()].clone()
+            let im: f64 = if im_s == "+" {
+                1.0
+            } else if im_s == "-" {
+                -1.0
+            } else {
+                let .Some(v) = parse_f64_str(im_s) else { return .None }
+                v
+            }
+            .Some((re, im))
+        },
+    }
+}
+
 priv fn xl_iso_week_num(serial: i64) -> i64 {
     let iso_dow = ((serial - 25569 + 3) % 7 + 7) % 7 + 1
     let thu = serial + (4 - iso_dow)
@@ -6450,6 +6615,401 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         let wk = (ser - jan1 + offset) / 7 + 1
         return .Ok(.Double(wk.to_f64()))
     }
+    if ascii_eq_ci(member, "MMult") && args.len == 2 {
+        let .Some((r1, c1, v1)) = h.collect_matrix_2d(args[0])? else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MMult property of the WorksheetFunction class")) }
+        let .Some((r2, c2, v2)) = h.collect_matrix_2d(args[1])? else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MMult property of the WorksheetFunction class")) }
+        if r1 == 0 || c1 == 0 || r2 == 0 || c2 == 0 || c1 != r2 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MMult property of the WorksheetFunction class"))
+        }
+        let a: Vec<f64> = Vec.with_capacity(v1.len())
+        for cv in v1 {
+            let .Some(x) = wsf_try_number(cv) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MMult property of the WorksheetFunction class")) }
+            a.push(x)
+        }
+        let b: Vec<f64> = Vec.with_capacity(v2.len())
+        for cv in v2 {
+            let .Some(x) = wsf_try_number(cv) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MMult property of the WorksheetFunction class")) }
+            b.push(x)
+        }
+        let items: Vec<engine.HostValue> = Vec.with_capacity(r1 * c2)
+        for i in 0..r1 {
+            for j in 0..c2 {
+                let acc: f64 = 0.0
+                for k in 0..c1 { acc = acc + a[i * c1 + k] * b[k * c2 + j] }
+                items.push(.Double(acc))
+            }
+        }
+        return .Ok(.Array2D { lower_row: 1i32, lower_col: 1i32, rows: r1.to_u32(), cols: c2.to_u32(), items: move items })
+    }
+    if ascii_eq_ci(member, "MInverse") && args.len == 1 {
+        let .Some((nr, nc, vals)) = h.collect_matrix_2d(args[0])? else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MInverse property of the WorksheetFunction class")) }
+        if nr == 0 || nr != nc || nr > 16 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MInverse property of the WorksheetFunction class")) }
+        let a: Vec<f64> = Vec.with_capacity(vals.len())
+        for cv in vals {
+            let .Some(x) = wsf_try_number(cv) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MInverse property of the WorksheetFunction class")) }
+            a.push(x)
+        }
+        let .Some(inv) = xl_matrix_inv(a.view_of(), nr) else {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the MInverse property of the WorksheetFunction class"))
+        }
+        let items: Vec<engine.HostValue> = Vec.with_capacity(inv.len())
+        for x in inv { items.push(.Double(x)) }
+        return .Ok(.Array2D { lower_row: 1i32, lower_col: 1i32, rows: nr.to_u32(), cols: nc.to_u32(), items: move items })
+    }
+    if (ascii_eq_ci(member, "EDate") || ascii_eq_ci(member, "EoMonth")) && args.len == 2 {
+        let .Some(d) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the EDate/EoMonth property of the WorksheetFunction class")) }
+        let .Some(mf) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the EDate/EoMonth property of the WorksheetFunction class")) }
+        let (y, m, day) = xl_serial_to_ymd(std.f64.floor(d).to_i64())
+        let total_m = y * 12 + (m - 1) + std.f64.trunc(mf).to_i64()
+        let ny = if total_m >= 0 { total_m / 12 } else { (total_m - 11) / 12 }
+        let nm = (total_m - ny * 12) + 1
+        let max_d = xl_month_days(ny, nm)
+        let nd = if ascii_eq_ci(member, "EoMonth") { max_d } else if day > max_d { max_d } else { day }
+        return .Ok(.Double(xl_ymd_to_serial(ny, nm, nd).to_f64()))
+    }
+    if (ascii_eq_ci(member, "WorkDay") || ascii_eq_ci(member, "NetworkDays")) && (args.len == 2 || args.len == 3) {
+        let .Some(a1) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the WorkDay/NetworkDays property of the WorksheetFunction class")) }
+        let .Some(a2) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get the WorkDay/NetworkDays property of the WorksheetFunction class")) }
+        let hols: Vec<i64> = []
+        if args.len == 3 && !(args[2] is .Missing) {
+            let hfs: Vec<f64> = []
+            let ne: u64 = 0
+            let bad = false
+            h.collect_wsf_value(args[2], false, mut hfs, mut ne, mut bad)?
+            for v in hfs { hols.push(std.f64.floor(v).to_i64()) }
+        }
+        if ascii_eq_ci(member, "WorkDay") {
+            let cur = std.f64.floor(a1).to_i64()
+            let rem = std.f64.trunc(a2).to_i64()
+            let step: i64 = if rem >= 0 { 1 } else { -1 }
+            let left = if rem >= 0 { rem } else { -rem }
+            while left > 0 {
+                cur = cur + step
+                if !xl_is_weekend(cur) && !xl_has_serial(hols.view_of(), cur) {
+                    left = left - 1
+                }
+            }
+            return .Ok(.Double(cur.to_f64()))
+        }
+        let s = std.f64.floor(a1).to_i64()
+        let e = std.f64.floor(a2).to_i64()
+        let sign: i64 = if s <= e { 1 } else { -1 }
+        let lo = if s <= e { s } else { e }
+        let hi = if s <= e { e } else { s }
+        let cnt: i64 = 0
+        let d = lo
+        while d <= hi {
+            if !xl_is_weekend(d) && !xl_has_serial(hols.view_of(), d) { cnt = cnt + 1 }
+            d = d + 1
+        }
+        return .Ok(.Double((cnt * sign).to_f64()))
+    }
+    if (ascii_eq_ci(member, "Effect") || ascii_eq_ci(member, "Nominal")) && args.len == 2 {
+        let .Some(rate) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Effect/Nominal")) }
+        let .Some(nf) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Effect/Nominal")) }
+        let n = std.f64.trunc(nf)
+        if rate <= 0.0 || n < 1.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Effect/Nominal")) }
+        if ascii_eq_ci(member, "Effect") {
+            return .Ok(.Double(std.f64.pow(1.0 + rate / n, n) - 1.0))
+        }
+        return .Ok(.Double(n * (std.f64.pow(1.0 + rate, 1.0 / n) - 1.0)))
+    }
+    if (ascii_eq_ci(member, "DollarDe") || ascii_eq_ci(member, "DollarFr")) && args.len == 2 {
+        let .Some(val) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get DollarDe/DollarFr")) }
+        let .Some(df) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get DollarDe/DollarFr")) }
+        let denom = std.f64.trunc(df)
+        if denom < 1.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get DollarDe/DollarFr")) }
+        let p10: f64 = 10.0
+        while p10 < denom { p10 = p10 * 10.0 }
+        let whole = std.f64.trunc(val)
+        let frac = val - whole
+        if ascii_eq_ci(member, "DollarDe") {
+            return .Ok(.Double(whole + frac * p10 / denom))
+        }
+        return .Ok(.Double(whole + frac * denom / p10))
+    }
+    if ascii_eq_ci(member, "Sln") && args.len == 3 {
+        let .Some(cost) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Sln")) }
+        let .Some(salv) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Sln")) }
+        let .Some(life) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Sln")) }
+        if life == 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Sln")) }
+        return .Ok(.Double((cost - salv) / life))
+    }
+    if ascii_eq_ci(member, "Syd") && args.len == 4 {
+        let .Some(cost) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Syd")) }
+        let .Some(salv) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Syd")) }
+        let .Some(life) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Syd")) }
+        let .Some(per) = wsf_try_number(h.unwrap_scalar_arg(args[3])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Syd")) }
+        if life <= 0.0 || per <= 0.0 || per > life { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Syd")) }
+        return .Ok(.Double((cost - salv) * (life - per + 1.0) * 2.0 / (life * (life + 1.0))))
+    }
+    if ascii_eq_ci(member, "Ddb") && (args.len == 4 || args.len == 5) {
+        let .Some(cost) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Ddb")) }
+        let .Some(salv) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Ddb")) }
+        let .Some(life) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Ddb")) }
+        let .Some(per) = wsf_try_number(h.unwrap_scalar_arg(args[3])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Ddb")) }
+        let factor = if args.len == 5 && !(args[4] is .Missing) {
+            let .Some(v) = wsf_try_number(h.unwrap_scalar_arg(args[4])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Ddb")) }
+            v
+        } else { 2.0 }
+        if cost < 0.0 || salv < 0.0 || life <= 0.0 || per <= 0.0 || per > life || factor <= 0.0 {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Ddb"))
+        }
+        let book = cost
+        let dep: f64 = 0.0
+        let pi = std.f64.ceil(per).to_i64()
+        for _ in 0..pi {
+            dep = book * factor / life
+            if book - dep < salv { dep = if book > salv { book - salv } else { 0.0 } }
+            book = book - dep
+        }
+        return .Ok(.Double(dep))
+    }
+    if ascii_eq_ci(member, "NPer") && args.len >= 3 && args.len <= 5 {
+        let .Some(rate) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get NPer")) }
+        let .Some(pmt) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get NPer")) }
+        let .Some(pv) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get NPer")) }
+        let fv = if args.len >= 4 && !(args[3] is .Missing) {
+            let .Some(v) = wsf_try_number(h.unwrap_scalar_arg(args[3])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get NPer")) }
+            v
+        } else { 0.0 }
+        let typ = if args.len >= 5 && !(args[4] is .Missing) {
+            let .Some(v) = wsf_try_number(h.unwrap_scalar_arg(args[4])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get NPer")) }
+            if v != 0.0 { 1.0 } else { 0.0 }
+        } else { 0.0 }
+        if rate == 0.0 {
+            if pmt == 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get NPer")) }
+            return .Ok(.Double(-(pv + fv) / pmt))
+        }
+        let z = pmt * (1.0 + rate * typ) / rate
+        let ratio = (z - fv) / (pv + z)
+        if ratio <= 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get NPer")) }
+        return .Ok(.Double(std.f64.ln(ratio) / std.f64.ln(1.0 + rate)))
+    }
+    if ascii_eq_ci(member, "Binom_Dist") && args.len == 4 {
+        let .Some(kf) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Binom_Dist")) }
+        let .Some(nf) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Binom_Dist")) }
+        let .Some(p) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Binom_Dist")) }
+        let cum = arg_bool(h.unwrap_scalar_arg(args[3]))?
+        let k = std.f64.trunc(kf).to_i64()
+        let n = std.f64.trunc(nf).to_i64()
+        if k < 0 || k > n || p < 0.0 || p > 1.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Binom_Dist")) }
+        let start = if cum { 0 } else { k }
+        let acc: f64 = 0.0
+        for i in start..k + 1 {
+            let term: f64 = if p == 0.0 {
+                if i == 0 { 1.0 } else { 0.0 }
+            } else if p == 1.0 {
+                if i == n { 1.0 } else { 0.0 }
+            } else {
+                let lc = xl_gammaln((n + 1).to_f64()) - xl_gammaln((i + 1).to_f64()) - xl_gammaln((n - i + 1).to_f64())
+                std.f64.exp(lc + i.to_f64() * std.f64.ln(p) + (n - i).to_f64() * std.f64.ln(1.0 - p))
+            }
+            acc = acc + term
+        }
+        return .Ok(.Double(acc))
+    }
+    if ascii_eq_ci(member, "Poisson_Dist") && args.len == 3 {
+        let .Some(xf) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Poisson_Dist")) }
+        let .Some(mu) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Poisson_Dist")) }
+        let cum = arg_bool(h.unwrap_scalar_arg(args[2]))?
+        let x = std.f64.trunc(xf).to_i64()
+        if x < 0 || mu < 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Poisson_Dist")) }
+        let start = if cum { 0 } else { x }
+        let acc: f64 = 0.0
+        for i in start..x + 1 {
+            let term: f64 = if mu == 0.0 {
+                if i == 0 { 1.0 } else { 0.0 }
+            } else {
+                std.f64.exp(-mu + i.to_f64() * std.f64.ln(mu) - xl_gammaln((i + 1).to_f64()))
+            }
+            acc = acc + term
+        }
+        return .Ok(.Double(acc))
+    }
+    if ascii_eq_ci(member, "Expon_Dist") && args.len == 3 {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Expon_Dist")) }
+        let .Some(lam) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Expon_Dist")) }
+        let cum = arg_bool(h.unwrap_scalar_arg(args[2]))?
+        if x < 0.0 || lam <= 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Expon_Dist")) }
+        return .Ok(.Double(if cum { 1.0 - std.f64.exp(-lam * x) } else { lam * std.f64.exp(-lam * x) }))
+    }
+    if ascii_eq_ci(member, "Norm_S_Inv") && args.len == 1 {
+        let .Some(p) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Norm_S_Inv")) }
+        if p <= 0.0 || p >= 1.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Norm_S_Inv")) }
+        return .Ok(.Double(xl_norm_s_inv(p)))
+    }
+    if ascii_eq_ci(member, "Norm_Inv") && args.len == 3 {
+        let .Some(p) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Norm_Inv")) }
+        let .Some(mu) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Norm_Inv")) }
+        let .Some(sd) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Norm_Inv")) }
+        if p <= 0.0 || p >= 1.0 || sd <= 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Norm_Inv")) }
+        return .Ok(.Double(mu + sd * xl_norm_s_inv(p)))
+    }
+    if ascii_eq_ci(member, "Confidence_Norm") && args.len == 3 {
+        let .Some(alpha) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Confidence_Norm")) }
+        let .Some(sd) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Confidence_Norm")) }
+        let .Some(sz) = wsf_try_number(h.unwrap_scalar_arg(args[2])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Confidence_Norm")) }
+        let n = std.f64.trunc(sz)
+        if alpha <= 0.0 || alpha >= 1.0 || sd <= 0.0 || n < 1.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Confidence_Norm")) }
+        return .Ok(.Double(xl_norm_s_inv(1.0 - alpha / 2.0) * sd / std.f64.sqrt(n)))
+    }
+    if ascii_eq_ci(member, "Combina") && args.len == 2 {
+        let .Some(nf) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Combina")) }
+        let .Some(kf) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Combina")) }
+        let n = std.f64.trunc(nf).to_i64()
+        let k = std.f64.trunc(kf).to_i64()
+        if n < 0 || k < 0 || (n == 0 && k > 0) { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Combina")) }
+        if k == 0 { return .Ok(.Double(1.0)) }
+        let top = n + k - 1
+        let r = if k < top - k { k } else { top - k }
+        let res: f64 = 1.0
+        for i in 1..r + 1 { res = res * (top - r + i).to_f64() / i.to_f64() }
+        return .Ok(.Double(std.f64.round(res)))
+    }
+    if ascii_eq_ci(member, "Permutationa") && args.len == 2 {
+        let .Some(nf) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Permutationa")) }
+        let .Some(kf) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Permutationa")) }
+        let n = std.f64.trunc(nf)
+        let k = std.f64.trunc(kf)
+        if n < 0.0 || k < 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Permutationa")) }
+        return .Ok(.Double(std.f64.pow(n, k)))
+    }
+    if ascii_eq_ci(member, "Gamma") && args.len == 1 {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Gamma")) }
+        if x <= 0.0 && std.f64.trunc(x) == x { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Gamma")) }
+        if x > 0.0 { return .Ok(.Double(std.f64.exp(xl_gammaln(x)))) }
+        let pi = 3.141592653589793
+        return .Ok(.Double(pi / (std.f64.sin(pi * x) * std.f64.exp(xl_gammaln(1.0 - x)))))
+    }
+    if ascii_eq_ci(member, "GammaLn") && args.len == 1 {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get GammaLn")) }
+        if x <= 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get GammaLn")) }
+        return .Ok(.Double(xl_gammaln(x)))
+    }
+    if ascii_eq_ci(member, "Unichar") && args.len == 1 {
+        let .Some(cf) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Unichar")) }
+        let cp = std.f64.trunc(cf).to_i64()
+        if cp < 1 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Unichar"))
+        }
+        let buf = std.bytes.Bytes.with_capacity(4)
+        let _ = buf.push_scalar(cp.to_u32())
+        return .Ok(.Str(buf.into_str_lossy()))
+    }
+    if ascii_eq_ci(member, "Unicode") && args.len == 1 {
+        let s = cell_text_for_find(h.unwrap_scalar_arg(args[0]))
+        let cps = utf8_codepoints(s)
+        if cps.is_empty() { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Unicode")) }
+        return .Ok(.Double(cps[0].to_f64()))
+    }
+    if ascii_eq_ci(member, "NumberValue") && args.len >= 1 && args.len <= 3 {
+        let raw = cell_text_for_find(h.unwrap_scalar_arg(args[0]))
+        let dec = if args.len >= 2 && !(args[1] is .Missing) {
+            let ds = cell_text_for_find(h.unwrap_scalar_arg(args[1]))
+            if ds.is_empty() { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get NumberValue")) }
+            ds.byte(0)
+        } else { 0x2Eu8 }
+        let grp = if args.len >= 3 && !(args[2] is .Missing) {
+            let gs = cell_text_for_find(h.unwrap_scalar_arg(args[2]))
+            if gs.is_empty() { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get NumberValue")) }
+            gs.byte(0)
+        } else { 0x2Cu8 }
+        if dec == grp { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get NumberValue")) }
+        let clean = ""
+        let pcts: i32 = 0i32
+        let seen_dec = false
+        for i in 0..raw.len() {
+            let b = raw.byte(i)
+            if b == 0x20u8 || b == 0x09u8 { continue }
+            if b == 0x25u8 { pcts = pcts + 1i32; continue }
+            if b == dec {
+                if seen_dec { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get NumberValue")) }
+                seen_dec = true
+                clean.push_byte(0x2Eu8)
+            } else if b == grp {
+                if seen_dec { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get NumberValue")) }
+            } else if b < 0x80u8 {
+                clean.push_byte(b)
+            } else {
+                return .Err(xl_vba_err(XL_ERR_APP, "Unable to get NumberValue"))
+            }
+        }
+        let .Some(v) = parse_f64_str(clean) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get NumberValue")) }
+        for _ in 0..pcts { v = v / 100.0 }
+        return .Ok(.Double(v))
+    }
+    if ascii_eq_ci(member, "Xor") && args.len >= 1 {
+        let odd = false
+        for arg in args {
+            let v = h.unwrap_scalar_arg(arg)
+            let b = match v {
+                .Bool(x) => x,
+                _ => match wsf_try_number(v) {
+                    .Some(x) => x != 0.0,
+                    .None => return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Xor")),
+                },
+            }
+            if b { odd = !odd }
+        }
+        return .Ok(.Bool(odd))
+    }
+    if (ascii_eq_ci(member, "Sec") || ascii_eq_ci(member, "Csc") || ascii_eq_ci(member, "Cot")
+        || ascii_eq_ci(member, "Asinh") || ascii_eq_ci(member, "Acosh") || ascii_eq_ci(member, "Atanh")) && args.len == 1
+    {
+        let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get trig/hyp property")) }
+        if ascii_eq_ci(member, "Sec") {
+            let c = std.f64.cos(x)
+            if c == 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Sec")) }
+            return .Ok(.Double(1.0 / c))
+        }
+        if ascii_eq_ci(member, "Csc") {
+            let s = std.f64.sin(x)
+            if s == 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Csc")) }
+            return .Ok(.Double(1.0 / s))
+        }
+        if ascii_eq_ci(member, "Cot") {
+            let t = std.f64.tan(x)
+            if t == 0.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Cot")) }
+            return .Ok(.Double(1.0 / t))
+        }
+        if ascii_eq_ci(member, "Asinh") {
+            return .Ok(.Double(std.f64.ln(x + std.f64.sqrt(x * x + 1.0))))
+        }
+        if ascii_eq_ci(member, "Acosh") {
+            if x < 1.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Acosh")) }
+            return .Ok(.Double(std.f64.ln(x + std.f64.sqrt(x * x - 1.0))))
+        }
+        if x <= -1.0 || x >= 1.0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Atanh")) }
+        return .Ok(.Double(0.5 * std.f64.ln((1.0 + x) / (1.0 - x))))
+    }
+    if ascii_eq_ci(member, "Complex") && (args.len == 2 || args.len == 3) {
+        let .Some(re) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Complex")) }
+        let .Some(im) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Complex")) }
+        let sfx = if args.len == 3 && !(args[2] is .Missing) {
+            let s = cell_text_for_find(h.unwrap_scalar_arg(args[2]))
+            if s != "i" && s != "j" { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Complex")) }
+            s
+        } else { "i" }
+        if im == 0.0 { return .Ok(.Str(xl_fmt_num_compact(re))) }
+        let im_part = if im == 1.0 {
+            sfx.clone()
+        } else if im == -1.0 {
+            "-$sfx"
+        } else {
+            "${xl_fmt_num_compact(im)}$sfx"
+        }
+        if re == 0.0 { return .Ok(.Str(move im_part)) }
+        let sep = if im > 0.0 { "+" } else { "" }
+        return .Ok(.Str("${xl_fmt_num_compact(re)}$sep$im_part"))
+    }
+    if (ascii_eq_ci(member, "ImReal") || ascii_eq_ci(member, "Imaginary") || ascii_eq_ci(member, "ImAbs")) && args.len == 1 {
+        let s = cell_text_for_find(h.unwrap_scalar_arg(args[0]))
+        let .Some((re, im)) = xl_parse_complex(s) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Im* property")) }
+        if ascii_eq_ci(member, "ImReal") { return .Ok(.Double(re)) }
+        if ascii_eq_ci(member, "Imaginary") { return .Ok(.Double(im)) }
+        return .Ok(.Double(std.f64.sqrt(re * re + im * im)))
+    }
     let nums: Vec<f64> = []
     let non_empty: u64 = 0
     let bad_scalar_str = false
@@ -7852,79 +8412,6 @@ impl engine.Host for MockExcelHost {
                 if ascii_eq_ci(member, "WorksheetFunction") {
                     return .Ok(.Obj(h.alloc(.WorksheetFunction)))
                 }
-                if ascii_eq_ci(member, "Match") || ascii_eq_ci(member, "VLookup") || ascii_eq_ci(member, "Index")
-                    || ascii_eq_ci(member, "Sum") || ascii_eq_ci(member, "Average") || ascii_eq_ci(member, "Min")
-                    || ascii_eq_ci(member, "Max") || ascii_eq_ci(member, "Count") || ascii_eq_ci(member, "CountA")
-                    || ascii_eq_ci(member, "CountIf") || ascii_eq_ci(member, "SumIf") || ascii_eq_ci(member, "CountIfs")
-                    || ascii_eq_ci(member, "SumIfs") || ascii_eq_ci(member, "AverageIf") || ascii_eq_ci(member, "AverageIfs")
-                    || ascii_eq_ci(member, "Transpose") || ascii_eq_ci(member, "Round") || ascii_eq_ci(member, "RoundUp")
-                    || ascii_eq_ci(member, "RoundDown") || ascii_eq_ci(member, "Median") || ascii_eq_ci(member, "Large")
-                    || ascii_eq_ci(member, "Small") || ascii_eq_ci(member, "SumProduct") || ascii_eq_ci(member, "CountBlank")
-                    || ascii_eq_ci(member, "HLookup") || ascii_eq_ci(member, "Rank") || ascii_eq_ci(member, "Proper")
-                    || ascii_eq_ci(member, "Clean") || ascii_eq_ci(member, "Trim") || ascii_eq_ci(member, "Rept")
-                    || ascii_eq_ci(member, "Substitute") || ascii_eq_ci(member, "Product") || ascii_eq_ci(member, "Power")
-                    || ascii_eq_ci(member, "Fact") || ascii_eq_ci(member, "Gcd") || ascii_eq_ci(member, "Lcm")
-                    || ascii_eq_ci(member, "Combin") || ascii_eq_ci(member, "StDev") || ascii_eq_ci(member, "StDev_S")
-                    || ascii_eq_ci(member, "StDevP") || ascii_eq_ci(member, "StDev_P") || ascii_eq_ci(member, "Var")
-                    || ascii_eq_ci(member, "Var_S") || ascii_eq_ci(member, "VarP") || ascii_eq_ci(member, "Var_P")
-                    || ascii_eq_ci(member, "Floor") || ascii_eq_ci(member, "Ceiling") || ascii_eq_ci(member, "MRound")
-                    || ascii_eq_ci(member, "Pi") || ascii_eq_ci(member, "Radians") || ascii_eq_ci(member, "Degrees")
-                    || ascii_eq_ci(member, "Geomean") || ascii_eq_ci(member, "Harmean") || ascii_eq_ci(member, "Percentile")
-                    || ascii_eq_ci(member, "Percentile_Inc") || ascii_eq_ci(member, "Quartile") || ascii_eq_ci(member, "Quartile_Inc")
-                    || ascii_eq_ci(member, "Mode") || ascii_eq_ci(member, "Mode_Sngl") || ascii_eq_ci(member, "Subtotal")
-                    || ascii_eq_ci(member, "Rank_Eq") || ascii_eq_ci(member, "Rank_Avg")
-                    || ascii_eq_ci(member, "Correl") || ascii_eq_ci(member, "Slope")
-                    || ascii_eq_ci(member, "Intercept") || ascii_eq_ci(member, "RSq")
-                    || ascii_eq_ci(member, "TextJoin") || ascii_eq_ci(member, "Concat")
-                    || ascii_eq_ci(member, "Concatenate") || ascii_eq_ci(member, "XLookup")
-                    || ascii_eq_ci(member, "MaxIfs") || ascii_eq_ci(member, "MinIfs")
-                    || ascii_eq_ci(member, "Ln") || ascii_eq_ci(member, "Log10")
-                    || ascii_eq_ci(member, "Log") || ascii_eq_ci(member, "SqrtPi")
-                    || ascii_eq_ci(member, "Choose") || ascii_eq_ci(member, "IfError")
-                    || ascii_eq_ci(member, "SumSq") || ascii_eq_ci(member, "AveDev")
-                    || ascii_eq_ci(member, "DevSq")
-                    || ascii_eq_ci(member, "IsNumber") || ascii_eq_ci(member, "IsText")
-                    || ascii_eq_ci(member, "IsLogical") || ascii_eq_ci(member, "IsNonText")
-                    || ascii_eq_ci(member, "IsEven") || ascii_eq_ci(member, "IsOdd")
-                    || ascii_eq_ci(member, "Quotient") || ascii_eq_ci(member, "Permut")
-                    || ascii_eq_ci(member, "FactDouble") || ascii_eq_ci(member, "Floor_Math")
-                    || ascii_eq_ci(member, "Ceiling_Math") || ascii_eq_ci(member, "Asin")
-                    || ascii_eq_ci(member, "Acos") || ascii_eq_ci(member, "Atan2")
-                    || ascii_eq_ci(member, "Sinh") || ascii_eq_ci(member, "Cosh")
-                    || ascii_eq_ci(member, "Tanh") || ascii_eq_ci(member, "TrimMean")
-                    || ascii_eq_ci(member, "SumX2MY2") || ascii_eq_ci(member, "SumX2PY2")
-                    || ascii_eq_ci(member, "SumXMY2") || ascii_eq_ci(member, "Roman")
-                    || ascii_eq_ci(member, "Arabic") || ascii_eq_ci(member, "Base")
-                    || ascii_eq_ci(member, "Decimal") || ascii_eq_ci(member, "BitAnd")
-                    || ascii_eq_ci(member, "BitOr") || ascii_eq_ci(member, "BitXor")
-                    || ascii_eq_ci(member, "BitLShift") || ascii_eq_ci(member, "BitRShift")
-                    || ascii_eq_ci(member, "Covar") || ascii_eq_ci(member, "Covariance_P")
-                    || ascii_eq_ci(member, "Covariance_S") || ascii_eq_ci(member, "Forecast")
-                    || ascii_eq_ci(member, "Forecast_Linear") || ascii_eq_ci(member, "Fisher")
-                    || ascii_eq_ci(member, "FisherInv")
-                    || ascii_eq_ci(member, "Standardize") || ascii_eq_ci(member, "Norm_S_Dist")
-                    || ascii_eq_ci(member, "Norm_Dist") || ascii_eq_ci(member, "Erf")
-                    || ascii_eq_ci(member, "Erfc") || ascii_eq_ci(member, "Delta")
-                    || ascii_eq_ci(member, "GeStep") || ascii_eq_ci(member, "Bin2Dec")
-                    || ascii_eq_ci(member, "Hex2Dec") || ascii_eq_ci(member, "Oct2Dec")
-                    || ascii_eq_ci(member, "Dec2Bin") || ascii_eq_ci(member, "Dec2Hex")
-                    || ascii_eq_ci(member, "Dec2Oct") || ascii_eq_ci(member, "Odd")
-                    || ascii_eq_ci(member, "Even")
-                    || ascii_eq_ci(member, "MDeterm") || ascii_eq_ci(member, "Skew")
-                    || ascii_eq_ci(member, "Skew_P") || ascii_eq_ci(member, "Kurt")
-                    || ascii_eq_ci(member, "Percentile_Exc") || ascii_eq_ci(member, "Quartile_Exc")
-                    || ascii_eq_ci(member, "PercentRank") || ascii_eq_ci(member, "PercentRank_Inc")
-                    || ascii_eq_ci(member, "Npv") || ascii_eq_ci(member, "Pv")
-                    || ascii_eq_ci(member, "Fv") || ascii_eq_ci(member, "Pmt")
-                    || ascii_eq_ci(member, "Days") || ascii_eq_ci(member, "Days360")
-                    || ascii_eq_ci(member, "IsoWeekNum") || ascii_eq_ci(member, "WeekNum")
-                {
-                    let res = h.invoke_worksheet_function(member, args)
-                    if res is .Err(.VbaError { number, .. }) && number == XL_ERR_APP {
-                        return .Ok(.Error(2042i32))
-                    }
-                    return move res
-                }
                 if ascii_eq_ci(member, "Intersect") && args.len >= 2 {
                     let has_box = false
                     let sh: u64 = 0
@@ -8003,7 +8490,11 @@ impl engine.Host for MockExcelHost {
                     let aid = h.multi_areas.len().to_u32()
                     return .Ok(.Obj(h.alloc(.MultiRange { area_id: aid })))
                 }
-                .Err(.UnknownMember { name: member.clone() })
+                let res = h.invoke_worksheet_function(member, args)
+                if res is .Err(.VbaError { number, .. }) && number == XL_ERR_APP {
+                    return .Ok(.Error(2042i32))
+                }
+                move res
             },
             .Workbook => {
                 if ascii_eq_ci(member, "Worksheets") || ascii_eq_ci(member, "Sheets") {

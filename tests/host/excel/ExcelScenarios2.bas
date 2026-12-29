@@ -561,3 +561,79 @@ Public Function WorksheetFunctionDaysDays360AndWeekNum() As String
     Note2 "w=" & CStr(wf.IsoWeekNum(DateSerial(2024, 1, 1))) & "," & CStr(wf.IsoWeekNum(DateSerial(2023, 1, 1))) & "," & CStr(wf.WeekNum(DateSerial(2024, 1, 7), 1)) & "," & CStr(wf.WeekNum(DateSerial(2024, 1, 7), 2))
     WorksheetFunctionDaysDays360AndWeekNum = Finish2()
 End Function
+
+Public Function WorksheetFunctionMMultAndMInverse() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    ActiveSheet.Range("A1").Value = 4: ActiveSheet.Range("B1").Value = 7
+    ActiveSheet.Range("A2").Value = 2: ActiveSheet.Range("B2").Value = 6
+    ActiveSheet.Range("D1:E2").Value = wf.MInverse(ActiveSheet.Range("A1:B2"))
+    ActiveSheet.Range("G1:H2").Value = wf.MMult(ActiveSheet.Range("A1:B2"), ActiveSheet.Range("D1:E2"))
+    Note2 "inv=" & CStr(wf.Round(ActiveSheet.Range("D1").Value, 6)) & "," & CStr(wf.Round(ActiveSheet.Range("E1").Value, 6)) & "," & CStr(wf.Round(ActiveSheet.Range("D2").Value, 6)) & "," & CStr(wf.Round(ActiveSheet.Range("E2").Value, 6))
+    Note2 "id=" & CStr(wf.Round(ActiveSheet.Range("G1").Value, 6)) & "," & CStr(wf.Round(ActiveSheet.Range("H1").Value, 6)) & "," & CStr(wf.Round(ActiveSheet.Range("G2").Value, 6)) & "," & CStr(wf.Round(ActiveSheet.Range("H2").Value, 6))
+    WorksheetFunctionMMultAndMInverse = Finish2()
+End Function
+
+Public Function WorksheetFunctionEDateEoMonthWorkDayNetworkDays() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    ActiveSheet.Range("A1").Value = DateSerial(2024, 1, 1)
+    Note2 "em=" & CStr(wf.EDate(DateSerial(2024, 1, 31), 1)) & "," & CStr(wf.EoMonth(DateSerial(2024, 1, 15), 1))
+    Note2 "wd=" & CStr(wf.WorkDay(DateSerial(2023, 12, 29), 2, ActiveSheet.Range("A1"))) & "," & CStr(wf.NetworkDays(DateSerial(2023, 12, 29), DateSerial(2024, 1, 5), ActiveSheet.Range("A1")))
+    WorksheetFunctionEDateEoMonthWorkDayNetworkDays = Finish2()
+End Function
+
+Public Function WorksheetFunctionEffectNominalDollarDeDollarFr() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "en=" & CStr(wf.Round(wf.Effect(0.0525, 4), 6)) & "," & CStr(wf.Round(wf.Nominal(wf.Effect(0.0525, 4), 4), 6))
+    Note2 "df=" & CStr(wf.Round(wf.DollarDe(1.02, 16), 6)) & "," & CStr(wf.Round(wf.DollarFr(1.125, 16), 6))
+    WorksheetFunctionEffectNominalDollarDeDollarFr = Finish2()
+End Function
+
+Public Function WorksheetFunctionSlnSydDdbAndNPer() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "dep=" & CStr(wf.Sln(30000, 7500, 10)) & "," & CStr(wf.Round(wf.Syd(30000, 7500, 10, 1), 4)) & "," & CStr(wf.Round(wf.Ddb(2400, 300, 10, 2), 4))
+    Note2 "np=" & CStr(wf.Round(wf.NPer(0.01, -100, 1000), 4))
+    WorksheetFunctionSlnSydDdbAndNPer = Finish2()
+End Function
+
+Public Function WorksheetFunctionBinomPoissonExponDist() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "b=" & CStr(wf.Round(wf.Binom_Dist(6, 10, 0.5, False), 6)) & "," & CStr(wf.Round(wf.Binom_Dist(6, 10, 0.5, True), 6))
+    Note2 "pe=" & CStr(wf.Round(wf.Poisson_Dist(2, 5, False), 6)) & "," & CStr(wf.Round(wf.Poisson_Dist(2, 5, True), 6)) & "," & CStr(wf.Round(wf.Expon_Dist(0.2, 10, True), 6))
+    WorksheetFunctionBinomPoissonExponDist = Finish2()
+End Function
+
+Public Function WorksheetFunctionNormInvAndConfidenceNorm() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "ni=" & CStr(wf.Round(wf.Norm_S_Inv(0.975), 5)) & "," & CStr(wf.Round(wf.Norm_Inv(0.5, 40, 2), 5)) & "," & CStr(wf.Round(wf.Confidence_Norm(0.05, 2.5, 50), 5))
+    WorksheetFunctionNormInvAndConfidenceNorm = Finish2()
+End Function
+
+Public Function WorksheetFunctionCombinaPermutationaGamma() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "cp=" & CStr(wf.Combina(4, 3)) & "," & CStr(wf.Permutationa(3, 2))
+    Note2 "g=" & CStr(wf.Round(wf.Gamma(5), 6)) & "," & CStr(wf.Round(wf.Gamma(2.5), 6)) & "," & CStr(wf.Round(wf.GammaLn(4), 6))
+    WorksheetFunctionCombinaPermutationaGamma = Finish2()
+End Function
+
+Public Function WorksheetFunctionUnicharUnicodeNumberValueXor() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "u=" & wf.Unichar(65) & "," & CStr(wf.Unicode("A")) & "," & CStr(wf.Unicode(wf.Unichar(945)))
+    Note2 "nx=" & CStr(wf.NumberValue("2.500,27", ",", ".")) & "," & CStr(wf.NumberValue("9%%")) & "|" & CStr(wf.Xor(True, False)) & "," & CStr(wf.Xor(True, True))
+    WorksheetFunctionUnicharUnicodeNumberValueXor = Finish2()
+End Function
+
+Public Function WorksheetFunctionSecCscCotAndInverseHyp() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "t=" & CStr(wf.Round(wf.Sec(1), 6)) & "," & CStr(wf.Round(wf.Csc(1), 6)) & "," & CStr(wf.Round(wf.Cot(1), 6))
+    Note2 "h=" & CStr(wf.Round(wf.Asinh(1), 6)) & "," & CStr(wf.Round(wf.Acosh(2), 6)) & "," & CStr(wf.Round(wf.Atanh(0.5), 6))
+    WorksheetFunctionSecCscCotAndInverseHyp = Finish2()
+End Function
+
+Public Function WorksheetFunctionComplexImRealImaginaryImAbs() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim z1 As String: z1 = wf.Complex(3, 4)
+    Dim z2 As String: z2 = wf.Complex(0, -1, "j")
+    Note2 "c=" & z1 & "|" & z2 & "|" & wf.Complex(5, 0)
+    Note2 "p=" & CStr(wf.ImReal(z1)) & "," & CStr(wf.Imaginary(z1)) & "," & CStr(wf.ImAbs(z1)) & "|" & CStr(wf.Imaginary(z2))
+    WorksheetFunctionComplexImRealImaginaryImAbs = Finish2()
+End Function
