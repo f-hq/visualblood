@@ -1719,8 +1719,92 @@ Public Function OutputTruncatesAndCrossDirRenameRmDir(ByVal root As String) As S
     OutputTruncatesAndCrossDirRenameRmDir = l1 & "->" & l2 & "|dir=" & found & "|erm=" & eRm & "|after=[" & afterKill & "]"
 End Function
 
+Public Function PrintEmptyLineCommasAndTabWrap(ByVal root As String) As String
+    Dim p As String: p = root & "\tabwrap.txt"
+    Dim f As Integer
+    f = FreeFile: Open p For Output As #f
+    Print #f,
+    Print #f, "", "A"
+    Print #f, "123456"; Tab(3); "Z"
+    Print #f, "P"; Spc(0); "Q"
+    Close #f
+    PrintEmptyLineCommasAndTabWrap = ReadAllHex(p)
+End Function
+
+Public Function RandomModeStringOverwriteNoBleed(ByVal root As String) As String
+    Dim p As String: p = root & "\rstr.dat"
+    Dim f As Integer
+    f = FreeFile: Open p For Random As #f Len = 20
+    Dim s1 As String: s1 = "ABCDEFGHIJ"
+    Dim s2 As String: s2 = "XY"
+    Put #f, 1, s1
+    Put #f, 2, s1
+    Put #f, 2, s2
+    Dim r1 As String, r2 As String
+    Get #f, 1, r1
+    Seek #f, 2
+    Get #f, , r2
+    Dim sk As Long: sk = Seek(f)
+    Close #f
+    RandomModeStringOverwriteNoBleed = Len(r1) & ":" & r1 & "|" & Len(r2) & ":" & r2 & "|sk=" & sk
+End Function
+
+Public Function BinaryPutGet2DFixedIntColumnMajor(ByVal root As String) As String
+    Dim p As String: p = root & "\m2d.bin"
+    Dim w(1 To 2, 1 To 3) As Integer
+    w(1, 1) = 1: w(1, 2) = 2: w(1, 3) = 3
+    w(2, 1) = 4: w(2, 2) = 5: w(2, 3) = 6
+    Dim f As Integer
+    f = FreeFile: Open p For Binary As #f
+    Put #f, 1, w
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+    Dim r(1 To 2, 1 To 3) As Integer
+    f = FreeFile: Open p For Binary Access Read As #f
+    Get #f, 1, r
+    Close #f
+    BinaryPutGet2DFixedIntColumnMajor = sz & "|" & ReadAllHex(p) & "|" & r(1, 1) & "," & r(2, 1) & "," & r(1, 2) & "," & r(2, 2) & "," & r(1, 3) & "," & r(2, 3)
+End Function
+
+Public Function LineInputMixedCrLfAndSeekPos(ByVal root As String) As String
+    Dim p As String: p = root & "\eol.txt"
+    WriteRawBytes p, "aa" & Chr$(13) & "bb" & Chr$(13) & Chr$(10) & "cc" & Chr$(10) & "dd"
+    Dim f As Integer
+    f = FreeFile: Open p For Input As #f
+    Dim out As String: out = ""
+    Dim cnt As Long: cnt = 0
+    Do While Not EOF(f)
+        Dim ln As String
+        Line Input #f, ln
+        cnt = cnt + 1
+        out = out & "[" & Replace(ln, Chr$(10), "<LF>") & "@" & Seek(f) & "]"
+    Loop
+    Close #f
+    LineInputMixedCrLfAndSeekPos = cnt & "|" & out
+End Function
+
+Public Function DirQuestionMarkAndCombinedAttrs(ByVal root As String) As String
+    WriteRawBytes root & "\f1.txt", "1"
+    WriteRawBytes root & "\f2.txt", "2"
+    WriteRawBytes root & "\f10.txt", "10"
+    SetAttr root & "\f1.txt", vbReadOnly + vbHidden
+    Dim a1 As Long: a1 = GetAttr(root & "\f1.txt") And (vbReadOnly + vbHidden)
+    SetAttr root & "\f1.txt", vbNormal
+    Dim a2 As Long: a2 = GetAttr(root & "\f1.txt") And (vbReadOnly + vbHidden)
+    Dim hits As String: hits = ""
+    Dim cnt As Long: cnt = 0
+    Dim d As String: d = Dir(root & "\f?.txt")
+    Do While Len(d) > 0
+        cnt = cnt + 1
+        If Len(hits) > 0 Then hits = hits & ","
+        hits = hits & d
+        d = Dir()
+    Loop
+    DirQuestionMarkAndCombinedAttrs = a1 & "->" & a2 & "|" & cnt & ":" & hits
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 65) As String
+    Dim names(1 To 70) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -1786,11 +1870,16 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(63) = "BinaryPutAtOffsetPastEofZeroFills"
     names(64) = "WriteAndInputBooleansDatesAndTyped"
     names(65) = "OutputTruncatesAndCrossDirRenameRmDir"
+    names(66) = "PrintEmptyLineCommasAndTabWrap"
+    names(67) = "RandomModeStringOverwriteNoBleed"
+    names(68) = "BinaryPutGet2DFixedIntColumnMajor"
+    names(69) = "LineInputMixedCrLfAndSeekPos"
+    names(70) = "DirQuestionMarkAndCombinedAttrs"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 65
+    For i = 1 To 70
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -1861,6 +1950,11 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 63: val = BinaryPutAtOffsetPastEofZeroFills(subDir)
             Case 64: val = WriteAndInputBooleansDatesAndTyped(subDir)
             Case 65: val = OutputTruncatesAndCrossDirRenameRmDir(subDir)
+            Case 66: val = PrintEmptyLineCommasAndTabWrap(subDir)
+            Case 67: val = RandomModeStringOverwriteNoBleed(subDir)
+            Case 68: val = BinaryPutGet2DFixedIntColumnMajor(subDir)
+            Case 69: val = LineInputMixedCrLfAndSeekPos(subDir)
+            Case 70: val = DirQuestionMarkAndCombinedAttrs(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf

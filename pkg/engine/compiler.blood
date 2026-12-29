@@ -2545,6 +2545,25 @@ priv fn Compiler.is_whole_array_target(mut c: Compiler, m: Module, expr_id: u32)
 
 /// True when a `Put #` or `Get #` target expression is a scalar `Variant` (not a typed scalar,
 /// UDT, or whole array), so Binary/Random serialization uses VBA's 2-byte VarType-tagged format.
+priv fn Compiler.file_fixed_str_len(mut c: Compiler, m: Module, expr_id: u32) -> u32 {
+    match m.exprs[expr_id.to_u64()].kind {
+        .Paren { inner } => c.file_fixed_str_len(m, inner),
+        .Name { name } => match c.find_or_declare(name) {
+            .Some(v) if !v.is_array() && v.ty == .Str => v.fixed_len,
+            _ => 0u32,
+        },
+        .Call { name, args } if !args.is_empty() => match c.indexed_variable(name) {
+            .Some(v) if v.is_array() && v.ty == .Str => v.fixed_len,
+            _ => 0u32,
+        },
+        .Member { .. } => match c.udt_chain(m, expr_id) {
+            .Some(uchain) if uchain.leaf_ty == .Str && (!uchain.leaf_is_array || !uchain.trailing.is_empty()) => uchain.leaf_fixed,
+            _ => 0u32,
+        },
+        _ => 0u32,
+    }
+}
+
 priv fn Compiler.is_file_variant_target(mut c: Compiler, m: Module, expr_id: u32) -> bool {
     match m.exprs[expr_id.to_u64()].kind {
         .Paren { inner } => c.is_file_variant_target(m, inner),
@@ -2631,6 +2650,7 @@ priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u
             c.convert(c.plain(m, args[1], r_raw, .Operand), .Variant, .None).reg
         }
         let is_variant = !c.is_whole_array_target(m, args[2]) && c.is_file_variant_target(m, args[2])
+        let fixed_str_len = c.file_fixed_str_len(m, args[2])
         let .Some(val_raw) = c.bind_file_target_proto(m, args[2], span) else { return }
         let val_reg = c.convert(val_raw, .Variant, .None).reg
         let arg_start = c.call_arg_regs.len().to_u32()
@@ -2643,6 +2663,12 @@ priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u
             c.emit(.ConstBool { dst: flag, val: true })
             let flag_v = c.convert(Value { ty: .Bool, reg: flag }, .Variant, .None).reg
             c.call_arg_regs.push(flag_v)
+            arg_count = 4u8
+        } else if fixed_str_len > 0u32 {
+            let fl_reg = c.temp(.Long)
+            c.emit(.ConstLong { dst: fl_reg, val: fixed_str_len.to_i32() })
+            let fl_v = c.convert(Value { ty: .Long, reg: fl_reg }, .Variant, .None).reg
+            c.call_arg_regs.push(fl_v)
             arg_count = 4u8
         }
         let dst = c.temp(.Var)
@@ -2694,6 +2720,7 @@ priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u
             if c.udt_chain(m, args[2]) is .Some(uchain) {
                 let is_whole_udt_array = uchain.leaf_is_array && uchain.trailing.is_empty()
                 let is_variant = uchain.leaf_ty == .Variant && (!uchain.leaf_is_array || !uchain.trailing.is_empty())
+                let fixed_str_len: u32 = if uchain.leaf_ty == .Str && (!uchain.leaf_is_array || !uchain.trailing.is_empty()) { uchain.leaf_fixed } else { 0u32 }
                 let .Some(field_ref) = c.bind_udt_leaf_ref(m, move uchain, span) else { return }
                 let proto_reg = c.temp(.Var)
                 c.emit(.LoadRef { dst: proto_reg, src: field_ref, ty: .Variant })
@@ -2707,6 +2734,12 @@ priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u
                     c.emit(.ConstBool { dst: flag, val: true })
                     let flag_v = c.convert(Value { ty: .Bool, reg: flag }, .Variant, .None).reg
                     c.call_arg_regs.push(flag_v)
+                    arg_count = 4u8
+                } else if fixed_str_len > 0u32 {
+                    let fl_reg = c.temp(.Long)
+                    c.emit(.ConstLong { dst: fl_reg, val: fixed_str_len.to_i32() })
+                    let fl_v = c.convert(Value { ty: .Long, reg: fl_reg }, .Variant, .None).reg
+                    c.call_arg_regs.push(fl_v)
                     arg_count = 4u8
                 }
                 let dst = c.temp(.Var)
@@ -2741,6 +2774,7 @@ priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u
             _ => .None,
         }
         let is_variant = whole_arr_var.is_none() && c.is_file_variant_target(m, args[2])
+        let fixed_str_len = if whole_arr_var.is_none() { c.file_fixed_str_len(m, args[2]) } else { 0u32 }
         let .Some(proto_val) = c.bind_file_target_proto(m, args[2], span) else { return }
         let proto_reg = c.convert(proto_val, .Variant, .None).reg
         let arg_start = c.call_arg_regs.len().to_u32()
@@ -2753,6 +2787,12 @@ priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u
             c.emit(.ConstBool { dst: flag, val: true })
             let flag_v = c.convert(Value { ty: .Bool, reg: flag }, .Variant, .None).reg
             c.call_arg_regs.push(flag_v)
+            arg_count = 4u8
+        } else if fixed_str_len > 0u32 {
+            let fl_reg = c.temp(.Long)
+            c.emit(.ConstLong { dst: fl_reg, val: fixed_str_len.to_i32() })
+            let fl_v = c.convert(Value { ty: .Long, reg: fl_reg }, .Variant, .None).reg
+            c.call_arg_regs.push(fl_v)
             arg_count = 4u8
         }
         if whole_arr_var is .Some(arr_v) {
