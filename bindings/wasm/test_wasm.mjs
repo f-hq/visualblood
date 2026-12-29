@@ -2277,7 +2277,7 @@ End Sub
 });
 
 test("audit 0986391 regressions: throwing releaseHandle unwinds step & delivers Close, async missing onEventDone, attachHost after end, foreign beginEvent, and deterministic handle fuzz", async () => {
-  // 1. Astra #4 + Opus N5: releaseHandle throwing on a mid-call FileRequest.Close STILL closes the FsHandle
+  // 1. releaseHandle throwing on a mid-call FileRequest.Close STILL closes the FsHandle
   //    AND unwinds the WASM step so the session is NOT wedged in "session is in use".
   for (const mode of ["sync", "async"]) {
     const src = [
@@ -2341,14 +2341,14 @@ test("audit 0986391 regressions: throwing releaseHandle unwinds step & delivers 
     const next = mode === "async" ? await opened.session.callAsync("Ping") : opened.session.call("Ping");
     assert.equal(next.status, STATUS.LIMIT);
     assert.match(next.diagnostics, /VB5005/);
-    // Astra #3b: attachHost on an ended session returns VB5005.
+    // attachHost on an ended session returns VB5005.
     const att = opened.session.attachHost("ThisDocument", { sessionId: 910n, objectId: 1, generation: 1 });
     assert.equal(att.status, STATUS.LIMIT);
     assert.match(att.diagnostics, /VB5005/);
     assert.equal(opened.session.close(), true);
   }
 
-  // 2. Astra #5: callAsync without onEventDone refuses { raise } with VB4003 (identical to sync call).
+  // 2. callAsync without onEventDone refuses { raise } with VB4003 (identical to sync call).
   {
     const docSrc = "Sub Document_Open()\n  Debug.Print \"open\"\nEnd Sub\n";
     const mainSrc = "Sub Main()\n  Dim x\n  x = ThisDocument.Trigger()\nEnd Sub\n";
@@ -2374,7 +2374,7 @@ test("audit 0986391 regressions: throwing releaseHandle unwinds step & delivers 
     assert.equal(opened.session.close(), true);
   }
 
-  // 3. Astra P2-2: foreign idle beginEvent source (wrong sessionId) fails VB4002 and releases arg handles.
+  // 3. foreign idle beginEvent source (wrong sessionId) fails VB4002 and releases arg handles.
   {
     const docSrc = "Sub Document_Open(ByVal arg As Object)\nEnd Sub\n";
     const docH = { sessionId: 912n, objectId: 1, generation: 1 };
@@ -3000,4 +3000,124 @@ test("audit 549e23c regressions: For Each ByRef owner lock, UDT fixed-array Get,
   assert.equal(rLim.status, STATUS.LIMIT);
   assert.equal(rLim.errorCode, "VB5004");
   assert.equal(limFs.openCount(), 0);
+});
+
+test("audit 88621c2: WASM fs lease tracking, non-finite Single/Double rejection, and host default-member probes", async () => {
+  const vbInst = await VisualBlood.create(module);
+  const SID = 88621n;
+
+  // 1. Closed FS handles must not trigger duplicate cleanup on close or failure.
+  const fsEvents = [];
+  let nextId = 0;
+  const rawFsHost = {
+    sessionId: SID,
+    roots: [],
+    getRoot: (n) => ({ err: { kind: "unknown_root", name: n } }),
+    invoke: (_r, m) => ({ err: { kind: "unknown_member", name: m } }),
+    filesystem: {
+      close(h) {
+        fsEvents.push(`close${h.id}`);
+      },
+      handle(req) {
+        if (req.op === "open") {
+          const id = ++nextId;
+          fsEvents.push(`open${id}`);
+          return { kind: "handle", handle: { id, generation: 1 } };
+        }
+        if (req.op === "close") {
+          fsEvents.push(`close${req.handle.id}`);
+          return { kind: "unit" };
+        }
+        if (req.op === "write_at") return { kind: "unit" };
+        return { kind: "err", error: "not_found" };
+      },
+    },
+    releaseFsHandle(h) {
+      fsEvents.push(`cleanup${h.id}`);
+    },
+  };
+  const openCloseSrc = [
+    "Sub One()",
+    '  Open "C:\\a.txt" For Output As #1',
+    "  Close #1",
+    "End Sub",
+  ].join("\n");
+  const openedFs = vbInst.openProjectHosted(
+    [{ name: "FsTrack.bas", kind: "standard", source: openCloseSrc }],
+    rawFsHost,
+    { sessionId: SID, capabilities: { filesystem: true } },
+  );
+  assert.equal(openedFs.status, STATUS.OK, openedFs.diagnostics);
+  assert.equal(openedFs.session.call("One").status, STATUS.OK);
+  assert.equal(openedFs.session.call("One").status, STATUS.OK);
+  assert.deepEqual(fsEvents, ["open1", "close1", "open2", "close2"]);
+  assert.equal(openedFs.session.close(), true);
+  assert.deepEqual(fsEvents, ["open1", "close1", "open2", "close2"]);
+
+  // 2. Out-of-range Single (1e39) and NaN/Infinity Single/Double are rejected cleanly.
+  assert.throws(() => encodeHostReply({ ok: { kind: "single", value: 1e39 } }), RangeError);
+  assert.throws(() => encodeHostReply({ ok: { kind: "single", value: Number.NaN } }), RangeError);
+  assert.throws(() => encodeHostReply({ ok: { kind: "double", value: Number.POSITIVE_INFINITY } }), RangeError);
+  assert.throws(() => encodeHostReply({ ok: { kind: "double", value: Number.NaN } }), RangeError);
+
+  const singleSrc = [
+    "Sub Main()",
+    "  Dim v As Variant: v = Probe.Val",
+    '  Debug.Print TypeName(v) & "=" & v',
+    "End Sub",
+  ].join("\n");
+  const probeH = { sessionId: SID, objectId: 1, generation: 1 };
+  const badSingleHost = {
+    sessionId: SID,
+    roots: ["Probe"],
+    getRoot(name) {
+      return name === "Probe" ? probeH : { err: { kind: "unknown_root", name } };
+    },
+    invoke(_recv, member) {
+      if (member === "Val") return { ok: { kind: "single", value: 1e39 } };
+      return { err: { kind: "unknown_member", name: member } };
+    },
+  };
+  const oBad = vbInst.openProjectHosted(
+    [{ name: "BadSingle.bas", kind: "standard", source: singleSrc }],
+    badSingleHost,
+    { sessionId: SID },
+  );
+  assert.equal(oBad.status, STATUS.OK, oBad.diagnostics);
+  const rBad = oBad.session.call("Main");
+  assert.equal(oBad.session.close(), true);
+  assert.equal(rBad.status, STATUS.UNSUPPORTED);
+  assert.equal(rBad.errorCode, "VB4003");
+
+  // 3. IsNumeric/IsEmpty/VarType probe host default member and fall back for non-default host objects.
+  const cellH = { sessionId: SID, objectId: 10, generation: 1 };
+  const sheetH = { sessionId: SID, objectId: 11, generation: 1 };
+  const probeHost = {
+    sessionId: SID,
+    roots: ["Cell", "Sheet"],
+    getRoot(name) {
+      if (name === "Cell") return cellH;
+      if (name === "Sheet") return sheetH;
+      return { err: { kind: "unknown_root", name } };
+    },
+    invoke(recv, member) {
+      if (recv.objectId === 10 && member === "") return { ok: { kind: "double", value: 4.5 } };
+      return { err: { kind: "unknown_member", name: member } };
+    },
+  };
+  const probeSrc = [
+    "Sub Main()",
+    '  Debug.Print IsNumeric(Cell) & "," & IsEmpty(Cell) & "," & VarType(Cell) & "|" & IsNumeric(Sheet) & "," & VarType(Sheet)',
+    "End Sub",
+  ].join("\n");
+  const oProbe = vbInst.openProjectHosted(
+    [{ name: "ProbeHost.bas", kind: "standard", source: probeSrc }],
+    probeHost,
+    { sessionId: SID },
+  );
+  assert.equal(oProbe.status, STATUS.OK, oProbe.diagnostics);
+  const rProbe = oProbe.session.call("Main");
+  assert.equal(oProbe.session.close(), true);
+  assert.equal(rProbe.status, STATUS.OK, rProbe.diagnostics);
+  assert.equal(rProbe.output, "True,False,5|False,9\n");
 });

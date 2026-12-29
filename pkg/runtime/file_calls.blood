@@ -158,6 +158,14 @@ priv fn Vm.require_open_file(vm: Vm, file_num: i32) -> Result<OpenFileSlot, Faul
     }
 }
 
+priv fn Vm.remaining_storage_budget(vm: Vm) -> u64 {
+    if vm.live_bytes >= vm.limits.max_storage_bytes {
+        0
+    } else {
+        vm.limits.max_storage_bytes - vm.live_bytes
+    }
+}
+
 priv fn Vm.store_file_dst(mut vm: Vm, dst: u16, move val: VbaValue) -> Result<(), Fault> {
     let at = vm.frames[vm.top].bases.vars + dst.to_u64()
     if vm.vars[at] is .Arr(old_a) && old_a.info.view().declared == .Fixed {
@@ -170,12 +178,16 @@ priv fn Vm.store_file_dst(mut vm: Vm, dst: u16, move val: VbaValue) -> Result<()
                 return .Err(vba_fault(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked")))
             }
             let old_udt = old_a.info.view().udt_id
+            let old_fixed_len = old_a.info.view().fixed_len
             let old_size = value_text_bytes(vm.vars[at])
             let updated = new_a.clone()
             updated.set_declared(.Fixed)
             updated.set_locks(0u32)
             if old_udt != NO_CLASS {
                 updated.set_udt_id(old_udt)
+            }
+            if old_fixed_len > 0u32 {
+                updated.set_fixed_len(old_fixed_len)
             }
             let new_size = value_text_bytes(.Arr(updated.clone()))
             if new_size > old_size {
@@ -218,12 +230,16 @@ fn Vm.store_file_array_ref(mut vm: Vm, dst: u16, src: u16) -> Result<(), Fault> 
     }
     let declared = old_info.declared
     let old_udt = old_info.udt_id
+    let old_fixed_len = old_info.fixed_len
     let old_size = value_text_bytes(vm.value_in(place))
     let updated = new_a.clone()
     updated.set_declared(declared)
     updated.set_locks(0u32)
     if old_udt != NO_CLASS {
         updated.set_udt_id(old_udt)
+    }
+    if old_fixed_len > 0u32 {
+        updated.set_fixed_len(old_fixed_len)
     }
     let new_size = value_text_bytes(.Arr(updated.clone()))
     if new_size > old_size {
@@ -379,7 +395,7 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             }
             let at_eof = got == 0
             let target_kind: InputTargetKind = if numeric { .Numeric } else { .General }
-            if parse_input_token(buf.view_of(), at_eof, target_kind) is .Some((val, consumed)) {
+            if parse_input_token(buf.view_of(), at_eof, target_kind)? is .Some((val, consumed)) {
                 if vm.files.open_files.lookup(file_num) is .Some(slot) {
                     vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + consumed, ..slot })
                 }
@@ -498,7 +514,8 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             let hit_record_cap = max_bytes > 0 && buf.len() >= max_bytes
             let at_eof = got == 0 || hit_record_cap
             let cursor: u64 = 0
-            if deserialize_udt_packed(prog, udt_id, buf.view_of(), mut cursor, at_eof)? is .Some(val) {
+            let budget = vm.remaining_storage_budget()
+            if deserialize_udt_packed_budget(prog, udt_id, buf.view_of(), mut cursor, at_eof, mut budget, vm.limits.max_storage_bytes)? is .Some(val) {
                 if max_bytes > 0 && cursor > max_bytes {
                     return .Err(vba_fault(VbaRuntimeErr.new(59i32, "Bad record length")))
                 }
@@ -582,7 +599,8 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             let hit_record_cap = max_bytes > 0 && buf.len() >= max_bytes
             let at_eof = got == 0 || hit_record_cap
             let cursor: u64 = 0
-            if deserialize_variant_packed(prog, buf.view_of(), mut cursor, at_eof)? is .Some(val) {
+            let budget = vm.remaining_storage_budget()
+            if deserialize_variant_packed_budget(prog, buf.view_of(), mut cursor, at_eof, mut budget, vm.limits.max_storage_bytes)? is .Some(val) {
                 if max_bytes > 0 && cursor > max_bytes {
                     return .Err(vba_fault(VbaRuntimeErr.new(59i32, "Bad record length")))
                 }
@@ -620,9 +638,10 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             let hit_record_cap = max_bytes > 0 && buf.len() >= max_bytes
             let at_eof = got == 0 || hit_record_cap
             let cursor: u64 = 0
-            let elems: Vec<VbaValue> = Vec.with_capacity(count)
+            let budget = vm.remaining_storage_budget()
+            let elems: Vec<VbaValue> = Vec.with_capacity(std.num.min(count, 1024))
             let complete = for _ in 0..count {
-                match deserialize_variant_packed(prog, buf.view_of(), mut cursor, at_eof)? {
+                match deserialize_variant_packed_budget(prog, buf.view_of(), mut cursor, at_eof, mut budget, vm.limits.max_storage_bytes)? {
                     .Some(val) => elems.push(move val),
                     .None => break false,
                 }
@@ -669,9 +688,10 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             let hit_record_cap = max_bytes > 0 && buf.len() >= max_bytes
             let at_eof = got == 0 || hit_record_cap
             let cursor: u64 = 0
-            let elems: Vec<VbaValue> = Vec.with_capacity(count)
+            let budget = vm.remaining_storage_budget()
+            let elems: Vec<VbaValue> = Vec.with_capacity(std.num.min(count, 1024))
             let complete = for _ in 0..count {
-                match deserialize_udt_packed(prog, udt_id, buf.view_of(), mut cursor, at_eof)? {
+                match deserialize_udt_packed_budget(prog, udt_id, buf.view_of(), mut cursor, at_eof, mut budget, vm.limits.max_storage_bytes)? {
                     .Some(val) => elems.push(move val),
                     .None => break false,
                 }
@@ -1305,7 +1325,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                 if slot.pos >= rbuf.offset && slot.pos <= buf_end {
                     let rel = slot.pos - rbuf.offset
                     let target_kind: InputTargetKind = if numeric { .Numeric } else { .General }
-                    if parse_input_token(rbuf.data.view_of()[rel..rbuf.data.len()], rbuf.at_eof, target_kind) is .Some((val, consumed)) {
+                    if parse_input_token(rbuf.data.view_of()[rel..rbuf.data.len()], rbuf.at_eof, target_kind)? is .Some((val, consumed)) {
                         vm.files.open_files.insert(file_num, OpenFileSlot { pos: slot.pos + consumed, ..slot })
                         return vm.store_file_dst(dst, move val)
                     }
@@ -1413,6 +1433,22 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
             let proto = vm.file_arg(args, 2)
             let is_variant = args.len >= 4 && vm.file_arg(args, 3) is .Bool(true)
             let fixed_str_len: u32 = if args.len >= 4 && vm.file_arg(args, 3) is .Long(fl) && fl > 0i32 { fl.to_u32() } else { 0u32 }
+            if !is_variant {
+                if proto is .Arr(a) && a.info.view().lock_count > 0u32 {
+                    return .Err(vba_fault(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked")))
+                }
+                let frame = vm.frames[vm.top]
+                let code = prog.procs[frame.proc_id.to_u64()].code
+                if frame.ip.to_u64() < code.len() {
+                    if code[frame.ip.to_u64()] is .StoreFileArray { dst: arr_ref, .. } {
+                        let r = vm.refs[frame.bases.refs + arr_ref.to_u64()]
+                        let place = vm.ref_place(r)?
+                        if vm.value_in(place) is .Arr(a) && a.info.view().lock_count > 0u32 {
+                            return .Err(vba_fault(VbaRuntimeErr.new(10i32, "This array is fixed or temporarily locked")))
+                        }
+                    }
+                }
+            }
             if is_variant {
                 let max_bytes: u64 = if slot.mode == VBA_OPEN_RANDOM { slot.rec_len } else { 0 }
                 let want_bytes: u64 = if max_bytes > 0 { max_bytes } else { 256 }

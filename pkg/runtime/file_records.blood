@@ -143,8 +143,9 @@ fn serialize_put_value(prog: Program, v: VbaValue, in_udt: bool, fixed_len: u32,
                     serialize_put_variant(prog, a.get_item(i), mut out)?
                 }
             } else {
+                let item_flen = if info.elem_kind == .Str && info.fixed_len > 0u32 { info.fixed_len } else { fixed_len }
                 for i in 0..a.item_len() {
-                    serialize_put_value(prog, a.get_item(i), in_udt, fixed_len, mut out)?
+                    serialize_put_value(prog, a.get_item(i), in_udt, item_flen, mut out)?
                 }
             }
         },
@@ -255,13 +256,34 @@ fn serialize_put_variant(prog: Program, v: VbaValue, mut out: Vec<u8>) -> Result
     .Ok(())
 }
 
+priv fn storage_limit_fault(limit: u64) -> Fault {
+    .Stop {
+        kind: .PolicyStop,
+        code: "VB5004",
+        message: "variable storage exceeds limit of $limit bytes",
+    }
+}
+
+priv fn charge_decode_budget(mut budget: u64, limit: u64, cost: u64) -> Result<(), Fault> {
+    if cost > budget {
+        return .Err(storage_limit_fault(limit))
+    }
+    budget = budget - cost
+    .Ok(())
+}
+
 /// Deserializes a `Variant` written by `Put #` (2-byte LE VbaArrayElemKind tag + payload).
 /// Returns `.Ok(.None)` when more bytes are needed before EOF.
 fn deserialize_variant_packed(prog: Program, buf: [u8], mut cursor: u64, at_eof: bool) -> Result<Option<VbaValue>, Fault> {
-    deserialize_variant_packed_depth(prog, buf, mut cursor, at_eof, 0u32)
+    let budget: u64 = 33_554_432
+    deserialize_variant_packed_budget(prog, buf, mut cursor, at_eof, mut budget, 33_554_432)
 }
 
-priv fn deserialize_variant_packed_depth(prog: Program, buf: [u8], mut cursor: u64, at_eof: bool, depth: u32) -> Result<Option<VbaValue>, Fault> {
+fn deserialize_variant_packed_budget(prog: Program, buf: [u8], mut cursor: u64, at_eof: bool, mut budget: u64, limit: u64) -> Result<Option<VbaValue>, Fault> {
+    deserialize_variant_packed_depth(prog, buf, mut cursor, at_eof, 0u32, mut budget, limit)
+}
+
+priv fn deserialize_variant_packed_depth(prog: Program, buf: [u8], mut cursor: u64, at_eof: bool, depth: u32, mut budget: u64, limit: u64) -> Result<Option<VbaValue>, Fault> {
     if depth > 16u32 {
         return .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic")))
     }
@@ -278,7 +300,7 @@ priv fn deserialize_variant_packed_depth(prog: Program, buf: [u8], mut cursor: u
         let .Some(elem_ty) = vt_to_array_elem(vt & 0x1FFFu16) else {
             return .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic")))
         }
-        return deserialize_dynamic_array(prog, elem_ty, NO_CLASS, 0u32, buf, mut cursor, at_eof, depth + 1u32)
+        return deserialize_dynamic_array(prog, elem_ty, NO_CLASS, 0u32, buf, mut cursor, at_eof, depth + 1u32, mut budget, limit)
     }
     match vt {
         0u16 => .Ok(.Some(.Empty)),
@@ -497,6 +519,7 @@ fn fixed_get_byte_size(proto: VbaValue) -> Option<u64> {
                 .Integer | .Bool => 2,
                 .Long | .Single => 4,
                 .LongLong | .Double | .Date | .Currency => 8,
+                .Str if info.fixed_len > 0u32 => info.fixed_len.to_u64(),
                 _ => return .None,
             }
             .Some(a.item_len() * elem_sz)
@@ -610,10 +633,26 @@ fn deserialize_get_fixed(proto: VbaValue, bytes: [u8]) -> Result<VbaValue, Fault
                         }
                         off = off + 8
                     },
+                    .Str if info.fixed_len > 0u32 => {
+                        let flen = info.fixed_len.to_u64()
+                        if off + flen <= bytes.len {
+                            elems.push(.Str(cp1252_bytes_to_str(bytes[off..off + flen])))
+                        } else {
+                            let padded: Vec<u8> = Vec.with_capacity(flen)
+                            for k in 0..flen {
+                                padded.push(if off + k < bytes.len { bytes[off + k] } else { 0u8 })
+                            }
+                            elems.push(.Str(cp1252_bytes_to_str(padded.view_of())))
+                        }
+                        off = off + flen
+                    },
                     _ => return .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic"))),
                 }
             }
             let out_arr = VbaArray.from_values_with_dims(kind, move dims, move elems)
+            if info.fixed_len > 0u32 {
+                out_arr.set_fixed_len(info.fixed_len)
+            }
             .Ok(.Arr(move out_arr))
         },
         _ => .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic"))),
@@ -630,6 +669,8 @@ priv fn deserialize_dynamic_array(
     mut cursor: u64,
     at_eof: bool,
     depth: u32,
+    mut budget: u64,
+    limit: u64,
 ) -> Result<Option<VbaValue>, Fault> {
     if depth > 16u32 {
         return .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic")))
@@ -640,6 +681,7 @@ priv fn deserialize_dynamic_array(
         let empty = VbaArray.from_values_with_dims(elem_ty, [], [])
         empty.set_declared(.Dynamic)
         if elem_ty == .Udt { empty.set_udt_id(udt_id) }
+        if fixed_len > 0u32 { empty.set_fixed_len(fixed_len) }
         return .Ok(.Some(.Arr(move empty)))
     }
     let ndims = read_u16_le(buf, cursor).to_u64()
@@ -648,6 +690,7 @@ priv fn deserialize_dynamic_array(
         let empty = VbaArray.from_values_with_dims(elem_ty, [], [])
         empty.set_declared(.Dynamic)
         if elem_ty == .Udt { empty.set_udt_id(udt_id) }
+        if fixed_len > 0u32 { empty.set_fixed_len(fixed_len) }
         return .Ok(.Some(.Arr(move empty)))
     }
     if ndims > 60 {
@@ -673,6 +716,11 @@ priv fn deserialize_dynamic_array(
         raw_dims.push(Bounds { lower, upper: upper64.to_i32() })
         count = count * dim_len
     }
+    let elem_cost = elem_bytes_of(elem_ty) + fixed_len.to_u64()
+    if elem_cost > 0 && count > budget / elem_cost {
+        return .Err(storage_limit_fault(limit))
+    }
+    charge_decode_budget(mut budget, limit, count * elem_cost)?
     // Reverse COM SAFEARRAY rgsabound order back into leftmost-first VBA dimension order.
     let dims: Vec<Bounds> = Vec.with_capacity(ndims)
     let di = raw_dims.len()
@@ -680,13 +728,13 @@ priv fn deserialize_dynamic_array(
         di = di - 1
         dims.push(raw_dims[di])
     }
-    let elems: Vec<VbaValue> = Vec.with_capacity(count)
+    let elems: Vec<VbaValue> = Vec.with_capacity(std.num.min(count, 1024))
     let scalar_fi = UdtFieldInfo { name: "", ty: elem_ty, udt_id, dims: [], is_dynamic_array: false, fixed_len }
     for _ in 0..count {
         let v_opt = if elem_ty == .Variant {
-            deserialize_variant_packed_depth(prog, buf, mut cursor, at_eof, depth)?
+            deserialize_variant_packed_depth(prog, buf, mut cursor, at_eof, depth, mut budget, limit)?
         } else {
-            deserialize_udt_field_depth(prog, scalar_fi, buf, mut cursor, at_eof, depth)?
+            deserialize_udt_field_depth(prog, scalar_fi, buf, mut cursor, at_eof, depth, mut budget, limit)?
         }
         let .Some(v) = v_opt else { return .Ok(.None) }
         elems.push(move v)
@@ -696,41 +744,55 @@ priv fn deserialize_dynamic_array(
     if elem_ty == .Udt {
         out_arr.set_udt_id(udt_id)
     }
+    if fixed_len > 0u32 {
+        out_arr.set_fixed_len(fixed_len)
+    }
     .Ok(.Some(.Arr(move out_arr)))
 }
 
 /// Deserializes a packed UDT from `buf` starting at `cursor`. Returns `.None` if more bytes are needed.
 fn deserialize_udt_packed(prog: Program, udt_id: u16, buf: [u8], mut cursor: u64, at_eof: bool) -> Result<Option<VbaValue>, Fault> {
-    deserialize_udt_packed_depth(prog, udt_id, buf, mut cursor, at_eof, 0u32)
+    let budget: u64 = 33_554_432
+    deserialize_udt_packed_budget(prog, udt_id, buf, mut cursor, at_eof, mut budget, 33_554_432)
 }
 
-priv fn deserialize_udt_packed_depth(prog: Program, udt_id: u16, buf: [u8], mut cursor: u64, at_eof: bool, depth: u32) -> Result<Option<VbaValue>, Fault> {
+fn deserialize_udt_packed_budget(prog: Program, udt_id: u16, buf: [u8], mut cursor: u64, at_eof: bool, mut budget: u64, limit: u64) -> Result<Option<VbaValue>, Fault> {
+    deserialize_udt_packed_depth(prog, udt_id, buf, mut cursor, at_eof, 0u32, mut budget, limit)
+}
+
+priv fn deserialize_udt_packed_depth(prog: Program, udt_id: u16, buf: [u8], mut cursor: u64, at_eof: bool, depth: u32, mut budget: u64, limit: u64) -> Result<Option<VbaValue>, Fault> {
     if depth > 16u32 || udt_id.to_u64() >= prog.udts.len() {
         return .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic")))
     }
     let uinfo = prog.udts[udt_id.to_u64()]
+    charge_decode_budget(mut budget, limit, uinfo.fields.len() * VALUE_BYTES)?
     let fields: Vec<VbaValue> = Vec.with_capacity(uinfo.fields.len())
     for fi in uinfo.fields {
-        let val_opt = deserialize_udt_field_depth(prog, fi, buf, mut cursor, at_eof, depth + 1u32)?
+        let val_opt = deserialize_udt_field_depth(prog, fi, buf, mut cursor, at_eof, depth + 1u32, mut budget, limit)?
         let .Some(val) = val_opt else { return .Ok(.None) }
         fields.push(move val)
     }
     .Ok(.Some(.Udt(VbaUdt { type_id: udt_id, fields: move fields })))
 }
 
-priv fn deserialize_udt_field_depth(prog: Program, fi: UdtFieldInfo, buf: [u8], mut cursor: u64, at_eof: bool, depth: u32) -> Result<Option<VbaValue>, Fault> {
+priv fn deserialize_udt_field_depth(prog: Program, fi: UdtFieldInfo, buf: [u8], mut cursor: u64, at_eof: bool, depth: u32, mut budget: u64, limit: u64) -> Result<Option<VbaValue>, Fault> {
     if fi.is_dynamic_array {
-        return deserialize_dynamic_array(prog, fi.ty, fi.udt_id, fi.fixed_len, buf, mut cursor, at_eof, depth + 1u32)
+        return deserialize_dynamic_array(prog, fi.ty, fi.udt_id, fi.fixed_len, buf, mut cursor, at_eof, depth + 1u32, mut budget, limit)
     }
     if !fi.dims.is_empty() {
         let count: u64 = 1
         for d in fi.dims {
             count = count * d.count()
         }
-        let elems: Vec<VbaValue> = Vec.with_capacity(count)
+        let elem_cost = elem_bytes_of(fi.ty) + fi.fixed_len.to_u64()
+        if elem_cost > 0 && count > budget / elem_cost {
+            return .Err(storage_limit_fault(limit))
+        }
+        charge_decode_budget(mut budget, limit, count * elem_cost)?
+        let elems: Vec<VbaValue> = Vec.with_capacity(std.num.min(count, 1024))
         let scalar_fi = UdtFieldInfo { dims: [], ..fi.clone() }
         for _ in 0..count {
-            let v_opt = deserialize_udt_field_depth(prog, scalar_fi, buf, mut cursor, at_eof, depth)?
+            let v_opt = deserialize_udt_field_depth(prog, scalar_fi, buf, mut cursor, at_eof, depth, mut budget, limit)?
             let .Some(v) = v_opt else { return .Ok(.None) }
             elems.push(move v)
         }
@@ -738,6 +800,9 @@ priv fn deserialize_udt_field_depth(prog: Program, fi: UdtFieldInfo, buf: [u8], 
         out_arr.set_declared(.Fixed)
         if fi.ty == .Udt {
             out_arr.set_udt_id(fi.udt_id)
+        }
+        if fi.fixed_len > 0u32 {
+            out_arr.set_fixed_len(fi.fixed_len)
         }
         return .Ok(.Some(.Arr(move out_arr)))
     }
@@ -865,8 +930,8 @@ priv fn deserialize_udt_field_depth(prog: Program, fi: UdtFieldInfo, buf: [u8], 
             cursor = cursor + 2 + slen
             .Ok(.Some(.Str(move s)))
         },
-        .Udt => deserialize_udt_packed_depth(prog, fi.udt_id, buf, mut cursor, at_eof, depth),
-        .Variant => deserialize_variant_packed_depth(prog, buf, mut cursor, at_eof, depth),
+        .Udt => deserialize_udt_packed_depth(prog, fi.udt_id, buf, mut cursor, at_eof, depth, mut budget, limit),
+        .Variant => deserialize_variant_packed_depth(prog, buf, mut cursor, at_eof, depth, mut budget, limit),
         _ => .Err(vba_fault(VbaRuntimeErr.new(458i32, "Variable uses an Automation type not supported in Visual Basic"))),
     }
 }

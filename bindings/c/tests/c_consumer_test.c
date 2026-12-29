@@ -1550,7 +1550,7 @@ static void *cancel_pure_loop_worker(void *arg) {
 }
 
 static void test_audit_d965dfe_c_regressions(void) {
-    /* 1. C ABI pure-loop cooperative cancellation via background thread (Opus P1-4). */
+    /* 1. C ABI pure-loop cooperative cancellation via background thread. */
     const char *spin_src =
         "Sub Spin()\n"
         "  Dim i As Long\n"
@@ -1572,7 +1572,7 @@ static void test_audit_d965dfe_c_regressions(void) {
     vb_result_free(&r);
     vb_session_close(&s);
 
-    /* 2. ByRef event args and host calls support lossless bidirectional CVErr and Array2D (Opus Refactor #2). */
+    /* 2. ByRef event args and host calls support lossless bidirectional CVErr and Array2D. */
     const char *ev_cls =
         "Option Explicit\n"
         "Public WithEvents App As Word.Application\n"

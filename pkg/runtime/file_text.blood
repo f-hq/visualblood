@@ -203,7 +203,7 @@ enum InputTargetKind {
 /// Parses one token for `Input #n, var` from `buf`, returning `(value, bytes_consumed)` or `.None` if more bytes are needed.
 /// When `target` is `.Numeric`, quotes are not treated as string delimiters and non-numeric tokens
 /// yield `0`, matching Microsoft Excel VBA 7.1 `Input #`.
-fn parse_input_token(buf: [u8], at_eof: bool, target: InputTargetKind) -> Option<(VbaValue, u64)> {
+fn parse_input_token(buf: [u8], at_eof: bool, target: InputTargetKind) -> Result<Option<(VbaValue, u64)>, Fault> {
     let numeric = target == .Numeric
     let n = buf.len
     let i: u64 = 0
@@ -212,7 +212,7 @@ fn parse_input_token(buf: [u8], at_eof: bool, target: InputTargetKind) -> Option
         i = i + 1
     }
     if i >= n {
-        return .None
+        return .Ok(.None)
     }
     let first = buf[i]
     if !numeric && first == 0x22u8 {
@@ -224,10 +224,10 @@ fn parse_input_token(buf: [u8], at_eof: bool, target: InputTargetKind) -> Option
         }
         if j >= n {
             if !at_eof {
-                return .None
+                return .Ok(.None)
             }
             let text = raw_bytes_to_str(buf[start..n])
-            return .Some((.Str(move text), n))
+            return .Ok(.Some((.Str(move text), n)))
         }
         let text = raw_bytes_to_str(buf[start..j])
         let next = j + 1
@@ -241,14 +241,14 @@ fn parse_input_token(buf: [u8], at_eof: bool, target: InputTargetKind) -> Option
             if next < n && buf[next] == 0x0Au8 {
                 next = next + 1
             } else if next == n && !at_eof {
-                return .None
+                return .Ok(.None)
             }
         } else if next < n && buf[next] == 0x0Au8 {
             next = next + 1
         } else if next == n && !at_eof {
-            return .None
+            return .Ok(.None)
         }
-        return .Some((.Str(move text), next))
+        return .Ok(.Some((.Str(move text), next)))
     }
     // Unquoted token: reads until `,`, `\r`, or `\n` (and `"` when not in numeric target mode)
     let start = i
@@ -257,7 +257,7 @@ fn parse_input_token(buf: [u8], at_eof: bool, target: InputTargetKind) -> Option
         j = j + 1
     }
     if j >= n && !at_eof {
-        return .None
+        return .Ok(.None)
     }
     let end = j
     while end > start && (buf[end - 1] == 0x20u8 || buf[end - 1] == 0x09u8) {
@@ -272,59 +272,62 @@ fn parse_input_token(buf: [u8], at_eof: bool, target: InputTargetKind) -> Option
         if next < n && buf[next] == 0x0Au8 {
             next = next + 1
         } else if next == n && !at_eof {
-            return .None
+            return .Ok(.None)
         }
     } else if next < n && buf[next] == 0x0Au8 {
         next = next + 1
     }
-    let parsed = parse_input_scalar(raw)
+    let parsed = parse_input_scalar(raw)?
     let val: VbaValue = if numeric && (parsed is .Str(_)) { VbaValue.Integer(0i16) } else { move parsed }
-    .Some((move val, next))
+    .Ok(.Some((move val, next)))
 }
 
-priv fn parse_input_scalar(raw: str) -> VbaValue {
+priv fn parse_input_scalar(raw: str) -> Result<VbaValue, Fault> {
     let up = ascii_lower(raw)
     if up == "#true#" {
-        return .Bool(true)
+        return .Ok(.Bool(true))
     }
     if up == "#false#" {
-        return .Bool(false)
+        return .Ok(.Bool(false))
     }
     if up == "#null#" {
-        return .Null
+        return .Ok(.Null)
     }
     if up.starts_with("#error ") && up.ends_with("#") && up.len() > 8 {
         let code_str = raw[7..raw.len() - 1].clone()
         if parse_i64_decimal(code_str) is .Some(n) && fits_long(n) {
-            return .ErrVal(n.to_i32())
+            return .Ok(.ErrVal(n.to_i32()))
         }
     }
     if up == "##" || raw.is_empty() {
-        return .Empty
+        return .Ok(.Empty)
     }
     if raw.len() >= 2 && raw.byte(0) == 0x23u8 && raw.byte(raw.len() - 1) == 0x23u8 {
         let inner = raw[1..raw.len() - 1].clone()
         if parse_vba_date_str(inner) is .Ok(serial) {
-            return .Date(serial)
+            return .Ok(.Date(serial))
         }
     }
     // Numeric parse (integer -> Integer/Long, fixed decimal -> Currency, float -> Double, else String)
     if parse_i64_decimal(raw) is .Some(n) {
         if n >= -32768 && n <= 32767 {
-            return .Integer(n.to_i16())
+            return .Ok(.Integer(n.to_i16()))
         }
         if fits_long(n) {
-            return .Long(n.to_i32())
+            return .Ok(.Long(n.to_i32()))
         }
-        return .Double(n.to_f64())
+        return .Ok(.Double(n.to_f64()))
     }
     if parse_currency_decimal(raw) is .Some(c) {
-        return .Currency(c)
+        return .Ok(.Currency(c))
     }
     if parse_f64_decimal(raw) is .Some(x) {
-        return .Double(x)
+        if std.f64.is_infinite(x) || std.f64.is_nan(x) {
+            return .Err(vba_fault(VbaRuntimeErr.overflow()))
+        }
+        return .Ok(.Double(x))
     }
-    .Str(raw.clone())
+    .Ok(.Str(raw.clone()))
 }
 
 priv fn parse_currency_decimal(s: str) -> Option<i64> {

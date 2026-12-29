@@ -1,0 +1,139 @@
+/// Host + FileSystem regression tests for the milestone regression audit of `88621c2`.
+namespace host
+
+test "audit 88621c2 IsNumeric/IsEmpty/IsDate/IsError/VarType on host cells and non-default objects, BesselJ, Gamma, circular formula" {
+    let src = std.text.join([
+        "Sub Main()",
+        "    Dim ws As Worksheet: Set ws = ActiveSheet",
+        "    ws.Range(\"A1\").Value = 1",
+        "    ws.Range(\"A2\").Value = \"abc\"",
+        "    ws.Range(\"A3\").Value = CDate(\"2024-03-15\")",
+        "    ws.Range(\"A4\").ClearContents",
+        "    ws.Range(\"A5\").Value = CVErr(2042)",
+        "    Debug.Print \"n=\" & IsNumeric(ws.Range(\"A1\")) & \",\" & IsNumeric(ws.Range(\"A2\")) & \",\" & IsNumeric(ws.Range(\"A4\"))",
+        "    Debug.Print \"e=\" & IsEmpty(ws.Range(\"A1\")) & \",\" & IsEmpty(ws.Range(\"A4\"))",
+        "    Debug.Print \"d=\" & IsDate(ws.Range(\"A3\")) & \",\" & IsDate(ws.Range(\"A2\"))",
+        "    Debug.Print \"err=\" & IsError(ws.Range(\"A5\")) & \",\" & IsError(ws.Range(\"A1\"))",
+        "    Debug.Print \"vt=\" & VarType(ws.Range(\"A1\")) & \",\" & VarType(ws.Range(\"A2\")) & \",\" & VarType(ws.Range(\"A3\")) & \",\" & VarType(ws.Range(\"A4\")) & \",\" & VarType(ws.Range(\"A5\"))",
+        "    Debug.Print \"ws=\" & VarType(ws) & \",\" & IsNumeric(ws) & \",\" & IsEmpty(ws) & \",\" & IsDate(ws) & \",\" & IsError(ws)",
+        "    Dim bj50 As Double: bj50 = Application.WorksheetFunction.BesselJ(50, 0)",
+        "    Dim bj100 As Double: bj100 = Application.WorksheetFunction.BesselJ(100, 0)",
+        "    Debug.Print \"bj50=\" & (Abs(bj50 - 0.0558123276692518#) < 0.0000000001#)",
+        "    Debug.Print \"bj100=\" & (Abs(bj100 - 0.0199858503042231#) < 0.0000000001#)",
+        "    On Error Resume Next",
+        "    Err.Clear: Dim g As Double: g = Application.WorksheetFunction.Gamma(172)",
+        "    Debug.Print \"gamma172=\" & Err.Number",
+        "    On Error GoTo 0",
+        "    ws.Range(\"B1\").Formula = \"=B1\"",
+        "    Debug.Print \"circ=\" & ws.Range(\"B1\").Value",
+        "End Sub",
+    ], "\n")
+    let host = MockExcelHost.new(886u64)
+    let profile = engine.Profile { type_libraries: excel_type_libraries(), ..engine.Profile.default() }
+    let main_mod = engine.ModuleSource { label: "xl_audit886.bas", kind: .Standard, bytes: std.bytes.of_str(src) }
+    let .Ok(vp) = engine.compile_project_for_host([move main_mod], engine.Host.host_roots(host).view_of(), profile, engine.Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(sess) = engine.Session.open_with_host(move vp, engine.Limits.default(), move host) else {
+        assert false
+        return
+    }
+    let out = sess.call_entry("Main", [])
+    let (report, returned) = sess.close()
+    assert report.live_objects == 0
+    for s in returned.slots {
+        assert !s.live
+    }
+    assert out is .Completed { output, .. }
+        && output == "n=True,False,True\ne=False,True\nd=True,False\nerr=True,False\nvt=5,8,7,0,10\nws=9,False,False,False,False\nbj50=True\nbj100=True\ngamma172=1004\ncirc=0\n"
+}
+
+test "audit 88621c2: File I/O amplification guard, String * N arrays, locked Get Seek, Input # overflow" {
+    // 1. 180-byte file claiming 15 nested 4M-element Variant arrays stops immediately with VB5004.
+    let bomb_src = std.text.join([
+        "Sub Main()",
+        "    Dim v As Variant",
+        "    Open \"C:\\bomb.bin\" For Binary As #1",
+        "    Get #1, 1, v",
+        "    Close #1",
+        "End Sub",
+    ], "\n")
+    let fs_bomb = MemoryFileSystem.new()
+    let hdr: [u8; 12] = [0x0Cu8, 0x20u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let bomb_bytes: Vec<u8> = []
+    for _ in 0..15 {
+        for b in hdr {
+            bomb_bytes.push(b)
+        }
+    }
+    fs_bomb.seed_bytes("C:\\bomb.bin", move bomb_bytes)
+    let .Ok(vp_b) = engine.compile_buffer("bomb.bas", std.bytes.of_str(bomb_src), engine.Profile.default(), engine.Limits.default()) else {
+        assert false
+        return
+    }
+    let .Ok(sess_b) = engine.Session.open_with_fs(move vp_b, engine.Limits.default(), move fs_bomb) else {
+        assert false
+        return
+    }
+    let out_b = sess_b.call_entry("Main", [])
+    let (_, fs_b_back) = sess_b.close()
+    assert fs_b_back.open_count == 0
+    assert out_b is .Failed { diagnostics, .. } && !diagnostics.is_empty() && diagnostics[0].code == "VB5004"
+
+    // 2. Fixed String * 4 whole-array Put/Get, UDT fixed/dynamic String * 4 array width after Get/Erase/ReDim,
+    //    locked Get preserving Seek, and Input # 1e400 overflow.
+    let io_src = std.text.join([
+        "Type U",
+        "    f(1 To 2) As String * 4",
+        "    d() As String * 4",
+        "End Type",
+        "Sub LockAndGet(ByRef arr() As Variant)",
+        "    On Error Resume Next",
+        "    Err.Clear: Get #1, 1, arr",
+        "    Debug.Print \"lockget=\" & Err.Number & \",\" & Seek(1)",
+        "End Sub",
+        "Sub Main()",
+        "    Dim a(1 To 2) As String * 4, b(1 To 2) As String * 4",
+        "    a(1) = \"ABCDE\": a(2) = \"xy\"",
+        "    Open \"C:\\fx.bin\" For Binary As #1",
+        "    Put #1, 1, a",
+        "    Dim sz As Long: sz = LOF(1)",
+        "    Get #1, 1, b",
+        "    Close #1",
+        "    Debug.Print \"fx=\" & sz & \",\" & Len(b(1)) & \":\" & b(1) & \",\" & Len(b(2)) & \":[\" & b(2) & \"]\"",
+        "    Dim u1 As U, u2 As U",
+        "    ReDim u1.d(1 To 1)",
+        "    u1.f(1) = \"1234\": u1.d(1) = \"ab\"",
+        "    Open \"C:\\uf.bin\" For Binary As #1",
+        "    Put #1, 1, u1",
+        "    Get #1, 1, u2",
+        "    Close #1",
+        "    Erase u2.f",
+        "    ReDim Preserve u2.d(1 To 2)",
+        "    Debug.Print \"uf=\" & Len(u2.f(1)) & \",\" & Len(u2.d(2))",
+        "    Dim va(1 To 1) As Variant, e As Variant",
+        "    va(1) = CLng(42)",
+        "    Open \"C:\\lk.bin\" For Binary As #1",
+        "    Put #1, 1, va",
+        "    Seek #1, 1",
+        "    For Each e In va",
+        "        LockAndGet va",
+        "    Next e",
+        "    Close #1",
+        "    Open \"C:\\ov.txt\" For Output As #1",
+        "    Print #1, \"1e400\"",
+        "    Close #1",
+        "    Open \"C:\\ov.txt\" For Input As #1",
+        "    Dim x As Double",
+        "    On Error Resume Next",
+        "    Err.Clear: Input #1, x",
+        "    Debug.Print \"ov=\" & Err.Number",
+        "    Close #1",
+        "End Sub",
+    ], "\n")
+    let (out_io, fs_io) = run_fs_macro(io_src, MemoryFileSystem.new())
+    assert fs_io.open_count == 0
+    assert out_io is .Completed { output, .. }
+        && output == "fx=8,4:ABCD,4:[xy  ]\nuf=4,4\nlockget=10,1\nov=6\n"
+}

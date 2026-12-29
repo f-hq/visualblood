@@ -305,14 +305,23 @@ class TlvWriter {
   }
 
   f32(v) {
+    const n = Number(v);
+    const f = Math.fround(n);
+    if (!Number.isFinite(f)) {
+      throw new RangeError(`TLV single value out of finite float32 range: ${v}`);
+    }
     this.#ensure(4);
-    this.#view.setFloat32(this.#len, Number(v), true);
+    this.#view.setFloat32(this.#len, f, true);
     this.#len += 4;
   }
 
   f64(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) {
+      throw new RangeError(`TLV double value must be finite: ${v}`);
+    }
     this.#ensure(8);
-    this.#view.setFloat64(this.#len, Number(v), true);
+    this.#view.setFloat64(this.#len, n, true);
     this.#len += 8;
   }
 
@@ -593,8 +602,11 @@ class TlvReader {
         return { kind: "currency", value: this.i64() };
       case TLV.VAL_DATE:
         return { kind: "date", value: this.f64() };
-      case TLV.VAL_DOUBLE:
-        return { kind: "double", value: this.f64() };
+      case TLV.VAL_DOUBLE: {
+        const val = this.f64();
+        if (!Number.isFinite(val)) throw new RangeError("TLV double value must be finite");
+        return { kind: "double", value: val };
+      }
       case TLV.VAL_STR:
         return { kind: "string", value: this.str() };
       case TLV.VAL_OBJ:
@@ -629,8 +641,11 @@ class TlvReader {
       }
       case TLV.VAL_ERROR:
         return { kind: "error", code: this.i32() };
-      case TLV.VAL_SINGLE:
-        return { kind: "single", value: this.f32() };
+      case TLV.VAL_SINGLE: {
+        const val = this.f32();
+        if (!Number.isFinite(val)) throw new RangeError("TLV single value must be finite");
+        return { kind: "single", value: val };
+      }
       default:
         throw new RangeError(`unknown TLV HostValue tag ${tag}`);
     }
@@ -1302,10 +1317,19 @@ export class VisualBlood {
       this.#dead = true;
       throw err;
     }
-    const openFsHandles = new Set();
+    const openFsHandles = new Map();
+    const fsKey = (fh) => `${toU32(fh?.id ?? 0, "fsHandle.id")}:${toU32(fh?.generation ?? 0, "fsHandle.generation")}`;
+    const untrackFs = (fh) => {
+      if (!fh || typeof fh !== "object") return false;
+      try {
+        return openFsHandles.delete(fsKey(fh));
+      } catch {
+        return false;
+      }
+    };
     const drainDeadFsHandles = () => {
       if (openFsHandles.size === 0) return;
-      const leftovers = [...openFsHandles];
+      const leftovers = [...openFsHandles.values()];
       openFsHandles.clear();
       try {
         releaseAll(host, [], leftovers);
@@ -1313,15 +1337,19 @@ export class VisualBlood {
     };
     const trackFreed = (fsFreed) => {
       if (fsFreed?.length) {
-        for (const fh of fsFreed) openFsHandles.delete(fh);
+        for (const fh of fsFreed) untrackFs(fh);
       }
     };
     const trackReplyFs = (msg, reply) => {
       if (msg?.kind !== "file_request") return;
-      if (msg.op === "open" && reply?.file?.kind === "handle") {
-        openFsHandles.add(reply.file.handle);
+      if (msg.op === "open" && reply?.file?.kind === "handle" && reply.file.handle) {
+        const fh = reply.file.handle;
+        openFsHandles.set(fsKey(fh), {
+          id: toU32(fh.id ?? 0, "fsHandle.id"),
+          generation: toU32(fh.generation ?? 0, "fsHandle.generation"),
+        });
       } else if (msg.op === "close" && reply?.file?.kind === "unit") {
-        openFsHandles.delete(msg.handle);
+        untrackFs(msg.handle);
       }
     };
     const finalize = (raw) => {
@@ -1437,6 +1465,7 @@ export class VisualBlood {
         const errText = releaseErr instanceof Error ? releaseErr.message : String(releaseErr);
         let firstReply;
         if (msg.kind === "file_request" && msg.op === "close") {
+          untrackFs(msg.handle);
           try {
             if (host?.filesystem?.close) host.filesystem.close(msg.handle);
             else if (host?.filesystem?.handle) host.filesystem.handle(msg);
@@ -1456,11 +1485,13 @@ export class VisualBlood {
         while (raw.status === STEP_NEED_HOST && guard < 1024) {
           guard++;
           const next = decodeStepMessage(raw.outBytes);
+          trackFreed(next.fsFreed);
           try {
             releaseAll(host, next.freed, next.fsFreed);
           } catch {}
           let nextReply;
           if (next.kind === "file_request" && next.op === "close") {
+            untrackFs(next.handle);
             try {
               if (host?.filesystem?.close) host.filesystem.close(next.handle);
               else if (host?.filesystem?.handle) host.filesystem.handle(next);
@@ -1477,6 +1508,7 @@ export class VisualBlood {
         if (raw.outBytes.length > 0) {
           try {
             const fin = decodeStepMessage(raw.outBytes);
+            trackFreed(fin.fsFreed);
             releaseAll(host, fin.freed, fin.fsFreed);
           } catch {}
         }

@@ -151,10 +151,24 @@ struct ProcSig {
     result_elem_ty: VbaArrayElemKind = .Variant,
 }
 
+@derive(Copy, Eq)
+struct WithGuard {
+    reg: u16,
+    ref_reg: Option<u16>,
+}
+
+@derive(Copy, Eq)
+enum LabelJumpKind {
+    GoTo,
+    Resume,
+    Other,
+}
+
 struct LoopScope {
     /// Counter of a For loop, or empty for a Do loop.
     var_name: str,
     exits: Vec<u32>,
+    with_depth: u64 = 0,
 }
 
 /// Parameters of an event.
@@ -168,6 +182,8 @@ struct LabelUse {
     at: u32,
     label: str,
     span: Span,
+    kind: LabelJumpKind = .Other,
+    guards: Vec<WithGuard> = [],
 }
 
 struct Compiler {
@@ -237,6 +253,9 @@ struct Compiler {
     locals: Vec<Variable>,
     withs: Vec<Value>,
     with_vars: Vec<Option<Variable>>,
+    with_guards: Vec<WithGuard>,
+    all_with_guards: Vec<WithGuard>,
+    label_guards: Map<str, Vec<WithGuard>>,
     /// Calls of the current expression that have already run, see `compile_order.blood`.
     early: Vec<EarlyValue>,
     /// Expressions around the one that is being bound.
@@ -1962,10 +1981,12 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
         .Exit { target } => c.bind_exit(target, span),
         .Label { name } => {
             let at = c.here()
-            if c.labels.contains(ascii_lower(name)) {
+            let lkey = ascii_lower(name)
+            if c.labels.contains(lkey) {
                 c.invalid("VB2114", "duplicate label '$name'", span)
             } else {
-                c.labels.insert(ascii_lower(name), at)
+                c.labels.insert(lkey.clone(), at)
+                c.label_guards.insert(lkey, c.with_guards.clone())
             }
             if parse_line_number(name) is .Some(n) {
                 let v = c.emit_whole(n, false, .None)
@@ -1977,8 +1998,8 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
                 c.emit(.CallBuiltin { call: BuiltinCall { id: .SetErl, is_text: false, dst: sink, arg_start: start, arg_count: 1u8, banks, text_compare: false } })
             }
         },
-        .GoTo { label } => c.emit_label_jump(.Jump { target: 0u32 }, label, span),
-        .GoSub { label } => c.emit_label_jump(.GoSub { target: 0u32 }, label, span),
+        .GoTo { label } => c.emit_label_jump(.Jump { target: 0u32 }, label, span, .GoTo),
+        .GoSub { label } => c.emit_label_jump(.GoSub { target: 0u32 }, label, span, .Other),
         .Return => c.emit(.GoSubReturn),
         .EndRun => c.emit(.EndRun),
         .StopRun => c.emit(.StopRun),
@@ -1987,13 +2008,13 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
             .Disable => c.emit(.SetHandler { mode: .Disabled }),
             .ClearActive => c.emit(.EndHandler),
             .GoTo { label } => {
-                c.emit_label_jump(.SetHandler { mode: .GoToLabel { target_ip: 0u32 } }, label, span)
+                c.emit_label_jump(.SetHandler { mode: .GoToLabel { target_ip: 0u32 } }, label, span, .Other)
             },
         },
         .Resume { target } => match target {
             .Retry => c.emit(.ResumeRetry),
             .Next => c.emit(.ResumeNext),
-            .Label { label } => c.emit_label_jump(.ResumeLabel { target: 0u32 }, label, span),
+            .Label { label } => c.emit_label_jump(.ResumeLabel { target: 0u32 }, label, span, .Resume),
         },
         .ErrClear => c.emit(.ErrClear),
         .ErrRaise { number, source, description, help_file, help_context } => c.bind_err_raise(m, number, source, description, help_file, help_context),
@@ -2001,15 +2022,65 @@ fn Compiler.bind_stmt(mut c: Compiler, m: Module, stmt: Stmt) {
     }
 }
 
-fn Compiler.emit_label_jump(mut c: Compiler, instr: Instr, label: str, span: Span) {
-    c.label_uses.push(LabelUse { at: c.here(), label: label.clone(), span })
+fn Compiler.emit_with_guard_cleanup(mut c: Compiler, g: WithGuard) {
+    if g.ref_reg is .Some(wref) {
+        c.emit(.ClearRef { dst: wref })
+    }
+    c.emit(.DropVars { first: g.reg, count: 1u16 })
+}
+
+priv fn guards_contain(guards: [WithGuard], g: WithGuard) -> bool {
+    for item in guards {
+        if item == g {
+            return true
+        }
+    }
+    false
+}
+
+fn Compiler.emit_label_jump(mut c: Compiler, instr: Instr, label: str, span: Span, kind: LabelJumpKind) {
+    let guards = if kind == .GoTo { c.with_guards.clone() } else { [] }
+    c.label_uses.push(LabelUse { at: c.here(), label: label.clone(), span, kind, guards: move guards })
     c.emit(instr)
 }
 
 fn Compiler.resolve_labels(mut c: Compiler) {
     for use_site in std.mem.take(mut c.label_uses) {
-        match c.labels.lookup(ascii_lower(use_site.label)) {
-            .Some(target) => c.patch_to(use_site.at, target),
+        let lkey = ascii_lower(use_site.label)
+        match c.labels.lookup(lkey) {
+            .Some(target) => {
+                let target_guards = c.label_guards.lookup(lkey) ?? []
+                let to_clear: Vec<WithGuard> = []
+                if use_site.kind == .GoTo {
+                    let i = use_site.guards.len()
+                    while i > 0 {
+                        i = i - 1
+                        let g = use_site.guards[i]
+                        if !guards_contain(target_guards.view_of(), g) {
+                            to_clear.push(g)
+                        }
+                    }
+                } else if use_site.kind == .Resume {
+                    let i = c.all_with_guards.len()
+                    while i > 0 {
+                        i = i - 1
+                        let g = c.all_with_guards[i]
+                        if !guards_contain(target_guards.view_of(), g) {
+                            to_clear.push(g)
+                        }
+                    }
+                }
+                if to_clear.is_empty() {
+                    c.patch_to(use_site.at, target)
+                } else {
+                    let tramp = c.here()
+                    for g in to_clear {
+                        c.emit_with_guard_cleanup(g)
+                    }
+                    c.emit(.Jump { target })
+                    c.patch_to(use_site.at, tramp)
+                }
+            },
             .None => c.invalid("VB2115", "label '${use_site.label}' is not defined", use_site.span),
         }
     }
@@ -3031,6 +3102,12 @@ fn Compiler.bind_exit_loop(mut c: Compiler, is_for: bool, span: Span) {
     while i > 0 {
         i = i - 1
         if c.loops[i].var_name.is_empty() != is_for {
+            let depth = c.loops[i].with_depth
+            let g = c.with_guards.len()
+            while g > depth {
+                g = g - 1
+                c.emit_with_guard_cleanup(c.with_guards[g])
+            }
             let at = c.emit_jump()
             c.loops[i].exits.push(at)
             return
@@ -3287,7 +3364,7 @@ fn Compiler.bind_for(
     if whole_step is .Some(w) {
         let op: BinaryOp = if w.by >= 0i32 { .Le } else { .Ge }
         let exit = c.emit_at(register_jump(op, w.reg, limit.reg))
-        c.loops.push(LoopScope { var_name: var_name.clone(), exits: [exit] })
+        c.loops.push(LoopScope { var_name: var_name.clone(), exits: [exit], with_depth: c.with_guards.len() })
         let body_start = c.here()
         c.bind_block(m, body)
         c.line = end_line
@@ -3316,7 +3393,7 @@ fn Compiler.bind_for(
     let exit = c.emit_jump_if_false(more.reg)
     c.release_temps()
 
-    c.loops.push(LoopScope { var_name: var_name.clone(), exits: [exit] })
+    c.loops.push(LoopScope { var_name: var_name.clone(), exits: [exit], with_depth: c.with_guards.len() })
     c.bind_block(m, body)
     c.line = end_line
     c.mark_stmt()
@@ -3479,7 +3556,7 @@ fn Compiler.bind_for_each(mut c: Compiler, m: Module, var_name: str, indices: [u
     c.drop_vars()
     c.release_temps()
     let top = c.here()
-    c.loops.push(LoopScope { var_name: if var_name.is_empty() || !indices.is_empty() { "?" } else { var_name.clone() }, exits: [] })
+    c.loops.push(LoopScope { var_name: if var_name.is_empty() || !indices.is_empty() { "?" } else { var_name.clone() }, exits: [], with_depth: c.with_guards.len() })
     c.bind_block(m, body)
     c.line = end_line
     c.mark_stmt()
@@ -3569,7 +3646,7 @@ fn Compiler.bind_do(
     end_line: u32,
 ) {
     let top = c.here()
-    c.loops.push(LoopScope { var_name: "", exits: [] })
+    c.loops.push(LoopScope { var_name: "", exits: [], with_depth: c.with_guards.len() })
     if head is .Some(loop_cond) {
         c.emit_loop_exit(m, loop_cond)
     }
@@ -3693,6 +3770,9 @@ fn Compiler.compile_proc(mut c: Compiler, m: Module, proc: ProcDecl, proc_id: u3
     c.locals.clear()
     c.withs.clear()
     c.with_vars.clear()
+    c.with_guards.clear()
+    c.all_with_guards.clear()
+    c.label_guards = Map.new()
     c.nothing_regs.clear()
     c.long_long_regs.clear()
     c.single_regs.clear()
@@ -3968,6 +4048,9 @@ priv fn new_compiler() -> Compiler {
         locals: [],
         withs: [],
         with_vars: [],
+        with_guards: [],
+        all_with_guards: [],
+        label_guards: Map.new(),
         early: [],
         expr_depth: 0u32,
         keeps_order: 0u32,

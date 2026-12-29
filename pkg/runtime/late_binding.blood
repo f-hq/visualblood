@@ -127,7 +127,16 @@ fn Vm.plain_value(mut vm: Vm, prog: Program, linked: Linked, dst: u16, src: u16,
         .Collection => .Err(numbered_fault(450i32)),
         .Enumerator => .Err(numbered_fault(438i32)),
         .ErrObj => vm.store_var(to, .Long(vm.err.number)),
-        .Host => vm.call_host(object, "", .Get, [], dst),
+        .Host => {
+            if how == .Probe {
+                vm.host_probe_fallback = .Some(r)
+            }
+            let res = vm.call_host(object, "", .Get, [], dst)
+            if res is .Err(_) {
+                vm.host_probe_fallback = .None
+            }
+            res
+        },
         .Instance => {
             let class = prog.classes[vm.objects[object].class.to_u64()]
             let .Some(getter) = getter_of(class.default_member) else { return .Err(numbered_fault(438i32)) }
@@ -139,13 +148,18 @@ fn Vm.plain_value(mut vm: Vm, prog: Program, linked: Linked, dst: u16, src: u16,
     }
 }
 
-/// Whether `VarType` looks at the default member of a value instead of the value.
+/// Whether `VarType` / `IsNumeric` / `IsDate` / `IsEmpty` / `IsError` looks at the default
+/// member of a value instead of the object itself.
 priv fn Vm.has_default(vm: Vm, prog: Program, v: VbaValue) -> bool {
     let .Obj(r) = v else { return false }
-    if r.is_nothing() || vm.objects[r.index.to_u64()].kind != .Instance {
+    if r.is_nothing() {
         return false
     }
-    prog.classes[vm.objects[r.index.to_u64()].class.to_u64()].default_member.is_some()
+    match vm.objects[r.index.to_u64()].kind {
+        .Host => true,
+        .Instance => prog.classes[vm.objects[r.index.to_u64()].class.to_u64()].default_member.is_some(),
+        _ => false,
+    }
 }
 
 /// Runs `CallMember`. The arguments are references of the current frame.

@@ -1,0 +1,152 @@
+/// Regression tests for the milestone regression audit of `88621c2`.
+namespace engine
+
+priv fn audit886_run(mods: [ModuleSource], limits: Limits) -> str {
+    let .Ok(vp) = compile_project(mods, Profile.default(), limits) else { return "COMPILE_FAILED" }
+    match run_entry(vp, "Main", [], limits) {
+        .Completed { output, .. } => move output,
+        .Failed { diagnostics, .. } => if diagnostics.is_empty() { "RUN_FAILED" } else { diagnostics[0].code.clone() },
+    }
+}
+
+priv fn audit886_run_one(src: str) -> str {
+    audit886_run([ModuleSource { label: "M1.bas", kind: .Standard, bytes: std.bytes.of_str(src) }], Limits.default())
+}
+
+test "audit 88621c2 copying UDT while With locks nested array clears lock on copy" {
+    let src = join_lines([
+        "Type R",
+        "    n As Long",
+        "End Type",
+        "Type G",
+        "    items() As R",
+        "End Type",
+        "Function CloneG(ByRef src As G) As G",
+        "    CloneG = src",
+        "End Function",
+        "Sub Main()",
+        "    Dim g1 As G, backup As G, backup2 As G",
+        "    ReDim g1.items(1 To 2)",
+        "    g1.items(1).n = 11",
+        "    With g1.items(1)",
+        "        .n = 22",
+        "        backup = g1",
+        "        backup2 = CloneG(g1)",
+        "        On Error Resume Next",
+        "        Err.Clear: ReDim Preserve g1.items(1 To 3)",
+        "        Debug.Print \"orig_locked=\" & Err.Number",
+        "        On Error GoTo 0",
+        "    End With",
+        "    ReDim Preserve backup.items(1 To 3)",
+        "    ReDim Preserve backup2.items(1 To 4)",
+        "    ReDim Preserve g1.items(1 To 5)",
+        "    Debug.Print \"b1=\" & UBound(backup.items) & \",\" & backup.items(1).n",
+        "    Debug.Print \"b2=\" & UBound(backup2.items) & \",\" & backup2.items(1).n",
+        "    Debug.Print \"g1=\" & UBound(g1.items) & \",\" & g1.items(1).n",
+        "End Sub",
+    ])
+    assert audit886_run_one(src) == "orig_locked=10\nb1=3,22\nb2=4,22\ng1=5,22\n"
+}
+
+test "audit 88621c2 P1-2: ReDim dynamic String * N array enforces max_storage_bytes before allocation" {
+    let src = join_lines([
+        "Sub Main()",
+        "    Dim d() As String * 1024",
+        "    ReDim d(1 To 6)",
+        "End Sub",
+    ])
+    let tight = Limits { max_storage_bytes: 2048, ..Limits.default() }
+    let res = audit886_run([ModuleSource { label: "DSize.bas", kind: .Standard, bytes: std.bytes.of_str(src) }], tight)
+    assert res == "VB5004"
+
+    let huge_src = join_lines([
+        "Sub Main()",
+        "    Dim a() As String * 60000",
+        "    ReDim a(1 To 1000000)",
+        "End Sub",
+    ])
+    let res2 = audit886_run([ModuleSource { label: "Huge.bas", kind: .Standard, bytes: std.bytes.of_str(huge_src) }], Limits.default())
+    assert res2 == "VB5004"
+}
+
+test "audit 88621c2 GoTo, Resume label, and Exit For out of With release array lock" {
+    let src = join_lines([
+        "Type R",
+        "    n As Long",
+        "End Type",
+        "Sub TestGoTo()",
+        "    Dim a() As R",
+        "    ReDim a(1 To 2)",
+        "    With a(1)",
+        "        .n = 5",
+        "        GoTo Done",
+        "    End With",
+        "Done:",
+        "    On Error Resume Next",
+        "    Err.Clear: ReDim Preserve a(1 To 3)",
+        "    Debug.Print \"goto=\" & Err.Number & \",\" & UBound(a) & \",\" & a(1).n",
+        "End Sub",
+        "Sub TestResumeOut()",
+        "    Dim a() As R",
+        "    ReDim a(1 To 2)",
+        "    On Error GoTo ErrH",
+        "    With a(1)",
+        "        .n = 7",
+        "        Err.Raise 11",
+        "    End With",
+        "AfterWith:",
+        "    On Error Resume Next",
+        "    Err.Clear: ReDim Preserve a(1 To 3)",
+        "    Debug.Print \"resume=\" & Err.Number & \",\" & UBound(a) & \",\" & a(1).n",
+        "    Exit Sub",
+        "ErrH:",
+        "    Resume AfterWith",
+        "End Sub",
+        "Sub TestExitFor()",
+        "    Dim a() As R, i As Long",
+        "    ReDim a(1 To 2)",
+        "    For i = 1 To 2",
+        "        With a(i)",
+        "            .n = 9",
+        "            Exit For",
+        "        End With",
+        "    Next i",
+        "    On Error Resume Next",
+        "    Err.Clear: ReDim Preserve a(1 To 3)",
+        "    Debug.Print \"exitfor=\" & Err.Number & \",\" & UBound(a) & \",\" & a(1).n",
+        "End Sub",
+        "Sub Main()",
+        "    TestGoTo",
+        "    TestResumeOut",
+        "    TestExitFor",
+        "End Sub",
+    ])
+    assert audit886_run_one(src) == "goto=0,3,5\nresume=0,3,7\nexitfor=0,3,9\n"
+}
+
+test "audit 88621c2 P1-4: String * N array elements pad and truncate on local, global, dynamic, and ByRef writes" {
+    let src = join_lines([
+        "Dim mg(1 To 2) As String * 4",
+        "Sub Mutate(ByRef s As String)",
+        "    s = \"ABCDEFG\"",
+        "End Sub",
+        "Sub MutateShort(ByRef s As String)",
+        "    s = \"z\"",
+        "End Sub",
+        "Sub Main()",
+        "    Dim loc(1 To 2) As String * 4",
+        "    Dim dy() As String * 4",
+        "    ReDim dy(1 To 2)",
+        "    mg(1) = \"ABCDEFG\": mg(2) = \"x\"",
+        "    loc(1) = \"ABCDEFG\": loc(2) = \"y\"",
+        "    dy(1) = \"ABCDEFG\": dy(2) = \"w\"",
+        "    Debug.Print Len(mg(1)) & \":\" & mg(1) & \"|\" & Len(mg(2)) & \":[\" & mg(2) & \"]\"",
+        "    Debug.Print Len(loc(1)) & \":\" & loc(1) & \"|\" & Len(loc(2)) & \":[\" & loc(2) & \"]\"",
+        "    Debug.Print Len(dy(1)) & \":\" & dy(1) & \"|\" & Len(dy(2)) & \":[\" & dy(2) & \"]\"",
+        "    Mutate loc(1)",
+        "    MutateShort dy(2)",
+        "    Debug.Print \"byref=\" & Len(loc(1)) & \":\" & loc(1) & \"|\" & Len(dy(2)) & \":[\" & dy(2) & \"]\"",
+        "End Sub",
+    ])
+    assert audit886_run_one(src) == "4:ABCD|4:[x   ]\n4:ABCD|4:[y   ]\n4:ABCD|4:[w   ]\nbyref=4:ABCD|4:[z   ]\n"
+}

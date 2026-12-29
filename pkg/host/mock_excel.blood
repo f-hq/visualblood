@@ -522,9 +522,16 @@ priv fn host_val_as_f64(v: engine.HostValue) -> f64 {
 // ---- Sheet & Cell access ------------------------------------------------
 
 priv fn MockExcelHost.cell_value(h: MockExcelHost, sheet_idx: u64, r: i32, c: i32) -> engine.HostValue {
+    h.cell_value_depth(sheet_idx, r, c, 0u32)
+}
+
+priv fn MockExcelHost.cell_value_depth(h: MockExcelHost, sheet_idx: u64, r: i32, c: i32, depth: u32) -> engine.HostValue {
     if h.sheets[sheet_idx].cells.lookup(cell_key(r, c)) is .Some(cell) {
         if !cell.formula.is_empty() {
-            return .Double(h.eval_formula_expr(sheet_idx, cell.formula))
+            if depth >= 32u32 {
+                return .Double(0.0)
+            }
+            return .Double(h.eval_formula_expr_depth(sheet_idx, cell.formula, depth + 1u32))
         }
         return cell.value.clone()
     }
@@ -571,6 +578,7 @@ priv fn MockExcelHost.set_cell_formula(mut h: MockExcelHost, sheet_idx: u64, r: 
 priv struct FormulaParser {
     src: str,
     pos: u64,
+    depth: u32 = 0u32,
 }
 
 priv fn FormulaParser.skip_ws(mut p: FormulaParser) {
@@ -580,9 +588,16 @@ priv fn FormulaParser.skip_ws(mut p: FormulaParser) {
 }
 
 priv fn MockExcelHost.eval_formula_expr(h: MockExcelHost, sheet_idx: u64, raw: str) -> f64 {
+    h.eval_formula_expr_depth(sheet_idx, raw, 0u32)
+}
+
+priv fn MockExcelHost.eval_formula_expr_depth(h: MockExcelHost, sheet_idx: u64, raw: str, depth: u32) -> f64 {
+    if depth >= 32u32 {
+        return 0.0
+    }
     let s = raw.trim()
     let start: u64 = if s.starts_with("=") { 1 } else { 0 }
-    let p = FormulaParser { src: s[start..s.len()].clone(), pos: 0 }
+    let p = FormulaParser { src: s[start..s.len()].clone(), pos: 0, depth }
     h.parse_add_sub(sheet_idx, mut p)
 }
 
@@ -877,7 +892,7 @@ priv fn MockExcelHost.parse_atom(h: MockExcelHost, sheet_idx: u64, mut p: Formul
         return 0.0
     }
     if parse_a1_cell(tok) is .Some((r, c)) {
-        return host_val_as_f64(h.cell_value(sheet_idx, r, c))
+        return host_val_as_f64(h.cell_value_depth(sheet_idx, r, c, p.depth + 1u32))
     }
     0.0
 }
@@ -4540,6 +4555,68 @@ priv fn xl_t_inv(p: f64, df: f64) -> f64 {
     if neg { -v } else { v }
 }
 
+priv fn xl_bessel_j(x: f64, n: i64) -> f64 {
+    if x == 0.0 {
+        return if n == 0 { 1.0 } else { 0.0 }
+    }
+    let ax = std.f64.abs(x)
+    let sign = if x < 0.0 && (n % 2 != 0) { -1.0 } else { 1.0 }
+    // Hankel asymptotic expansion for large |x| well above order n (accurate to ~15 digits).
+    if ax >= 25.0 && ax > n.to_f64() * 2.0 + 10.0 {
+        let pi = 3.14159265358979323846
+        let mu = 4.0 * n.to_f64() * n.to_f64()
+        let x8 = 8.0 * ax
+        let p_sum = 1.0
+        let q_sum = 0.0
+        let term = 1.0
+        for k in 1..14 {
+            let odd = (2 * k - 1).to_f64()
+            term = term * (mu - odd * odd) / (k.to_f64() * x8)
+            if k % 2 == 1 {
+                let s = if ((k - 1) / 2) % 2 == 0 { 1.0 } else { -1.0 }
+                q_sum = q_sum + s * term
+            } else {
+                let s = if (k / 2) % 2 == 0 { 1.0 } else { -1.0 }
+                p_sum = p_sum + s * term
+            }
+            if std.f64.abs(term) < 1e-16 { break }
+        }
+        let chi = ax - (n.to_f64() * 0.5 + 0.25) * pi
+        return sign * std.f64.sqrt(2.0 / (pi * ax)) * (p_sum * std.f64.cos(chi) - q_sum * std.f64.sin(chi))
+    }
+    // Miller's downward recurrence avoids alternating-series cancellation for intermediate |x|.
+    if ax >= 12.0 {
+        let start = (if n > ax.to_i64() { n } else { ax.to_i64() }) + 48
+        if start % 2 != 0 { start = start + 1 }
+        let jp1: f64 = 0.0
+        let jcur: f64 = 1.0e-30
+        let target: f64 = 0.0
+        let norm: f64 = 0.0
+        let k = start
+        while k > 0 {
+            let jm1 = (2.0 * k.to_f64() / ax) * jcur - jp1
+            if std.f64.abs(jm1) > 1.0e100 {
+                jm1 = jm1 * 1.0e-100
+                jcur = jcur * 1.0e-100
+                target = target * 1.0e-100
+                norm = norm * 1.0e-100
+            }
+            if k - 1 == n { target = jm1 }
+            if (k - 1) == 0 {
+                norm = norm + jm1
+            } else if (k - 1) % 2 == 0 {
+                norm = norm + 2.0 * jm1
+            }
+            jp1 = jcur
+            jcur = jm1
+            k = k - 1
+        }
+        if norm == 0.0 { return 0.0 }
+        return sign * (target / norm)
+    }
+    xl_bessel_series(x, n, true)
+}
+
 priv fn xl_bessel_series(x: f64, n: i64, alternating: bool) -> f64 {
     let half = x / 2.0
     let term = std.f64.exp(n.to_f64() * std.f64.ln(std.f64.abs(half)) - xl_gammaln((n + 1).to_f64()))
@@ -7253,9 +7330,16 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
     if ascii_eq_ci(member, "Gamma") && args.len == 1 {
         let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Gamma")) }
         if x <= 0.0 && std.f64.trunc(x) == x { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Gamma")) }
-        if x > 0.0 { return .Ok(.Double(std.f64.exp(xl_gammaln(x)))) }
-        let pi = 3.141592653589793
-        return .Ok(.Double(pi / (std.f64.sin(pi * x) * std.f64.exp(xl_gammaln(1.0 - x)))))
+        let res = if x > 0.0 {
+            std.f64.exp(xl_gammaln(x))
+        } else {
+            let pi = 3.141592653589793
+            pi / (std.f64.sin(pi * x) * std.f64.exp(xl_gammaln(1.0 - x)))
+        }
+        if std.f64.is_nan(res) || std.f64.is_infinite(res) {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Gamma"))
+        }
+        return .Ok(.Double(res))
     }
     if ascii_eq_ci(member, "GammaLn") && args.len == 1 {
         let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get GammaLn")) }
@@ -7918,7 +8002,11 @@ priv fn MockExcelHost.invoke_worksheet_function(mut h: MockExcelHost, member: st
         let .Some(nf) = wsf_try_number(h.unwrap_scalar_arg(args[1])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Bessel*")) }
         let n = std.f64.trunc(nf).to_i64()
         if n < 0 { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Bessel*")) }
-        return .Ok(.Double(xl_bessel_series(x, n, ascii_eq_ci(member, "BesselJ"))))
+        let res = if ascii_eq_ci(member, "BesselJ") { xl_bessel_j(x, n) } else { xl_bessel_series(x, n, false) }
+        if std.f64.is_nan(res) || std.f64.is_infinite(res) {
+            return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Bessel*"))
+        }
+        return .Ok(.Double(res))
     }
     if ascii_eq_ci(member, "Convert") && args.len == 3 {
         let .Some(x) = wsf_try_number(h.unwrap_scalar_arg(args[0])) else { return .Err(xl_vba_err(XL_ERR_APP, "Unable to get Convert")) }

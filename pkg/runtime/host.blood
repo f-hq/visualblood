@@ -238,6 +238,7 @@ fn Vm.rollback_failed_host_value(mut vm: Vm, hv: HostValue) {
 
 /// Finishes the instruction that left the request.
 fn Vm.accept_reply(mut vm: Vm, reply: Result<HostValue, HostError>) -> Result<(), Fault> {
+    let probe_fallback = std.mem.take(mut vm.host_probe_fallback)
     let at = vm.frames[vm.top].bases.vars + vm.host_dst.to_u64()
     let v = match reply {
         .Ok(val) => match vm.host_to_vba_value(val, 0u32) {
@@ -247,7 +248,19 @@ fn Vm.accept_reply(mut vm: Vm, reply: Result<HostValue, HostError>) -> Result<()
                 return .Err(move fault)
             },
         },
-        .Err(e) => return .Err(host_fault(e)),
+        .Err(e) => {
+            if probe_fallback is .Some(orig) {
+                let no_default = match e {
+                    .UnknownMember { .. } => true,
+                    .VbaError { number, .. } if number == 438i32 || number == 450i32 => true,
+                    _ => false,
+                }
+                if no_default {
+                    return vm.store_var(at, .Obj(orig))
+                }
+            }
+            return .Err(host_fault(e))
+        },
     }
     if vm.store_var(at, move v) is .Err(fault) {
         for i in 0..vm.objects.len() {
@@ -278,8 +291,18 @@ fn Vm.host_to_vba_value(mut vm: Vm, hv: HostValue, depth: u32) -> Result<VbaValu
             .Ok(valid) => .Ok(.Date(valid)),
             .Err(e) => .Err(vba_fault(e)),
         },
-        .Single(x) => .Ok(.Single(x)),
-        .Double(x) => .Ok(.Double(x)),
+        .Single(x) => {
+            if std.f32.is_nan(x) || std.f32.is_infinite(x) {
+                return .Err(host_stop(.UnsupportedFeature, "VB4003", "host Single value must be finite"))
+            }
+            .Ok(.Single(x))
+        },
+        .Double(x) => {
+            if std.f64.is_nan(x) || std.f64.is_infinite(x) {
+                return .Err(host_stop(.UnsupportedFeature, "VB4003", "host Double value must be finite"))
+            }
+            .Ok(.Double(x))
+        },
         .Str(s) => .Ok(.Str(s.clone())),
         .Nothing => .Ok(.Obj(NOTHING)),
         .Missing => .Ok(MISSING.clone()),
@@ -438,8 +461,18 @@ priv fn Vm.host_value_depth(vm: Vm, v: VbaValue, depth: u32) -> Result<HostValue
             .Ok(valid) => .Ok(.Date(valid)),
             .Err(e) => .Err(vba_fault(e)),
         },
-        .Double(x) => .Ok(.Double(x)),
-        .Single(x) => .Ok(.Single(x)),
+        .Double(x) => {
+            if std.f64.is_nan(x) || std.f64.is_infinite(x) {
+                return .Err(host_stop(.UnsupportedFeature, "VB4003", "host Double value must be finite"))
+            }
+            .Ok(.Double(x))
+        },
+        .Single(x) => {
+            if std.f32.is_nan(x) || std.f32.is_infinite(x) {
+                return .Err(host_stop(.UnsupportedFeature, "VB4003", "host Single value must be finite"))
+            }
+            .Ok(.Single(x))
+        },
         .Arr(a) => {
             let info = a.info.view()
             if info.dims.len() == 2 {

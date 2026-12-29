@@ -440,10 +440,92 @@ fn vba_utf16le_bytes_to_str(bytes: [u8]) -> str {
     std.text.from_utf8(out) catch { std.Malformed { .. } => fallback }
 }
 
+/// Returns true if `v` or any nested array inside a UDT/array has `lock_count > 0`.
+priv fn value_has_locked_array(v: VbaValue) -> bool {
+    match v {
+        .Arr(a) => {
+            if a.info.view().lock_count > 0u32 {
+                return true
+            }
+            if a.info.view().elem_kind == .Udt || a.info.view().elem_kind == .Variant {
+                for el in a.elements {
+                    if value_has_locked_array(el) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        .Udt(u) => {
+            for f in u.fields {
+                if value_has_locked_array(f) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Clears `lock_count` on every array inside a copied UDT/array value (fast no-op when unlocked).
+fn clear_value_locks(move v: VbaValue) -> VbaValue {
+    if !value_has_locked_array(v) {
+        return move v
+    }
+    clear_value_locks_deep(move v)
+}
+
+priv fn clear_value_locks_deep(move v: VbaValue) -> VbaValue {
+    match move v {
+        .Arr(a) => {
+            let info = a.info.view()
+            let needs_elem_scan = info.elem_kind == .Udt || info.elem_kind == .Variant
+            if needs_elem_scan {
+                let elems: Vec<VbaValue> = Vec.with_capacity(a.elements.len())
+                for el in a.elements {
+                    elems.push(clear_value_locks_deep(el.clone()))
+                }
+                let out = VbaArray.from_values_with_dims(info.elem_kind, info.dims.clone(), move elems)
+                out.set_declared(info.declared)
+                out.set_locks(0u32)
+                if info.udt_id != NO_CLASS { out.set_udt_id(info.udt_id) }
+                if info.fixed_len > 0u32 { out.set_fixed_len(info.fixed_len) }
+                return .Arr(move out)
+            }
+            let out = a.clone()
+            out.set_locks(0u32)
+            .Arr(move out)
+        },
+        .Udt(u) => {
+            let fields: Vec<VbaValue> = Vec.with_capacity(u.fields.len())
+            for f in u.fields {
+                fields.push(clear_value_locks_deep(f.clone()))
+            }
+            .Udt(VbaUdt { type_id: u.type_id, fields: move fields })
+        },
+        other => move other,
+    }
+}
+
+/// Converts a value into an array element, applying `fixed_len` padding/truncation for `String * N`.
+priv fn coerce_array_elem(kind: VbaArrayElemKind, fixed_len: u32, move v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
+    let val = into_elem_value(kind, move v)?
+    if kind == .Str && fixed_len > 0u32 {
+        if val is .Str(s) {
+            return .Ok(.Str(vba_fixed_str(s, fixed_len)))
+        }
+    }
+    if val is .Udt(_) {
+        return .Ok(clear_value_locks(move val))
+    }
+    .Ok(move val)
+}
+
 fn accept_value(old: VbaValue, move v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
     let declared: Declared = if old is .Arr(a) { a.info.view().declared } else { .No }
     if declared == .No && !(v is .Arr(_)) {
-        return .Ok(move v)
+        return .Ok(if v is .Udt(_) { clear_value_locks(move v) } else { move v })
     }
     if old is .Arr(a) && declared != .No && a.info.view().elem_kind == .Byte && v is .Str(text) {
         if declared == .Fixed || a.info.view().lock_count > 0u32 {
@@ -478,7 +560,8 @@ fn accept_value(old: VbaValue, move v: VbaValue) -> Result<VbaValue, VbaRuntimeE
     }
     arr.set_declared(declared)
     arr.set_locks(0u32)
-    .Ok(.Arr(move arr))
+    let cleaned = clear_value_locks(.Arr(move arr))
+    .Ok(move cleaned)
 }
 
 /// Puts the declared arrays of a frame or an object in their places.
@@ -567,10 +650,11 @@ fn Vm.store_place_val(mut vm: Vm, prog: Program, place: ValuePlace, move v: VbaV
                 .Err(e) => return .Err(vba_fault(e)),
             }
         } else {
-            match into_elem_value(field_ty, move ready) {
+            let conv = match into_elem_value(field_ty, move ready) {
                 .Ok(x) => move x,
                 .Err(e) => return .Err(vba_fault(e)),
             }
+            if conv is .Udt(_) { clear_value_locks(move conv) } else { move conv }
         }
         let size = value_text_bytes(kept)
         if size > 0 {
@@ -606,7 +690,8 @@ fn Vm.store_element(mut vm: Vm, prog: Program, place: ValuePlace, move v: VbaVal
         move v
     }
     let kind: VbaArrayElemKind = if vm.value_in(array) is .Arr(a) { a.info.view().elem_kind } else { .Variant }
-    let kept: VbaValue = match into_elem_value(kind, move ready) {
+    let fixed_len: u32 = if vm.value_in(array) is .Arr(a) { a.info.view().fixed_len } else { 0u32 }
+    let kept: VbaValue = match coerce_array_elem(kind, fixed_len, move ready) {
         .Ok(x) => move x,
         .Err(e) => return .Err(vba_fault(e)),
     }
@@ -640,7 +725,8 @@ fn Vm.slot_of(vm: Vm, id: ArrayId) -> Option<u64> {
 /// `store_element` for an array in a slot, without the way through a place.
 fn Vm.store_in_slot(mut vm: Vm, slot: u64, at: u64, move v: VbaValue) -> Result<(), Fault> {
     let kind: VbaArrayElemKind = if vm.vars[slot] is .Arr(a) { a.info.view().elem_kind } else { .Variant }
-    let kept: VbaValue = match into_elem_value(kind, move v) {
+    let fixed_len: u32 = if vm.vars[slot] is .Arr(a) { a.info.view().fixed_len } else { 0u32 }
+    let kept: VbaValue = match coerce_array_elem(kind, fixed_len, move v) {
         .Ok(x) => move x,
         .Err(e) => return .Err(vba_fault(e)),
     }
@@ -707,11 +793,13 @@ fn Vm.element_ref(vm: Vm, array: ArrayId, indices: [i32]) -> Result<VarRef, Faul
 
 /// Reference to an element that `place` names. `array` is the variable around it.
 fn Vm.refer(vm: Vm, array: ArrayId, place: ValuePlace) -> VarRef {
-    let ty: VbaArrayElemKind = if vm.value_in(ValuePlace { depth: place.depth - 1u8, ..place }) is .Arr(a) { a.info.view().elem_kind } else { .Variant }
+    let parent = vm.value_in(ValuePlace { depth: place.depth - 1u8, ..place })
+    let ty: VbaArrayElemKind = if parent is .Arr(a) { a.info.view().elem_kind } else { .Variant }
+    let fixed_len: u32 = if parent is .Arr(a) { a.info.view().fixed_len } else { 0u32 }
     let b = vm.frames[vm.top].bases
     if array.scope == .Reference {
         let outer = vm.refs[b.refs + array.index.to_u64()]
-        return VarRef { loc: RefLocation { depth: place.depth, path: place.path, ..outer.loc }, ty, object: outer.object }
+        return VarRef { loc: RefLocation { depth: place.depth, path: place.path, ..outer.loc }, ty, object: outer.object, fixed_len }
     }
     let owner = if array.scope == .Local { vm.top } else { 0 }
     let object = if array.scope == .Field && vm.vars[b.vars] is .Obj(me) { me } else { NOTHING }
@@ -722,7 +810,7 @@ fn Vm.refer(vm: Vm, array: ArrayId, place: ValuePlace) -> VarRef {
         depth: place.depth,
         path: place.path,
     }
-    VarRef { loc, ty, object }
+    VarRef { loc, ty, object, fixed_len }
 }
 
 /// Reference to a nested UDT field path starting at `root`.
@@ -787,7 +875,11 @@ fn Vm.redim(mut vm: Vm, place: ValuePlace, dims: [Bounds], preserve: bool, ty: V
         .Arr(a) => {
             let info = a.info.view()
             if info.elem_kind == .Udt && info.udt_id != NO_CLASS && info.udt_id.to_u64() < udts.len {
-                VALUE_BYTES + value_text_bytes(default_udt_value_from(udts, info.udt_id))
+                let tpl_val = default_udt_value_from(udts, info.udt_id)
+                let extra: u64 = if tpl_val is .Udt(u) { u.fields.len() * VALUE_BYTES } else { 0 }
+                VALUE_BYTES + extra + value_text_bytes(tpl_val)
+            } else if info.elem_kind == .Str && info.fixed_len > 0u32 {
+                storage_elem_bytes(info.storage) + info.fixed_len.to_u64()
             } else {
                 storage_elem_bytes(info.storage)
             }
