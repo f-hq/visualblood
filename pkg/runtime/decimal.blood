@@ -758,6 +758,34 @@ pub fn VbaDecimal.abs_val(d: VbaDecimal) -> VbaDecimal {
     VbaDecimal { neg: false, scale: d.scale, lo: d.lo, hi: d.hi }
 }
 
+/// Exact 96-bit `Int` (floor toward -inf) or `Fix` (truncate toward 0), preserving `VarType = 14`.
+pub fn VbaDecimal.int_or_fix(d: VbaDecimal, toward_zero: bool) -> Result<VbaDecimal, VbaRuntimeErr> {
+    let lo = d.lo
+    let hi = d.hi
+    let sc = d.scale
+    let had_frac = false
+    while sc > 0u8 {
+        let (ql, qh, rem) = u96_div10(lo, hi)
+        if rem != 0u32 {
+            had_frac = true
+        }
+        lo = ql
+        hi = qh
+        sc = sc - 1u8
+    }
+    if !toward_zero && d.neg && had_frac {
+        let .Some((nl, nh)) = u96_add_digit(lo, hi, 1u64) else {
+            return .Err(VbaRuntimeErr.overflow())
+        }
+        lo = nl
+        hi = nh
+    }
+    if lo == 0u64 && hi == 0u32 {
+        return .Ok(VbaDecimal.zero())
+    }
+    .Ok(VbaDecimal { neg: d.neg, scale: 0u8, lo, hi })
+}
+
 pub fn vba_cdec(v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
     let d: VbaDecimal = match v {
         .Empty => VbaDecimal.zero(),

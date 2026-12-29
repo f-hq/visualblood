@@ -627,7 +627,7 @@ fn find_library_constant(key: str, profile: Profile) -> Option<VbaValue> {
     }
 }
 
-/// `Int` and `Fix` keep whole numbers as they are and turn text into a Double.
+/// `Int` and `Fix` preserve integer, Currency, Single, and Decimal subtypes and turn text into Double.
 priv fn round_whole(v: VbaValue, toward_zero: bool) -> Result<VbaValue, VbaRuntimeErr> {
     match v {
         .Null => return .Ok(.Null),
@@ -635,6 +635,22 @@ priv fn round_whole(v: VbaValue, toward_zero: bool) -> Result<VbaValue, VbaRunti
         .Long(n) => return .Ok(.Long(n)),
         .LongLong(n) => return .Ok(.LongLong(n)),
         .Single(x) => return .Ok(.Single((if toward_zero { vba_fix(x.to_f64()) } else { vba_int(x.to_f64()) }).to_f32())),
+        .Currency(raw) => {
+            let q = raw / CURRENCY_SCALE
+            let rem = raw % CURRENCY_SCALE
+            if !toward_zero && rem < 0 {
+                if q <= -922337203685477i64 {
+                    return .Err(VbaRuntimeErr.overflow())
+                }
+                return .Ok(.Currency((q - 1) * CURRENCY_SCALE))
+            }
+            return .Ok(.Currency(q * CURRENCY_SCALE))
+        },
+        .Decimal(dec) => {
+            let dv = dec.view()
+            let res = VbaDecimal.int_or_fix(VbaDecimal { neg: dv.neg, scale: dv.scale, lo: dv.lo, hi: dv.hi }, toward_zero)?
+            return .Ok(.Decimal(Box.new(move res)))
+        },
         .Empty | .Bool(_) => return match vba_cint(v) {
             .Ok(n) => .Ok(.Integer(n)),
             .Err(e) => .Err(e),
