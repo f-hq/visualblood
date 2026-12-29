@@ -757,6 +757,71 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             vm.files.dir_cursor = 1
             vm.store_file_dst(dst, .Str(move first))
         },
+        .KillGlobList { folder, pattern } => {
+            let entries = match reply {
+                .Entries(list) => move list,
+                .Err(.NotFound | .PathNotFound) => return .Err(vba_fault(VbaRuntimeErr.new(53i32, "File not found"))),
+                .Err(e) => return .Err(fs_error_fault(e)),
+                _ => return .Err(bad_file_reply("FileSystem.list returned an unexpected reply kind")),
+            }
+            let keyed: Vec<(str, str)> = []
+            for e in entries {
+                if e.is_dir || e.hidden || e.system {
+                    continue
+                }
+                if wildcard_match_ci(pattern, e.name) {
+                    keyed.push((ascii_lower(e.name), e.name.clone()))
+                }
+            }
+            if keyed.is_empty() {
+                return .Err(vba_fault(VbaRuntimeErr.new(53i32, "File not found")))
+            }
+            sort_dir_entries(mut keyed)
+            let targets: Vec<str> = Vec.with_capacity(keyed.len())
+            let sep = if folder.ends_with("\\") { "" } else { "\\" }
+            for pair in keyed {
+                let full = "$folder$sep${pair.1}"
+                let low = ascii_lower(full)
+                for n in 1i32..512i32 {
+                    if vm.files.open_paths.lookup(n) is .Some(open_low) && open_low == low {
+                        return .Err(vba_fault(VbaRuntimeErr.new(55i32, "File already open")))
+                    }
+                }
+                targets.push(move full)
+            }
+            let first = targets[0].clone()
+            let rest: Vec<str> = []
+            for idx in 1..targets.len() {
+                rest.push(targets[idx].clone())
+            }
+            if rest.is_empty() {
+                vm.files.pending = .Some(.UnitOp)
+            } else {
+                vm.files.pending = .Some(.KillGlobNext { remaining: move rest })
+            }
+            vm.ask_file(.RemoveFile { path: move first })
+        },
+        .KillGlobNext { remaining } => {
+            match reply {
+                .Unit => {},
+                .Err(e) => return .Err(fs_error_fault(e)),
+                _ => return .Err(bad_file_reply("FileSystem.remove_file returned an unexpected reply kind")),
+            }
+            if remaining.is_empty() {
+                return .Ok(())
+            }
+            let first = remaining[0].clone()
+            let rest: Vec<str> = []
+            for idx in 1..remaining.len() {
+                rest.push(remaining[idx].clone())
+            }
+            if rest.is_empty() {
+                vm.files.pending = .Some(.UnitOp)
+            } else {
+                vm.files.pending = .Some(.KillGlobNext { remaining: move rest })
+            }
+            vm.ask_file(.RemoveFile { path: move first })
+        },
         .FileLenMeta => match reply {
             .Meta(m) => vm.store_file_dst(dst, .Long(checked_u64_to_vba_long(m.size)?)),
             .Err(e) => .Err(fs_error_fault(e)),
@@ -1659,7 +1724,13 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
             if args.len != 1 {
                 return .Err(vba_fault(VbaRuntimeErr.invalid_procedure_call()))
             }
-            let (_, path) = vm.files.resolve_path(fs_val_to_str(vm.file_arg(args, 0)))?
+            let raw = fs_val_to_str(vm.file_arg(args, 0))
+            let (_, path) = vm.files.resolve_path(raw)?
+            let (folder, pattern) = split_dir_pattern(path)
+            if pattern.contains("*") || pattern.contains("?") {
+                vm.files.pending = .Some(.KillGlobList { folder: folder.clone(), pattern: move pattern })
+                return vm.ask_file(.List { dir_path: move folder })
+            }
             let path_low = ascii_lower(path)
             for n in 1i32..512i32 {
                 if vm.files.open_paths.lookup(n) is .Some(open_low) && open_low == path_low {

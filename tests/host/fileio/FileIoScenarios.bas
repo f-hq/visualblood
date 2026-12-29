@@ -1894,8 +1894,108 @@ Public Function OpenMultipleModesSimultaneousAndSelectiveClose(ByVal root As Str
     OpenMultipleModesSimultaneousAndSelectiveClose = attrs & "|reused=" & reused & "|f2=" & f2 & "|reset=" & afterReset
 End Function
 
+Public Function BinaryPutGetZeroLengthStringAndEmptyVariant(ByVal root As String) As String
+    Dim p As String: p = root & "\zstr.bin"
+    Dim f As Integer: f = FreeFile
+    Open p For Binary As #f
+    Dim emptyStr As String: emptyStr = ""
+    Dim vEmpty As Variant
+    Dim vEmptyStr As Variant: vEmptyStr = ""
+    Put #f, 1, emptyStr
+    Dim s1 As Long: s1 = Seek(f)
+    Put #f, , vEmpty
+    Dim s2 As Long: s2 = Seek(f)
+    Put #f, , vEmptyStr
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+
+    Dim gEmpty As Variant, gEmptyStr As Variant
+    Dim gStr As String: gStr = ""
+    f = FreeFile
+    Open p For Binary Access Read As #f
+    Get #f, 1, gStr
+    Dim gs1 As Long: gs1 = Seek(f)
+    Get #f, , gEmpty
+    Get #f, , gEmptyStr
+    Close #f
+    BinaryPutGetZeroLengthStringAndEmptyVariant = s1 & "," & s2 & "," & sz & "|" & ReadAllHex(p) & "|gs1=" & gs1 & "|vt=" & VarType(gEmpty) & "," & VarType(gEmptyStr) & ":" & Len(gEmptyStr)
+End Function
+
+Public Function PrintMultipleCommasAndSemicolonNumbers(ByVal root As String) As String
+    Dim p As String: p = root & "\pnum.txt"
+    Dim f As Integer: f = FreeFile
+    Open p For Output As #f
+    Print #f, 1; 2; -3; 4.5
+    Print #f, "A"; 5; "B"
+    Print #f, 1, 2
+    Close #f
+    PrintMultipleCommasAndSemicolonNumbers = ReadAllHex(p)
+End Function
+
+Public Function BinaryPutGetVariantExactHexBytes(ByVal root As String) As String
+    Dim p As String: p = root & "\vhex.bin"
+    Dim f As Integer: f = FreeFile
+    Dim vb1 As Variant: vb1 = CByte(17)
+    Dim vi1 As Variant: vi1 = CInt(-5)
+    Dim vl1 As Variant: vl1 = CLng(100000)
+    Dim vs1 As Variant: vs1 = CSng(1.5)
+    Dim vd1 As Variant: vd1 = CDbl(2.5)
+    Dim vc1 As Variant: vc1 = CCur("1.25")
+    Dim vdt1 As Variant: vdt1 = DateSerial(2024, 1, 2)
+    Dim vbo1 As Variant: vbo1 = True
+    Open p For Binary As #f
+    Put #f, 1, vb1: Put #f, , vi1: Put #f, , vl1: Put #f, , vs1
+    Put #f, , vd1: Put #f, , vc1: Put #f, , vdt1: Put #f, , vbo1
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+    BinaryPutGetVariantExactHexBytes = sz & "|" & ReadAllHex(p)
+End Function
+
+Public Function RandomModeUdtVariableStringOverwrite(ByVal root As String) As String
+    Dim p As String: p = root & "\rudt.dat"
+    Dim f As Integer: f = FreeFile
+    Dim w1 As PackedRec, w2 As PackedRec, w3 As PackedRec
+    w1.b = 1: w1.i = 10: w1.l = 100: w1.fl = True: w1.c = CCur("1.5"): w1.dt = DateSerial(2024, 1, 1): w1.fs = "AA": w1.vs = "LONGSTRING"
+    w2.b = 2: w2.i = 20: w2.l = 200: w2.fl = False: w2.c = CCur("2.5"): w2.dt = DateSerial(2024, 1, 2): w2.fs = "BB": w2.vs = "SECOND_LONG"
+    w3.b = 3: w3.i = 30: w3.l = 300: w3.fl = True: w3.c = CCur("3.5"): w3.dt = DateSerial(2024, 1, 3): w3.fs = "CC": w3.vs = "THIRD"
+    Open p For Random As #f Len = 64
+    Put #f, 1, w1
+    Put #f, 2, w2
+    Put #f, 3, w3
+    w2.vs = "S2"
+    Put #f, 2, w2
+    Dim sz As Long: sz = LOF(f)
+    Dim r1 As PackedRec, r2 As PackedRec, r3 As PackedRec
+    Get #f, 1, r1
+    Get #f, 2, r2
+    Get #f, 3, r3
+    Close #f
+    RandomModeUdtVariableStringOverwrite = sz & "|" & r1.l & ":" & r1.vs & "|" & r2.l & ":" & r2.vs & "|" & r3.l & ":" & r3.vs
+End Function
+
+Public Function KillWildcardAndRmDirNonEmptyError(ByVal root As String) As String
+    Dim subf As String: subf = root & "\sub"
+    MkDir subf
+    WriteRawBytes subf & "\a1.tmp", "1"
+    WriteRawBytes subf & "\a2.tmp", "2"
+    WriteRawBytes subf & "\keep.txt", "k"
+    Kill subf & "\a*.tmp"
+    Dim rem1 As String: rem1 = Dir(subf & "\*")
+    Dim eRm As Long, eMiss As Long
+    On Error Resume Next
+    RmDir subf
+    eRm = Err.Number: Err.Clear
+    Kill subf & "\nomatch*.tmp"
+    eMiss = Err.Number: Err.Clear
+    On Error GoTo 0
+    Kill subf & "\keep.txt"
+    RmDir subf
+    Dim afterDir As String: afterDir = Dir(subf, vbDirectory)
+    KillWildcardAndRmDirNonEmptyError = "rem=" & rem1 & "|erm=" & eRm & "|emiss=" & eMiss & "|after=[" & afterDir & "]"
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 75) As String
+    Dim names(1 To 80) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -1971,11 +2071,16 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(73) = "InputCsvBlankLinesAndUnquotedStrings"
     names(74) = "BinaryPutGetDynamicByteArrayPreservesBounds"
     names(75) = "OpenMultipleModesSimultaneousAndSelectiveClose"
+    names(76) = "BinaryPutGetZeroLengthStringAndEmptyVariant"
+    names(77) = "PrintMultipleCommasAndSemicolonNumbers"
+    names(78) = "BinaryPutGetVariantExactHexBytes"
+    names(79) = "RandomModeUdtVariableStringOverwrite"
+    names(80) = "KillWildcardAndRmDirNonEmptyError"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 75
+    For i = 1 To 80
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -2056,6 +2161,11 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 73: val = InputCsvBlankLinesAndUnquotedStrings(subDir)
             Case 74: val = BinaryPutGetDynamicByteArrayPreservesBounds(subDir)
             Case 75: val = OpenMultipleModesSimultaneousAndSelectiveClose(subDir)
+            Case 76: val = BinaryPutGetZeroLengthStringAndEmptyVariant(subDir)
+            Case 77: val = PrintMultipleCommasAndSemicolonNumbers(subDir)
+            Case 78: val = BinaryPutGetVariantExactHexBytes(subDir)
+            Case 79: val = RandomModeUdtVariableStringOverwrite(subDir)
+            Case 80: val = KillWildcardAndRmDirNonEmptyError(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf
