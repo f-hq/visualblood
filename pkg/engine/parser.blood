@@ -79,6 +79,8 @@ struct Parser {
     in_script_body: bool,
     /// Nesting depth of enclosing `With` blocks.
     with_depth: u32 = 0u32,
+    /// Trailing loop variables queued by a multi-variable `Next j, i` (stack: top closes next outer loop).
+    pending_next: Vec<(str, Span)> = [],
     classes: Vec<ScriptClass>,
 }
 
@@ -1096,6 +1098,9 @@ fn Parser.parse_args(mut p: Parser, mut args: Vec<u32>) -> bool {
 
 /// Classifies the cursor when it sits on a word that ends the current block.
 fn Parser.block_end(p: Parser) -> Option<BlockEnd> {
+    if !p.pending_next.is_empty() {
+        return .Some(.Next)
+    }
     if p.kind() == .Eof {
         return .Some(.Eof)
     }
@@ -1162,6 +1167,9 @@ fn Parser.parse_block(mut p: Parser) -> Vec<u32> {
         return body
     }
     loop {
+        if !p.pending_next.is_empty() {
+            break
+        }
         p.skip_separators()
         if p.block_end().is_some() {
             break
@@ -1198,6 +1206,9 @@ fn Parser.parse_inline_block(mut p: Parser) -> Vec<u32> {
             let span = p.span()
             p.unsupported("VB2908", "'ElseIf' in a single-line If is not supported yet", span)
             p.skip_line()
+            break
+        }
+        if !p.pending_next.is_empty() {
             break
         }
         if p.block_end().is_some() {
@@ -2925,7 +2936,7 @@ fn Parser.parse_for(mut p: Parser) -> Option<u32> {
         }
     }
     let body = p.parse_block()
-    let end_line = p.span().line
+    let end_line = if p.pending_next.is_empty() { p.span().line } else { p.pending_next[p.pending_next.len() - 1].1.line }
     if !p.parse_next(var_name, start) {
         return .None
     }
@@ -2934,6 +2945,15 @@ fn Parser.parse_for(mut p: Parser) -> Option<u32> {
 
 /// Parses the `Next` of a loop on `var_name`. `false` means it was reported.
 fn Parser.parse_next(mut p: Parser, var_name: str, start: Span) -> bool {
+    if !p.pending_next.is_empty() {
+        let (closed, span) = p.pending_next.pop() catch { std.NotFound { .. } => return false }
+        p.no_separator = !p.pending_next.is_empty()
+        if !ascii_eq_ignore_case(closed, var_name) && !var_name.is_empty() {
+            p.invalid("VB2004", "'Next $closed' does not match 'For $var_name'", span)
+            return false
+        }
+        return true
+    }
     if !p.eat_word("next") {
         p.invalid("VB2003", "'For' has no 'Next'", start)
         p.no_separator = true
@@ -2958,8 +2978,23 @@ fn Parser.parse_next(mut p: Parser, var_name: str, start: Span) -> bool {
         }
     }
     if p.kind() == .Comma {
-        p.unsupported("VB2908", "'Next' with several variables is not supported yet", span)
-        return false
+        let extras: Vec<(str, Span)> = []
+        while p.eat(.Comma) {
+            let espan = p.span()
+            let .Some(ename) = p.parse_name("a loop variable") else { return false }
+            if !p.profile.is_script() && p.kind() == .LParen {
+                let ignored: Vec<u32> = []
+                if !p.parse_paren_args(mut ignored) {
+                    return false
+                }
+            }
+            extras.push((move ename, espan))
+        }
+        while !extras.is_empty() {
+            let item = extras.pop() catch { std.NotFound { .. } => break }
+            p.pending_next.push(move item)
+        }
+        p.no_separator = !p.pending_next.is_empty()
     }
     true
 }
@@ -2987,7 +3022,7 @@ fn Parser.parse_for_each(mut p: Parser) -> Option<u32> {
         p.finish_stmt()
     }
     let body = p.parse_block()
-    let end_line = p.span().line
+    let end_line = if p.pending_next.is_empty() { p.span().line } else { p.pending_next[p.pending_next.len() - 1].1.line }
     if !p.parse_next(var_name, start) {
         return .None
     }
@@ -3366,6 +3401,14 @@ fn Parser.parse_proc(mut p: Parser, is_public: bool, start: Span) {
     loop {
         for id in p.parse_block() {
             body.push(id)
+        }
+        if !p.pending_next.is_empty() {
+            while !p.pending_next.is_empty() {
+                let (extra, espan) = p.pending_next.pop() catch { std.NotFound { .. } => break }
+                p.invalid("VB2004", "'Next $extra' without 'For'", espan)
+            }
+            p.finish_stmt()
+            continue
         }
         let end = p.block_end() ?? .Eof
         end_span = p.span()

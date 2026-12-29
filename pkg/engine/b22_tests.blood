@@ -218,3 +218,27 @@ test "b22: zero-arg Err() returns live ErrObject with default Number member" {
     }
     assert diags[0].code == "VB2105"
 }
+
+test "b22: multi-variable Next closes nested For and For Each loops" {
+    let src = "Option Explicit\nSub Main()\n  Dim i As Long, j As Long, k As Long, total As Long, v As Variant\n  For i = 1 To 3\n    For j = 1 To 2\n      total = total + i * 10 + j\n    Next j, i\n  Debug.Print total\n  Dim out As String\n  For i = 1 To 2\n    For j = 1 To 2\n      For k = 1 To 2\n        out = out & i & j & k & \",\"\n      Next k, j, i\n  Debug.Print out\n  Dim s As Long\n  For i = 1 To 2\n    For Each v In Array(10, 20)\n      s = s + i + v\n    Next v, i\n  Debug.Print s\nEnd Sub\n"
+    assert b22_run(src) == "129\n111,112,121,122,211,212,221,222,\n66\n"
+    // Wrong order is rejected with VB2004.
+    let .Err(bad_order) = compile_buffer("bad_order.bas", std.bytes.of_str("Sub Main()\n  Dim i, j\n  For i = 1 To 2\n    For j = 1 To 2\n    Next i, j\nEnd Sub\n"), Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    assert bad_order[0].code == "VB2004"
+    // Extra variable without enclosing For is rejected with VB2004.
+    let .Err(extra_var) = compile_buffer("extra_var.bas", std.bytes.of_str("Sub Main()\n  Dim i, j, z\n  For i = 1 To 2\n    For j = 1 To 2\n    Next j, i, z\nEnd Sub\n"), Profile.default(), Limits.default()) else {
+        assert false
+        return
+    }
+    assert extra_var[0].code == "VB2004"
+    // VBScript still refuses variables after Next.
+    let .Err(vbs_diags) = compile_buffer("vbs_next.vbs", std.bytes.of_str("For i = 1 To 2\n  For j = 1 To 2\n  Next j, i\n"), Profile { dialect: .VbScript, target: .Win32 }, Limits.default()) else {
+        assert false
+        return
+    }
+    assert vbs_diags[0].code == "VB2011"
+}
+
