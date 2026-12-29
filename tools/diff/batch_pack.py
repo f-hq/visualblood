@@ -284,20 +284,48 @@ def discover_cases(conformance_dir: Path) -> list[CaseEntry]:
 
 
 def generate_batch_runner(cases: list[CaseEntry]) -> bytes:
-    """Synthesize `BatchRunner.bas` invoking every case's entry function in order."""
+    """Synthesize `BatchRunner.bas` invoking every case's entry function in order.
+
+    Splits calls into 100-case chunk helpers so `RunAll` stays well below VBE7's
+    64 KB single-procedure compiled size limit as the corpus grows.
+    """
+    chunk_size = 100
     lines = [
         'Attribute VB_Name = "BatchRunner"',
         "Option Explicit",
         "",
-        "Public Function RunAll() As String",
-        "    Dim report As String",
-        '    report = ""',
     ]
-    for entry in cases:
-        escaped_id = entry.case_id.replace('"', '""')
-        lines.append(
-            f'    report = report & "{escaped_id}|" & {entry.entry_module_name}.{entry.entry_func}() & vbCrLf'
+    num_chunks = (len(cases) + chunk_size - 1) // chunk_size
+    for cidx in range(num_chunks):
+        chunk = cases[cidx * chunk_size : (cidx + 1) * chunk_size]
+        lines.extend(
+            [
+                f"Private Function RunChunk_{cidx}() As String",
+                "    Dim report As String",
+                '    report = ""',
+            ]
         )
+        for entry in chunk:
+            escaped_id = entry.case_id.replace('"', '""')
+            lines.append(
+                f'    report = report & "{escaped_id}|" & {entry.entry_module_name}.{entry.entry_func}() & vbCrLf'
+            )
+        lines.extend(
+            [
+                f"    RunChunk_{cidx} = report",
+                "End Function",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "Public Function RunAll() As String",
+            "    Dim report As String",
+            '    report = ""',
+        ]
+    )
+    for cidx in range(num_chunks):
+        lines.append(f"    report = report & RunChunk_{cidx}()")
     lines.extend(
         [
             "    RunAll = report",

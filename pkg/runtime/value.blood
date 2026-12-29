@@ -262,67 +262,140 @@ pub fn bankers_round_f64(x: f64) -> Result<i64, VbaRuntimeErr> {
     .Ok(rounded.to_i64())
 }
 
-priv fn is_valid_vba_decimal(s: str) -> bool {
-    let n = s.len()
-    if n == 0 {
-        return false
+/// Normalizes an OLE Automation / VBA numeric string (accounting parentheses `(5)`,
+/// optional `$` currency symbol, thousands `,` separators in the integer part,
+/// trailing `+`/`-` sign, and `D`/`d` double exponents) into a canonical ASCII decimal
+/// string suitable for `parse_f64` or exact `Currency` parsing.
+pub fn normalize_vba_number_str(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let lo: u64 = 0
+    let hi = s.len()
+    if hi == 0 {
+        return .None
     }
-    let idx: u64 = if s.byte(0) == 0x2Bu8 || s.byte(0) == 0x2Du8 {
-        1
-    } else {
-        0
+    let neg = false
+    let has_sign = false
+    let has_currency = false
+    if hi >= 3 && s.byte(lo) == 0x28u8 && s.byte(hi - 1) == 0x29u8 {
+        neg = true
+        has_sign = true
+        lo = lo + 1
+        hi = hi - 1
+        while lo < hi && (s.byte(lo) == 0x20u8 || s.byte(lo) == 0x09u8) {
+            lo = lo + 1
+        }
+        while hi > lo && (s.byte(hi - 1) == 0x20u8 || s.byte(hi - 1) == 0x09u8) {
+            hi = hi - 1
+        }
+        if lo >= hi {
+            return .None
+        }
     }
-    if idx >= n {
-        return false
+    // Optional leading sign / `$` (in either order: `-$12`, `$-12`, `$12`, `-12`).
+    if !has_sign && (s.byte(lo) == 0x2Bu8 || s.byte(lo) == 0x2Du8) {
+        neg = s.byte(lo) == 0x2Du8
+        has_sign = true
+        lo = lo + 1
+        if lo >= hi {
+            return .None
+        }
     }
+    if s.byte(lo) == 0x24u8 {
+        has_currency = true
+        lo = lo + 1
+        if lo >= hi {
+            return .None
+        }
+        if !has_sign && (s.byte(lo) == 0x2Bu8 || s.byte(lo) == 0x2Du8) {
+            neg = s.byte(lo) == 0x2Du8
+            has_sign = true
+            lo = lo + 1
+            if lo >= hi {
+                return .None
+            }
+        }
+    }
+    // Optional trailing sign (`12-`, `12+`) or trailing `$` (`12$`), never after an exponent letter.
+    if !has_sign && hi - lo >= 2 && (s.byte(hi - 1) == 0x2Bu8 || s.byte(hi - 1) == 0x2Du8) {
+        let prev = ascii_lower_byte(s.byte(hi - 2))
+        if prev != 0x65u8 && prev != 0x64u8 {
+            neg = s.byte(hi - 1) == 0x2Du8
+            has_sign = true
+            hi = hi - 1
+        }
+    }
+    if !has_currency && hi - lo >= 2 && s.byte(hi - 1) == 0x24u8 {
+        has_currency = true
+        hi = hi - 1
+        if !has_sign && hi - lo >= 2 && (s.byte(hi - 1) == 0x2Bu8 || s.byte(hi - 1) == 0x2Du8) {
+            let prev = ascii_lower_byte(s.byte(hi - 2))
+            if prev != 0x65u8 && prev != 0x64u8 {
+                neg = s.byte(hi - 1) == 0x2Du8
+                has_sign = true
+                hi = hi - 1
+            }
+        }
+    }
+    if lo >= hi {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity((hi - lo) + 1)
+    if neg {
+        out.push_byte(0x2Du8)
+    }
+    let pos = lo
     let saw_digit = false
     let saw_dot = false
-    let i = idx
-    let cur = loop (pos: u64 = i, digit: bool = saw_digit, dot: bool = saw_dot) {
-        if pos >= n {
-            break (pos, digit, dot)
-        }
+    let last_was_comma = false
+    while pos < hi {
         let b = s.byte(pos)
         if is_ascii_digit(b) {
-            continue(pos + 1, true, dot)
-        } else if b == 0x2Eu8 && !dot {
-            continue(pos + 1, digit, true)
+            saw_digit = true
+            last_was_comma = false
+            out.push_byte(b)
+            pos = pos + 1
+        } else if b == 0x2Cu8 && !saw_dot && saw_digit && !last_was_comma {
+            // Thousands separator in integer part; must be followed by a digit.
+            last_was_comma = true
+            pos = pos + 1
+        } else if b == 0x2Eu8 && !saw_dot && !last_was_comma {
+            saw_dot = true
+            out.push_byte(b)
+            pos = pos + 1
         } else {
-            break (pos, digit, dot)
+            break
         }
     }
-    if !cur.1 {
-        return false
+    if !saw_digit || last_was_comma {
+        return .None
     }
-    let pos = cur.0
-    if pos == n {
-        return true
-    }
-    let exp_b = s.byte(pos)
-    if exp_b != 0x65u8 && exp_b != 0x45u8 {
-        return false
-    }
-    let epos = pos + 1
-    if epos >= n {
-        return false
-    }
-    let epos2 = if s.byte(epos) == 0x2Bu8 || s.byte(epos) == 0x2Du8 {
-        epos + 1
-    } else {
-        epos
-    }
-    if epos2 >= n {
-        return false
-    }
-    loop (p: u64 = epos2) {
-        if p >= n {
-            break true
+    if pos < hi {
+        let exp_b = ascii_lower_byte(s.byte(pos))
+        if exp_b != 0x65u8 && exp_b != 0x64u8 {
+            return .None
         }
-        if !is_ascii_digit(s.byte(p)) {
-            break false
+        out.push_byte(0x65u8)
+        pos = pos + 1
+        if pos >= hi {
+            return .None
         }
-        continue(p + 1)
+        if s.byte(pos) == 0x2Bu8 || s.byte(pos) == 0x2Du8 {
+            out.push_byte(s.byte(pos))
+            pos = pos + 1
+        }
+        if pos >= hi {
+            return .None
+        }
+        while pos < hi {
+            let b = s.byte(pos)
+            if !is_ascii_digit(b) {
+                return .None
+            }
+            out.push_byte(b)
+            pos = pos + 1
+        }
     }
+    .Some(out.into_str_lossy())
 }
 
 /// Parses a trimmed VBA numeric string into a finite f64.
@@ -343,11 +416,11 @@ pub fn parse_vba_number_str(s: str) -> Result<f64, VbaRuntimeErr> {
             }
         }
     }
-    if !is_valid_vba_decimal(trimmed) {
+    let .Some(norm) = normalize_vba_number_str(trimmed) else {
         return .Err(VbaRuntimeErr.type_mismatch())
     }
     let parsed: Result<f64, VbaRuntimeErr> = try {
-        .Ok(std.num.parse_f64(trimmed)?)
+        .Ok(std.num.parse_f64(norm)?)
     } catch {
         std.Malformed { .. } => .Err(VbaRuntimeErr.type_mismatch()),
     }
