@@ -108,6 +108,40 @@ priv fn round_f64(x: f64, digits: i32) -> f64 {
     }
 }
 
+/// Exact banker's rounding on a Currency (`i64` scaled by 10,000) to `digits` fractional places.
+priv fn round_currency(raw: i64, digits: i32) -> Result<i64, VbaRuntimeErr> {
+    if digits >= 4i32 {
+        return .Ok(raw)
+    }
+    let unit: u64 = match digits {
+        0i32 => 10_000u64,
+        1i32 => 1_000u64,
+        2i32 => 100u64,
+        _ => 10u64,
+    }
+    let half = unit / 2u64
+    let neg = raw < 0
+    let mag: u64 = if raw == std.i64.MIN {
+        9_223_372_036_854_775_808u64
+    } else if neg {
+        (-raw).to_u64()
+    } else {
+        raw.to_u64()
+    }
+    let q = mag / unit
+    let rem = mag % unit
+    let rq = if rem > half || (rem == half && (q & 1u64) == 1u64) { q + 1u64 } else { q }
+    let max_mag: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    if rq > max_mag / unit {
+        return .Err(VbaRuntimeErr.overflow())
+    }
+    let scaled = rq * unit
+    if neg && scaled == 9_223_372_036_854_775_808u64 {
+        return .Ok(std.i64.MIN)
+    }
+    .Ok(if neg { -(scaled.to_i64()) } else { scaled.to_i64() })
+}
+
 /// `Round`, whose result has the type of its number. Text becomes a Double.
 pub fn vba_round(v: VbaValue, digits: i32) -> Result<VbaValue, VbaRuntimeErr> {
     if digits < 0i32 || digits > MAX_DIGITS {
@@ -120,6 +154,12 @@ pub fn vba_round(v: VbaValue, digits: i32) -> Result<VbaValue, VbaRuntimeErr> {
         .LongLong(n) => return .Ok(.LongLong(n)),
         .Empty => return .Ok(.Integer(0i16)),
         .Bool(b) => return .Ok(.Integer(if b { -1i16 } else { 0i16 })),
+        .Currency(raw) => return .Ok(.Currency(round_currency(raw, digits)?)),
+        .Decimal(dec) => {
+            let dv = dec.view()
+            let rounded = VbaDecimal.round_digits(VbaDecimal { neg: dv.neg, scale: dv.scale, lo: dv.lo, hi: dv.hi }, digits)?
+            return .Ok(.Decimal(Box.new(move rounded)))
+        },
         .Single(x) => return .Ok(.Single(round_f64(x.to_f64(), digits).to_f32())),
         _ => {},
     }

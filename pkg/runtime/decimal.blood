@@ -786,6 +786,45 @@ pub fn VbaDecimal.int_or_fix(d: VbaDecimal, toward_zero: bool) -> Result<VbaDeci
     .Ok(VbaDecimal { neg: d.neg, scale: 0u8, lo, hi })
 }
 
+/// Exact 96-bit banker's rounding (half-to-even) to `digits` fractional places, preserving `VarType = 14`.
+pub fn VbaDecimal.round_digits(d: VbaDecimal, digits: i32) -> Result<VbaDecimal, VbaRuntimeErr> {
+    if digits < 0i32 || digits > 28i32 {
+        return .Err(VbaRuntimeErr.invalid_procedure_call())
+    }
+    if d.scale.to_i32() <= digits {
+        return .Ok(dec_strip_zeros(d))
+    }
+    let drop = d.scale.to_i32() - digits
+    let lo = d.lo
+    let hi = d.hi
+    let sticky = false
+    let step = 0i32
+    while step < drop - 1i32 {
+        let (ql, qh, rem) = u96_div10(lo, hi)
+        if rem != 0u32 {
+            sticky = true
+        }
+        lo = ql
+        hi = qh
+        step = step + 1i32
+    }
+    let (ql, qh, last_rem) = u96_div10(lo, hi)
+    let round_up = last_rem > 5u32 || (last_rem == 5u32 && (sticky || (ql & 1u64) == 1u64))
+    let rlo = ql
+    let rhi = qh
+    if round_up {
+        let .Some((nl, nh)) = u96_add_digit(rlo, rhi, 1u64) else {
+            return .Err(VbaRuntimeErr.overflow())
+        }
+        rlo = nl
+        rhi = nh
+    }
+    if rlo == 0u64 && rhi == 0u32 {
+        return .Ok(VbaDecimal.zero())
+    }
+    .Ok(dec_strip_zeros(VbaDecimal { neg: d.neg, scale: digits.to_u8(), lo: rlo, hi: rhi }))
+}
+
 pub fn vba_cdec(v: VbaValue) -> Result<VbaValue, VbaRuntimeErr> {
     let d: VbaDecimal = match v {
         .Empty => VbaDecimal.zero(),
