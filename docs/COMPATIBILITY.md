@@ -335,7 +335,7 @@ The other builds and checks:
 |---|---|---|---|---|---|
 | `vb` program | Yes | Yes | No | No | All |
 | C library, ABI version 1 | Yes | Yes | Yes | Yes (`vb_host`) | 64-bit VBA 7.1 |
-| Rust crate 0.3.0 | Yes | Yes | Yes | Yes (`trait Host`) | 64-bit VBA 7.1 |
+| Rust crate 0.4.0 | Yes | Yes | Yes | Yes (`trait Host`) | 64-bit VBA 7.1 |
 | WebAssembly module, interface 5 | Yes | Yes | Yes | No | 64-bit VBA 7.1 |
 | Desktop, `vb98.wasm` or [a native program](#the-desktop-without-a-browser) | Yes | No | For its games | No | 64-bit VBA 7.1 |
 
