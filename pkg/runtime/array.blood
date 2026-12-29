@@ -222,6 +222,8 @@ pub struct ArrayInfo {
     pub storage: ArrayStorage = .Boxed,
     /// Index into `Program.udts` when `elem_kind == .Udt`, else `NO_CLASS`.
     pub udt_id: u16 = NO_CLASS,
+    /// Fixed character length for `String * N` arrays, else 0.
+    pub fixed_len: u32 = 0u32,
     /// Live ByRef element references for a `ParamArray` (empty for ordinary arrays).
     pub param_refs: Vec<Option<VarRef>> = [],
 }
@@ -312,6 +314,24 @@ pub fn VbaArray.set_udt_id(mut arr: VbaArray, udt_id: u16) {
     info[0].udt_id = udt_id
 }
 
+/// Records the fixed character length for a `String * N` array.
+pub fn VbaArray.set_fixed_len(mut arr: VbaArray, fixed_len: u32) {
+    let info = arr.info.view_of_mut()
+    info[0].fixed_len = fixed_len
+}
+
+/// Initializes every element of a fixed-length string array to `fixed_len` NUL characters.
+pub fn VbaArray.init_fixed_str_elements(mut arr: VbaArray, fixed_len: u32) {
+    arr.set_fixed_len(fixed_len)
+    if arr.elements.is_empty() || fixed_len == 0u32 {
+        return
+    }
+    let init = vba_fixed_str_init(fixed_len)
+    for elem in mut arr.elements {
+        elem = .Str(init.clone())
+    }
+}
+
 /// Sets the UDT type ID on an array of UDTs and initializes existing elements.
 pub fn VbaArray.init_udt_elements(mut arr: VbaArray, udt_id: u16, move template: VbaUdt) {
     let info = arr.info.view_of_mut()
@@ -328,6 +348,9 @@ priv fn default_array_item(arr: VbaArray, udts: [UdtInfo]) -> VbaValue {
     let info = arr.info.view()
     if info.elem_kind == .Udt && info.udt_id != NO_CLASS && info.udt_id.to_u64() < udts.len {
         return default_udt_value_from(udts, info.udt_id)
+    }
+    if info.elem_kind == .Str && info.fixed_len > 0u32 {
+        return .Str(vba_fixed_str_init(info.fixed_len))
     }
     default_elem_value(info.elem_kind)
 }
