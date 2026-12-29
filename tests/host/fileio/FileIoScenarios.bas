@@ -2100,8 +2100,204 @@ Public Function NameExistingOpenAndFileCopyMissingErrors(ByVal root As String) A
     NameExistingOpenAndFileCopyMissingErrors = "ex=" & eExists & ",op=" & eOpen & ",ms=" & eMissing & "|moved=" & movedLen & "|old=[" & Dir(p1) & "]"
 End Function
 
+Public Function FileLenAndGetAttrOnMissingAndDir(ByVal root As String) As String
+    Dim p As String: p = root & "\f.txt"
+    Dim pEmpty As String: pEmpty = root & "\empty.txt"
+    Dim subD As String: subD = root & "\subd"
+    MkDir subD
+    WriteRawBytes p, "hello"
+    WriteRawBytes pEmpty, ""
+    Dim l1 As Long: l1 = FileLen(p)
+    Dim l0 As Long: l0 = FileLen(pEmpty)
+    Dim aFile As Long: aFile = GetAttr(p) And vbDirectory
+    Dim aDir As Long: aDir = GetAttr(subD) And vbDirectory
+    Dim eMissLen As Long, eMissAttr As Long, lDir As Long, eDirLen As Long, tmp As Long
+    On Error Resume Next
+    Err.Clear: lDir = FileLen(subD): eDirLen = Err.Number
+    Err.Clear: tmp = FileLen(root & "\missing.txt"): eMissLen = Err.Number
+    Err.Clear: tmp = GetAttr(root & "\missing.txt"): eMissAttr = Err.Number
+    On Error GoTo 0
+    FileLenAndGetAttrOnMissingAndDir = l1 & "," & l0 & "|af=" & aFile & ",ad=" & aDir & "|dir=" & lDir & ":" & eDirLen & "|e=" & eMissLen & "," & eMissAttr
+End Function
+
+Public Function BinarySeekPastEofAndReadZeroEof(ByVal root As String) As String
+    Dim p As String: p = root & "\bseek.bin"
+    WriteRawBytes p, "ABCD"
+    Dim f As Integer: f = FreeFile
+    Open p For Binary Access Read As #f
+    Seek #f, 100
+    Dim sk0 As Long: sk0 = Seek(f)
+    Dim e0 As Boolean: e0 = EOF(f)
+    Dim b As Byte: b = 99
+    Get #f, , b
+    Dim e1 As Boolean: e1 = EOF(f)
+    Dim sk1 As Long: sk1 = Seek(f)
+    Seek #f, 1
+    Dim e2 As Boolean: e2 = EOF(f)
+    Dim b1 As Byte
+    Get #f, , b1
+    Close #f
+    BinarySeekPastEofAndReadZeroEof = sk0 & ":" & CStr(e0) & "|b=" & b & ":" & CStr(e1) & ":" & sk1 & "|rw=" & CStr(e2) & ":" & b1
+End Function
+
+Public Function OutputModeSeekRewindAndOverwrite(ByVal root As String) As String
+    Dim p As String: p = root & "\ow.txt"
+    Dim f As Integer: f = FreeFile
+    Open p For Output As #f
+    Print #f, "ABCDEF";
+    Seek #f, 3
+    Dim sk1 As Long: sk1 = Seek(f)
+    Print #f, "xy";
+    Dim sk2 As Long: sk2 = Seek(f)
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+    OutputModeSeekRewindAndOverwrite = sk1 & "," & sk2 & "," & sz & "|" & ReadAllHex(p)
+End Function
+
+Public Function InputNumberOverflowAndFixedStringTrunc(ByVal root As String) As String
+    Dim p As String: p = root & "\ovf.csv"
+    Dim f As Integer: f = FreeFile
+    Open p For Output As #f
+    Write #f, 99999, "hello", DateSerial(2024, 6, 15)
+    Close #f
+    Dim i As Integer, fs As String * 3, dt As Date
+    Dim eOvf As Long, eNext As Long
+    f = FreeFile
+    Open p For Input As #f
+    On Error Resume Next
+    Err.Clear: Input #f, i: eOvf = Err.Number
+    Err.Clear: Input #f, fs, dt: eNext = Err.Number
+    On Error GoTo 0
+    Close #f
+    InputNumberOverflowAndFixedStringTrunc = "e=" & eOvf & "," & eNext & ",i=" & i & "|fs=[" & fs & "]|dt=" & Year(dt) & "-" & Month(dt) & "-" & Day(dt)
+End Function
+
+Public Function BinaryPutGetFixedArraysDirect(ByVal root As String) As String
+    Dim p As String: p = root & "\fixarr.bin"
+    Dim b(1 To 2, 1 To 2) As Long
+    b(1, 1) = 11: b(2, 1) = 21: b(1, 2) = 12: b(2, 2) = 22
+    Dim c(1 To 3) As Integer
+    c(1) = -5: c(2) = 0: c(3) = 32767
+    Dim d(0 To 1) As Single
+    d(0) = 1.5: d(1) = -2.25
+    Dim f As Integer: f = FreeFile
+    Open p For Binary As #f
+    Put #f, 1, b
+    Put #f, , c
+    Put #f, , d
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+
+    Dim rb(1 To 2, 1 To 2) As Long
+    Dim rc(1 To 3) As Integer
+    Dim rd(0 To 1) As Single
+    f = FreeFile
+    Open p For Binary Access Read As #f
+    Get #f, 1, rb
+    Get #f, , rc
+    Get #f, , rd
+    Close #f
+    BinaryPutGetFixedArraysDirect = "sz=" & sz & "|" & ReadAllHex(p) & "|" & rb(1, 1) & "," & rb(2, 1) & "," & rb(1, 2) & "," & rb(2, 2) & "|" & rc(1) & "," & rc(2) & "," & rc(3) & "|" & rd(0) & "," & rd(1)
+End Function
+
+Public Function RandomModeSequentialLoopAndEof(ByVal root As String) As String
+    Dim p As String: p = root & "\seq.dat"
+    Dim w As ShortCheckRec
+    Dim f As Integer: f = FreeFile
+    Open p For Random As #f Len = 12
+    w.x = 10: w.y = 100: Put #f, 1, w
+    w.x = 20: w.y = 200: Put #f, 2, w
+    w.x = 30: w.y = 300: Put #f, 3, w
+    Close #f
+
+    Dim r As ShortCheckRec
+    Dim n As Long: n = 0
+    Dim log As String: log = ""
+    f = FreeFile
+    Open p For Random As #f Len = 12
+    Do While Not EOF(f)
+        r.x = -1: r.y = -1
+        Get #f, , r
+        n = n + 1
+        If n > 1 Then log = log & ","
+        log = log & r.x & ":" & r.y & ":" & CStr(EOF(f))
+        If n >= 6 Then Exit Do
+    Loop
+    Close #f
+    RandomModeSequentialLoopAndEof = n & "|" & log
+End Function
+
+Public Function PrintTabWrapAndSpcEdges(ByVal root As String) As String
+    Dim p As String: p = root & "\tabspc.txt"
+    Dim f As Integer: f = FreeFile
+    Dim eSpc As Long, eTab As Long
+    Open p For Output As #f
+    Print #f, "12345"; Tab(3); "X"
+    Print #f, "A"; Spc(0); "B"
+    Print #f, Tab(0); "Z"
+    On Error Resume Next
+    Err.Clear: Print #f, "A"; Spc(-5); "C": eSpc = Err.Number
+    Err.Clear: Print #f, Tab(-2); "W": eTab = Err.Number
+    On Error GoTo 0
+    Close #f
+    PrintTabWrapAndSpcEdges = "e=" & eSpc & "," & eTab & "|" & ReadAllHex(p)
+End Function
+
+Public Function WriteAndInputSpecialLiteralsRawHex(ByVal root As String) As String
+    Dim p As String: p = root & "\spec.csv"
+    Dim f As Integer: f = FreeFile
+    Open p For Output As #f
+    Write #f, Null, Empty, True, False, CVErr(13), DateSerial(2024, 1, 2), ""
+    Close #f
+    Dim v1 As Variant, v2 As Variant, v3 As Variant, v4 As Variant, v5 As Variant, v6 As Variant, v7 As Variant
+    f = FreeFile
+    Open p For Input As #f
+    Input #f, v1, v2, v3, v4, v5, v6, v7
+    Close #f
+    WriteAndInputSpecialLiteralsRawHex = ReadAllHex(p) & "|vt=" & VarType(v1) & "," & VarType(v2) & "," & VarType(v3) & "," & VarType(v4) & "," & VarType(v5) & "," & VarType(v6) & "," & VarType(v7) & "|vals=" & CStr(v3) & "," & CStr(v4) & "," & Year(v6) & "-" & Month(v6) & "-" & Day(v6) & ",[" & v7 & "]"
+End Function
+
+Public Function FreeFileReuseAndBadFileNumErrors(ByVal root As String) As String
+    Dim p1 As String: p1 = root & "\f1.txt"
+    Dim p2 As String: p2 = root & "\f2.txt"
+    Dim p3 As String: p3 = root & "\f3.txt"
+    Dim p4 As String: p4 = root & "\f4.txt"
+    WriteRawBytes p1, "1": WriteRawBytes p2, "2": WriteRawBytes p3, "3": WriteRawBytes p4, "4"
+    Dim a As Integer: a = FreeFile(0): Open p1 For Input As #a
+    Dim b As Integer: b = FreeFile(0): Open p2 For Input As #b
+    Dim c As Integer: c = FreeFile(0): Open p3 For Input As #c
+    Dim hi1 As Integer: hi1 = FreeFile(1): Open p4 For Binary Access Read As #hi1
+    Dim hi2 As Integer: hi2 = FreeFile(1)
+    Close #b
+    Dim reused As Integer: reused = FreeFile(0)
+    Close #a, #c, #hi1
+    Dim e0 As Long, eNeg As Long, e511 As Long, e512 As Long, e513 As Long
+    On Error Resume Next
+    Err.Clear: Open p1 For Input As #0: e0 = Err.Number
+    Err.Clear: Open p1 For Input As #-1: eNeg = Err.Number
+    Err.Clear: Open p1 For Input As #511: e511 = Err.Number: Close #511
+    Err.Clear: Open p1 For Input As #512: e512 = Err.Number: Close #512
+    Err.Clear: Open p1 For Input As #513: e513 = Err.Number: Close #513
+    On Error GoTo 0
+    FreeFileReuseAndBadFileNumErrors = a & "," & b & "," & c & "|hi=" & hi1 & "," & hi2 & "|reuse=" & reused & "|e=" & e0 & "," & eNeg & "," & e511 & "," & e512 & "," & e513
+End Function
+
+Public Function MkDirRmDirChDirKillErrorCodes(ByVal root As String) As String
+    Dim d As String: d = root & "\dir1"
+    MkDir d
+    Dim eMk As Long, eRm As Long, eCh As Long, eKill As Long
+    On Error Resume Next
+    Err.Clear: MkDir d: eMk = Err.Number
+    Err.Clear: RmDir root & "\nope": eRm = Err.Number
+    Err.Clear: ChDir root & "\nope": eCh = Err.Number
+    Err.Clear: Kill root & "\nope.txt": eKill = Err.Number
+    On Error GoTo 0
+    RmDir d
+    MkDirRmDirChDirKillErrorCodes = eMk & "," & eRm & "," & eCh & "," & eKill
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 85) As String
+    Dim names(1 To 95) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -2187,11 +2383,21 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(83) = "PrintWriteNumericSubtypesRawBytes"
     names(84) = "DirHiddenReadOnlyAndExhaustionError"
     names(85) = "NameExistingOpenAndFileCopyMissingErrors"
+    names(86) = "FileLenAndGetAttrOnMissingAndDir"
+    names(87) = "BinarySeekPastEofAndReadZeroEof"
+    names(88) = "OutputModeSeekRewindAndOverwrite"
+    names(89) = "InputNumberOverflowAndFixedStringTrunc"
+    names(90) = "BinaryPutGetFixedArraysDirect"
+    names(91) = "RandomModeSequentialLoopAndEof"
+    names(92) = "PrintTabWrapAndSpcEdges"
+    names(93) = "WriteAndInputSpecialLiteralsRawHex"
+    names(94) = "FreeFileReuseAndBadFileNumErrors"
+    names(95) = "MkDirRmDirChDirKillErrorCodes"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 85
+    For i = 1 To 95
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -2282,6 +2488,16 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 83: val = PrintWriteNumericSubtypesRawBytes(subDir)
             Case 84: val = DirHiddenReadOnlyAndExhaustionError(subDir)
             Case 85: val = NameExistingOpenAndFileCopyMissingErrors(subDir)
+            Case 86: val = FileLenAndGetAttrOnMissingAndDir(subDir)
+            Case 87: val = BinarySeekPastEofAndReadZeroEof(subDir)
+            Case 88: val = OutputModeSeekRewindAndOverwrite(subDir)
+            Case 89: val = InputNumberOverflowAndFixedStringTrunc(subDir)
+            Case 90: val = BinaryPutGetFixedArraysDirect(subDir)
+            Case 91: val = RandomModeSequentialLoopAndEof(subDir)
+            Case 92: val = PrintTabWrapAndSpcEdges(subDir)
+            Case 93: val = WriteAndInputSpecialLiteralsRawHex(subDir)
+            Case 94: val = FreeFileReuseAndBadFileNumErrors(subDir)
+            Case 95: val = MkDirRmDirChDirKillErrorCodes(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf
