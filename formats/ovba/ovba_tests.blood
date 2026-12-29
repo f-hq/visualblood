@@ -516,12 +516,18 @@ test "code pages decode or fail in a visible way" {
     // UTF-16 is not a superset of ASCII, so even ASCII names are refused.
     assert error_of(build_modules(1200, "Module=A\r\n", [module("A")])) == .Some(.UnsupportedCodePage { code_page: 1200 })
 
-    // Code page 874 (Thai) still leaves non-ASCII bytes undecoded and records SourceNotDecoded.
+    // Code page 874 (Thai) now decodes non-ASCII bytes cleanly.
+    let thai_mod = [TestModule { source: "' \u{E9}", ..module("A") }]
+    let p_thai = extract_vba_project(build_modules(874, "Module=A\r\n", thai_mod), Limits {})?
+    assert p_thai.modules[0].text == .Some("' \u{0E23}\u{0E09}")
+    assert !p_thai.diagnostics.contains(.SourceNotDecoded { module: "A", code_page: 874 })
+
+    // Code page 0 (CP_ACP) still leaves non-ASCII bytes undecoded and records SourceNotDecoded.
     let modules = [TestModule { source: "' \u{E9}", ..module("A") }]
-    let p = extract_vba_project(build_modules(874, "Module=A\r\n", modules), Limits {})?
+    let p = extract_vba_project(build_modules(0, "Module=A\r\n", modules), Limits {})?
     assert p.modules[0].source == text_bytes("' \u{E9}")
     assert p.modules[0].text == .None
-    assert p.diagnostics.contains(.SourceNotDecoded { module: "A", code_page: 874 })
+    assert p.diagnostics.contains(.SourceNotDecoded { module: "A", code_page: 0 })
 }
 
 test "Mac Roman code page 10000 decodes high bytes accurately" {
@@ -721,6 +727,8 @@ test "windows code pages 1250-1258 and code page 0 decode properly" {
     assert decode_text([0xC0u8], 1257) == .Some("\u{0104}")
     // 1258 Vietnamese: 0xFE = ₫ (U+20AB)
     assert decode_text([0xFEu8], 1258) == .Some("\u{20AB}")
+    // 874 Thai: 0x80 = € (U+20AC), 0xA1 = ก (U+0E01), 0xDF = ฿ (U+0E3F)
+    assert decode_text([0x80u8, 0xA1u8, 0xDFu8], 874) == .Some("\u{20AC}\u{0E01}\u{0E3F}")
     // 1250 Central European: 0x8C = Ś (U+015A)
     assert decode_text([0x8Cu8], 1250) == .Some("\u{015A}")
     // Code page 0: ASCII allowed, high bytes rejected.
