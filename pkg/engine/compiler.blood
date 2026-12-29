@@ -2545,6 +2545,29 @@ priv fn Compiler.is_whole_array_target(mut c: Compiler, m: Module, expr_id: u32)
 
 /// True when a `Put #` or `Get #` target expression is a scalar `Variant` (not a typed scalar,
 /// UDT, or whole array), so Binary/Random serialization uses VBA's 2-byte VarType-tagged format.
+priv fn is_file_numeric_ty(ty: VbaArrayElemKind) -> bool {
+    ty == .Byte || ty == .Integer || ty == .Long || ty == .LongLong || ty == .Single || ty == .Double || ty == .Currency
+}
+
+priv fn Compiler.is_file_numeric_target(mut c: Compiler, m: Module, expr_id: u32) -> bool {
+    match m.exprs[expr_id.to_u64()].kind {
+        .Paren { inner } => c.is_file_numeric_target(m, inner),
+        .Name { name } => match c.find_or_declare(name) {
+            .Some(v) => !v.is_array() && is_file_numeric_ty(v.ty),
+            _ => false,
+        },
+        .Call { name, args } if !args.is_empty() => match c.indexed_variable(name) {
+            .Some(v) => v.is_array() && is_file_numeric_ty(v.ty),
+            _ => false,
+        },
+        .Member { .. } => match c.udt_chain(m, expr_id) {
+            .Some(uchain) => (!uchain.leaf_is_array || !uchain.trailing.is_empty()) && is_file_numeric_ty(uchain.leaf_ty),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 priv fn Compiler.file_fixed_str_len(mut c: Compiler, m: Module, expr_id: u32) -> u32 {
     match m.exprs[expr_id.to_u64()].kind {
         .Paren { inner } => c.file_fixed_str_len(m, inner),
@@ -2632,8 +2655,16 @@ priv fn Compiler.bind_file_stmt(mut c: Compiler, m: Module, op: FileOp, args: [u
         for i in 1..args.len {
             let arg_start = c.call_arg_regs.len().to_u32()
             c.call_arg_regs.push(f_reg)
+            let is_num = c.is_file_numeric_target(m, args[i])
+            let arg_count: u8 = if is_num {
+                let flag = c.temp(.Bool)
+                c.emit(.ConstBool { dst: flag, val: true })
+                let flag_v = c.convert(Value { ty: .Bool, reg: flag }, .Variant, .None).reg
+                c.call_arg_regs.push(flag_v)
+                2u8
+            } else { 1u8 }
             let dst = c.temp(.Var)
-            c.emit(.FileCall { op: .Input, dst, arg_start, arg_count: 1u8 })
+            c.emit(.FileCall { op: .Input, dst, arg_start, arg_count })
             c.store_file_target(m, args[i], Value { ty: .Variant, reg: dst }, span)
         }
         return

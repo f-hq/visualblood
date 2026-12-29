@@ -193,8 +193,18 @@ fn raw_bytes_to_str(bytes: [u8]) -> str {
     cp1252_bytes_to_str(bytes)
 }
 
+/// Whether `Input #` targets a typed numeric variable (no quote parsing, non-numeric text -> 0).
+@derive(Copy, Eq)
+enum InputTargetKind {
+    General,
+    Numeric,
+}
+
 /// Parses one token for `Input #n, var` from `buf`, returning `(value, bytes_consumed)` or `.None` if more bytes are needed.
-fn parse_input_token(buf: [u8], at_eof: bool) -> Option<(VbaValue, u64)> {
+/// When `target` is `.Numeric`, quotes are not treated as string delimiters and non-numeric tokens
+/// yield `0`, matching Microsoft Excel VBA 7.1 `Input #`.
+fn parse_input_token(buf: [u8], at_eof: bool, target: InputTargetKind) -> Option<(VbaValue, u64)> {
+    let numeric = target == .Numeric
     let n = buf.len
     let i: u64 = 0
     // Skip leading spaces and tabs; CR/LF delimits an Empty field (matching VBA `Write #` / `Input #`).
@@ -205,7 +215,7 @@ fn parse_input_token(buf: [u8], at_eof: bool) -> Option<(VbaValue, u64)> {
         return .None
     }
     let first = buf[i]
-    if first == 0x22u8 {
+    if !numeric && first == 0x22u8 {
         // Quoted string: `"..."`
         let start = i + 1
         let j = start
@@ -240,10 +250,10 @@ fn parse_input_token(buf: [u8], at_eof: bool) -> Option<(VbaValue, u64)> {
         }
         return .Some((.Str(move text), next))
     }
-    // Unquoted token: reads until `,`, `"`, `\r`, or `\n`
+    // Unquoted token: reads until `,`, `\r`, or `\n` (and `"` when not in numeric target mode)
     let start = i
     let j = start
-    while j < n && buf[j] != 0x2Cu8 && buf[j] != 0x22u8 && buf[j] != 0x0Du8 && buf[j] != 0x0Au8 {
+    while j < n && buf[j] != 0x2Cu8 && (numeric || buf[j] != 0x22u8) && buf[j] != 0x0Du8 && buf[j] != 0x0Au8 {
         j = j + 1
     }
     if j >= n && !at_eof {
@@ -267,7 +277,8 @@ fn parse_input_token(buf: [u8], at_eof: bool) -> Option<(VbaValue, u64)> {
     } else if next < n && buf[next] == 0x0Au8 {
         next = next + 1
     }
-    let val = parse_input_scalar(raw)
+    let parsed = parse_input_scalar(raw)
+    let val: VbaValue = if numeric && (parsed is .Str(_)) { VbaValue.Integer(0i16) } else { move parsed }
     .Some((move val, next))
 }
 

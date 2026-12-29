@@ -1803,8 +1803,99 @@ Public Function DirQuestionMarkAndCombinedAttrs(ByVal root As String) As String
     DirQuestionMarkAndCombinedAttrs = a1 & "->" & a2 & "|" & cnt & ":" & hits
 End Function
 
+Public Function RandomModeSeekRewindAndFixedStringPad(ByVal root As String) As String
+    Dim p As String: p = root & "\rfixed.dat"
+    Dim f As Integer: f = FreeFile
+    Open p For Random As #f Len = 12
+    Dim fs1 As String * 10: fs1 = "Hi"
+    Dim fs2 As String * 10: fs2 = "World"
+    Put #f, 1, fs1
+    Put #f, 2, fs2
+    Dim sAfter As Long: sAfter = Seek(f)
+    Dim lAfter As Long: lAfter = Loc(f)
+    Seek #f, 1
+    Dim got1 As String * 10, got2 As String * 10
+    Get #f, , got1
+    Dim sMid As Long: sMid = Seek(f)
+    Dim lMid As Long: lMid = Loc(f)
+    Get #f, , got2
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+    RandomModeSeekRewindAndFixedStringPad = sz & "|" & sAfter & "," & lAfter & "|" & sMid & "," & lMid & "|[" & got1 & "]|[" & got2 & "]"
+End Function
+
+Public Function BinaryPutGetCurrencyAndDateExactBytes(ByVal root As String) As String
+    Dim p As String: p = root & "\curdt.bin"
+    Dim f As Integer: f = FreeFile
+    Dim c As Currency: c = CCur("123.4567")
+    Dim dt As Date: dt = DateSerial(2024, 3, 15) + TimeSerial(12, 0, 0)
+    Open p For Binary As #f
+    Put #f, 1, c
+    Put #f, , dt
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+    Dim c2 As Currency, dt2 As Date
+    f = FreeFile
+    Open p For Binary Access Read As #f
+    Get #f, 1, c2
+    Get #f, , dt2
+    Close #f
+    BinaryPutGetCurrencyAndDateExactBytes = sz & "|" & ReadAllHex(p) & "|" & CStr(c2) & "|" & Format$(dt2, "yyyy-mm-dd hh:nn:ss")
+End Function
+
+Public Function InputCsvBlankLinesAndUnquotedStrings(ByVal root As String) As String
+    Dim p As String: p = root & "\blank_csv.txt"
+    WriteRawBytes p, "  hello , +42 , -3.5" & Chr$(13) & Chr$(10) & Chr$(13) & Chr$(10) & "  ""quoted,text"" , 99 " & Chr$(13) & Chr$(10)
+    Dim f As Integer: f = FreeFile
+    Open p For Input As #f
+    Dim s1 As String, n1 As Long, d1 As Double, s2 As String, n2 As Long, rest As String
+    Input #f, s1, n1, d1
+    Dim sk1 As Long: sk1 = Seek(f)
+    Input #f, s2, n2
+    Dim sk2 As Long: sk2 = Seek(f)
+    Line Input #f, rest
+    Dim atEof As Boolean: atEof = EOF(f)
+    Close #f
+    InputCsvBlankLinesAndUnquotedStrings = "[" & s1 & "]|" & n1 & "|" & d1 & "|sk1=" & sk1 & "|[" & s2 & "]|" & n2 & "|sk2=" & sk2 & "|rest=[" & rest & "]|eof=" & CStr(atEof)
+End Function
+
+Public Function BinaryPutGetDynamicByteArrayPreservesBounds(ByVal root As String) As String
+    Dim p As String: p = root & "\dynbytes.bin"
+    Dim a() As Byte
+    ReDim a(2 To 5)
+    a(2) = &H10: a(3) = &H20: a(4) = &H30: a(5) = &H40
+    Dim f As Integer: f = FreeFile
+    Open p For Binary As #f
+    Put #f, 1, a
+    Dim sz As Long: sz = LOF(f)
+    Close #f
+    Dim b(10 To 13) As Byte
+    f = FreeFile
+    Open p For Binary Access Read As #f
+    Get #f, 1, b
+    Close #f
+    BinaryPutGetDynamicByteArrayPreservesBounds = sz & "|" & ReadAllHex(p) & "|" & LBound(b) & ".." & UBound(b) & ":" & b(10) & "," & b(11) & "," & b(12) & "," & b(13)
+End Function
+
+Public Function OpenMultipleModesSimultaneousAndSelectiveClose(ByVal root As String) As String
+    WriteRawBytes root & "\in.txt", "seed"
+    Dim f1 As Integer, f2 As Integer, f3 As Integer, f4 As Integer, f5 As Integer
+    f1 = FreeFile: Open root & "\out.txt" For Output As #f1
+    f2 = FreeFile: Open root & "\app.txt" For Append As #f2
+    f3 = FreeFile: Open root & "\rnd.dat" For Random As #f3 Len = 8
+    f4 = FreeFile: Open root & "\bin.dat" For Binary As #f4
+    f5 = FreeFile: Open root & "\in.txt" For Input As #f5
+    Dim attrs As String
+    attrs = FileAttr(f1, 1) & "," & FileAttr(f2, 1) & "," & FileAttr(f3, 1) & "," & FileAttr(f4, 1) & "," & FileAttr(f5, 1)
+    Close #f2, #f4
+    Dim reused As Integer: reused = FreeFile
+    Reset
+    Dim afterReset As Integer: afterReset = FreeFile
+    OpenMultipleModesSimultaneousAndSelectiveClose = attrs & "|reused=" & reused & "|f2=" & f2 & "|reset=" & afterReset
+End Function
+
 Public Function RunAll(ByVal baseRoot As String) As String
-    Dim names(1 To 70) As String
+    Dim names(1 To 75) As String
     names(1) = "PrintSpacingAndZones"
     names(2) = "WriteFormatting"
     names(3) = "InputRoundTrip"
@@ -1875,11 +1966,16 @@ Public Function RunAll(ByVal baseRoot As String) As String
     names(68) = "BinaryPutGet2DFixedIntColumnMajor"
     names(69) = "LineInputMixedCrLfAndSeekPos"
     names(70) = "DirQuestionMarkAndCombinedAttrs"
+    names(71) = "RandomModeSeekRewindAndFixedStringPad"
+    names(72) = "BinaryPutGetCurrencyAndDateExactBytes"
+    names(73) = "InputCsvBlankLinesAndUnquotedStrings"
+    names(74) = "BinaryPutGetDynamicByteArrayPreservesBounds"
+    names(75) = "OpenMultipleModesSimultaneousAndSelectiveClose"
 
     Dim out As String
     out = ""
     Dim i As Long
-    For i = 1 To 70
+    For i = 1 To 75
         Dim subDir As String
         subDir = baseRoot & "\s" & CStr(i)
         MkDir subDir
@@ -1955,6 +2051,11 @@ Public Function RunAll(ByVal baseRoot As String) As String
             Case 68: val = BinaryPutGet2DFixedIntColumnMajor(subDir)
             Case 69: val = LineInputMixedCrLfAndSeekPos(subDir)
             Case 70: val = DirQuestionMarkAndCombinedAttrs(subDir)
+            Case 71: val = RandomModeSeekRewindAndFixedStringPad(subDir)
+            Case 72: val = BinaryPutGetCurrencyAndDateExactBytes(subDir)
+            Case 73: val = InputCsvBlankLinesAndUnquotedStrings(subDir)
+            Case 74: val = BinaryPutGetDynamicByteArrayPreservesBounds(subDir)
+            Case 75: val = OpenMultipleModesSimultaneousAndSelectiveClose(subDir)
         End Select
         Reset
         out = out & names(i) & "=" & val & vbLf

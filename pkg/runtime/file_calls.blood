@@ -363,7 +363,7 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             vm.files.pending = .Some(.LineInputRead { file_num, start_pos, buf: move buf, scan_from: next_scan_from, asked: ask_len })
             vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: ask_len })
         },
-        .InputTokenRead { file_num, start_pos, buf, asked } => {
+        .InputTokenRead { file_num, start_pos, buf, asked, numeric } => {
             let chunk = match reply {
                 .Bytes(b) => move b,
                 .Err(e) => return .Err(fs_error_fault(e)),
@@ -378,7 +378,8 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
                 buf.push(byte)
             }
             let at_eof = got == 0
-            if parse_input_token(buf.view_of(), at_eof) is .Some((val, consumed)) {
+            let target_kind: InputTargetKind = if numeric { .Numeric } else { .General }
+            if parse_input_token(buf.view_of(), at_eof, target_kind) is .Some((val, consumed)) {
                 if vm.files.open_files.lookup(file_num) is .Some(slot) {
                     vm.files.open_files.insert(file_num, OpenFileSlot { pos: start_pos + consumed, ..slot })
                 }
@@ -399,7 +400,7 @@ priv fn Vm.resume_file_call(mut vm: Vm, prog: Program, dst: u16, move pending: F
             let slot = vm.require_open_file(file_num)?
             let next_off = start_pos + buf.len()
             let ask_len = vm.read_chunk_size(0)
-            vm.files.pending = .Some(.InputTokenRead { file_num, start_pos, buf: move buf, asked: ask_len })
+            vm.files.pending = .Some(.InputTokenRead { file_num, start_pos, buf: move buf, asked: ask_len, numeric })
             vm.ask_file(.ReadAt { handle: slot.handle, offset: next_off, len: ask_len })
         },
         .InputCharsRead { file_num, want, is_bytes, buf, asked } => {
@@ -1222,6 +1223,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                 return .Err(vba_fault(VbaRuntimeErr.new(52i32, "Bad file name or number")))
             }
             let file_num = Vm.check_file_num(vm.file_arg(args, 0))?
+            let numeric = args.len >= 2 && (vm.file_arg(args, 1) is .Bool(true))
             let slot = vm.require_open_file(file_num)?
             if slot.mode != VBA_OPEN_INPUT || (slot.access & 1i32) == 0i32 {
                 return .Err(vba_fault(VbaRuntimeErr.new(54i32, "Bad file mode")))
@@ -1230,7 +1232,8 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                 let buf_end = rbuf.offset + rbuf.data.len()
                 if slot.pos >= rbuf.offset && slot.pos <= buf_end {
                     let rel = slot.pos - rbuf.offset
-                    if parse_input_token(rbuf.data.view_of()[rel..rbuf.data.len()], rbuf.at_eof) is .Some((val, consumed)) {
+                    let target_kind: InputTargetKind = if numeric { .Numeric } else { .General }
+                    if parse_input_token(rbuf.data.view_of()[rel..rbuf.data.len()], rbuf.at_eof, target_kind) is .Some((val, consumed)) {
                         vm.files.open_files.insert(file_num, OpenFileSlot { pos: slot.pos + consumed, ..slot })
                         return vm.store_file_dst(dst, move val)
                     }
@@ -1240,7 +1243,7 @@ fn Vm.exec_file_call_full(mut vm: Vm, prog: Program, op: FileOp, dst: u16, args:
                 }
             }
             let ask_len = vm.read_chunk_size(0)
-            vm.files.pending = .Some(.InputTokenRead { file_num, start_pos: slot.pos, buf: [], asked: ask_len })
+            vm.files.pending = .Some(.InputTokenRead { file_num, start_pos: slot.pos, buf: [], asked: ask_len, numeric })
             vm.ask_file(.ReadAt { handle: slot.handle, offset: slot.pos, len: ask_len })
         },
         .InputChars | .InputBytes => {
