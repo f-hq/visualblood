@@ -788,3 +788,91 @@ Public Function WorksheetFunctionConvertUnits() As String
     Note2 "dm=" & CStr(wf.Round(wf.Convert(1, "mi", "km"), 5)) & "," & CStr(wf.Round(wf.Convert(10, "kg", "lbm"), 5)) & "," & CStr(wf.Convert(2, "hr", "sec"))
     WorksheetFunctionConvertUnits = Finish2()
 End Function
+
+Public Function WorksheetFunctionBetaInv() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "bi=" & CStr(wf.Round(wf.Beta_Inv(0.5, 2, 5), 5)) & "," & CStr(wf.Round(wf.Beta_Inv(0.75, 8, 10, 1, 3), 5))
+    WorksheetFunctionBetaInv = Finish2()
+End Function
+
+Public Function WorksheetFunctionFInvAndRT() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "fi=" & CStr(wf.Round(wf.F_Inv(0.95, 6, 4), 5)) & "," & CStr(wf.Round(wf.F_Inv_RT(0.05, 6, 4), 5)) & "," & CStr(wf.Round(wf.F_Inv(0.5, 3, 8), 5))
+    WorksheetFunctionFInvAndRT = Finish2()
+End Function
+
+Public Function WorksheetFunctionBinomInvAndRange() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "bn=" & CStr(wf.Binom_Inv(10, 0.5, 0.75)) & "," & CStr(wf.Binom_Inv(20, 0.3, 0.9))
+    Note2 "rg=" & CStr(wf.Round(wf.Binom_Dist_Range(10, 0.5, 4), 6)) & "," & CStr(wf.Round(wf.Binom_Dist_Range(10, 0.5, 3, 6), 6))
+    WorksheetFunctionBinomInvAndRange = Finish2()
+End Function
+
+Public Function WorksheetFunctionComplexTanCotSecCsc() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim t1 As String: t1 = wf.ImTan("1+i")
+    Dim ct1 As String: ct1 = wf.ImCot("1+i")
+    Dim sc1 As String: sc1 = wf.ImSec("1+i")
+    Dim cs1 As String: cs1 = wf.ImCsc("1+i")
+    Note2 "tc=" & CStr(wf.Round(wf.ImReal(t1), 5)) & "," & CStr(wf.Round(wf.Imaginary(t1), 5)) & "|" & CStr(wf.Round(wf.ImReal(ct1), 5)) & "," & CStr(wf.Round(wf.Imaginary(ct1), 5))
+    Note2 "sc=" & CStr(wf.Round(wf.ImReal(sc1), 5)) & "," & CStr(wf.Round(wf.Imaginary(sc1), 5)) & "|" & CStr(wf.Round(wf.ImReal(cs1), 5)) & "," & CStr(wf.Round(wf.Imaginary(cs1), 5))
+    WorksheetFunctionComplexTanCotSecCsc = Finish2()
+End Function
+
+Public Function WorksheetFunctionComplexSinhCoshSechCsch() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim sh1 As String: sh1 = wf.ImSinh("1+i")
+    Dim ch1 As String: ch1 = wf.ImCosh("1+i")
+    Dim se1 As String: se1 = wf.ImSech("1+i")
+    Dim cs1 As String: cs1 = wf.ImCsch("1+i")
+    Note2 "sh=" & CStr(wf.Round(wf.ImReal(sh1), 5)) & "," & CStr(wf.Round(wf.Imaginary(sh1), 5)) & "|" & CStr(wf.Round(wf.ImReal(ch1), 5)) & "," & CStr(wf.Round(wf.Imaginary(ch1), 5))
+    Note2 "se=" & CStr(wf.Round(wf.ImReal(se1), 5)) & "," & CStr(wf.Round(wf.Imaginary(se1), 5)) & "|" & CStr(wf.Round(wf.ImReal(cs1), 5)) & "," & CStr(wf.Round(wf.Imaginary(cs1), 5))
+    WorksheetFunctionComplexSinhCoshSechCsch = Finish2()
+End Function
+
+Public Function WorksheetFunctionComplexLog10AndLog2() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim l10 As String: l10 = wf.ImLog10("3+4i")
+    Dim l2 As String: l2 = wf.ImLog2("3+4i")
+    Note2 "lg=" & CStr(wf.Round(wf.ImReal(l10), 5)) & "," & CStr(wf.Round(wf.Imaginary(l10), 5)) & "|" & CStr(wf.Round(wf.ImReal(l2), 5)) & "," & CStr(wf.Round(wf.Imaginary(l2), 5))
+    WorksheetFunctionComplexLog10AndLog2 = Finish2()
+End Function
+
+Public Function WorksheetFunctionHyperbolicAndAcot() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Note2 "h=" & CStr(wf.Round(wf.Csch(1.5), 6)) & "," & CStr(wf.Round(wf.Sech(1.5), 6)) & "," & CStr(wf.Round(wf.Coth(1.5), 6))
+    Note2 "a=" & CStr(wf.Round(wf.Acot(2), 6)) & "," & CStr(wf.Round(wf.Acot(-2), 6)) & "," & CStr(wf.Round(wf.Acot(0), 6)) & "," & CStr(wf.Round(wf.Acoth(2), 6))
+    WorksheetFunctionHyperbolicAndAcot = Finish2()
+End Function
+
+Public Function WorksheetFunctionGaussPhiAndMUnit() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim m As Variant: m = wf.MUnit(3)
+    Note2 "gp=" & CStr(wf.Round(wf.Gauss(1.96), 6)) & "," & CStr(wf.Round(wf.Gauss(-1), 6)) & "," & CStr(wf.Round(wf.Phi(0), 6)) & "," & CStr(wf.Round(wf.Phi(1.5), 6))
+    Note2 "mu=" & CStr(m(1, 1)) & "," & CStr(m(1, 2)) & "," & CStr(m(2, 2)) & "," & CStr(m(3, 3))
+    WorksheetFunctionGaussPhiAndMUnit = Finish2()
+End Function
+
+Public Function WorksheetFunctionConfidenceTAndZTest() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim ws As Object: Set ws = ActiveSheet
+    ws.Range("A1").Value = 3: ws.Range("A2").Value = 6: ws.Range("A3").Value = 7: ws.Range("A4").Value = 8: ws.Range("A5").Value = 6
+    Note2 "ct=" & CStr(wf.Round(wf.Confidence_T(0.05, 2.5, 25), 5))
+    Note2 "zt=" & CStr(wf.Round(wf.Z_Test(ws.Range("A1:A5"), 4), 6)) & "," & CStr(wf.Round(wf.Z_Test(ws.Range("A1:A5"), 4, 2), 6))
+    WorksheetFunctionConfidenceTAndZTest = Finish2()
+End Function
+
+Public Function WorksheetFunctionFTestTTestAndChisqTest() As String
+    Dim wf As Object: Set wf = Application.WorksheetFunction
+    Dim ws As Object: Set ws = ActiveSheet
+    ws.Range("A1").Value = 3: ws.Range("A2").Value = 4: ws.Range("A3").Value = 5: ws.Range("A4").Value = 8: ws.Range("A5").Value = 9
+    ws.Range("B1").Value = 6: ws.Range("B2").Value = 19: ws.Range("B3").Value = 3: ws.Range("B4").Value = 2: ws.Range("B5").Value = 14
+    ws.Range("C1").Value = 58: ws.Range("D1").Value = 35
+    ws.Range("C2").Value = 11: ws.Range("D2").Value = 25
+    ws.Range("E1").Value = 45.35: ws.Range("F1").Value = 47.65
+    ws.Range("E2").Value = 17.56: ws.Range("F2").Value = 18.44
+    Note2 "ft=" & CStr(wf.Round(wf.F_Test(ws.Range("A1:A5"), ws.Range("B1:B5")), 6))
+    Note2 "tt=" & CStr(wf.Round(wf.T_Test(ws.Range("A1:A5"), ws.Range("B1:B5"), 2, 1), 5)) & "," & CStr(wf.Round(wf.T_Test(ws.Range("A1:A5"), ws.Range("B1:B5"), 2, 2), 5)) & "," & CStr(wf.Round(wf.T_Test(ws.Range("A1:A5"), ws.Range("B1:B5"), 1, 3), 5))
+    Note2 "cs=" & CStr(wf.Round(wf.Chisq_Test(ws.Range("C1:D2"), ws.Range("E1:F2")), 6))
+    WorksheetFunctionFTestTTestAndChisqTest = Finish2()
+End Function
