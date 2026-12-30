@@ -1,18 +1,19 @@
 name: Release
 
 # GitHub Immutable Releases is enabled on f-hq/visualblood: published releases and their
-# tags/assets cannot be edited or added to after publication. Every release therefore builds
-# into a draft GitHub Release first and publishes nothing until every build, smoke test, and
-# checksum check succeeds:
+# tags/assets cannot be edited or added to after publication. Every release therefore builds,
+# packages, smoke-tests, and uploads into a draft GitHub Release first, and publishes nothing
+# until `check-draft` is green:
 #
 #   1. Create a draft release targeting the exact commit on main:
 #        gh release create vX.Y.Z --draft --target <full-40-char-sha> \
 #          --title "Visual Blood X.Y.Z" --notes-file ... -R f-hq/visualblood
-#   2. Build, smoke-test, and upload all assets + SHA256SUMS.txt to the draft:
+#   2. Build, smoke-test, verify crates/npm packaging, and upload all assets to the draft:
 #        gh workflow run release.yml --ref main -R f-hq/visualblood -f tag=vX.Y.Z
-#      Or do build + publish in one run with `-f publish=true`.
-#   3. Once the draft run (<DRAFT_RUN_ID>) is green, publish crates.io, npm, and the
-#      immutable GitHub Release without rebuilding:
+#      If anything fails here, nothing public changed: rerun failed jobs, or fix main and
+#      re-point the draft with `gh release edit vX.Y.Z --target <new-sha>`.
+#   3. Once `check-draft` is green on run <DRAFT_RUN_ID>, publish crates.io -> npm ->
+#      immutable GitHub Release without rebuilding (or pass `-f publish=true` on step 2):
 #        gh workflow run release.yml --ref main -R f-hq/visualblood \
 #          -f tag=vX.Y.Z -f publish=true -f draft_run_id=<DRAFT_RUN_ID>
 
@@ -24,12 +25,12 @@ on:
         required: true
         type: string
       publish:
-        description: Publish crates.io, npm, and finalize the immutable GitHub Release (false = build and upload draft assets only)
+        description: Publish crates.io, npm, and finalize the immutable GitHub Release (false = build and verify draft only)
         required: false
         type: boolean
         default: false
       draft_run_id:
-        description: Optional green draft run ID of release.yml for the same commit (reuses its artifacts without rebuilding)
+        description: Optional green draft run ID of release.yml for the same commit (reuses its verified artifacts without rebuilding)
         required: false
         type: string
         default: ""
@@ -43,6 +44,7 @@ permissions:
 
 jobs:
   verify-draft:
+    name: Verify draft release, commit, and versions
     runs-on: ubuntu-latest
     permissions:
       # Only a token with contents:write can read draft releases.
@@ -51,9 +53,9 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
-      commit: ${{ steps.meta.outputs.commit }}
-      release_id: ${{ steps.meta.outputs.release_id }}
-      is_draft: ${{ steps.meta.outputs.is_draft }}
+      commit: ${{ steps.draft.outputs.commit }}
+      release_id: ${{ steps.draft.outputs.release_id }}
+      is_draft: ${{ steps.draft.outputs.is_draft }}
       artifacts_run_id: ${{ steps.meta.outputs.artifacts_run_id }}
       skip_build: ${{ steps.meta.outputs.skip_build }}
     steps:
@@ -61,57 +63,35 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - id: meta
+      - id: draft
+        name: Locate draft release for tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=""
+          if [ "${PUBLISH}" = "true" ]; then
+            EXTRA_ARGS="--allow-published"
+          fi
+          python3 .github/scripts/release_draft.py find \
+            --repo "${REPO}" --tag "${TAG}" ${EXTRA_ARGS} >> "$GITHUB_OUTPUT"
+      - id: meta
+        name: Validate commit, versions, and optional draft_run_id
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ steps.draft.outputs.commit }}
           PUBLISH: ${{ inputs.publish }}
           DRAFT_RUN_ID: ${{ inputs.draft_run_id }}
           CURRENT_RUN_ID: ${{ github.run_id }}
           RUN_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "${TAG}" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'; then
-            echo "Tag must look like v1.2.3 (got ${TAG})" >&2
-            exit 1
-          fi
           VERSION="${TAG#v}"
-
-          # Locate the single release carrying TAG (draft or already-published).
-          read -r RELEASE_ID IS_DRAFT COMMIT < <(
-            python3 - "${REPO}" "${TAG}" "${PUBLISH}" <<'PY'
-          import json, re, subprocess, sys
-
-          repo, tag, publish = sys.argv[1:4]
-          raw = subprocess.check_output(
-              ["gh", "api", "--paginate", "--slurp", "-H", "Accept: application/vnd.github+json", f"repos/{repo}/releases"],
-              text=True,
-          )
-          releases = [r for page in json.loads(raw) for r in page]
-          matches = [r for r in releases if r.get("tag_name") == tag]
-          if len(matches) != 1:
-              sys.exit(
-                  f"Expected exactly 1 release for tag {tag}, found {len(matches)}. "
-                  f"Create a draft first: gh release create {tag} --draft --target <full-sha> -R {repo}"
-              )
-          rel = matches[0]
-          is_draft = bool(rel.get("draft"))
-          if not is_draft and publish != "true":
-              sys.exit(f"Release {tag} is already published and immutable; pass publish=true only to finish unpublished registries.")
-          target = str(rel.get("target_commitish", ""))
-          if is_draft and not re.fullmatch(r"[0-9a-f]{40}", target):
-              sys.exit(
-                  f"Draft release {tag} targets {target!r}; set a full 40-char commit SHA with: "
-                  f"gh release edit {tag} --target <full-sha> -R {repo}"
-              )
-          print(rel["id"], "true" if is_draft else "false", target)
-          PY
-          )
-
-          if [ "${IS_DRAFT}" != "true" ]; then
-            COMMIT="$(git rev-parse "${TAG}^{commit}")"
-          fi
 
           # npm OIDC provenance attests the workflow's head commit, so it must match the release commit.
           if [ "${COMMIT}" != "${RUN_SHA}" ]; then
@@ -150,40 +130,8 @@ jobs:
               echo "draft_run_id must be numeric (got ${DRAFT_RUN_ID})" >&2
               exit 1
             fi
-            python3 - "${REPO}" "${DRAFT_RUN_ID}" "${COMMIT}" "${RELEASE_ID}" "${VERSION}" <<'PY'
-          import json, subprocess, sys
-          repo, run_id, expected_commit, release_id, ver = sys.argv[1:6]
-          run = json.loads(subprocess.check_output(
-              ["gh", "api", "-H", "Accept: application/vnd.github+json", f"repos/{repo}/actions/runs/{run_id}"],
-              text=True,
-          ))
-          if run.get("path") != ".github/workflows/release.yml":
-              sys.exit(f"draft_run_id {run_id} is workflow {run.get('path')!r}, not release.yml")
-          if run.get("status") != "completed" or run.get("conclusion") != "success":
-              sys.exit(f"draft_run_id {run_id} is {run.get('status')}/{run.get('conclusion')}, expected completed/success")
-          if run.get("head_sha") != expected_commit:
-              sys.exit(f"draft_run_id {run_id} built {run.get('head_sha')}, expected {expected_commit}")
-          rel = json.loads(subprocess.check_output(
-              ["gh", "api", "-H", "Accept: application/vnd.github+json", f"repos/{repo}/releases/{release_id}"],
-              text=True,
-          ))
-          expected = {
-              f"vb-{ver}-linux-x86_64.tar.gz",
-              f"vb-{ver}-linux-aarch64.tar.gz",
-              f"vb-{ver}-macos-arm64.tar.gz",
-              f"vb-{ver}-windows-x86_64.zip",
-              f"libvisualblood-{ver}-linux-x86_64.tar.gz",
-              f"libvisualblood-{ver}-linux-aarch64.tar.gz",
-              f"libvisualblood-{ver}-macos-arm64.tar.gz",
-              f"libvisualblood-{ver}-windows-x86_64.zip",
-              "visualblood.wasm",
-              "SHA256SUMS.txt",
-          }
-          actual = {a["name"] for a in rel.get("assets", [])}
-          if actual != expected:
-              sys.exit(f"Release {release_id} assets do not match expected set: missing={sorted(expected - actual)} extra={sorted(actual - expected)}")
-          print(f"Verified draft_run_id {run_id} on {expected_commit} ({len(actual)} assets)")
-          PY
+            python3 .github/scripts/release_draft.py verify-draft-run \
+              --repo "${REPO}" --run-id "${DRAFT_RUN_ID}" --commit "${COMMIT}"
             ARTIFACTS_RUN_ID="${DRAFT_RUN_ID}"
             SKIP_BUILD="true"
           else
@@ -194,9 +142,6 @@ jobs:
           {
             echo "tag=${TAG}"
             echo "version=${VERSION}"
-            echo "commit=${COMMIT}"
-            echo "release_id=${RELEASE_ID}"
-            echo "is_draft=${IS_DRAFT}"
             echo "artifacts_run_id=${ARTIFACTS_RUN_ID}"
             echo "skip_build=${SKIP_BUILD}"
           } >> "$GITHUB_OUTPUT"
@@ -459,18 +404,105 @@ jobs:
           name: release-windows-x86_64
           path: dist/*
 
+  verify-crates:
+    name: Verify crates.io package without publishing
+    needs: [verify-draft, build-linux]
+    if: ${{ needs.verify-draft.outputs.skip_build != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-draft.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: artifacts
+      - name: Package and verify Rust crate against staged libvisualblood
+        env:
+          VERSION: ${{ needs.verify-draft.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/vb-lib
+          tar -xzf "artifacts/libvisualblood-${VERSION}-linux-x86_64.tar.gz" -C /tmp/vb-lib
+          VISUALBLOOD_LIB_DIR=/tmp/vb-lib/lib cargo package --manifest-path bindings/rust/Cargo.toml --locked
+          VISUALBLOOD_LIB_DIR=/tmp/vb-lib/lib LD_LIBRARY_PATH=/tmp/vb-lib/lib cargo test --manifest-path bindings/rust/Cargo.toml --locked --lib --test host
+          VISUALBLOOD_LIB_DIR=/tmp/vb-lib/lib LD_LIBRARY_PATH=/tmp/vb-lib/lib cargo test --manifest-path bindings/rust/Cargo.toml --locked --doc
+
+  build-npm-package:
+    name: Lint, pack, and smoke-test npm package
+    needs: [verify-draft, build-linux]
+    if: ${{ needs.verify-draft.outputs.skip_build != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-draft.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: artifacts
+      - name: Lint, pack, and consumer smoke-test visualblood tarball
+        env:
+          VERSION: ${{ needs.verify-draft.outputs.version }}
+        run: |
+          set -euo pipefail
+          cp artifacts/visualblood.wasm bindings/wasm/visualblood.wasm
+          npx --yes publint bindings/wasm
+          mkdir -p dist-npm
+          (cd bindings/wasm && npm pack --pack-destination "$GITHUB_WORKSPACE/dist-npm")
+          TARBALL="$GITHUB_WORKSPACE/dist-npm/visualblood-${VERSION}.tgz"
+          test -f "$TARBALL"
+
+          SMOKE="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE"' EXIT
+          (
+            cd "$SMOKE"
+            printf '{"name":"vb-smoke","private":true,"type":"module"}\n' > package.json
+            npm install --offline --no-audit --no-fund "$TARBALL"
+            node --input-type=module <<'EOF'
+          import { readFile } from "node:fs/promises";
+          import { createRequire } from "node:module";
+          import { VisualBlood } from "visualblood";
+
+          const require = createRequire(import.meta.url);
+          const wasmBytes = await readFile(require.resolve("visualblood/visualblood.wasm"));
+          const vb = await VisualBlood.create(wasmBytes);
+          const res = vb.run("Sub Main()\nDebug.Print 40 + 2\nEnd Sub\n");
+          if (res.status !== 0 || res.output !== "42\n") {
+            throw new Error(`unexpected smoke output: ${JSON.stringify(res)}`);
+          }
+          console.log("npm tarball consumer smoke test passed");
+          EOF
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: dist-npm/visualblood-*.tgz
+
   upload-draft-assets:
+    name: Generate SHA256SUMS and upload assets to draft release
     needs: [verify-draft, build-linux, build-macos, build-windows]
     if: ${{ !failure() && !cancelled() && needs.verify-draft.outputs.is_draft == 'true' && needs.verify-draft.outputs.skip_build != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-draft.outputs.commit }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS and upload to draft GitHub Release
+      - name: Generate deterministic SHA256SUMS and upload to draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -478,46 +510,78 @@ jobs:
           RELEASE_ID: ${{ needs.verify-draft.outputs.release_id }}
         run: |
           set -euo pipefail
-          cd artifacts
-          LC_ALL=C sha256sum vb-*.tar.gz vb-*.zip libvisualblood-*.tar.gz libvisualblood-*.zip visualblood.wasm > SHA256SUMS.txt
-          gh release upload "${TAG}" vb-*.tar.gz vb-*.zip libvisualblood-*.tar.gz libvisualblood-*.zip visualblood.wasm SHA256SUMS.txt -R "${REPO}" --clobber
-          python3 - "${REPO}" "${RELEASE_ID}" <<'PY'
-          import hashlib, json, subprocess, sys
-          from pathlib import Path
+          (
+            cd artifacts
+            LC_ALL=C sha256sum vb-*.tar.gz vb-*.zip libvisualblood-*.tar.gz libvisualblood-*.zip visualblood.wasm > SHA256SUMS.txt
+          )
+          python3 .github/scripts/release_draft.py upload \
+            --repo "${REPO}" --release-id "${RELEASE_ID}" --tag "${TAG}" artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: artifacts/SHA256SUMS.txt
 
-          repo, release_id = sys.argv[1:3]
-          rel = json.loads(subprocess.check_output(
-              ["gh", "api", "-H", "Accept: application/vnd.github+json", f"repos/{repo}/releases/{release_id}"],
-              text=True,
-          ))
-          if rel.get("draft") is not True:
-              sys.exit("Expected draft release after upload")
-          local = {
-              p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-              for p in sorted(Path(".").iterdir())
-              if p.is_file()
-          }
-          remote = {a["name"]: a for a in rel.get("assets", [])}
-          if set(local) != set(remote):
-              sys.exit(f"Draft asset mismatch: local={sorted(local)} remote={sorted(remote)}")
-          for name, digest in local.items():
-              r_digest = remote[name].get("digest")
-              if r_digest and r_digest != f"sha256:{digest}":
-                  sys.exit(f"Digest mismatch for {name}: local=sha256:{digest} remote={r_digest}")
-          print(f"Verified {len(local)} draft assets on release {release_id}")
-          PY
-
-  publish-crates:
-    needs: [verify-draft, build-linux, build-macos, build-windows, upload-draft-assets]
+  check-draft:
+    name: Verify draft release and all staged packages before publishing
+    needs: [verify-draft, build-linux, build-macos, build-windows, verify-crates, build-npm-package, upload-draft-assets]
     if: >-
       ${{ always() && !cancelled()
       && needs.verify-draft.result == 'success'
       && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped')
       && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped')
       && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped')
+      && (needs.verify-crates.result == 'success' || needs.verify-crates.result == 'skipped')
+      && (needs.build-npm-package.result == 'success' || needs.build-npm-package.result == 'skipped')
       && (needs.upload-draft-assets.result == 'success' || needs.upload-draft-assets.result == 'skipped')
-      && (needs.verify-draft.outputs.skip_build == 'true' || needs.verify-draft.outputs.is_draft != 'true' || needs.upload-draft-assets.result == 'success')
-      && inputs.publish }}
+      && (needs.verify-draft.outputs.skip_build == 'true' || (needs.verify-crates.result == 'success' && needs.build-npm-package.result == 'success'))
+      && (needs.verify-draft.outputs.skip_build == 'true' || needs.verify-draft.outputs.is_draft != 'true' || needs.upload-draft-assets.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-draft.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist/release
+          run-id: ${{ needs.verify-draft.outputs.artifacts_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+          path: dist/npm
+          run-id: ${{ needs.verify-draft.outputs.artifacts_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compare every release asset byte-for-byte against built artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.verify-draft.outputs.release_id }}
+          IS_DRAFT: ${{ needs.verify-draft.outputs.is_draft }}
+          VERSION: ${{ needs.verify-draft.outputs.version }}
+        run: |
+          set -euo pipefail
+          test -f "dist/npm/visualblood-${VERSION}.tgz"
+          EXTRA_ARGS=""
+          if [ "${IS_DRAFT}" != "true" ]; then
+            EXTRA_ARGS="--allow-published"
+          fi
+          python3 .github/scripts/release_draft.py check-assets \
+            --repo "${REPO}" --release-id "${RELEASE_ID}" ${EXTRA_ARGS} \
+            dist/release/release-linux-x86_64 \
+            dist/release/release-linux-aarch64 \
+            dist/release/release-macos-arm64 \
+            dist/release/release-windows-x86_64 \
+            dist/release/release-checksums
+
+  publish-crates:
+    name: Publish visualblood crate to crates.io
+    needs: [verify-draft, check-draft]
+    if: ${{ inputs.publish }}
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -549,27 +613,31 @@ jobs:
         if: steps.check.outputs.already_published != 'true'
         id: crates-auth
         uses: rust-lang/crates-io-auth-action@v1
-      - name: Publish visualblood crate
+      - name: Publish visualblood crate with retry
         if: steps.check.outputs.already_published != 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
           VERSION: ${{ needs.verify-draft.outputs.version }}
         run: |
+          set -euo pipefail
           mkdir -p /tmp/vb-lib
           tar -xzf "artifacts/libvisualblood-${VERSION}-linux-x86_64.tar.gz" -C /tmp/vb-lib
-          VISUALBLOOD_LIB_DIR=/tmp/vb-lib/lib cargo publish --manifest-path bindings/rust/Cargo.toml --locked
+          for attempt in 1 2 3; do
+            if curl -fsS -H "User-Agent: visualblood-release/1.0" "https://crates.io/api/v1/crates/visualblood/${VERSION}" >/dev/null 2>&1; then
+              echo "Skipping visualblood ${VERSION} (already published)"
+              break
+            fi
+            if VISUALBLOOD_LIB_DIR=/tmp/vb-lib/lib cargo publish --manifest-path bindings/rust/Cargo.toml --locked; then
+              break
+            fi
+            [ "${attempt}" -lt 3 ] || exit 1
+            sleep $((attempt * 15))
+          done
 
   publish-npm:
-    needs: [verify-draft, build-linux, build-macos, build-windows, upload-draft-assets]
-    if: >-
-      ${{ always() && !cancelled()
-      && needs.verify-draft.result == 'success'
-      && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped')
-      && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped')
-      && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped')
-      && (needs.upload-draft-assets.result == 'success' || needs.upload-draft-assets.result == 'skipped')
-      && (needs.verify-draft.outputs.skip_build == 'true' || needs.verify-draft.outputs.is_draft != 'true' || needs.upload-draft-assets.result == 'success')
-      && inputs.publish }}
+    name: Publish pre-verified visualblood tarball to npm
+    needs: [verify-draft, check-draft, publish-crates]
+    if: ${{ inputs.publish }}
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -577,118 +645,76 @@ jobs:
       actions: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.verify-draft.outputs.commit }}
-          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
       - uses: actions/download-artifact@v4
         with:
-          name: release-linux-x86_64
-          path: artifacts
+          name: npm-package
+          path: dist-npm
           run-id: ${{ needs.verify-draft.outputs.artifacts_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Check if already published on npm
-        id: check
+      - name: Publish visualblood tarball with provenance and retry
         env:
           VERSION: ${{ needs.verify-draft.outputs.version }}
         run: |
-          if npm view "visualblood@${VERSION}" version >/dev/null 2>&1; then
-            echo "already_published=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "already_published=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Verify and publish visualblood to npm
-        if: steps.check.outputs.already_published != 'true'
-        run: |
-          cp artifacts/visualblood.wasm bindings/wasm/visualblood.wasm
-          npx --yes publint bindings/wasm
-          cd bindings/wasm
-          npm publish --provenance --access public
+          set -euo pipefail
+          TARBALL="dist-npm/visualblood-${VERSION}.tgz"
+          test -f "${TARBALL}"
+          for attempt in 1 2 3; do
+            if npm view "visualblood@${VERSION}" version >/dev/null 2>&1; then
+              echo "Skipping visualblood@${VERSION} (already published)"
+              break
+            fi
+            if npm publish "${TARBALL}" --provenance --access public; then
+              break
+            fi
+            [ "${attempt}" -lt 3 ] || exit 1
+            sleep $((attempt * 15))
+          done
 
   publish-release:
-    needs: [verify-draft, build-linux, build-macos, build-windows, upload-draft-assets, publish-crates, publish-npm]
-    if: >-
-      ${{ always() && !cancelled()
-      && needs.verify-draft.result == 'success'
-      && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped')
-      && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped')
-      && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped')
-      && (needs.upload-draft-assets.result == 'success' || needs.upload-draft-assets.result == 'skipped')
-      && (needs.verify-draft.outputs.skip_build == 'true' || needs.verify-draft.outputs.is_draft != 'true' || needs.upload-draft-assets.result == 'success')
-      && needs.publish-crates.result == 'success'
-      && needs.publish-npm.result == 'success'
-      && inputs.publish }}
+    name: Finalize immutable GitHub Release, last of all
+    needs: [verify-draft, check-draft, publish-crates, publish-npm]
+    if: ${{ inputs.publish }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
-      - name: Finalize immutable GitHub Release
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-draft.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist/release
+          run-id: ${{ needs.verify-draft.outputs.artifacts_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Re-check draft assets, publish release, and verify immutability
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ needs.verify-draft.outputs.tag }}
-          VERSION: ${{ needs.verify-draft.outputs.version }}
           RELEASE_ID: ${{ needs.verify-draft.outputs.release_id }}
           COMMIT: ${{ needs.verify-draft.outputs.commit }}
         run: |
           set -euo pipefail
-          python3 - "${REPO}" "${RELEASE_ID}" "${VERSION}" <<'PY'
-          import json, subprocess, sys
-          repo, release_id, ver = sys.argv[1:4]
-          rel = json.loads(subprocess.check_output(
-              ["gh", "api", "-H", "Accept: application/vnd.github+json", f"repos/{repo}/releases/{release_id}"],
-              text=True,
-          ))
-          expected = {
-              f"vb-{ver}-linux-x86_64.tar.gz",
-              f"vb-{ver}-linux-aarch64.tar.gz",
-              f"vb-{ver}-macos-arm64.tar.gz",
-              f"vb-{ver}-windows-x86_64.zip",
-              f"libvisualblood-{ver}-linux-x86_64.tar.gz",
-              f"libvisualblood-{ver}-linux-aarch64.tar.gz",
-              f"libvisualblood-{ver}-macos-arm64.tar.gz",
-              f"libvisualblood-{ver}-windows-x86_64.zip",
-              "visualblood.wasm",
-              "SHA256SUMS.txt",
-          }
-          actual = {a["name"] for a in rel.get("assets", [])}
-          if actual != expected:
-              sys.exit(f"Release asset mismatch before publish: missing={sorted(expected - actual)} extra={sorted(actual - expected)}")
-          PY
-          IS_DRAFT="$(gh api -H "Accept: application/vnd.github+json" "repos/${REPO}/releases/${RELEASE_ID}" --jq '.draft')"
-          if [ "${IS_DRAFT}" = "true" ]; then
+          STATE="$(python3 .github/scripts/release_draft.py state --repo "${REPO}" --release-id "${RELEASE_ID}")"
+          if [ "${STATE}" = "draft" ]; then
+            python3 .github/scripts/release_draft.py check-assets \
+              --repo "${REPO}" --release-id "${RELEASE_ID}" \
+              dist/release/release-linux-x86_64 \
+              dist/release/release-linux-aarch64 \
+              dist/release/release-macos-arm64 \
+              dist/release/release-windows-x86_64 \
+              dist/release/release-checksums
             gh release edit "${TAG}" --draft=false --latest -R "${REPO}"
           else
-            echo "Release ${TAG} is already published."
+            echo "Release ${TAG} is already published; verifying only."
           fi
-          python3 - "${REPO}" "${RELEASE_ID}" "${TAG}" "${COMMIT}" <<'PY'
-          import json, subprocess, sys
-          repo, release_id, tag, commit = sys.argv[1:5]
-          rel = json.loads(subprocess.check_output(
-              ["gh", "api", "-H", "Accept: application/vnd.github+json", f"repos/{repo}/releases/{release_id}"],
-              text=True,
-          ))
-          if rel.get("draft") is not False:
-              sys.exit("Release is still a draft after publish")
-          if rel.get("immutable") is not True:
-              sys.exit(f"Expected immutable=true on published release {tag}, got {rel.get('immutable')!r}")
-          ref = json.loads(subprocess.check_output(
-              ["gh", "api", "-H", "Accept: application/vnd.github+json", f"repos/{repo}/git/ref/tags/{tag}"],
-              text=True,
-          ))
-          obj = ref.get("object", {})
-          sha = obj.get("sha")
-          if obj.get("type") == "tag":
-              tag_obj = json.loads(subprocess.check_output(
-                  ["gh", "api", "-H", "Accept: application/vnd.github+json", f"repos/{repo}/git/tags/{sha}"],
-                  text=True,
-              ))
-              sha = tag_obj.get("object", {}).get("sha")
-          if sha != commit:
-              sys.exit(f"Published tag {tag} points to {sha}, expected {commit}")
-          print(f"Verified immutable release {tag} ({commit}), assets={len(rel.get('assets', []))}")
-          PY
+          python3 .github/scripts/release_draft.py verify-published \
+            --repo "${REPO}" --release-id "${RELEASE_ID}" \
+            --tag "${TAG}" --commit "${COMMIT}" --expected-count 10

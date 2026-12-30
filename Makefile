@@ -19,6 +19,7 @@ check-native:
 
 check-python:
 	@for dir in reference diff bench native; do python3 -m unittest discover -s tools/$$dir -p 'test_*.py' || exit 1; done
+	@python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 
 check-c-abi:
 	@sh tools/check-c-abi.sh
